@@ -136,6 +136,31 @@ fn generation_advances_on_reconnect_and_disconnect_and_rejects_stale_telemetry()
         .update_profile(StreamProfile::ultra_hdr(), now + Duration::seconds(5))
         .expect_err("terminal session forbids profile update");
     assert_eq!(profile_err.code(), DomainErrorCode::InvalidStateTransition);
+
+    // 终态会话拒绝写入遥测快照
+    let closed_gen = session.generation();
+    let telemetry_err = session
+        .record_telemetry(
+            closed_gen,
+            TelemetrySnapshot::default(),
+            now + Duration::seconds(6),
+        )
+        .expect_err("terminal session forbids telemetry");
+    assert_eq!(
+        telemetry_err.code(),
+        DomainErrorCode::InvalidStateTransition
+    );
+
+    // 从 Closed 终态重启连接必须递增代次，且非法 begin_connect 不可破坏既有 last_error
+    let restarted = session
+        .begin_connect(now + Duration::seconds(7))
+        .expect("restart from Closed");
+    assert!(restarted.generation > closed_gen);
+    let fail_transition = session
+        .mark_failed("auth rejected", now + Duration::seconds(8))
+        .expect("mark failed");
+    assert!(fail_transition.generation > restarted.generation);
+    assert_eq!(session.last_error(), Some("auth rejected"));
 }
 
 #[test]

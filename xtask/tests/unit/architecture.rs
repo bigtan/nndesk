@@ -160,6 +160,12 @@ fn catches_cross_layer_and_forbidden_runtime_dependencies() {
         ),
     );
 
+    // infrastructure 严禁直接依赖 protocol
+    packages.insert(
+        "nndesk-infrastructure".to_owned(),
+        make_pkg("nndesk-infrastructure", &[("nndesk-protocol", "^0.1")]),
+    );
+
     let violations = validate_packages(&packages);
     assert!(
         violations
@@ -170,6 +176,11 @@ fn catches_cross_layer_and_forbidden_runtime_dependencies() {
         violations
             .iter()
             .any(|v| v.contains("nndesk-transport has forbidden dependency nndesk-media"))
+    );
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("nndesk-infrastructure has forbidden dependency nndesk-protocol"))
     );
     assert!(
         violations
@@ -190,7 +201,7 @@ fn catches_inline_tests_and_direct_ui_fs_usage() {
         "nndesk-domain",
         Path::new("crates/domain"),
         Path::new("crates/domain/src/lib.rs"),
-        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn bad() {}\n}\n",
+        "#[cfg(all(test, windows))]\nmod tests {\n    #[test]\n    fn bad() {}\n}\n",
         &mut violations,
     );
     assert!(

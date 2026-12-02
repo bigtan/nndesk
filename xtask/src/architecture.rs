@@ -272,6 +272,7 @@ fn validate_layer_edges(name: &str, deps: &BTreeSet<String>, violations: &mut Ve
             "rusqlite",
         ],
         "nndesk-infrastructure" => &[
+            "nndesk-protocol",
             "nndesk-transport",
             "nndesk-media",
             "nndesk-ui",
@@ -378,8 +379,10 @@ fn validate_lock_graph(root: &Path, violations: &mut Vec<String>) {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if (lower == "tauri" || lower.starts_with("tauri-")) && lower != "tauri-winrt-notification"
-        {
+        let is_forbidden_webview = matches!(lower.as_str(), "wry" | "webview2-com" | "webkit2gtk")
+            || ((lower == "tauri" || lower.starts_with("tauri-"))
+                && lower != "tauri-winrt-notification");
+        if is_forbidden_webview {
             violations.push(format!("Cargo.lock resolves forbidden package {name}"));
         }
         if name.starts_with("gpui-pre-") && name != "gpui-pre-reqwest" {

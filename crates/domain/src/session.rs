@@ -295,8 +295,14 @@ impl RemoteSession {
         Ok(())
     }
 
-    /// 启动一次新的连接流程；若从终态重启则自动递增代次以隔离历史回调。
+    /// 启动一次新的连接流程：先校验状态转移合法性，再清空历史错误并在从终态重启时递增代次。
     pub fn begin_connect(&mut self, now: DateTime<Utc>) -> Result<SessionTransition, DomainError> {
+        if !self.phase.can_transition_to(SessionPhase::ResolvingPeer) {
+            return Err(DomainError::InvalidStateTransition {
+                from: self.phase.to_string(),
+                to: SessionPhase::ResolvingPeer.to_string(),
+            });
+        }
         if self.phase.is_terminal() {
             self.generation = self.generation.next();
         }
@@ -387,19 +393,37 @@ impl RemoteSession {
         })
     }
 
-    /// 标记会话进入已关闭终态并清空当前连接计时。
+    /// 标记会话进入已关闭终态并清空当前连接计时；若未经过 `Disconnecting` 则同时递增代次。
     pub fn mark_closed(&mut self, now: DateTime<Utc>) -> Result<SessionTransition, DomainError> {
+        let from = self.phase;
+        if !from.can_transition_to(SessionPhase::Closed) {
+            return Err(DomainError::InvalidStateTransition {
+                from: from.to_string(),
+                to: SessionPhase::Closed.to_string(),
+            });
+        }
+        if from != SessionPhase::Disconnecting {
+            self.generation = self.generation.next();
+        }
         let transition = self.transition_to(SessionPhase::Closed, now)?;
         self.connected_at = None;
         Ok(transition)
     }
 
-    /// 标记会话失败并保留可读失败原因，禁止吞错。
+    /// 标记会话失败、递增代次屏蔽旧回调并保留可读失败原因，禁止吞错。
     pub fn mark_failed(
         &mut self,
         reason: impl Into<String>,
         now: DateTime<Utc>,
     ) -> Result<SessionTransition, DomainError> {
+        let from = self.phase;
+        if !from.can_transition_to(SessionPhase::Failed) {
+            return Err(DomainError::InvalidStateTransition {
+                from: from.to_string(),
+                to: SessionPhase::Failed.to_string(),
+            });
+        }
+        self.generation = self.generation.next();
         let transition = self.transition_to(SessionPhase::Failed, now)?;
         self.last_error = Some(reason.into());
         self.connected_at = None;
@@ -430,13 +454,19 @@ impl RemoteSession {
         Ok(())
     }
 
-    /// 写入最新遥测快照；严格校验代次，拒绝任何过期代次的迟到数据。
+    /// 写入最新遥测快照；终态会话直接拒绝，活跃态严格校验代次以拒绝历史连接迟到数据。
     pub fn record_telemetry(
         &mut self,
         generation: SessionGeneration,
         snapshot: TelemetrySnapshot,
         now: DateTime<Utc>,
     ) -> Result<(), DomainError> {
+        if self.phase.is_terminal() {
+            return Err(DomainError::InvalidStateTransition {
+                from: self.phase.to_string(),
+                to: "RecordTelemetry".to_owned(),
+            });
+        }
         if !self.is_generation_current(generation) {
             return Err(DomainError::StaleGeneration {
                 current: self.generation.0,

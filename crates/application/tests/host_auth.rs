@@ -235,7 +235,7 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
             pin.code().as_bytes().to_vec()
         };
 
-        let _ = viewer
+        let viewer_res = viewer
             .connect(
                 ViewerConnectRequest {
                     target: PeerAddress::from_endpoint(host_id.clone()),
@@ -256,6 +256,11 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
         if attempt < 2 {
             assert!(matches!(host_res, Err(AppError::AuthFailed(_))));
         } else {
+            // 被控端锁定后不仅本地返回 AuthLockedOut，还要向客户端下发可读中文锁定原因
+            match viewer_res {
+                Err(AppError::AuthFailed(msg)) => assert!(msg.contains("已锁定"), "got {msg}"),
+                other => panic!("expected viewer AuthFailed lockout reason, got {other:?}"),
+            }
             match host_res {
                 Err(AppError::Domain(err)) => {
                     assert_eq!(err.code(), DomainErrorCode::AuthLockedOut);
@@ -320,12 +325,40 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
         &mut injector,
     )
     .expect("virtual display activated");
+    // 连续请求虚拟显示器必须先还原旧句柄，避免重复堆叠泄漏
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::RequestVirtualDisplay {
+            width: 3840,
+            height: 2160,
+            refresh_hz: 60,
+            make_primary: true,
+        },
+        &mut injector,
+    )
+    .expect("second virtual display replaces old");
     assert_eq!(vdisp.active.lock().expect("lock").len(), 1);
+
+    // 收到 SessionClosing 时单会话即刻移除、释放修饰键并还原虚拟显示器（不依赖整机 shutdown_all）
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::SessionClosing {
+            reason: "client closed".to_owned(),
+        },
+        &mut injector,
+    )
+    .expect("session closing cleans up single session");
+    assert!(host.active_sessions().is_empty());
+    assert!(vdisp.active.lock().expect("lock").is_empty());
+    assert!(
+        injector
+            .events
+            .contains(&ReliableInputEvent::ReleaseAllModifiers)
+    );
 
     host.shutdown_all(ShutdownDeadline::from_timeout(Duration::from_secs(2)))
         .await
         .expect("shutdown restores displays");
-    assert!(vdisp.active.lock().expect("lock").is_empty());
     assert!(*vdisp.restored_all.lock().expect("lock"));
 }
 

@@ -108,7 +108,7 @@ impl ViewerSessionOrchestrator {
             .clone()
     }
 
-    /// 执行完整建链生命周期：寻址 → 传输连接 → 挑战响应鉴权 → 拓扑与流参数协商 → 进入 `Streaming`。
+    /// 执行完整建链生命周期：先脱离终态并推进代次，再更新画质档位、建链、鉴权、流协商并进入 `Streaming`。
     pub async fn connect(
         &self,
         request: ViewerConnectRequest,
@@ -117,13 +117,12 @@ impl ViewerSessionOrchestrator {
         request.profile.validate()?;
         let expected_gen = {
             let mut guard = self.state.lock().expect("viewer state mutex poisoned");
+            let now = Utc::now();
+            let transition = guard.session.begin_connect(now)?;
+            guard.session.update_profile(request.profile.clone(), now)?;
             guard
                 .session
-                .update_profile(request.profile.clone(), Utc::now())?;
-            let transition = guard.session.begin_connect(Utc::now())?;
-            guard
-                .session
-                .transition_to(SessionPhase::ConnectingTransport, Utc::now())?;
+                .transition_to(SessionPhase::ConnectingTransport, now)?;
             transition.generation
         };
 
@@ -131,7 +130,7 @@ impl ViewerSessionOrchestrator {
             .await
     }
 
-    /// 在断线或网络切换后推进会话代次并执行有界重连，确保旧连接残留事件不会覆盖新会话。
+    /// 在断线或网络切换后推进会话代次、更新最新画质档位、尽力释放修饰键并执行有界重连。
     pub async fn reconnect(
         &self,
         reason: impl Into<String>,
@@ -139,14 +138,26 @@ impl ViewerSessionOrchestrator {
         deadline: ShutdownDeadline,
     ) -> Result<ViewerSessionSnapshot, AppError> {
         request.profile.validate()?;
-        let (old_transport, next_gen) = {
+        let (old_transport, should_release_modifiers, next_gen) = {
             let mut guard = self.state.lock().expect("viewer state mutex poisoned");
-            let transition = guard.session.enter_reconnecting(reason, Utc::now())?;
+            let now = Utc::now();
+            let can_input = guard.session.can_send_input();
+            let transition = guard.session.enter_reconnecting(reason, now)?;
+            guard.session.update_profile(request.profile.clone(), now)?;
             guard.negotiated = None;
-            (guard.transport.take(), transition.generation)
+            (guard.transport.take(), can_input, transition.generation)
         };
 
         if let Some(transport) = old_transport {
+            if should_release_modifiers && !deadline.is_expired() {
+                let _ = tokio::time::timeout(
+                    deadline.remaining(),
+                    transport.send_control(&ControlMessage::InputReliable(
+                        ReliableInputEvent::ReleaseAllModifiers,
+                    )),
+                )
+                .await;
+            }
             let _ = transport.close("reconnecting", deadline.as_instant()).await;
         }
 
@@ -281,24 +292,29 @@ impl ViewerSessionOrchestrator {
         Ok(())
     }
 
-    /// 有界优雅断开：先递增代次与尽力释放修饰键，再通知对端并在同一绝对截止时间内关闭传输。
+    /// 有界优雅断开（对 `Disconnecting`/终态幂等）：递增代次、尽力释放修饰键并在共享截止时间内关闭传输。
     pub async fn disconnect(
         &self,
         reason: &str,
         deadline: ShutdownDeadline,
     ) -> Result<ViewerSessionSnapshot, AppError> {
-        let (transport, should_release_modifiers) = {
+        let (transport, should_release_modifiers, already_closing) = {
             let mut guard = self.state.lock().expect("viewer state mutex poisoned");
+            let phase = guard.session.phase();
+            if phase.is_terminal() {
+                return Ok(self.snapshot_locked(&guard));
+            }
+            if phase == SessionPhase::Idle {
+                guard.session.mark_closed(Utc::now())?;
+                return Ok(self.snapshot_locked(&guard));
+            }
             let can_input = guard.session.can_send_input();
-            if !guard.session.phase().is_terminal() {
-                if guard.session.phase() == SessionPhase::Idle {
-                    guard.session.mark_closed(Utc::now())?;
-                    return Ok(self.snapshot_locked(&guard));
-                }
+            let already_closing = phase == SessionPhase::Disconnecting;
+            if !already_closing {
                 guard.session.begin_disconnect(Utc::now())?;
             }
             guard.negotiated = None;
-            (guard.transport.take(), can_input)
+            (guard.transport.take(), can_input, already_closing)
         };
 
         if let Some(transport) = transport {
@@ -324,7 +340,7 @@ impl ViewerSessionOrchestrator {
         }
 
         let mut guard = self.state.lock().expect("viewer state mutex poisoned");
-        if guard.session.phase() == SessionPhase::Disconnecting {
+        if !already_closing && guard.session.phase() == SessionPhase::Disconnecting {
             guard.session.mark_closed(Utc::now())?;
         }
         Ok(self.snapshot_locked(&guard))

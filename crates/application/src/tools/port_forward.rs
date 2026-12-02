@@ -17,10 +17,16 @@ use uuid::Uuid;
 use crate::{error::AppError, ports::transport::BulkStream};
 
 /// 端口映射用例编排服务，维护规则集不变量并编排 `PortForwardFrame` 开闭握手。
-#[derive(Default)]
 pub struct PortForwardService {
     rules: Mutex<BTreeMap<Uuid, PortMappingRule>>,
     next_stream_id: AtomicU64,
+}
+
+impl Default for PortForwardService {
+    /// 与 `new()` 保持一致，确保隧道流编号始终从 1 开始而非 0。
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PortForwardService {
@@ -100,10 +106,10 @@ impl PortForwardService {
                 ..
             })) if ack_id == stream_id => Ok(stream_id),
             Some(BulkFrame::PortForward(PortForwardFrame::OpenAck {
+                stream_id: ack_id,
                 accepted: false,
                 reason,
-                ..
-            })) => Err(AppError::Transport(
+            })) if ack_id == stream_id => Err(AppError::Transport(
                 reason.unwrap_or_else(|| "对端拒绝打开端口转发隧道".to_owned()),
             )),
             other => Err(AppError::Transport(format!(

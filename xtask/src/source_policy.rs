@@ -74,7 +74,7 @@ pub fn validate_source_test_policy(
             continue;
         };
         let expression = captures.name("expr").map_or("", |m| m.as_str()).trim();
-        if expression != "test" {
+        if !cfg_expression_is_test_only(expression) {
             continue;
         }
 
@@ -221,6 +221,62 @@ fn next_attribute_item<'a>(lines: &'a [&'a str], cfg_index: usize) -> Option<&'a
         let item = line.trim();
         (!item.is_empty() && !item.starts_with('#') && !item.starts_with("//")).then_some(item)
     })
+}
+
+/// 判断 `cfg(...)` 表达式在非测试构建（`test = false`）下是否永假，拦截 `all(test, ...)` 等复合变体。
+fn cfg_expression_is_test_only(expression: &str) -> bool {
+    cfg_expression_without_test(expression) == Some(false)
+}
+
+/// 将 `test` 谓词固定为 `false` 并保留其它平台条件的未知性，避免误报 `any(test, windows)` 等合法生产路径。
+fn cfg_expression_without_test(expression: &str) -> Option<bool> {
+    let expression = expression.trim();
+    if expression == "test" {
+        return Some(false);
+    }
+    let open = expression.find('(')?;
+    if !expression.ends_with(')') {
+        return None;
+    }
+    let operator = expression[..open].trim();
+    let inner = &expression[open + 1..expression.len() - 1];
+    let values: Vec<Option<bool>> = split_cfg_arguments(inner)
+        .into_iter()
+        .map(cfg_expression_without_test)
+        .collect();
+    match operator {
+        "all" if values.contains(&Some(false)) => Some(false),
+        "all" if values.iter().all(|v| *v == Some(true)) => Some(true),
+        "all" => None,
+        "any" if values.contains(&Some(true)) => Some(true),
+        "any" if values.iter().all(|v| *v == Some(false)) => Some(false),
+        "any" => None,
+        "not" if values.len() == 1 => values[0].map(|v| !v),
+        _ => None,
+    }
+}
+
+/// 按顶层括号深度拆分 Rust `cfg(...)` 参数列表。
+fn split_cfg_arguments(expression: &str) -> Vec<&str> {
+    let mut args = Vec::new();
+    let mut depth = 0u32;
+    let mut start = 0usize;
+    for (index, ch) in expression.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                args.push(expression[start..index].trim());
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = expression[start..].trim();
+    if !tail.is_empty() {
+        args.push(tail);
+    }
+    args
 }
 
 /// 递归收集目录下所有 `.rs` 源文件。

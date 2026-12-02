@@ -77,6 +77,15 @@ pub async fn execute_viewer_auth(
 
     let (nonce, allowed_methods) = match recv_control_with_deadline(transport, deadline).await? {
         ControlMessage::AuthChallenge { nonce, methods } => (nonce, methods),
+        ControlMessage::AuthResult {
+            accepted: false,
+            reason,
+            ..
+        } => {
+            return Err(AppError::AuthFailed(
+                reason.unwrap_or_else(|| "对端拒绝接入".to_owned()),
+            ));
+        }
         other => {
             return Err(AppError::Transport(format!(
                 "握手阶段收到非预期控制消息：{other:?}"

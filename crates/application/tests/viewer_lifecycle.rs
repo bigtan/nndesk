@@ -290,3 +290,125 @@ async fn view_only_mode_blocks_input_on_viewer_side() {
 
     accept_task.await.expect("host done");
 }
+
+#[tokio::test]
+async fn viewer_can_reconnect_after_failed_and_closed_and_disconnect_is_idempotent() {
+    let viewer_id = make_endpoint_id("viewer_retry");
+    let host_id = make_endpoint_id("host_retry");
+    let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
+
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: "retry-host".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: CodecCapabilities::baseline(),
+                displays: sample_displays(),
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host"),
+    );
+    let pin = host
+        .rotate_temporary_pin([2, 3, 4, 5, 6, 7, 8, 9], Utc::now(), 300, false)
+        .expect("pin");
+
+    let host_clone = Arc::clone(&host);
+    let host_ep_clone = Arc::clone(&host_ep);
+    let accept_task = tokio::spawn(async move {
+        // 第 1 次：错误 PIN 导致 Failed；第 2 次：从 Failed 恢复成功；第 3 次：从 Closed 重连成功
+        for index in 0..3 {
+            let incoming = host_ep_clone.accept().await.expect("accept");
+            let res = host_clone
+                .handle_incoming_peer(
+                    incoming,
+                    Utc::now(),
+                    ShutdownDeadline::from_timeout(Duration::from_secs(5)),
+                )
+                .await;
+            if index == 0 {
+                assert!(matches!(res, Err(AppError::AuthFailed(_))));
+            } else {
+                res.expect("valid pin succeeds");
+            }
+        }
+    });
+
+    let viewer = ViewerSessionOrchestrator::new(
+        viewer_ep,
+        host_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer");
+
+    let mut req = ViewerConnectRequest {
+        target: PeerAddress::from_endpoint(host_id),
+        device_id: None,
+        access_mode: AccessMode::FullControl,
+        profile: StreamProfile::balanced(),
+        auth_method: AuthMethod::TemporaryPin,
+        credential: b"000000".to_vec(),
+        capabilities: CodecCapabilities::baseline(),
+        client_name: "RetryViewer".to_owned(),
+        client_os: DeviceOs::Windows,
+    };
+
+    // 1. 鉴权失败进入 Failed
+    let err = viewer
+        .connect(
+            req.clone(),
+            ShutdownDeadline::from_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect_err("wrong pin must fail");
+    assert!(matches!(err, AppError::AuthFailed(_)));
+    let failed_snap = viewer.snapshot();
+    assert_eq!(failed_snap.phase, SessionPhase::Failed);
+
+    // 2. 从 Failed 重新 connect() 并切换到新档位必须成功且代次严格递增
+    req.credential = pin.code().as_bytes().to_vec();
+    req.profile = StreamProfile::high_refresh_game();
+    let recovered = viewer
+        .connect(
+            req.clone(),
+            ShutdownDeadline::from_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect("connect after Failed must succeed");
+    assert_eq!(recovered.phase, SessionPhase::Streaming);
+    assert!(recovered.generation > failed_snap.generation);
+    assert_eq!(recovered.profile, StreamProfile::high_refresh_game());
+
+    // 3. 连续调用 disconnect() 保持幂等
+    let closed_once = viewer
+        .disconnect(
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await
+        .expect("first disconnect");
+    assert_eq!(closed_once.phase, SessionPhase::Closed);
+    let closed_twice = viewer
+        .disconnect(
+            "done again",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await
+        .expect("second disconnect idempotent");
+    assert_eq!(closed_twice.phase, SessionPhase::Closed);
+
+    // 4. 从 Closed 再次 connect() 必须成功且代次继续递增
+    let reopened = viewer
+        .connect(req, ShutdownDeadline::from_timeout(Duration::from_secs(5)))
+        .await
+        .expect("connect after Closed must succeed");
+    assert_eq!(reopened.phase, SessionPhase::Streaming);
+    assert!(reopened.generation > closed_once.generation);
+
+    accept_task.await.expect("accept task done");
+}

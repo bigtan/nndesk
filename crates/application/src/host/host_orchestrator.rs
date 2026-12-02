@@ -1,4 +1,4 @@
-//! 被控端会话编排器：处理入站握手、防爆破准入、观看模式门禁、虚拟屏生命周期与有界关闭回收。
+//! 被控端会话编排器：处理入站握手、防爆破准入、观看模式门禁、单会话回收与虚拟屏拓扑还原。
 //!
 //! @author kongweiguang
 
@@ -64,7 +64,7 @@ struct HostInternalState {
     sessions: HashMap<SessionId, ActiveHostSession>,
 }
 
-/// 被控端核心编排器：强制执行访问策略、防爆破锁定、能力协商与多客户端会话管理。
+/// 被控端核心编排器：强制执行访问策略、防爆破锁定、能力协商、多客户端隔离与虚拟屏还原。
 pub struct HostSessionOrchestrator {
     state: Mutex<HostInternalState>,
     verifier: Arc<dyn HostAuthVerifier>,
@@ -143,25 +143,34 @@ impl HostSessionOrchestrator {
         let transport: Arc<dyn PeerTransport> = Arc::from(transport);
         let peer_id = transport.remote_endpoint_id();
 
-        let (decision, methods) = {
+        let precheck = {
             let guard = self.state.lock().expect("host state mutex poisoned");
-            guard.brute_force.check_allowed(&peer_id, now)?;
-            let decision = guard.policy.evaluate_peer(&peer_id, now);
-            let methods = build_allowed_methods(&decision, &guard);
-            (decision, methods)
+            match guard.brute_force.check_allowed(&peer_id, now) {
+                Ok(()) => {
+                    let decision = guard.policy.evaluate_peer(&peer_id, now);
+                    let methods = build_allowed_methods(&decision, &guard, now);
+                    Ok((decision, methods))
+                }
+                Err(lockout_err) => Err(lockout_err),
+            }
+        };
+
+        let (decision, methods) = match precheck {
+            Ok(ok) => ok,
+            Err(lockout_err) => {
+                reject_and_close(
+                    &transport,
+                    lockout_err.to_string(),
+                    "auth locked out",
+                    deadline,
+                )
+                .await;
+                return Err(AppError::Domain(lockout_err));
+            }
         };
 
         if let AccessDecision::Denied { reason } = decision {
-            let _ = transport
-                .send_control(&ControlMessage::AuthResult {
-                    accepted: false,
-                    reason: Some(reason.clone()),
-                    granted_mode: AccessMode::ViewOnly,
-                })
-                .await;
-            let _ = transport
-                .close("access denied", deadline.as_instant())
-                .await;
+            reject_and_close(&transport, reason.clone(), "access denied", deadline).await;
             return Err(AppError::PermissionDenied(reason));
         }
 
@@ -176,19 +185,11 @@ impl HostSessionOrchestrator {
         };
 
         if hello.protocol_version != PROTOCOL_VERSION {
-            let _ = transport
-                .send_control(&ControlMessage::AuthResult {
-                    accepted: false,
-                    reason: Some(format!(
-                        "协议版本不兼容：主机 v{PROTOCOL_VERSION}，客户端 v{}",
-                        hello.protocol_version
-                    )),
-                    granted_mode: AccessMode::ViewOnly,
-                })
-                .await;
-            let _ = transport
-                .close("version mismatch", deadline.as_instant())
-                .await;
+            let reason = format!(
+                "协议版本不兼容：主机 v{PROTOCOL_VERSION}，客户端 v{}",
+                hello.protocol_version
+            );
+            reject_and_close(&transport, reason, "version mismatch", deadline).await;
             return Err(AppError::AuthFailed("协议版本不兼容".to_owned()));
         }
 
@@ -266,17 +267,13 @@ impl HostSessionOrchestrator {
         };
 
         if !verified {
-            let _ = send_control_with_deadline(
+            reject_and_close(
                 &transport,
-                &ControlMessage::AuthResult {
-                    accepted: false,
-                    reason: Some("凭据错误或临时 PIN 已过期".to_owned()),
-                    granted_mode: AccessMode::ViewOnly,
-                },
+                "凭据错误或临时 PIN 已过期".to_owned(),
+                "auth failed",
                 deadline,
             )
             .await;
-            let _ = transport.close("auth failed", deadline.as_instant()).await;
             return Err(AppError::AuthFailed("凭据错误或临时 PIN 已过期".to_owned()));
         }
 
@@ -340,7 +337,7 @@ impl HostSessionOrchestrator {
         Ok(record)
     }
 
-    /// 处理已建链会话的可靠控制消息：在被控端再次强制校验 `ViewOnly` 权限边界，不信任客户端自律。
+    /// 处理已建链会话的可靠控制消息：严格拦截 `ViewOnly` 的一切宿主变更指令，避免虚屏句柄泄漏与单会话僵尸残留。
     pub fn handle_control_message(
         &self,
         session_id: SessionId,
@@ -348,6 +345,22 @@ impl HostSessionOrchestrator {
         input_injector: &mut dyn InputInjector,
     ) -> Result<(), AppError> {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
+        if matches!(message, ControlMessage::SessionClosing { .. }) {
+            let Some(removed) = guard.sessions.remove(&session_id) else {
+                return Ok(());
+            };
+            drop(guard);
+            if removed.record.granted_mode == AccessMode::FullControl {
+                let _ = input_injector.release_all_modifiers();
+            }
+            if let (Some(port), Some(handle)) =
+                (self.virtual_display_port.as_ref(), removed.virtual_display)
+            {
+                port.restore_physical_topology(&handle)?;
+            }
+            return Ok(());
+        }
+
         let entry = guard
             .sessions
             .get_mut(&session_id)
@@ -355,11 +368,7 @@ impl HostSessionOrchestrator {
 
         match message {
             ControlMessage::InputReliable(event) => {
-                if entry.record.granted_mode == AccessMode::ViewOnly {
-                    return Err(AppError::PermissionDenied(
-                        "观看模式会话禁止向被控端注入输入事件".to_owned(),
-                    ));
-                }
+                require_full_control(entry.record.granted_mode, "注入键鼠输入事件")?;
                 input_injector.inject_reliable(event)
             }
             ControlMessage::SwitchDisplay { display_id } => {
@@ -372,14 +381,14 @@ impl HostSessionOrchestrator {
                 refresh_hz,
                 make_primary,
             } => {
-                if entry.record.granted_mode == AccessMode::ViewOnly {
-                    return Err(AppError::PermissionDenied(
-                        "观看模式会话禁止变更远端显示器拓扑".to_owned(),
-                    ));
-                }
+                require_full_control(entry.record.granted_mode, "变更远端显示器拓扑")?;
                 let port = self.virtual_display_port.as_ref().ok_or_else(|| {
                     AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned())
                 })?;
+                // 先还原该会话此前激活的虚拟显示器，杜绝连续请求导致旧句柄永久泄漏。
+                if let Some(previous) = entry.virtual_display.take() {
+                    port.restore_physical_topology(&previous)?;
+                }
                 let handle = port.create_or_activate(VirtualDisplaySpec {
                     width: *width,
                     height: *height,
@@ -391,6 +400,7 @@ impl HostSessionOrchestrator {
                 Ok(())
             }
             ControlMessage::RestoreDisplays => {
+                require_full_control(entry.record.granted_mode, "还原远端显示器拓扑")?;
                 if let (Some(port), Some(handle)) = (
                     self.virtual_display_port.as_ref(),
                     entry.virtual_display.take(),
@@ -399,8 +409,43 @@ impl HostSessionOrchestrator {
                 }
                 Ok(())
             }
+            ControlMessage::PrivacyScreen { .. } => {
+                require_full_control(entry.record.granted_mode, "切换隐私黑屏")
+            }
+            ControlMessage::LockRemoteInput { .. } => {
+                require_full_control(entry.record.granted_mode, "锁定远端键鼠")
+            }
+            ControlMessage::PowerAction(_) => {
+                require_full_control(entry.record.granted_mode, "执行远端电源或安全组合键动作")
+            }
+            ControlMessage::ClipboardUpdate(_) => {
+                require_full_control(entry.record.granted_mode, "写入被控端剪贴板")
+            }
             _ => Ok(()),
         }
+    }
+
+    /// 断开并彻底回收单个入站会话：移出活跃表、在截止时间内关闭传输并还原该会话的虚拟显示器。
+    pub async fn disconnect_session(
+        &self,
+        session_id: SessionId,
+        reason: &str,
+        deadline: ShutdownDeadline,
+    ) -> Result<bool, AppError> {
+        let removed = {
+            let mut guard = self.state.lock().expect("host state mutex poisoned");
+            guard.sessions.remove(&session_id)
+        };
+        let Some(session) = removed else {
+            return Ok(false);
+        };
+        let _ = session.transport.close(reason, deadline.as_instant()).await;
+        if let (Some(port), Some(handle)) =
+            (self.virtual_display_port.as_ref(), session.virtual_display)
+        {
+            port.restore_physical_topology(&handle)?;
+        }
+        Ok(true)
     }
 
     /// 按统一绝对截止时间关闭所有活跃入站连接，并无条件还原所有已激活虚拟显示器拓扑。
@@ -429,13 +474,51 @@ impl HostSessionOrchestrator {
     }
 }
 
-/// 根据准入决策与当前可用凭据组装允许的鉴权方式列表。
-fn build_allowed_methods(decision: &AccessDecision, state: &HostInternalState) -> Vec<AuthMethod> {
+/// 强制校验当前会话具有 `FullControl` 权限，拒绝 `ViewOnly` 修改被控端任何状态。
+fn require_full_control(mode: AccessMode, action: &str) -> Result<(), AppError> {
+    if mode == AccessMode::ViewOnly {
+        return Err(AppError::PermissionDenied(format!(
+            "观看模式会话禁止{action}"
+        )));
+    }
+    Ok(())
+}
+
+/// 在截止时间内尽力向客户端下发可读中文拒绝原因并优雅关闭传输，避免客户端看到裸断连。
+async fn reject_and_close(
+    transport: &Arc<dyn PeerTransport>,
+    reason: String,
+    close_reason: &str,
+    deadline: ShutdownDeadline,
+) {
+    let _ = send_control_with_deadline(
+        transport,
+        &ControlMessage::AuthResult {
+            accepted: false,
+            reason: Some(reason),
+            granted_mode: AccessMode::ViewOnly,
+        },
+        deadline,
+    )
+    .await;
+    let _ = transport.close(close_reason, deadline.as_instant()).await;
+}
+
+/// 根据准入决策与当前时刻仍有效的凭据组装允许的鉴权方式列表，过滤已过期/已消耗 PIN。
+fn build_allowed_methods(
+    decision: &AccessDecision,
+    state: &HostInternalState,
+    now: DateTime<Utc>,
+) -> Vec<AuthMethod> {
     let mut methods = Vec::new();
     if matches!(decision, AccessDecision::TrustedDirect { .. }) {
         methods.push(AuthMethod::TrustedPeerKey);
     }
-    if state.temporary_pin.is_some() {
+    if state
+        .temporary_pin
+        .as_ref()
+        .is_some_and(|pin| pin.is_active(now))
+    {
         methods.push(AuthMethod::TemporaryPin);
     }
     if state.policy.allow_unattended && state.unattended_secret.is_some() {
