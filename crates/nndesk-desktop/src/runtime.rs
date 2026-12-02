@@ -50,6 +50,8 @@ use crate::{
 };
 
 const DEFAULT_PIN_TTL_SECS: u64 = 1800;
+const STARTUP_RELAY_WARMUP: Duration = Duration::from_secs(4);
+const VIEWER_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// 加密 Vault 中持久化无人值守挑战响应密钥的命名键（与 Argon2 校验哈希成对维护，重启自动恢复）。
 pub const UNATTENDED_CHALLENGE_SECRET_VAULT_KEY: &str = "nndesk/unattended/challenge-secret/v1";
@@ -167,7 +169,7 @@ impl DesktopRuntime {
                 .with_secret_key(*seed)
                 .with_relay_policy(settings.relay_policy.clone())
                 .with_mdns(false)
-                .with_online_timeout(Duration::from_secs(3))
+                .with_online_timeout(STARTUP_RELAY_WARMUP)
         };
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 
@@ -452,6 +454,16 @@ impl DesktopRuntime {
             ticket.address.direct_addrs = hint.direct_addrs;
             ticket.address.relay_url = hint.relay_url;
         }
+        // 当目标仅含裸 EndpointId 且局域网 mDNS 缓存中存在对应节点时，自动补充局域网直连地址加速建链。
+        if ticket.address.direct_addrs.is_empty()
+            && let Some(mdns) = &self.lan_discovery
+            && let Some(peer) = mdns
+                .discovered_peers_at(std::time::Instant::now())
+                .into_iter()
+                .find(|p| p.endpoint_id == ticket.address.endpoint_id)
+        {
+            ticket.address.direct_addrs = peer.addresses;
+        }
         let device_name = self.resolve_display_name(
             req.device_id,
             &ticket.address.endpoint_id,
@@ -508,7 +520,7 @@ impl DesktopRuntime {
 
         let session_for_connect = Arc::clone(&session);
         self.runtime_handle.spawn(async move {
-            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(12));
+            let deadline = ShutdownDeadline::from_timeout(VIEWER_CONNECT_TIMEOUT);
             if let Err(err) = session_for_connect.connect_and_start(deadline).await {
                 warn!("主控端会话建链失败：{err}");
             }

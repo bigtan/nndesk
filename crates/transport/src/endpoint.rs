@@ -13,7 +13,7 @@ use std::{
 };
 
 use iroh::{
-    Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher as _,
     endpoint::{QuicTransportConfig, VarInt, presets},
     tls::CaTlsConfig,
 };
@@ -23,7 +23,7 @@ use nndesk_application::{
     executor::ShutdownDeadline,
     ports::transport::{PeerAddress, PeerTransport, RelayPolicy, TransportEndpoint},
 };
-use nndesk_domain::EndpointIdentity;
+use nndesk_domain::{EndpointIdentity, TransportPathKind};
 use nndesk_protocol::PROTOCOL_ALPN;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
@@ -33,10 +33,13 @@ use crate::{
         NNDESK_MDNS_SERVICE_NAME, build_peer_address_from_endpoint, peer_address_to_endpoint_addr,
     },
     multiplexer::IrohPeerTransport,
+    proxy::{normalize_http_proxy_url, resolve_system_http_proxy},
+    stats::classify_ip_path_kind,
     video_queue::VideoQueueConfig,
 };
 
-const DEFAULT_ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_ONLINE_TIMEOUT: Duration = Duration::from_secs(4);
+const PRE_DIAL_RELAY_WAIT_CAP: Duration = Duration::from_secs(5);
 const POLICY_SWAP_CLOSE_BUDGET: Duration = Duration::from_secs(3);
 const DATAGRAM_BUFFER_BYTES: usize = 256 * 1024;
 const CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
@@ -120,6 +123,19 @@ pub struct CustomRelayHint {
     pub extra_root_certs_der: Vec<Vec<u8>>,
 }
 
+/// 本地端点与 Home Relay 的真实连接健康快照（用于状态栏准确呈现与建链失败根因诊断）。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RelayConnectionSnapshot {
+    /// 是否已与至少一个 Home Relay 建立活跃连接。
+    pub connected: bool,
+    /// 当前选定或已连通的 Home Relay URL（禁用中继或尚未选定时为 `None`）。
+    pub home_relay_url: Option<String>,
+    /// 最近一次连接 Home Relay 的错误详情（已连接或尚未发生错误时为 `None`）。
+    pub last_error: Option<String>,
+    /// 当前端点已观测到的公网直连候选地址数量（QAD/STUN 探测结果）。
+    pub observed_public_addrs: usize,
+}
+
 /// 构造 `IrohTransportEndpoint` 所需的启动参数。
 #[derive(Clone, Debug)]
 pub struct EndpointConfig {
@@ -129,6 +145,8 @@ pub struct EndpointConfig {
     pub relay_policy: RelayPolicy,
     /// 自定义中继的 QAD 端口与证书固定提示（仅在 `RelayPolicy::Custom` 下生效）。
     pub custom_relay_hint: CustomRelayHint,
+    /// 显式 HTTP/HTTPS 代理 URL；为 `None` 时 `DefaultN0` 模式自动探测环境变量与 Windows 系统代理。
+    pub proxy_url: Option<String>,
     /// 是否监听并接受 `PROTOCOL_ALPN = b"nndesk/1"` 入站连接。
     pub accept_incoming: bool,
     /// 是否为端点直接挂载内置 mDNS 地址解析（无 UI 设备列表）。
@@ -136,8 +154,11 @@ pub struct EndpointConfig {
     /// 与 `MdnsLanDiscovery::attach_to_endpoint` 二选一：若上层使用 `MdnsLanDiscovery` 获取
     /// 局域网设备列表及动态启停广播，请将此项设为 `false`，避免重复注册两套 mDNS 服务。
     pub enable_mdns: bool,
-    /// 启动后等待 Home Relay 上线的超时预算；设为 `Duration::ZERO` 则跳过等待（离线就绪）。
+    /// 启动后等待 Home Relay 预热上线的预算；设为 `Duration::ZERO` 则跳过等待（立即就绪）。
     pub online_timeout: Duration,
+    /// 为 `true` 时若超过 `online_timeout` 仍未连上 Home Relay 则直接失败；
+    /// 为 `false`（默认）时仅记录告警并允许端点降级启动，由 Iroh 在后台自动重连。
+    pub strict_online_check: bool,
     /// 仅绑定 `127.0.0.1:0` 环回套接字（适用于本机环回与自动化集成测试）。
     pub bind_loopback_only: bool,
     /// Plane 2 视频零积压队列配置，传递给该端点建链后的全部 `IrohPeerTransport`。
@@ -145,15 +166,17 @@ pub struct EndpointConfig {
 }
 
 impl Default for EndpointConfig {
-    /// 返回面向桌面端与宿主服务的默认生产端点配置。
+    /// 返回面向桌面端与宿主服务的默认生产端点配置（非致命预热，弱网/离线也可启动）。
     fn default() -> Self {
         Self {
             secret_key: None,
             relay_policy: RelayPolicy::DefaultN0,
             custom_relay_hint: CustomRelayHint::default(),
+            proxy_url: None,
             accept_incoming: true,
             enable_mdns: true,
             online_timeout: DEFAULT_ONLINE_TIMEOUT,
+            strict_online_check: false,
             bind_loopback_only: false,
             video_queue: VideoQueueConfig::default(),
         }
@@ -167,9 +190,11 @@ impl EndpointConfig {
             secret_key: None,
             relay_policy: RelayPolicy::Disabled,
             custom_relay_hint: CustomRelayHint::default(),
+            proxy_url: None,
             accept_incoming: true,
             enable_mdns: false,
             online_timeout: Duration::ZERO,
+            strict_online_check: false,
             bind_loopback_only: true,
             video_queue: VideoQueueConfig::default(),
         }
@@ -193,15 +218,27 @@ impl EndpointConfig {
         self
     }
 
+    /// 显式覆盖 HTTP/HTTPS 代理地址（支持 `http://` / `https://` 或裸 `host:port`）。
+    pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
+        self.proxy_url = proxy_url;
+        self
+    }
+
     /// 配置是否开启局域网 mDNS 发现。
     pub fn with_mdns(mut self, enabled: bool) -> Self {
         self.enable_mdns = enabled;
         self
     }
 
-    /// 配置等待中继上线超时预算。
+    /// 配置等待中继上线预热预算。
     pub fn with_online_timeout(mut self, timeout: Duration) -> Self {
         self.online_timeout = timeout;
+        self
+    }
+
+    /// 配置中继预热超时后是否直接阻断启动（默认 `false`，避免国内弱网/离线时桌面程序静默闪退）。
+    pub fn with_strict_online_check(mut self, strict: bool) -> Self {
+        self.strict_online_check = strict;
         self
     }
 
@@ -378,6 +415,14 @@ impl IrohTransportEndpoint {
         build_peer_address_from_endpoint(&endpoint)
     }
 
+    /// 采样本地端点当前 Home Relay 连接健康状态与已探测公网直连地址数量。
+    pub fn relay_connection_snapshot(&self) -> RelayConnectionSnapshot {
+        match self.current_endpoint() {
+            Ok(endpoint) => inspect_relay_connection(&endpoint),
+            Err(_) => RelayConnectionSnapshot::default(),
+        }
+    }
+
     /// 在绝对截止时间内向目标节点建立四平面复用连接，返回具象 `IrohPeerTransport` 以便直接观测队列指标。
     pub async fn connect_peer(
         &self,
@@ -393,13 +438,39 @@ impl IrohTransportEndpoint {
         let allow_relay = !matches!(policy, RelayPolicy::Disabled);
         let endpoint_addr = peer_address_to_endpoint_addr(&target, allow_relay)?;
 
-        let conn = tokio::time::timeout(
+        // 若启用了中继但本机 Home Relay 尚未连上（如刚启动、刚切网或弱网重连中），
+        // 在拨号前最多留出总预算的 1/3（上限 5s）等待 Home Relay 上线，避免无中继路由时白白消耗 QUIC 握手机会。
+        if allow_relay && !inspect_relay_connection(&endpoint).connected {
+            let wait_cap = (budget.remaining() / 3).min(PRE_DIAL_RELAY_WAIT_CAP);
+            if !wait_cap.is_zero() {
+                let _ = tokio::time::timeout(wait_cap, endpoint.online()).await;
+            }
+        }
+
+        let conn = match tokio::time::timeout(
             budget.remaining(),
             endpoint.connect(endpoint_addr, PROTOCOL_ALPN),
         )
         .await
-        .map_err(|_| AppError::Timeout("连接对端 Iroh 节点超时".to_owned()))?
-        .map_err(|err| AppError::Transport(format!("连接对端 Iroh 节点失败：{err}")))?;
+        {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => {
+                let relay_snap = inspect_relay_connection(&endpoint);
+                let message = diagnose_connect_failure(
+                    &policy,
+                    &target,
+                    &relay_snap,
+                    false,
+                    Some(&err.to_string()),
+                );
+                return Err(AppError::Transport(message));
+            }
+            Err(_) => {
+                let relay_snap = inspect_relay_connection(&endpoint);
+                let message = diagnose_connect_failure(&policy, &target, &relay_snap, true, None);
+                return Err(AppError::Timeout(message));
+            }
+        };
 
         match IrohPeerTransport::from_initiator(conn.clone(), self.config.video_queue, budget).await
         {
@@ -528,7 +599,7 @@ impl TransportEndpoint for IrohTransportEndpoint {
 }
 
 /// 按校验后的中继策略与自定义 QAD/证书提示构造底层 `iroh::Endpoint`：
-/// - `DefaultN0` 使用 `presets::N0` 并启用官方中继与打洞；
+/// - `DefaultN0` 使用 `presets::N0` 并启用官方中继与打洞，自动继承环境变量或 Windows 系统 HTTP 代理；
 /// - `Custom` / `Disabled` 严格使用 `presets::Minimal`，避免向公共 N0 DNS/Pkarr 发起隐式外联；
 /// - `Custom` 模式按 `hint` 写入自定义 QAD 端口（缺省为 `7842`）并叠加额外信任根证书用于精确证书固定。
 async fn bind_raw_endpoint(
@@ -538,7 +609,22 @@ async fn bind_raw_endpoint(
     hint: &CustomRelayHint,
 ) -> Result<Endpoint, AppError> {
     let mut builder = match mode {
-        ValidatedRelayMode::DefaultN0 => Endpoint::builder(presets::N0),
+        ValidatedRelayMode::DefaultN0 => {
+            let mut b = Endpoint::builder(presets::N0);
+            let proxy = config
+                .proxy_url
+                .as_deref()
+                .and_then(normalize_http_proxy_url)
+                .or_else(resolve_system_http_proxy);
+            if let Some(proxy_url) = proxy {
+                info!(
+                    proxy = %proxy_url,
+                    "DefaultN0 端点已自动应用 HTTP/HTTPS 代理，用于加速或连通海外 N0 中继与 Pkarr 发现"
+                );
+                b = b.proxy_url(proxy_url.into());
+            }
+            b
+        }
         ValidatedRelayMode::Custom(urls) => {
             let relay_configs: Vec<RelayConfig> = urls
                 .iter()
@@ -556,6 +642,13 @@ async fn bind_raw_endpoint(
             let relay_map = RelayMap::from_iter(relay_configs);
             let mut b =
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(relay_map));
+            if let Some(proxy_url) = config
+                .proxy_url
+                .as_deref()
+                .and_then(normalize_http_proxy_url)
+            {
+                b = b.proxy_url(proxy_url.into());
+            }
             if !hint.extra_root_certs_der.is_empty() {
                 let ca_tls = CaTlsConfig::embedded()
                     .with_extra_roots(hint.extra_root_certs_der.iter().cloned().map(Into::into));
@@ -599,17 +692,135 @@ async fn bind_raw_endpoint(
             .await
             .is_err()
     {
-        // 中继上线超时后立即关闭刚绑定的端点，防止失败路径泄漏 UDP 套接字与后台任务。
-        if tokio::time::timeout(Duration::from_secs(1), endpoint.close())
-            .await
-            .is_err()
-        {
-            spawn_bounded_endpoint_close(endpoint);
+        if config.strict_online_check {
+            // 严格模式下超时后立即关闭刚绑定的端点，防止失败路径泄漏 UDP 套接字与后台任务。
+            if tokio::time::timeout(Duration::from_secs(1), endpoint.close())
+                .await
+                .is_err()
+            {
+                spawn_bounded_endpoint_close(endpoint);
+            }
+            return Err(AppError::Timeout("等待 Home Relay 上线超时".to_owned()));
         }
-        return Err(AppError::Timeout("等待 Home Relay 上线超时".to_owned()));
+        let snap = inspect_relay_connection(&endpoint);
+        warn!(
+            wait_ms = config.online_timeout.as_millis() as u64,
+            last_error = ?snap.last_error,
+            "Home Relay 在预热窗口内尚未完成握手，端点已降级就绪并将由 Iroh 在后台自动重连"
+        );
     }
 
     Ok(endpoint)
+}
+
+/// 读取底层 `iroh::Endpoint` 的实时 Home Relay 连接状态与公网直连地址数量。
+pub fn inspect_relay_connection(endpoint: &Endpoint) -> RelayConnectionSnapshot {
+    let statuses = endpoint.home_relay_status().get();
+    let connected_relay = statuses
+        .iter()
+        .find(|status| status.is_connected())
+        .map(|status| status.url().to_string());
+    let fallback_relay = statuses.first().map(|status| status.url().to_string());
+    let last_error = if connected_relay.is_some() {
+        None
+    } else {
+        statuses
+            .iter()
+            .find_map(|status| status.last_error().map(|err| format!("{err:#}")))
+    };
+    let addr = endpoint.addr();
+    let observed_public_addrs = addr
+        .ip_addrs()
+        .filter(|sock| classify_ip_path_kind(sock.ip()) == TransportPathKind::DirectWan)
+        .count();
+    let home_relay_url = connected_relay
+        .clone()
+        .or(fallback_relay)
+        .or_else(|| addr.relay_urls().next().map(ToString::to_string));
+
+    RelayConnectionSnapshot {
+        connected: connected_relay.is_some(),
+        home_relay_url,
+        last_error,
+        observed_public_addrs,
+    }
+}
+
+/// 根据本机中继健康度、当前策略与目标票据完整度，生成可直接指导排查的中文建链失败原因。
+pub fn diagnose_connect_failure(
+    policy: &RelayPolicy,
+    target: &PeerAddress,
+    local_relay: &RelayConnectionSnapshot,
+    timed_out: bool,
+    raw_error: Option<&str>,
+) -> String {
+    let prefix = if timed_out {
+        "连接对端 Iroh 节点超时"
+    } else {
+        "连接对端 Iroh 节点失败"
+    };
+    let detail_suffix = raw_error
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("（底层错误：{s}）"))
+        .unwrap_or_default();
+
+    if matches!(policy, RelayPolicy::Disabled) {
+        return format!(
+            "{prefix}：当前已禁用公网中继（仅允许局域网直连），跨网连接请在「设置 → 网络」启用默认 N0 或自建中继{detail_suffix}"
+        );
+    }
+
+    if !local_relay.connected {
+        let relay_kind = match policy {
+            RelayPolicy::DefaultN0 => "海外默认 N0 公共中继",
+            RelayPolicy::Custom(_) => "自定义私有中继",
+            RelayPolicy::Disabled => "中继",
+        };
+        let err_hint = local_relay
+            .last_error
+            .as_deref()
+            .map(|e| format!("：{e}"))
+            .unwrap_or_default();
+        return format!(
+            "{prefix}：本机尚未连通{relay_kind}{err_hint}。公网跨家庭网连接需双方均连通同一套中继，请检查网络/系统代理或部署国内自建 nndesk-server 中继{detail_suffix}"
+        );
+    }
+
+    let local_host = local_relay
+        .home_relay_url
+        .as_deref()
+        .map(short_relay_host)
+        .unwrap_or("已连通");
+
+    match target
+        .relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(peer_relay) => {
+            let peer_host = short_relay_host(peer_relay);
+            format!(
+                "{prefix}（本机中继 {local_host} 已连通，对端中继 {peer_host}）：请确认对端未关闭程序、双方使用同一套中继且对端网络可访问该中继；国内跨家庭网若海外 N0 丢包/受限，建议改用自建 nndesk-server 中继{detail_suffix}"
+            )
+        }
+        None => {
+            format!(
+                "{prefix}（本机中继 {local_host} 已连通，但目标未附带中继地址且公网 Pkarr 节点查询未命中）：请让对端刷新并重新复制最新 nnd1: 分享票据，或确认双方均可访问 dns.iroh.link / 改用自建中继{detail_suffix}"
+            )
+        }
+    }
+}
+
+/// 提取中继 URL 的主机名（去除 `https://` 与末尾斜杠），避免弹窗文案过长。
+fn short_relay_host(url: &str) -> &str {
+    let stripped = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))
+        .unwrap_or(url.trim());
+    stripped.trim_end_matches('/').trim_end_matches('.')
 }
 
 /// 在调用方预算耗尽或超时后，以独立有界任务继续完成底层 `Endpoint::close()` 回收端口资源。

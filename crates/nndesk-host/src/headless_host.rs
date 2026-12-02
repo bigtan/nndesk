@@ -160,7 +160,7 @@ impl HeadlessHostRuntime {
                 .with_secret_key(*seed)
                 .with_relay_policy(settings.relay_policy.clone())
                 .with_mdns(false)
-                .with_online_timeout(Duration::from_secs(3))
+                .with_online_timeout(Duration::from_secs(4))
         };
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 

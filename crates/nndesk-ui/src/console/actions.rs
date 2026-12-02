@@ -17,9 +17,10 @@ use crate::{
 };
 
 impl MainConsoleView {
-    /// 静默刷新设备、mDNS 发现、账号与文件传输快照，遵循无抖动原则绝不插入临时加载占位。
+    /// 静默刷新设备、mDNS 发现、最新本机协助票据、账号与文件传输快照，遵循无抖动原则绝不插入临时加载占位。
     pub fn refresh_snapshots(&mut self, cx: &mut Context<Self>) {
         self.node_status = self.bridge.local_node_status();
+        self.share_ticket = self.bridge.local_share_ticket();
         self.devices = self.bridge.devices();
         self.lan_peers = self.bridge.discovered_lan_peers();
         self.transfers = self.bridge.transfers();
@@ -286,6 +287,8 @@ impl MainConsoleView {
             Ok(saved) => {
                 self.settings_committed_revision = saved.revision;
                 self.settings_draft = saved;
+                self.node_status = self.bridge.local_node_status();
+                self.share_ticket = self.bridge.local_share_ticket();
                 self.settings_save_error = None;
                 self.settings_status_note = Some(format!(
                     "已自动保存（修订号 #{}）",
@@ -345,6 +348,8 @@ impl MainConsoleView {
             }
         }
         self.settings_draft = saved;
+        self.node_status = self.bridge.local_node_status();
+        self.share_ticket = self.bridge.local_share_ticket();
         self.settings_save_error = None;
         cx.notify();
     }

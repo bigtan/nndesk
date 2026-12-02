@@ -78,6 +78,7 @@ pub struct RemoteSessionView {
     pub(crate) banner_note: Option<(u64, String)>,
     banner_generation: u64,
     started_at: Instant,
+    frozen_elapsed_secs: Option<u64>,
     pub(crate) focus_handle: FocusHandle,
     owner_window: AnyWindowHandle,
     _blur_sub: Subscription,
@@ -145,6 +146,7 @@ impl RemoteSessionView {
             banner_note: None,
             banner_generation: 0,
             started_at: Instant::now(),
+            frozen_elapsed_secs: None,
             focus_handle,
             owner_window,
             _blur_sub: blur_sub,
@@ -168,6 +170,17 @@ impl RemoteSessionView {
             self.snapshot.phase == SessionPhase::Streaming && next.phase != SessionPhase::Streaming;
         if gen_changed || left_streaming {
             self.release_input_guard(cx);
+        }
+        if gen_changed {
+            self.started_at = Instant::now();
+            self.frozen_elapsed_secs = None;
+        } else if next.phase.is_terminal() {
+            if self.frozen_elapsed_secs.is_none() {
+                self.frozen_elapsed_secs = Some(self.started_at.elapsed().as_secs());
+            }
+        } else if self.frozen_elapsed_secs.is_some() {
+            self.started_at = Instant::now();
+            self.frozen_elapsed_secs = None;
         }
         self.granted_access_mode = next.access_mode;
         self.snapshot = next;
@@ -225,9 +238,11 @@ impl RemoteSessionView {
         (1920, 1080)
     }
 
-    /// 将当前会话已运行时长格式化为 `HH:MM:SS` 等宽计时字符串。
+    /// 将当前会话已运行时长格式化为 `HH:MM:SS` 等宽计时字符串（进入终态后冻结计时避免误导）。
     pub fn formatted_elapsed(&self) -> String {
-        let total = self.started_at.elapsed().as_secs();
+        let total = self
+            .frozen_elapsed_secs
+            .unwrap_or_else(|| self.started_at.elapsed().as_secs());
         let hours = total / 3600;
         let minutes = (total % 3600) / 60;
         let seconds = total % 60;

@@ -7,6 +7,7 @@ pub mod bulk_stream;
 pub mod discovery;
 pub mod endpoint;
 pub mod multiplexer;
+pub mod proxy;
 pub mod stats;
 pub mod video_plane;
 pub mod video_queue;
@@ -22,7 +23,8 @@ pub use discovery::{
     encode_mdns_user_data, parse_share_ticket, peer_address_to_endpoint_addr,
 };
 pub use endpoint::{
-    CustomRelayHint, EndpointConfig, IrohTransportEndpoint, ValidatedRelayMode,
+    CustomRelayHint, EndpointConfig, IrohTransportEndpoint, RelayConnectionSnapshot,
+    ValidatedRelayMode, diagnose_connect_failure, inspect_relay_connection,
     parse_relay_policy_urls, validate_relay_policy,
 };
 pub use multiplexer::IrohPeerTransport;
@@ -30,6 +32,7 @@ pub use nndesk_application::ports::transport::{
     BulkStream, DiscoveredLanPeer, IncomingVideoFrame, LanDiscovery, PeerAddress,
     PeerConnectionStats, PeerTransport, RelayPolicy, TransportEndpoint,
 };
+pub use proxy::{normalize_http_proxy_url, parse_windows_proxy_server, resolve_system_http_proxy};
 pub use stats::{
     ConnectionPathSnapshot, classify_ip_path_kind, compute_window_loss_pct,
     effective_path_packet_counters, inspect_connection_path,

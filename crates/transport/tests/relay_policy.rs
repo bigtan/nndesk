@@ -9,12 +9,16 @@ use std::{
 };
 
 use chrono::Utc;
-use nndesk_application::ports::transport::{DiscoveredLanPeer, LanDiscovery, TransportEndpoint};
+use nndesk_application::{
+    AppError,
+    ports::transport::{DiscoveredLanPeer, LanDiscovery, PeerAddress, TransportEndpoint},
+};
 use nndesk_domain::{DeviceOs, EndpointIdentity, TransportPathKind};
 use nndesk_transport::{
     CustomRelayHint, EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
-    RelayPolicy, ValidatedRelayMode, build_share_ticket, classify_ip_path_kind,
-    decode_mdns_user_data, encode_mdns_user_data, parse_share_ticket,
+    RelayConnectionSnapshot, RelayPolicy, ValidatedRelayMode, build_share_ticket,
+    classify_ip_path_kind, decode_mdns_user_data, diagnose_connect_failure, encode_mdns_user_data,
+    normalize_http_proxy_url, parse_share_ticket, parse_windows_proxy_server,
     peer_address_to_endpoint_addr, validate_relay_policy,
 };
 
@@ -233,5 +237,145 @@ async fn share_ticket_and_mdns_expiry_filtering_work_correctly()
     discovery.stop_advertising().await?;
 
     ep.shutdown(Instant::now() + Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+/// 验证 HTTP/HTTPS 代理规范化与 Windows 分协议 `ProxyServer` 注册表字符串解析逻辑。
+#[test]
+fn http_proxy_normalization_and_windows_proxy_parsing() {
+    assert_eq!(
+        normalize_http_proxy_url("127.0.0.1:7890")
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("http://127.0.0.1:7890/")
+    );
+    assert_eq!(
+        normalize_http_proxy_url("https://proxy.internal:8443")
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("https://proxy.internal:8443/")
+    );
+    assert!(normalize_http_proxy_url("socks5://127.0.0.1:1080").is_none());
+    assert!(normalize_http_proxy_url("   ").is_none());
+
+    // Windows 分协议映射优先选取 `https=`，其次 `http=`，自动跳过 `socks=`。
+    assert_eq!(
+        parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892")
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("http://127.0.0.1:7891/")
+    );
+    assert_eq!(
+        parse_windows_proxy_server("http=127.0.0.1:7890;socks=127.0.0.1:7892")
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("http://127.0.0.1:7890/")
+    );
+    assert_eq!(
+        parse_windows_proxy_server("127.0.0.1:7897")
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("http://127.0.0.1:7897/")
+    );
+    assert!(parse_windows_proxy_server("socks=127.0.0.1:1080").is_none());
+}
+
+/// 验证默认非致命预热模式在不可达中继下仍可正常启动且准确报告未连通；严格模式则按超时快速失败。
+#[tokio::test]
+async fn non_fatal_online_warmup_survives_unreachable_relay_while_strict_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let unreachable = RelayPolicy::Custom(vec!["http://127.0.0.1:1".to_owned()]);
+
+    let lenient_cfg = EndpointConfig::default()
+        .with_relay_policy(unreachable.clone())
+        .with_mdns(false)
+        .with_online_timeout(Duration::from_millis(250));
+    let ep = IrohTransportEndpoint::bind(lenient_cfg).await?;
+    let snap = ep.relay_connection_snapshot();
+    assert!(!snap.connected, "不可达中继不应被误报为已连通");
+    ep.shutdown(Instant::now() + Duration::from_secs(3)).await?;
+
+    let strict_cfg = EndpointConfig::default()
+        .with_relay_policy(unreachable)
+        .with_mdns(false)
+        .with_online_timeout(Duration::from_millis(250))
+        .with_strict_online_check(true);
+    let err = match IrohTransportEndpoint::bind(strict_cfg).await {
+        Ok(ep) => {
+            let _ = ep.shutdown(Instant::now() + Duration::from_secs(2)).await;
+            return Err("严格模式下不可达中继必须触发超时失败".into());
+        }
+        Err(err) => err,
+    };
+    assert!(matches!(err, AppError::Timeout(_)));
+    Ok(())
+}
+
+/// 验证建链失败根因诊断覆盖禁用中继、本机未连通中继、双端中继可达与缺中继票据四类核心场景。
+#[test]
+fn diagnose_connect_failure_covers_all_wan_root_causes() -> Result<(), Box<dyn std::error::Error>> {
+    let peer_id = EndpointIdentity::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?;
+
+    let disabled_msg = diagnose_connect_failure(
+        &RelayPolicy::Disabled,
+        &PeerAddress::from_endpoint(peer_id.clone()),
+        &RelayConnectionSnapshot::default(),
+        true,
+        None,
+    );
+    assert!(disabled_msg.contains("禁用公网中继"));
+
+    let offline_msg = diagnose_connect_failure(
+        &RelayPolicy::DefaultN0,
+        &PeerAddress::from_endpoint(peer_id.clone()),
+        &RelayConnectionSnapshot {
+            connected: false,
+            home_relay_url: Some("https://aps1-1.relay.n0.iroh.link/".to_owned()),
+            last_error: Some("tls handshake timeout".to_owned()),
+            observed_public_addrs: 0,
+        },
+        true,
+        None,
+    );
+    assert!(offline_msg.contains("尚未连通"));
+    assert!(offline_msg.contains("tls handshake timeout"));
+    assert!(offline_msg.contains("nndesk-server"));
+
+    let mut with_peer_relay = PeerAddress::from_endpoint(peer_id.clone());
+    with_peer_relay.relay_url = Some("https://usw1-1.relay.n0.iroh.link/".to_owned());
+    let both_relays_msg = diagnose_connect_failure(
+        &RelayPolicy::DefaultN0,
+        &with_peer_relay,
+        &RelayConnectionSnapshot {
+            connected: true,
+            home_relay_url: Some("https://aps1-1.relay.n0.iroh.link/".to_owned()),
+            last_error: None,
+            observed_public_addrs: 1,
+        },
+        true,
+        None,
+    );
+    assert!(both_relays_msg.contains("aps1-1.relay.n0.iroh.link"));
+    assert!(both_relays_msg.contains("usw1-1.relay.n0.iroh.link"));
+
+    let missing_relay_msg = diagnose_connect_failure(
+        &RelayPolicy::DefaultN0,
+        &PeerAddress::from_endpoint(peer_id),
+        &RelayConnectionSnapshot {
+            connected: true,
+            home_relay_url: Some("https://aps1-1.relay.n0.iroh.link/".to_owned()),
+            last_error: None,
+            observed_public_addrs: 1,
+        },
+        true,
+        None,
+    );
+    assert!(missing_relay_msg.contains("未附带中继地址"));
+    assert!(missing_relay_msg.contains("nnd1:"));
     Ok(())
 }

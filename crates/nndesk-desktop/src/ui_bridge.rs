@@ -57,20 +57,96 @@ impl DesktopUiBridge {
 impl UiAppBridge for DesktopUiBridge {
     fn local_node_status(&self) -> LocalNodeStatus {
         let endpoint_id = self.runtime.endpoint.local_endpoint_id();
-        let ready = !self.runtime.endpoint.is_closed();
-        let path_summary = match self.runtime.endpoint.relay_policy() {
-            RelayPolicy::DefaultN0 => "P2P 就绪 · 直连优先",
-            RelayPolicy::Custom(_) => "P2P 就绪 · 自定义中继",
-            RelayPolicy::Disabled => "P2P 就绪 · 仅局域网直连",
+        if self.runtime.endpoint.is_closed() {
+            return LocalNodeStatus {
+                ready: false,
+                path_summary: "P2P 节点离线".to_owned(),
+                detail_tooltip: format!("本机 EndpointId：{}", endpoint_id.as_str()),
+                endpoint_id,
+            };
+        }
+
+        let policy = self.runtime.endpoint.relay_policy();
+        let relay = self.runtime.endpoint.relay_connection_snapshot();
+        let (ready, path_summary, detail_tooltip) = match policy {
+            RelayPolicy::Disabled => (
+                true,
+                "P2P 就绪 · 仅局域网直连".to_owned(),
+                format!(
+                    "已禁用公网中继（仅局域网直连）\n本机 EndpointId：{}",
+                    endpoint_id.as_str()
+                ),
+            ),
+            RelayPolicy::DefaultN0 => {
+                if relay.connected {
+                    let host = relay.home_relay_url.as_deref().unwrap_or("N0 默认中继");
+                    (
+                        true,
+                        "P2P 就绪 · N0 中继已连".to_owned(),
+                        format!(
+                            "公网 N0 中继已连通：{host}（已探测公网直连候选 {} 个）\n点击复制本机 EndpointId：{}",
+                            relay.observed_public_addrs,
+                            endpoint_id.as_str()
+                        ),
+                    )
+                } else if let Some(err) = relay.last_error {
+                    (
+                        false,
+                        "N0 中继未连通 · 仅局域网".to_owned(),
+                        format!(
+                            "未能连接海外默认 N0 公共中继：{err}\n跨家庭网建议检查网络/系统代理，或在「设置 → 网络」改用自建 nndesk-server 中继\n本机 EndpointId：{}",
+                            endpoint_id.as_str()
+                        ),
+                    )
+                } else {
+                    (
+                        false,
+                        "正在连接 N0 公共中继…".to_owned(),
+                        format!(
+                            "正在后台探测海外 N0 公共中继，就绪前仅支持局域网直连\n本机 EndpointId：{}",
+                            endpoint_id.as_str()
+                        ),
+                    )
+                }
+            }
+            RelayPolicy::Custom(_) => {
+                if relay.connected {
+                    let host = relay.home_relay_url.as_deref().unwrap_or("自定义中继");
+                    (
+                        true,
+                        "P2P 就绪 · 自建中继已连".to_owned(),
+                        format!(
+                            "自定义私有中继已连通：{host}（已探测公网直连候选 {} 个）\n点击复制本机 EndpointId：{}",
+                            relay.observed_public_addrs,
+                            endpoint_id.as_str()
+                        ),
+                    )
+                } else if let Some(err) = relay.last_error {
+                    (
+                        false,
+                        "自建中继未连通 · 重试中".to_owned(),
+                        format!(
+                            "自定义中继连接失败：{err}\n请检查服务器地址、HTTPS/HTTP 端口与 UDP 7842 防火墙放行\n本机 EndpointId：{}",
+                            endpoint_id.as_str()
+                        ),
+                    )
+                } else {
+                    (
+                        false,
+                        "正在连接自建中继…".to_owned(),
+                        format!(
+                            "正在连接自定义私有中继，就绪后自动支持跨网打洞与中继\n本机 EndpointId：{}",
+                            endpoint_id.as_str()
+                        ),
+                    )
+                }
+            }
         };
+
         LocalNodeStatus {
             ready,
-            path_summary: if ready {
-                path_summary.to_owned()
-            } else {
-                "P2P 节点离线".to_owned()
-            },
-            detail_tooltip: format!("点击复制本机 EndpointId：{}", endpoint_id.as_str()),
+            path_summary,
+            detail_tooltip,
             endpoint_id,
         }
     }

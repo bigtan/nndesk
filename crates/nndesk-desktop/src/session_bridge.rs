@@ -328,7 +328,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
     fn reconnect(&self) -> Result<(), String> {
         let session = Arc::clone(&self.session);
         self.session.runtime.spawn(async move {
-            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(10));
+            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(25));
             if let Err(err) = session
                 .reconnect_and_restart("user requested reconnect", deadline)
                 .await

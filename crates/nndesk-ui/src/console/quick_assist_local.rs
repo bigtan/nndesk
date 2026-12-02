@@ -23,7 +23,7 @@ use crate::{
     },
     theme::{
         ThemeTokens,
-        ui_surface::{panel_card, soft_tag},
+        ui_surface::{panel_card, soft_tag, status_dot},
     },
 };
 
@@ -40,12 +40,12 @@ pub fn render_local_device_card(
     let raw_pin = view.temporary_pin.clone();
     let formatted_pin = format_pin(&raw_pin);
     let pin_display = if pin_visible {
-        formatted_pin.clone()
+        formatted_pin
     } else {
         "••• •••".to_owned()
     };
-    let share_bundle = format!("nnDesk 远程协助\n票据：{ticket_full}\n验证码：{formatted_pin}");
-    let ticket_for_copy = ticket_full.clone();
+    let relay_ready = view.node_status.ready;
+    let relay_summary = view.node_status.path_summary.clone();
 
     panel_card(theme)
         .flex_1()
@@ -180,9 +180,30 @@ pub fn render_local_device_card(
                                 .gap(px(5.0))
                                 .child(
                                     div()
-                                        .text_size(theme.text_xs)
-                                        .text_color(theme.muted)
-                                        .child("本机协助票据 (Iroh P2P)"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(theme.text_xs)
+                                                .text_color(theme.muted)
+                                                .child("本机协助票据 (Iroh P2P)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .text_size(theme.text_xs)
+                                                .text_color(if relay_ready {
+                                                    theme.subtle
+                                                } else {
+                                                    theme.warning
+                                                })
+                                                .child(status_dot(theme, relay_ready))
+                                                .child(relay_summary),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -212,10 +233,12 @@ pub fn render_local_device_card(
                                                 .xsmall()
                                                 .icon(IconName::Copy)
                                                 .tooltip("复制完整协助票据")
-                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    let latest = view.bridge.local_share_ticket();
+                                                    view.share_ticket = latest.clone();
                                                     view.copy_text(
-                                                        &ticket_for_copy,
-                                                        "已复制本机 Iroh 协助票据",
+                                                        &latest,
+                                                        "已复制最新本机 Iroh 协助票据",
                                                         cx,
                                                     );
                                                 })),
@@ -330,8 +353,12 @@ pub fn render_local_device_card(
                 .small()
                 .icon(IconName::Share2)
                 .label("复制分享口令")
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.copy_text(&share_bundle, "已复制分享口令，可直接发送至微信或飞书", cx);
+                .on_click(cx.listener(|view, _, _, cx| {
+                    let latest = view.bridge.local_share_ticket();
+                    view.share_ticket = latest.clone();
+                    let pin = format_pin(&view.temporary_pin);
+                    let bundle = format!("nnDesk 远程协助\n票据：{latest}\n验证码：{pin}");
+                    view.copy_text(&bundle, "已复制最新分享口令，可直接发送至微信或飞书", cx);
                 })),
         )
         .into_any_element()
