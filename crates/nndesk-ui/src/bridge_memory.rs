@@ -1,0 +1,438 @@
+//! 内存态 `UiAppBridge` 实现：用于集成测试与无网络环境下的真实领域状态闭环验证。
+//!
+//! 所有校验、状态机转移与 revision 乐观锁均真实执行，不伪造成功态。
+//!
+//! @author kongweiguang
+
+use std::sync::Mutex;
+
+use chrono::Utc;
+use nndesk_application::{
+    RemotePowerAction,
+    ports::{
+        storage::AppSettings,
+        transport::{DiscoveredLanPeer, RelayPolicy},
+    },
+};
+use nndesk_domain::{
+    DEFAULT_TRANSFER_CHUNK_SIZE, Device, DeviceId, EndpointIdentity, QuickLaunchPreset,
+    TransferDirection, TransferId, TransferState, TransferTask, TransferTaskSpec,
+    TransportPathKind,
+};
+
+use super::{LocalNodeStatus, SessionLaunchRequest, TransferProgressItem, UiAppBridge};
+
+/// 内存态主控制台桥接实现，支持断言剪贴板、会话发起及设置乐观锁错误路径。
+pub struct InMemoryUiBridge {
+    state: Mutex<InMemoryBridgeState>,
+}
+
+struct InMemoryBridgeState {
+    node_status: LocalNodeStatus,
+    share_ticket: String,
+    temporary_pin: String,
+    pin_counter: u32,
+    devices: Vec<Device>,
+    lan_peers: Vec<DiscoveredLanPeer>,
+    transfers: Vec<TransferProgressItem>,
+    settings: AppSettings,
+    last_copied: Option<String>,
+    launched_sessions: Vec<SessionLaunchRequest>,
+    fail_next_settings_save: Option<String>,
+}
+
+impl InMemoryUiBridge {
+    /// 按给定本机节点标识、设备列表、局域网发现列表与设置创建内存桥接实例。
+    pub fn new(
+        local_endpoint: EndpointIdentity,
+        devices: Vec<Device>,
+        lan_peers: Vec<DiscoveredLanPeer>,
+        settings: AppSettings,
+    ) -> Self {
+        let share_ticket = format!("nnd1:{}", local_endpoint.as_str());
+        Self {
+            state: Mutex::new(InMemoryBridgeState {
+                node_status: LocalNodeStatus::ready_direct(local_endpoint),
+                share_ticket,
+                temporary_pin: "847291".to_owned(),
+                pin_counter: 1,
+                devices,
+                lan_peers,
+                transfers: Vec::new(),
+                settings,
+                last_copied: None,
+                launched_sessions: Vec::new(),
+                fail_next_settings_save: None,
+            }),
+        }
+    }
+
+    /// 读取最近一次经桥接复制到剪贴板的文本，供测试断言交互闭环。
+    pub fn last_copied(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.last_copied.clone())
+    }
+
+    /// 读取已经发起的全部远程会话请求记录。
+    pub fn launched_sessions(&self) -> Vec<SessionLaunchRequest> {
+        self.state
+            .lock()
+            .map(|guard| guard.launched_sessions.clone())
+            .unwrap_or_default()
+    }
+
+    /// 注入下一次保存设置时的错误原因，用于验证设置页异常提示与草稿保留。
+    pub fn inject_settings_save_error(&self, message: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_next_settings_save = message;
+        }
+    }
+}
+
+impl UiAppBridge for InMemoryUiBridge {
+    /// 返回内存态本机 P2P 节点摘要。
+    fn local_node_status(&self) -> LocalNodeStatus {
+        self.state
+            .lock()
+            .map(|guard| guard.node_status.clone())
+            .unwrap_or_else(|_| {
+                let fallback = EndpointIdentity::parse("nnd1local0000")
+                    .unwrap_or_else(|_| unreachable!("静态标识满足长度与字符集约束"));
+                LocalNodeStatus::ready_direct(fallback)
+            })
+    }
+
+    /// 返回当前本机协助票据。
+    fn local_share_ticket(&self) -> String {
+        self.state
+            .lock()
+            .map(|guard| guard.share_ticket.clone())
+            .unwrap_or_default()
+    }
+
+    /// 返回当前临时 6 位 PIN。
+    fn local_temporary_pin(&self) -> String {
+        self.state
+            .lock()
+            .map(|guard| guard.temporary_pin.clone())
+            .unwrap_or_default()
+    }
+
+    /// 确定性轮换临时 6 位 PIN，便于测试与演示稳定验证。
+    fn refresh_temporary_pin(&self) -> Result<String, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        guard.pin_counter = guard.pin_counter.wrapping_add(1);
+        let value = (100_000u32 + (guard.pin_counter.wrapping_mul(173_205) % 900_000)) % 1_000_000;
+        let pin = format!("{value:06}");
+        guard.temporary_pin = pin.clone();
+        Ok(pin)
+    }
+
+    /// 记录复制内容以模拟系统剪贴板写入。
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        guard.last_copied = Some(text.to_owned());
+        Ok(())
+    }
+
+    /// 返回内存设备列表快照。
+    fn devices(&self) -> Vec<Device> {
+        self.state
+            .lock()
+            .map(|guard| guard.devices.clone())
+            .unwrap_or_default()
+    }
+
+    /// 返回内存 mDNS 节点列表快照。
+    fn discovered_lan_peers(&self) -> Vec<DiscoveredLanPeer> {
+        self.state
+            .lock()
+            .map(|guard| guard.lan_peers.clone())
+            .unwrap_or_default()
+    }
+
+    /// 返回当前传输任务进度快照。
+    fn transfers(&self) -> Vec<TransferProgressItem> {
+        self.state
+            .lock()
+            .map(|guard| guard.transfers.clone())
+            .unwrap_or_default()
+    }
+
+    /// 返回当前设置快照。
+    fn settings(&self) -> AppSettings {
+        self.state
+            .lock()
+            .map(|guard| guard.settings.clone())
+            .unwrap_or_default()
+    }
+
+    /// 执行带 revision 校验的设置更新，并在发生版本冲突或注入故障时保留磁盘原值。
+    fn save_settings(
+        &self,
+        mut draft: AppSettings,
+        expected_revision: u64,
+    ) -> Result<AppSettings, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        if let Some(err) = guard.fail_next_settings_save.take() {
+            return Err(err);
+        }
+        if guard.settings.revision != expected_revision {
+            return Err(format!(
+                "配置版本冲突（期望 {}，当前 {}），请重试",
+                expected_revision, guard.settings.revision
+            ));
+        }
+        if matches!(&draft.relay_policy, RelayPolicy::Custom(urls) if urls.is_empty()) {
+            return Err("自定义私有中继列表不能为空".to_owned());
+        }
+        draft.revision = expected_revision.saturating_add(1);
+        guard.settings = draft.clone();
+        Ok(draft)
+    }
+
+    /// 记录会话发起请求，确保 UI 发起链路具备可断言回执。
+    fn open_session(&self, request: SessionLaunchRequest) -> Result<(), String> {
+        if request.target_input.trim().is_empty() && request.device_id.is_none() {
+            return Err("请输入对端 EndpointId 或协助票据".to_owned());
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        guard.launched_sessions.push(request);
+        Ok(())
+    }
+
+    /// 校验目标设备是否配置了 WoL MAC 地址，缺失时返回可读中文提示。
+    fn wake_device(&self, device_id: DeviceId) -> Result<(), String> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        let device = guard
+            .devices
+            .iter()
+            .find(|item| item.id == device_id)
+            .ok_or_else(|| "未找到目标设备".to_owned())?;
+        if device.wol.is_none() {
+            return Err("该设备尚未配置 Wake-on-LAN MAC 地址".to_owned());
+        }
+        Ok(())
+    }
+
+    /// 调用领域聚合 `rename` 校验并更新设备名称。
+    fn rename_device(&self, device_id: DeviceId, new_name: String) -> Result<Device, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        let device = guard
+            .devices
+            .iter_mut()
+            .find(|item| item.id == device_id)
+            .ok_or_else(|| "未找到目标设备".to_owned())?;
+        device
+            .rename(new_name, Utc::now())
+            .map_err(|err| err.to_string())?;
+        Ok(device.clone())
+    }
+
+    /// 切换指定设备的收藏标记。
+    fn toggle_favorite(&self, device_id: DeviceId) -> Result<Device, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        let device = guard
+            .devices
+            .iter_mut()
+            .find(|item| item.id == device_id)
+            .ok_or_else(|| "未找到目标设备".to_owned())?;
+        device.favorite = !device.favorite;
+        device.updated_at = Utc::now();
+        Ok(device.clone())
+    }
+
+    /// 移除指定设备。
+    fn remove_device(&self, device_id: DeviceId) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        let before = guard.devices.len();
+        guard.devices.retain(|item| item.id != device_id);
+        if guard.devices.len() == before {
+            return Err("未找到目标设备".to_owned());
+        }
+        Ok(())
+    }
+
+    /// 新增或覆盖指定设备的快速启动预设。
+    fn upsert_preset(
+        &self,
+        device_id: DeviceId,
+        preset: QuickLaunchPreset,
+    ) -> Result<Device, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        let device = guard
+            .devices
+            .iter_mut()
+            .find(|item| item.id == device_id)
+            .ok_or_else(|| "未找到目标设备".to_owned())?;
+        device
+            .upsert_preset(preset, Utc::now())
+            .map_err(|err| err.to_string())?;
+        Ok(device.clone())
+    }
+
+    /// 校验设备存在后返回电源动作受理状态。
+    fn send_power_action(
+        &self,
+        device_id: DeviceId,
+        _action: RemotePowerAction,
+    ) -> Result<(), String> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        if !guard.devices.iter().any(|item| item.id == device_id) {
+            return Err("未找到目标设备".to_owned());
+        }
+        Ok(())
+    }
+
+    /// 校验设备存在后受理远端终端通道请求。
+    fn open_terminal(&self, device_id: DeviceId) -> Result<(), String> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        if !guard.devices.iter().any(|item| item.id == device_id) {
+            return Err("未找到目标设备".to_owned());
+        }
+        Ok(())
+    }
+
+    /// 校验设备存在后受理端口映射管理请求。
+    fn open_port_forward(&self, device_id: DeviceId) -> Result<(), String> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        if !guard.devices.iter().any(|item| item.id == device_id) {
+            return Err("未找到目标设备".to_owned());
+        }
+        Ok(())
+    }
+
+    /// 将传入路径构造为排队中的 `TransferTask`，空列表返回提示让组合根打开选择器。
+    fn start_file_upload(
+        &self,
+        _device_id: DeviceId,
+        local_paths: Vec<String>,
+    ) -> Result<Vec<TransferProgressItem>, String> {
+        if local_paths.is_empty() {
+            return Err("请在桌面端选择至少一个待发送文件".to_owned());
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        let now = Utc::now();
+        let mut created = Vec::new();
+        for path in local_paths {
+            let file_name = path
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("file.bin")
+                .to_owned();
+            let task = TransferTask::new(
+                TransferTaskSpec {
+                    direction: TransferDirection::Upload,
+                    file_name: file_name.clone(),
+                    local_path: path,
+                    remote_path: format!("Downloads/{file_name}"),
+                    total_bytes: 1_048_576,
+                    chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+                    expected_blake3: None,
+                },
+                now,
+            )
+            .map_err(|err| err.to_string())?;
+            let item = TransferProgressItem {
+                task,
+                throughput_bytes_per_sec: 0,
+                path_kind: TransportPathKind::DirectLan,
+            };
+            guard.transfers.push(item.clone());
+            created.push(item);
+        }
+        Ok(created)
+    }
+
+    /// 将指定传输任务推进到 `Cancelled` 终态。
+    fn cancel_transfer(&self, transfer_id: TransferId) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        let item = guard
+            .transfers
+            .iter_mut()
+            .find(|entry| entry.task.id == transfer_id)
+            .ok_or_else(|| "未找到目标传输任务".to_owned())?;
+        item.task
+            .transition_to(TransferState::Cancelled, Utc::now())
+            .map_err(|err| err.to_string())
+    }
+
+    /// 为失败或取消的传输任务创建一条新的排队重传任务。
+    fn retry_transfer(&self, transfer_id: TransferId) -> Result<TransferProgressItem, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        let previous = guard
+            .transfers
+            .iter()
+            .find(|entry| entry.task.id == transfer_id)
+            .cloned()
+            .ok_or_else(|| "未找到目标传输任务".to_owned())?;
+        let retried = TransferTask::new(
+            TransferTaskSpec {
+                direction: previous.task.direction,
+                file_name: previous.task.file_name,
+                local_path: previous.task.local_path,
+                remote_path: previous.task.remote_path,
+                total_bytes: previous.task.total_bytes,
+                chunk_size: previous.task.chunk_size,
+                expected_blake3: previous.task.expected_blake3,
+            },
+            Utc::now(),
+        )
+        .map_err(|err| err.to_string())?;
+        let item = TransferProgressItem {
+            task: retried,
+            throughput_bytes_per_sec: 0,
+            path_kind: previous.path_kind,
+        };
+        guard.transfers.push(item.clone());
+        Ok(item)
+    }
+}

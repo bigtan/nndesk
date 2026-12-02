@@ -1,0 +1,218 @@
+//! NNDesk 全仓唯一色板字面量定义源与 WCAG 对比度工具。
+//!
+//! 所有业务视图与组件严禁硬编码 `#hex`、`rgb(...)`、`rgba(...)` 或 `hsla(...)`，
+//! 必须经由 `ThemeTokens` 消费本模块声明的浅/深色语义令牌。
+//!
+//! @author kongweiguang
+
+use gpui_kit::{Hsla, Rgba, rgb};
+
+/// 浅/深两套主题的实色与半透明语义色板，精确对齐 `design.md` 第 3.1 章。
+#[derive(Clone, Copy, Debug)]
+pub struct ThemePalette {
+    pub background: Hsla,
+    pub sidebar: Hsla,
+    pub surface: Hsla,
+    pub surface_subtle: Hsla,
+    pub hover: Hsla,
+    pub selected: Hsla,
+    pub foreground: Hsla,
+    pub muted: Hsla,
+    pub subtle: Hsla,
+    pub border: Hsla,
+    pub border_strong: Hsla,
+    pub accent: Hsla,
+    pub accent_hover: Hsla,
+    pub accent_soft: Hsla,
+    pub primary_foreground: Hsla,
+    pub dark_foreground: Hsla,
+    pub success: Hsla,
+    pub success_dot: Hsla,
+    pub success_pill_bg: Hsla,
+    pub warning: Hsla,
+    pub danger: Hsla,
+    pub danger_hover: Hsla,
+    pub popup_surface: Hsla,
+    pub popup_border: Hsla,
+    pub scrim: Hsla,
+    pub window_close_hover: Hsla,
+    pub hero_canvas_bg: Hsla,
+    pub hero_canvas_offline_bg: Hsla,
+    pub hero_orb_fill: Hsla,
+    pub hero_orb_border: Hsla,
+    pub hero_cta_bg: Hsla,
+    pub hero_cta_border: Hsla,
+    pub hero_spec_bg: Hsla,
+    pub hud_surface: Hsla,
+    pub hud_border: Hsla,
+    pub hud_foreground: Hsla,
+    pub hud_accent: Hsla,
+    pub os_windows: Hsla,
+    pub os_macos: Hsla,
+    pub os_linux: Hsla,
+    pub os_offline: Hsla,
+    pub brand_start: Hsla,
+}
+
+/// 按明暗模式返回 `design.md` 第 3.1 章定义的精确语义色板。
+///
+/// 色板字面量集中于此，便于全局核对浅/深模式与 WCAG 对比度测试。
+pub fn resolve_palette(dark: bool) -> ThemePalette {
+    if dark {
+        dark_palette()
+    } else {
+        light_palette()
+    }
+}
+
+/// 返回浅色模式语义色板，完全遵循 `design.md` §3.1 与 HTML 交互原型变量表。
+fn light_palette() -> ThemePalette {
+    let accent: Hsla = rgb(0x2563EB).into();
+    let danger: Hsla = rgb(0xDC2626).into();
+    let slate_900: Hsla = rgb(0x0F172A).into();
+    let white: Hsla = rgb(0xFFFFFF).into();
+    let hud_base: Hsla = rgb(0x0A0C10).into();
+    let hero_orb: Hsla = rgb(0x38BDF8).into();
+    let hero_indigo: Hsla = rgb(0x6366F1).into();
+
+    ThemePalette {
+        background: white,
+        sidebar: rgb(0xF5F6F8).into(),
+        surface: white,
+        surface_subtle: rgb(0xF7F8FA).into(),
+        hover: rgb(0xECEFF4).into(),
+        selected: rgb(0xE6EBF4).into(),
+        foreground: rgb(0x14181F).into(),
+        muted: rgb(0x5C6675).into(),
+        subtle: rgb(0x8A94A6).into(),
+        border: rgb(0xE5E8EE).into(),
+        border_strong: rgb(0xD5DBE5).into(),
+        accent,
+        accent_hover: rgb(0x1D4ED8).into(),
+        accent_soft: accent.opacity(0.10),
+        primary_foreground: white,
+        dark_foreground: rgb(0x0B0E14).into(),
+        success: rgb(0x16A34A).into(),
+        success_dot: rgb(0x22C55E).into(),
+        success_pill_bg: rgb(0x111827).into(),
+        warning: rgb(0xD97706).into(),
+        danger,
+        danger_hover: danger.opacity(0.08),
+        popup_surface: white.opacity(0.96),
+        popup_border: slate_900.opacity(0.08),
+        scrim: slate_900.opacity(0.25),
+        window_close_hover: rgb(0xE81123).into(),
+        hero_canvas_bg: rgb(0x0B1224).into(),
+        hero_canvas_offline_bg: rgb(0x1B212D).into(),
+        hero_orb_fill: hero_orb.opacity(0.26),
+        hero_orb_border: hero_indigo.opacity(0.38),
+        hero_cta_bg: slate_900.opacity(0.56),
+        hero_cta_border: white.opacity(0.24),
+        hero_spec_bg: Hsla::from(rgb(0x000000)).opacity(0.42),
+        hud_surface: hud_base.opacity(0.78),
+        hud_border: white.opacity(0.14),
+        hud_foreground: rgb(0xE2E8F0).into(),
+        hud_accent: rgb(0x4ADE80).into(),
+        os_windows: rgb(0x1D74F5).into(),
+        os_macos: rgb(0x27272A).into(),
+        os_linux: rgb(0xEA580C).into(),
+        os_offline: rgb(0x9CA3AF).into(),
+        brand_start: accent,
+    }
+}
+
+/// 返回深色模式语义色板，完全遵循 `design.md` §3.1 与 HTML 交互原型变量表。
+fn dark_palette() -> ThemePalette {
+    let accent: Hsla = rgb(0x3B82F6).into();
+    let danger: Hsla = rgb(0xF87171).into();
+    let popup_base: Hsla = rgb(0x1A1E27).into();
+    let white: Hsla = rgb(0xFFFFFF).into();
+    let black: Hsla = rgb(0x000000).into();
+    let hud_base: Hsla = rgb(0x0A0C10).into();
+    let hero_orb: Hsla = rgb(0x38BDF8).into();
+    let hero_indigo: Hsla = rgb(0x6366F1).into();
+    let slate_900: Hsla = rgb(0x0F172A).into();
+
+    ThemePalette {
+        background: rgb(0x161920).into(),
+        sidebar: rgb(0x12151B).into(),
+        surface: rgb(0x1C2029).into(),
+        surface_subtle: rgb(0x181B23).into(),
+        hover: rgb(0x252A36).into(),
+        selected: rgb(0x232D40).into(),
+        foreground: rgb(0xEDF1F7).into(),
+        muted: rgb(0x9AA4B5).into(),
+        subtle: rgb(0x6C7588).into(),
+        border: rgb(0x262B36).into(),
+        border_strong: rgb(0x343B4A).into(),
+        accent,
+        accent_hover: rgb(0x60A5FA).into(),
+        accent_soft: accent.opacity(0.16),
+        primary_foreground: white,
+        dark_foreground: rgb(0x0B0E14).into(),
+        success: rgb(0x22C55E).into(),
+        success_dot: rgb(0x22C55E).into(),
+        success_pill_bg: slate_900,
+        warning: rgb(0xF59E0B).into(),
+        danger,
+        danger_hover: danger.opacity(0.12),
+        popup_surface: popup_base.opacity(0.96),
+        popup_border: white.opacity(0.10),
+        scrim: black.opacity(0.45),
+        window_close_hover: rgb(0xE81123).into(),
+        hero_canvas_bg: rgb(0x080D1B).into(),
+        hero_canvas_offline_bg: rgb(0x191E28).into(),
+        hero_orb_fill: hero_orb.opacity(0.22),
+        hero_orb_border: hero_indigo.opacity(0.36),
+        hero_cta_bg: slate_900.opacity(0.62),
+        hero_cta_border: white.opacity(0.24),
+        hero_spec_bg: black.opacity(0.46),
+        hud_surface: hud_base.opacity(0.78),
+        hud_border: white.opacity(0.14),
+        hud_foreground: rgb(0xE2E8F0).into(),
+        hud_accent: rgb(0x4ADE80).into(),
+        os_windows: rgb(0x1D74F5).into(),
+        os_macos: rgb(0x3F3F46).into(),
+        os_linux: rgb(0xEA580C).into(),
+        os_offline: rgb(0x6B7280).into(),
+        brand_start: accent,
+    }
+}
+
+/// 按 WCAG 2.1 相对亮度计算两种颜色的对比度（1.0..=21.0）；半透明前景色会先在底色上合成。
+pub fn contrast_ratio(foreground: Hsla, background: Hsla) -> f32 {
+    let bg = Rgba::from(background);
+    let fg = bg.blend(Rgba::from(foreground));
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+}
+
+/// 将 sRGB 颜色按 WCAG 标准转换为线性相对亮度。
+pub fn relative_luminance(color: Rgba) -> f32 {
+    let linear = |channel: f32| {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+}
+
+/// 在给定承载表面与目标背景上自动选择对比度更高的深色或浅色前景文字。
+pub fn contrasting_foreground(
+    surface: Hsla,
+    background: Hsla,
+    dark_foreground: Hsla,
+    light_foreground: Hsla,
+) -> Hsla {
+    let resolved_bg: Hsla = Rgba::from(surface).blend(Rgba::from(background)).into();
+    let dark_ratio = contrast_ratio(dark_foreground, resolved_bg);
+    let light_ratio = contrast_ratio(light_foreground, resolved_bg);
+    if dark_ratio >= light_ratio {
+        dark_foreground
+    } else {
+        light_foreground
+    }
+}

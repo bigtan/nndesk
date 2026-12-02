@@ -1,0 +1,251 @@
+//! 远程桌面会话生命周期覆盖层：多阶段连接卡片、断线重连顶缘条、失败态与 UAC 安全桌面提示。
+//!
+//! 严格落实 `design.md` 第 4 章 UX 状态闭环矩阵，绝不伪造进度条或静默黑屏。
+//!
+//! @author kongweiguang
+
+use gpui_kit::{
+    AnyElement, Context, FontWeight,
+    assets::IconName,
+    component::{
+        Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
+    },
+    div,
+    prelude::*,
+    px,
+};
+use nndesk_domain::SessionPhase;
+
+use crate::{session::RemoteSessionView, theme::ThemeTokens};
+
+/// 根据当前会话阶段渲染对应的连接中、断线重连或失败恢复覆盖层。
+pub fn render_phase_overlay(
+    view: &RemoteSessionView,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> Option<AnyElement> {
+    match view.snapshot.phase {
+        SessionPhase::ResolvingPeer
+        | SessionPhase::ConnectingTransport
+        | SessionPhase::Authenticating
+        | SessionPhase::NegotiatingStream => Some(render_connecting_card(view, theme, cx)),
+        SessionPhase::Reconnecting { attempt } => Some(render_reconnecting_bar(attempt, theme, cx)),
+        SessionPhase::Failed => Some(render_failed_card(view, theme, cx)),
+        _ => None,
+    }
+}
+
+/// 渲染被控端进入 UAC 安全桌面且未以系统服务运行时的顶缘轻量引导提示。
+pub fn render_uac_warning_bar(theme: ThemeTokens) -> AnyElement {
+    div()
+        .absolute()
+        .top(px(10.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .px(px(14.0))
+                .py(px(6.0))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.warning)
+                .bg(theme.popup_surface)
+                .text_size(theme.text_xs)
+                .text_color(theme.foreground)
+                .shadow_md()
+                .child("远端处于安全桌面 (UAC)，需安装并启用系统服务以继续控制"),
+        )
+        .into_any_element()
+}
+
+/// 渲染多阶段建链居中轻卡片（寻址 → P2P 打洞 → 鉴权 → 协商画面），附带真实取消入口。
+fn render_connecting_card(
+    view: &RemoteSessionView,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    let stage_text = match view.snapshot.phase {
+        SessionPhase::ResolvingPeer => "正在解析对端节点地址…",
+        SessionPhase::ConnectingTransport => "正在执行 P2P 打洞直连（失败自动回退加密中继）…",
+        SessionPhase::Authenticating => "正在校验身份凭据与访问权限…",
+        SessionPhase::NegotiatingStream => "正在协商显示器拓扑与硬件编解码参数…",
+        _ => "",
+    };
+
+    div()
+        .absolute()
+        .inset_0()
+        .bg(theme.scrim)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(360.0))
+                .p(px(20.0))
+                .rounded(theme.radius_panel)
+                .border_1()
+                .border_color(theme.popup_border)
+                .bg(theme.popup_surface)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(theme.text_heading)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("正在连接 {}", view.device_name)),
+                )
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .text_color(theme.muted)
+                        .child(stage_text),
+                )
+                .child(
+                    div().flex().justify_end().pt(px(4.0)).child(
+                        Button::new("session-connect-cancel")
+                            .small()
+                            .label("取消")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.disconnect_session("用户取消连接", cx);
+                            })),
+                    ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 渲染断线重连中顶缘非破坏条：保留最后一帧画面，支持手动立即重试或安全退出。
+fn render_reconnecting_bar(
+    attempt: u32,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    div()
+        .absolute()
+        .top(px(10.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .px(px(14.0))
+                .py(px(8.0))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.warning)
+                .bg(theme.popup_surface)
+                .shadow_md()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .text_size(theme.text_xs)
+                .child(format!(
+                    "连接中断，正在第 {attempt} 次重连（已保留最后一帧）"
+                ))
+                .child(
+                    Button::new("session-reconnect-now")
+                        .xsmall()
+                        .label("立即重试")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Err(err) = view.bridge.reconnect() {
+                                view.show_banner_note(err, cx);
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("session-reconnect-exit")
+                        .xsmall()
+                        .ghost()
+                        .label("退出")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.disconnect_session("用户在重连期间退出", cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 渲染认证失败或远端拒绝接入后的明确中文错误与重试/退出卡片。
+fn render_failed_card(
+    view: &RemoteSessionView,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    let reason = view
+        .snapshot
+        .last_error
+        .clone()
+        .unwrap_or_else(|| "远端拒绝接入或认证失败，请检查 PIN/密码后重试".to_owned());
+
+    div()
+        .absolute()
+        .inset_0()
+        .bg(theme.scrim)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(380.0))
+                .p(px(20.0))
+                .rounded(theme.radius_panel)
+                .border_1()
+                .border_color(theme.danger)
+                .bg(theme.popup_surface)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(theme.text_heading)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.danger)
+                        .child(Icon::new(IconName::CircleAlert).small())
+                        .child("连接失败"),
+                )
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .text_color(theme.foreground)
+                        .child(reason),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(
+                            Button::new("session-failed-close")
+                                .small()
+                                .label("退出")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.disconnect_session("关闭失败会话", cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("session-failed-retry")
+                                .primary()
+                                .small()
+                                .label("重试连接")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    if let Err(err) = view.bridge.reconnect() {
+                                        view.show_banner_note(err, cx);
+                                    }
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
