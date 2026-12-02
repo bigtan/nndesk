@@ -22,7 +22,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
-use crate::video_queue::VideoFrameBacklog;
+use crate::{stats::inspect_connection_path, video_queue::VideoFrameBacklog};
 
 pub(crate) const VIDEO_KEYFRAME_PRIORITY: i32 = 50;
 pub(crate) const VIDEO_DELTA_PRIORITY: i32 = 30;
@@ -121,15 +121,17 @@ impl IncomingVideoQueue {
 }
 
 /// 单帧视频流发送阶段所需上下文，聚合抢占通知、时效预算与取消令牌避免过长参数列表。
-struct VideoStreamWriteCtx<'a> {
-    budget: Duration,
-    is_keyframe: bool,
-    backlog: &'a Arc<StdMutex<VideoFrameBacklog>>,
-    preempt_notify: &'a Arc<Notify>,
-    shutdown: &'a CancellationToken,
+pub struct VideoWriteGuard<'a> {
+    pub budget: Duration,
+    pub is_keyframe: bool,
+    pub backlog: &'a Arc<StdMutex<VideoFrameBacklog>>,
+    pub preempt_notify: &'a Arc<Notify>,
+    pub shutdown: &'a CancellationToken,
 }
 
-enum SingleFrameOutcome {
+/// 单帧视频受控写入结果：用于驱动发送循环记录成功、`reset()` 弃旧或连接退出。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VideoWriteOutcome {
     Sent,
     Reset,
     ConnectionClosed,
@@ -149,10 +151,15 @@ pub(crate) async fn run_video_sender(
         tokio::pin!(wake);
         wake.as_mut().enable();
 
+        let link_snap = inspect_connection_path(&conn);
         let next_frame = {
             let mut guard = backlog
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.update_link_state(
+                Duration::from_millis(u64::from(link_snap.rtt_ms)),
+                link_snap.path_kind,
+            );
             guard.pop_next(Instant::now())
         };
 
@@ -226,7 +233,7 @@ pub(crate) async fn run_video_sender(
             continue;
         }
 
-        let ctx = VideoStreamWriteCtx {
+        let ctx = VideoWriteGuard {
             budget: write_budget,
             is_keyframe,
             backlog: &backlog,
@@ -236,20 +243,20 @@ pub(crate) async fn run_video_sender(
         let outcome = send_single_video_stream(&mut send, &header_bytes, &frame.payload, ctx).await;
 
         match outcome {
-            SingleFrameOutcome::Sent => {
+            VideoWriteOutcome::Sent => {
                 backlog
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .record_sent();
             }
-            SingleFrameOutcome::Reset => {
+            VideoWriteOutcome::Reset => {
                 let _ = send.reset(reset_code);
                 backlog
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .record_in_flight_reset();
             }
-            SingleFrameOutcome::ConnectionClosed => {
+            VideoWriteOutcome::ConnectionClosed => {
                 let _ = send.reset(reset_code);
                 break;
             }
@@ -258,60 +265,74 @@ pub(crate) async fn run_video_sender(
 }
 
 /// 在单帧超时预算与抢占信号约束下，将 24 字节视频头与载荷写入独立 Uni-Stream 并收尾。
-///
-/// 每次循环均先 `enable()` 抢占 waiter 再检查 `should_preempt_in_flight`，彻底消除唤醒丢失窗口。
 async fn send_single_video_stream(
     send: &mut SendStream,
     header_bytes: &[u8; VIDEO_FRAME_HEADER_SIZE],
     payload: &Bytes,
-    ctx: VideoStreamWriteCtx<'_>,
-) -> SingleFrameOutcome {
-    let deadline = tokio::time::sleep(ctx.budget);
-    tokio::pin!(deadline);
-
+    guard: VideoWriteGuard<'_>,
+) -> VideoWriteOutcome {
     let write_fut = async {
         send.write_all(header_bytes).await?;
         send.write_all(payload).await?;
         let _ = send.finish();
         Ok::<(), iroh::endpoint::WriteError>(())
     };
+    execute_guarded_video_write(write_fut, guard, |err| {
+        matches!(err, iroh::endpoint::WriteError::ConnectionLost(_))
+    })
+    .await
+}
+
+/// 在单帧动态预算、队列抢占信号与取消令牌约束下执行任意异步视频写入 Future。
+///
+/// 每次循环均先 `enable()` 抢占 waiter 再检查 `should_preempt_in_flight`，彻底消除唤醒丢失窗口。
+pub async fn execute_guarded_video_write<F, E>(
+    write_fut: F,
+    guard: VideoWriteGuard<'_>,
+    is_connection_lost: impl Fn(&E) -> bool,
+) -> VideoWriteOutcome
+where
+    F: std::future::Future<Output = Result<(), E>>,
+{
+    let deadline = tokio::time::sleep(guard.budget);
+    tokio::pin!(deadline);
     tokio::pin!(write_fut);
 
     loop {
-        let preempted = ctx.preempt_notify.notified();
+        let preempted = guard.preempt_notify.notified();
         tokio::pin!(preempted);
         preempted.as_mut().enable();
 
-        let already_preempted = ctx
+        let already_preempted = guard
             .backlog
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .should_preempt_in_flight(ctx.is_keyframe);
+            .should_preempt_in_flight(guard.is_keyframe);
         if already_preempted {
-            return SingleFrameOutcome::Reset;
+            return VideoWriteOutcome::Reset;
         }
 
         tokio::select! {
             biased;
-            _ = ctx.shutdown.cancelled() => return SingleFrameOutcome::ConnectionClosed,
+            _ = guard.shutdown.cancelled() => return VideoWriteOutcome::ConnectionClosed,
             res = &mut write_fut => {
                 return match res {
-                    Ok(()) => SingleFrameOutcome::Sent,
-                    Err(iroh::endpoint::WriteError::ConnectionLost(_)) => {
-                        SingleFrameOutcome::ConnectionClosed
+                    Ok(()) => VideoWriteOutcome::Sent,
+                    Err(ref err) if is_connection_lost(err) => {
+                        VideoWriteOutcome::ConnectionClosed
                     }
-                    Err(_) => SingleFrameOutcome::Reset,
+                    Err(_) => VideoWriteOutcome::Reset,
                 };
             }
-            _ = &mut deadline => return SingleFrameOutcome::Reset,
+            _ = &mut deadline => return VideoWriteOutcome::Reset,
             _ = preempted => {
-                let should_preempt = ctx
+                let should_preempt = guard
                     .backlog
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .should_preempt_in_flight(ctx.is_keyframe);
+                    .should_preempt_in_flight(guard.is_keyframe);
                 if should_preempt {
-                    return SingleFrameOutcome::Reset;
+                    return VideoWriteOutcome::Reset;
                 }
             }
         }

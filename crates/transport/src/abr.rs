@@ -53,7 +53,7 @@ impl Default for AbrConfig {
             max_fps: 120,
             lan_cap_bitrate_kbps: 150_000,
             wan_cap_bitrate_kbps: 50_000,
-            relay_cap_bitrate_kbps: 12_000,
+            relay_cap_bitrate_kbps: 4_000,
             mild_queue_delay_ms: 35.0,
             severe_queue_delay_ms: 80.0,
             instant_severe_queue_delay_ms: 120.0,
@@ -90,16 +90,75 @@ impl AbrConfig {
         config
     }
 
-    /// 计算给定传输路径下允许的码率上限，避免 Relay 链路盲目探测导致队列膨胀。
+    /// 计算给定传输路径下允许的基础码率上限，避免 Relay 链路盲目探测导致队列膨胀。
     pub fn path_bitrate_cap(&self, path: TransportPathKind) -> u32 {
         let raw_cap = match path {
             TransportPathKind::DirectLan => self.lan_cap_bitrate_kbps,
             TransportPathKind::DirectWan => self.wan_cap_bitrate_kbps,
             TransportPathKind::Relay => self.relay_cap_bitrate_kbps,
-            TransportPathKind::Connecting => self.relay_cap_bitrate_kbps.min(6_000),
+            TransportPathKind::Connecting => self.relay_cap_bitrate_kbps.min(2_500),
         };
         raw_cap.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
     }
+
+    /// 结合传输路径与绝对 RTT 计算有效码率上限：解决 Relay 稳态高 RTT 时 `queue_delay == 0` 盲目拉高码率的问题。
+    pub fn effective_path_bitrate_cap(&self, path: TransportPathKind, rtt_ms: u32) -> u32 {
+        let base = self.path_bitrate_cap(path);
+        let rtt_adjusted = match path {
+            TransportPathKind::Relay => {
+                if rtt_ms >= 250 {
+                    base.min(2_000)
+                } else if rtt_ms >= 150 {
+                    base.min(3_000)
+                } else {
+                    base
+                }
+            }
+            TransportPathKind::Connecting => {
+                if rtt_ms >= 250 {
+                    base.min(2_000)
+                } else {
+                    base
+                }
+            }
+            TransportPathKind::DirectWan => {
+                if rtt_ms >= 250 {
+                    base.min(8_000)
+                } else {
+                    base
+                }
+            }
+            TransportPathKind::DirectLan => base,
+        };
+        rtt_adjusted.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
+    }
+}
+
+/// 根据画质档位、初始连接路径与实时 RTT 计算宿主首帧编码初始码率（kbps）。
+///
+/// 在 Relay / Connecting 路径下主动收敛初始码率至 `2_500–3_000 kbps` 区间（高 RTT 进一步收窄至 `2_000 kbps`）
+/// 并严格受 `profile` 上下限钳位，防止跨网首帧 IDR 过大撑爆中继缓冲区。
+pub fn initial_bitrate_for_path(
+    profile: &StreamProfile,
+    path: TransportPathKind,
+    rtt_ms: u32,
+) -> u32 {
+    let config = AbrConfig::from_profile(profile);
+    let cap = config.effective_path_bitrate_cap(path, rtt_ms);
+    let preferred = match path {
+        TransportPathKind::Relay => {
+            if rtt_ms >= 150 {
+                2_500
+            } else {
+                3_000
+            }
+        }
+        TransportPathKind::Connecting => 2_500,
+        TransportPathKind::DirectLan | TransportPathKind::DirectWan => config.initial_bitrate_kbps,
+    };
+    preferred
+        .min(cap)
+        .clamp(config.min_bitrate_kbps, config.max_bitrate_kbps)
 }
 
 /// 采样到的实时链路拥塞等级。
@@ -283,7 +342,10 @@ impl AbrController {
             delta_dropped,
         };
         let congestion = self.classify_congestion(&signals);
-        let cap_kbps = self.config.path_bitrate_cap(sample.stats.path_kind) as f32;
+        let cap_kbps = self
+            .config
+            .effective_path_bitrate_cap(sample.stats.path_kind, sample.stats.rtt_ms)
+            as f32;
         let floor_kbps = self.config.min_bitrate_kbps as f32;
 
         let (raw_target, reason, should_request_idr) =
@@ -299,7 +361,7 @@ impl AbrController {
         );
         self.current_bitrate_kbps = bounded_target.clamp(floor_kbps, cap_kbps);
 
-        self.update_target_fps(congestion, sample.stats.path_kind);
+        self.update_target_fps(congestion, sample.stats.path_kind, sample.stats.rtt_ms);
 
         AbrDecision {
             recommended_bitrate_kbps: self.current_bitrate_kbps(),
@@ -485,10 +547,23 @@ impl AbrController {
         }
     }
 
-    /// 带滞回门禁地调整目标帧率，并在全部分支末尾强制受当前路径 `path_max_fps` 钳位。
-    fn update_target_fps(&mut self, congestion: CongestionLevel, path: TransportPathKind) {
+    /// 带滞回门禁地调整目标帧率，并按路径类型与绝对 RTT 严格钳位 `path_max_fps`。
+    fn update_target_fps(
+        &mut self,
+        congestion: CongestionLevel,
+        path: TransportPathKind,
+        rtt_ms: u32,
+    ) {
         let path_max_fps = match path {
-            TransportPathKind::Relay | TransportPathKind::Connecting => self.config.max_fps.min(60),
+            TransportPathKind::Relay | TransportPathKind::Connecting => {
+                if rtt_ms >= 250 {
+                    self.config.max_fps.min(30)
+                } else if rtt_ms >= 150 {
+                    self.config.max_fps.min(45)
+                } else {
+                    self.config.max_fps.min(60)
+                }
+            }
             TransportPathKind::DirectLan | TransportPathKind::DirectWan => self.config.max_fps,
         }
         .max(self.config.min_fps);

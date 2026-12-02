@@ -12,10 +12,10 @@ use chrono::Utc;
 use nndesk_application::ports::transport::{DiscoveredLanPeer, LanDiscovery, TransportEndpoint};
 use nndesk_domain::{DeviceOs, EndpointIdentity, TransportPathKind};
 use nndesk_transport::{
-    EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery, RelayPolicy,
-    ValidatedRelayMode, build_share_ticket, classify_ip_path_kind, decode_mdns_user_data,
-    encode_mdns_user_data, parse_share_ticket, peer_address_to_endpoint_addr,
-    validate_relay_policy,
+    CustomRelayHint, EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
+    RelayPolicy, ValidatedRelayMode, build_share_ticket, classify_ip_path_kind,
+    decode_mdns_user_data, encode_mdns_user_data, parse_share_ticket,
+    peer_address_to_endpoint_addr, validate_relay_policy,
 };
 
 /// 验证三态 `RelayPolicy` 的解析、去重与非法配置拦截规则。
@@ -83,6 +83,21 @@ async fn apply_relay_policy_preserves_identity_and_rejects_invalid_atomically()
     // 切回禁用中继，再次核对身份稳定与零 N0 依赖。
     ep.apply_relay_policy(RelayPolicy::Disabled).await?;
     assert_eq!(ep.relay_policy(), RelayPolicy::Disabled);
+    assert_eq!(ep.local_endpoint_id(), initial_id);
+
+    // 应用带自定义 QAD 端口与额外证书提示的策略，验证提示生效、身份不变且切出 Custom 自动清空提示。
+    let hinted = CustomRelayHint {
+        quic_port: Some(17_842),
+        extra_root_certs_der: Vec::new(),
+    };
+    ep.apply_relay_policy_with_hint(custom_policy.clone(), hinted.clone())
+        .await?;
+    assert_eq!(ep.relay_policy(), custom_policy);
+    assert_eq!(ep.custom_relay_hint(), hinted);
+    assert_eq!(ep.local_endpoint_id(), initial_id);
+
+    ep.apply_relay_policy(RelayPolicy::Disabled).await?;
+    assert_eq!(ep.custom_relay_hint(), CustomRelayHint::default());
     assert_eq!(ep.local_endpoint_id(), initial_id);
 
     ep.shutdown(Instant::now() + Duration::from_secs(5)).await?;

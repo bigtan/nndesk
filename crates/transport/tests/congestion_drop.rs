@@ -2,14 +2,21 @@
 //!
 //! @author kongweiguang
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use nndesk_application::ports::transport::{PeerTransport, TransportEndpoint};
+use nndesk_domain::TransportPathKind;
 use nndesk_protocol::{ControlMessage, FrameFlags, VideoFrameHeader, WireVideoCodec};
 use nndesk_transport::{
     EndpointConfig, IrohTransportEndpoint, QueuedVideoFrame, VideoFrameBacklog, VideoQueueConfig,
+    video_plane::{VideoWriteGuard, VideoWriteOutcome, execute_guarded_video_write},
 };
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// 辅助函数：构造带有指定序号、关键帧标志与载荷大小的 `VideoFrameHeader`。
 fn make_video_header(seq: u64, keyframe: bool, payload_len: usize) -> VideoFrameHeader {
@@ -244,5 +251,119 @@ async fn concurrent_recv_video_frame_and_close_never_deadlocks()
     let shutdown_deadline = Instant::now() + Duration::from_secs(5);
     viewer_ep.shutdown(shutdown_deadline).await?;
     host_ep.shutdown(shutdown_deadline).await?;
+    Ok(())
+}
+
+/// 回归测试：高延迟 Relay（`rtt = 240ms`）下动态缩放超时预算、保护未送达首帧不被抢占，
+/// 且真实异步慢写入超过 300ms 时首个 IDR 关键帧必须完整送达而不被旧 240ms 固定超时误杀。
+#[tokio::test]
+async fn high_latency_relay_protects_first_keyframe_and_completes_slow_write()
+-> Result<(), Box<dyn std::error::Error>> {
+    let backlog = Arc::new(StdMutex::new(VideoFrameBacklog::new(
+        VideoQueueConfig::default(),
+    )));
+    let now = Instant::now();
+    let kf1 = QueuedVideoFrame {
+        header: make_video_header(1, true, 128 * 1024),
+        payload: Bytes::from_static(&[0xAA; 64]),
+        enqueued_at: now,
+    };
+    let delta = QueuedVideoFrame {
+        header: make_video_header(2, false, 16 * 1024),
+        payload: Bytes::from_static(&[0xBB; 32]),
+        enqueued_at: now,
+    };
+    let kf2 = QueuedVideoFrame {
+        header: make_video_header(3, true, 128 * 1024),
+        payload: Bytes::from_static(&[0xCC; 64]),
+        enqueued_at: now,
+    };
+
+    let first_kf_budget = {
+        let mut guard = backlog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.update_link_state(Duration::from_millis(240), TransportPathKind::Relay);
+        assert!(!guard.has_delivered_first_frame());
+
+        let kf_budget = guard.frame_budget(&kf1);
+        let delta_budget = guard.frame_budget(&delta);
+        assert!(
+            kf_budget >= Duration::from_millis(4_000),
+            "首帧未送达的高延迟 Relay IDR 预算应 >= 4000ms，实际={kf_budget:?}"
+        );
+        assert!(
+            delta_budget >= Duration::from_millis(600),
+            "240ms Relay 下普通 P 帧预算应远高于旧 120ms，实际={delta_budget:?}"
+        );
+
+        // 首帧尚未送达时，即便队内已有更新关键帧等待，也不得抢占正在慢启动的首帧 IDR。
+        let _ = guard.push(kf2.clone(), now);
+        assert!(
+            !guard.should_preempt_in_flight(true),
+            "首帧未送达的高延迟 Relay 链路绝不能抢占在途首个 IDR 关键帧"
+        );
+        kf_budget
+    };
+
+    // 真实异步慢写入 350ms（超过旧 240ms 固定超时），并在 120ms 时注入新关键帧抢占信号：
+    // 首个关键帧必须完整写完返回 Sent，绝不出现 0 fps 黑屏死循环。
+    let preempt_notify = Arc::new(Notify::new());
+    let shutdown = CancellationToken::new();
+    let trigger_backlog = Arc::clone(&backlog);
+    let trigger_notify = Arc::clone(&preempt_notify);
+    let trigger = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = trigger_backlog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(
+                QueuedVideoFrame {
+                    header: make_video_header(4, true, 128 * 1024),
+                    payload: Bytes::from_static(&[0xDD; 64]),
+                    enqueued_at: Instant::now(),
+                },
+                Instant::now(),
+            );
+        trigger_notify.notify_waiters();
+    });
+
+    let slow_write = async {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        Ok::<(), ()>(())
+    };
+    let outcome = execute_guarded_video_write(
+        slow_write,
+        VideoWriteGuard {
+            budget: first_kf_budget,
+            is_keyframe: true,
+            backlog: &backlog,
+            preempt_notify: &preempt_notify,
+            shutdown: &shutdown,
+        },
+        |_| false,
+    )
+    .await;
+    trigger.await?;
+    assert_eq!(
+        outcome,
+        VideoWriteOutcome::Sent,
+        "超过 300ms 的首帧慢写入在高延迟 Relay 下必须完整送达"
+    );
+
+    // 标记首帧送达后：后续新 IDR 可正常恢复抢占旧 IDR，且稳态 IDR 预算仍保持 >= 2000ms。
+    let mut guard = backlog
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.record_sent();
+    assert!(guard.has_delivered_first_frame());
+    assert!(
+        guard.frame_budget(&kf1) >= Duration::from_millis(2_000),
+        "首帧送达后 240ms Relay IDR 预算仍应 >= 2000ms"
+    );
+    assert!(
+        guard.should_preempt_in_flight(true),
+        "首帧送达后，新 IDR 到达应正常抢占慢速旧 IDR"
+    );
     Ok(())
 }

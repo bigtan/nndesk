@@ -8,12 +8,20 @@ use std::{
 };
 
 use bytes::Bytes;
+use nndesk_domain::TransportPathKind;
 use nndesk_protocol::{FrameFlags, VideoFrameHeader};
 
 /// 默认视频待发队列上限：最多保留 2 帧，超出即刻丢旧保新。
 pub const DEFAULT_MAX_PENDING_VIDEO_FRAMES: usize = 2;
 /// 默认单帧视频发送超时预算（毫秒），超时触发流 `reset()` 防止陈旧帧阻塞新帧。
 pub const DEFAULT_VIDEO_FRAME_TIMEOUT: Duration = Duration::from_millis(120);
+
+const RELAY_MIN_DELTA_BUDGET: Duration = Duration::from_millis(300);
+const MAX_DELTA_BUDGET: Duration = Duration::from_millis(1_500);
+const RELAY_MIN_KEYFRAME_BUDGET: Duration = Duration::from_millis(2_000);
+const FIRST_FRAME_SLOW_LINK_MIN_BUDGET: Duration = Duration::from_millis(4_000);
+const MAX_KEYFRAME_BUDGET: Duration = Duration::from_millis(6_000);
+const SLOW_LINK_RTT_THRESHOLD: Duration = Duration::from_millis(40);
 
 /// Plane 2 视频零积压队列配置。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,6 +83,8 @@ pub struct VideoFrameBacklog {
     config: VideoQueueConfig,
     pending: VecDeque<QueuedVideoFrame>,
     metrics: VideoQueueMetrics,
+    current_rtt: Duration,
+    current_path: TransportPathKind,
 }
 
 impl VideoFrameBacklog {
@@ -86,7 +96,20 @@ impl VideoFrameBacklog {
             config,
             pending: VecDeque::with_capacity(config.max_pending_frames + 1),
             metrics: VideoQueueMetrics::default(),
+            current_rtt: Duration::ZERO,
+            current_path: TransportPathKind::DirectLan,
         }
+    }
+
+    /// 刷新当前传输链路的实时 RTT 与路径类型，驱动单帧发送预算在高延迟/中继路径下自适应伸缩。
+    pub fn update_link_state(&mut self, rtt: Duration, path: TransportPathKind) {
+        self.current_rtt = rtt;
+        self.current_path = path;
+    }
+
+    /// 返回是否已成功送达至少一帧视频画面（用于首帧 IDR 慢启动保护）。
+    pub fn has_delivered_first_frame(&self) -> bool {
+        self.metrics.sent_frames > 0
     }
 
     /// 返回当前队列配置快照。
@@ -194,6 +217,9 @@ impl VideoFrameBacklog {
     }
 
     /// 判断当前待发队列是否已经饱和（需要抢占并 `reset()` 正在慢速发送的旧非关键帧流）。
+    ///
+    /// 在慢速/跨网/中继链路上尚未送达首帧时，绝不抢占正在慢启动传输的首个 IDR 关键帧，
+    /// 避免首帧反复被新关键帧 `reset()` 杀死导致主控端长期 0 fps 黑屏。
     pub fn should_preempt_in_flight(&self, in_flight_is_keyframe: bool) -> bool {
         if self.pending.is_empty() {
             return false;
@@ -203,18 +229,65 @@ impl VideoFrameBacklog {
             return self.pending.iter().any(QueuedVideoFrame::is_keyframe)
                 || self.pending.len() >= self.config.max_pending_frames;
         }
+        if !self.has_delivered_first_frame() && self.is_slow_or_relay_link() {
+            return false;
+        }
         // 在途本身是关键帧时，只有更新的关键帧到达才抢占。
         self.pending.iter().any(QueuedVideoFrame::is_keyframe)
     }
 
-    /// 计算单帧允许的最大滞留与传输时长预算（关键帧享受倍数保护）。
+    /// 计算单帧允许的最大滞留与传输时长预算（按实时 RTT、路径类型与首帧保护动态伸缩）。
     pub fn frame_budget(&self, frame: &QueuedVideoFrame) -> Duration {
-        if frame.is_keyframe() {
-            self.config
-                .frame_timeout
-                .saturating_mul(self.config.keyframe_timeout_multiplier)
-        } else {
-            self.config.frame_timeout
+        let base_delta = self.config.frame_timeout;
+        let base_kf = self
+            .config
+            .frame_timeout
+            .saturating_mul(self.config.keyframe_timeout_multiplier);
+
+        if self.current_rtt.is_zero() && self.current_path == TransportPathKind::DirectLan {
+            return if frame.is_keyframe() {
+                base_kf
+            } else {
+                base_delta
+            };
         }
+
+        let is_relay_like = matches!(
+            self.current_path,
+            TransportPathKind::Relay | TransportPathKind::Connecting
+        );
+
+        if frame.is_keyframe() {
+            let rtt_budget = self
+                .current_rtt
+                .saturating_mul(6)
+                .saturating_add(Duration::from_millis(600));
+            let mut budget = base_kf.max(rtt_budget);
+            if is_relay_like {
+                budget = budget.max(RELAY_MIN_KEYFRAME_BUDGET);
+            }
+            if !self.has_delivered_first_frame() && self.is_slow_or_relay_link() {
+                budget = budget.max(FIRST_FRAME_SLOW_LINK_MIN_BUDGET);
+            }
+            budget.min(MAX_KEYFRAME_BUDGET)
+        } else {
+            let rtt_budget = self
+                .current_rtt
+                .saturating_mul(2)
+                .saturating_add(Duration::from_millis(120));
+            let mut budget = base_delta.max(rtt_budget);
+            if is_relay_like {
+                budget = budget.max(RELAY_MIN_DELTA_BUDGET);
+            }
+            budget.min(MAX_DELTA_BUDGET)
+        }
+    }
+
+    /// 判断当前链路是否处于中继、建链中或较高跨网 RTT（`>= 40ms`）状态。
+    fn is_slow_or_relay_link(&self) -> bool {
+        matches!(
+            self.current_path,
+            TransportPathKind::Relay | TransportPathKind::Connecting
+        ) || self.current_rtt >= SLOW_LINK_RTT_THRESHOLD
     }
 }

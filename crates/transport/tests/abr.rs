@@ -8,7 +8,7 @@ use nndesk_application::ports::transport::PeerConnectionStats;
 use nndesk_domain::{StreamProfile, TransportPathKind};
 use nndesk_transport::{
     AbrAdjustmentReason, AbrConfig, AbrController, AbrSample, CongestionLevel,
-    compute_window_loss_pct,
+    compute_window_loss_pct, initial_bitrate_for_path,
 };
 
 /// 构造指定路径、RTT、丢包与丢帧反馈的采样输入。
@@ -349,4 +349,64 @@ fn stats_window_loss_handles_small_samples_and_idle_decay() {
         loss = compute_window_loss_pct(0, 0, loss);
     }
     assert_eq!(loss, 0.0);
+}
+
+/// 验证 Relay 默认码率上限收敛为 4 Mbps、稳态高绝对 RTT（260ms）主动降速至 <= 2 Mbps & <= 30 fps，
+/// 以及 `initial_bitrate_for_path` 在 Relay/Connecting 路径下收敛低初始码率防止首帧拥堵。
+#[test]
+fn relay_default_cap_high_rtt_throttling_and_initial_bitrate_for_path() {
+    let default_cfg = AbrConfig::default();
+    assert_eq!(default_cfg.relay_cap_bitrate_kbps, 4_000);
+    assert!(default_cfg.path_bitrate_cap(TransportPathKind::Connecting) <= 2_500);
+    assert_eq!(
+        default_cfg.effective_path_bitrate_cap(TransportPathKind::Relay, 260),
+        2_000
+    );
+    assert_eq!(
+        default_cfg.effective_path_bitrate_cap(TransportPathKind::Relay, 180),
+        3_000
+    );
+    assert_eq!(
+        default_cfg.effective_path_bitrate_cap(TransportPathKind::Relay, 80),
+        4_000
+    );
+    assert_eq!(
+        default_cfg.effective_path_bitrate_cap(TransportPathKind::DirectWan, 260),
+        8_000
+    );
+
+    // 稳态 260ms 高 RTT Relay（零丢包且 queue_delay == 0）：绝不能盲目拉高码率，必须收敛 <= 2000 kbps & <= 30 fps。
+    let mut abr = AbrController::new(AbrConfig::default());
+    let mut now = Instant::now();
+    for _ in 0..10 {
+        let decision = abr.observe(&sample(TransportPathKind::Relay, 260, 0.0, 0, now));
+        assert!(
+            decision.recommended_bitrate_kbps <= 2_000,
+            "260ms Relay 稳态高延迟码率应 <= 2000 kbps，实际={}",
+            decision.recommended_bitrate_kbps
+        );
+        assert!(
+            decision.recommended_fps <= 30,
+            "260ms Relay 稳态高延迟帧率应 <= 30 fps，实际={}",
+            decision.recommended_fps
+        );
+        now += Duration::from_millis(300);
+    }
+
+    // 180ms 中等高 RTT Relay：限速 <= 3000 kbps & <= 45 fps。
+    let mut abr_mid = AbrController::new(AbrConfig::default());
+    let mid_decision = abr_mid.observe(&sample(TransportPathKind::Relay, 180, 0.0, 0, now));
+    assert!(mid_decision.recommended_bitrate_kbps <= 3_000);
+    assert!(mid_decision.recommended_fps <= 45);
+
+    // 验证 `initial_bitrate_for_path` 对 Relay / Connecting / DirectLan 与 profile 上下限钳位。
+    let balanced = StreamProfile::balanced();
+    let relay_low_rtt = initial_bitrate_for_path(&balanced, TransportPathKind::Relay, 80);
+    assert!((2_500..=3_000).contains(&relay_low_rtt));
+    let relay_high_rtt = initial_bitrate_for_path(&balanced, TransportPathKind::Relay, 260);
+    assert!(relay_high_rtt <= 2_000);
+    let connecting_init = initial_bitrate_for_path(&balanced, TransportPathKind::Connecting, 0);
+    assert_eq!(connecting_init, 2_500);
+    let lan_init = initial_bitrate_for_path(&balanced, TransportPathKind::DirectLan, 3);
+    assert!(lan_init > relay_low_rtt);
 }

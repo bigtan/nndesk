@@ -13,8 +13,9 @@ use std::{
 };
 
 use iroh::{
-    Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey,
+    Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     endpoint::{QuicTransportConfig, VarInt, presets},
+    tls::CaTlsConfig,
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use nndesk_application::{
@@ -107,6 +108,18 @@ pub fn parse_relay_policy_urls(raw_entries: &[String]) -> Result<Vec<RelayUrl>, 
     Ok(urls)
 }
 
+/// 自定义中继附加连接提示：指定非默认 QUIC QAD UDP 端口及自建服下发的精确固定证书（DER）。
+///
+/// 通过将自建服 `/api/v1/health` 返回的 `relay_quic_cert_pem` 解码为 DER 注入 `extra_root_certs_der`，
+/// 即便裸公网 IP 自建部署未申请公信 CA 证书，客户端也能在严格校验证书的前提下完成 UDP QAD 地址发现与 P2P 打洞。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CustomRelayHint {
+    /// 自定义 QUIC 地址发现（QAD）UDP 端口；`None` 时沿用默认端口 `7842`。
+    pub quic_port: Option<u16>,
+    /// 额外信任的 X.509 证书 DER 字节列表（与内置 Mozilla 根证书合并，绝不跳过 TLS 校验）。
+    pub extra_root_certs_der: Vec<Vec<u8>>,
+}
+
 /// 构造 `IrohTransportEndpoint` 所需的启动参数。
 #[derive(Clone, Debug)]
 pub struct EndpointConfig {
@@ -114,6 +127,8 @@ pub struct EndpointConfig {
     pub secret_key: Option<[u8; 32]>,
     /// 中继访问策略（默认 N0 / 自定义私有中继 / 禁用公网中继）。
     pub relay_policy: RelayPolicy,
+    /// 自定义中继的 QAD 端口与证书固定提示（仅在 `RelayPolicy::Custom` 下生效）。
+    pub custom_relay_hint: CustomRelayHint,
     /// 是否监听并接受 `PROTOCOL_ALPN = b"nndesk/1"` 入站连接。
     pub accept_incoming: bool,
     /// 是否为端点直接挂载内置 mDNS 地址解析（无 UI 设备列表）。
@@ -135,6 +150,7 @@ impl Default for EndpointConfig {
         Self {
             secret_key: None,
             relay_policy: RelayPolicy::DefaultN0,
+            custom_relay_hint: CustomRelayHint::default(),
             accept_incoming: true,
             enable_mdns: true,
             online_timeout: DEFAULT_ONLINE_TIMEOUT,
@@ -150,6 +166,7 @@ impl EndpointConfig {
         Self {
             secret_key: None,
             relay_policy: RelayPolicy::Disabled,
+            custom_relay_hint: CustomRelayHint::default(),
             accept_incoming: true,
             enable_mdns: false,
             online_timeout: Duration::ZERO,
@@ -167,6 +184,12 @@ impl EndpointConfig {
     /// 指定中继策略。
     pub fn with_relay_policy(mut self, policy: RelayPolicy) -> Self {
         self.relay_policy = policy;
+        self
+    }
+
+    /// 指定自定义中继的 QUIC QAD 端口与证书固定提示。
+    pub fn with_custom_relay_hint(mut self, hint: CustomRelayHint) -> Self {
+        self.custom_relay_hint = hint;
         self
     }
 
@@ -192,6 +215,7 @@ impl EndpointConfig {
 struct ActiveEndpointState {
     endpoint: Endpoint,
     relay_policy: RelayPolicy,
+    relay_hint: CustomRelayHint,
 }
 
 /// 基于 Iroh 1.5 的生产级 P2P 传输端点，实现 `application::ports::transport::TransportEndpoint`。
@@ -213,7 +237,13 @@ impl IrohTransportEndpoint {
             None => SecretKey::generate(),
         };
         let local_id = EndpointIdentity::parse(secret_key.public().to_string())?;
-        let endpoint = bind_raw_endpoint(&secret_key, &config, &validated_mode).await?;
+        let endpoint = bind_raw_endpoint(
+            &secret_key,
+            &config,
+            &validated_mode,
+            &config.custom_relay_hint,
+        )
+        .await?;
 
         info!(
             endpoint_id = %local_id.short_label(),
@@ -229,6 +259,7 @@ impl IrohTransportEndpoint {
             state: StdRwLock::new(ActiveEndpointState {
                 endpoint,
                 relay_policy: config.relay_policy,
+                relay_hint: config.custom_relay_hint,
             }),
             policy_swap_lock: AsyncMutex::new(()),
             closed: AtomicBool::new(false),
@@ -247,6 +278,80 @@ impl IrohTransportEndpoint {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .relay_policy
             .clone()
+    }
+
+    /// 返回当前生效的自定义中继 QAD 端口与证书提示快照。
+    pub fn custom_relay_hint(&self) -> CustomRelayHint {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .relay_hint
+            .clone()
+    }
+
+    /// 热更新中继策略并应用自定义 QAD 端口与服务器证书固定提示，保持本机 `EndpointIdentity` 严格不变。
+    pub async fn apply_relay_policy_with_hint(
+        &self,
+        policy: RelayPolicy,
+        hint: CustomRelayHint,
+    ) -> Result<(), AppError> {
+        let validated_mode = validate_relay_policy(&policy)?;
+        let _swap_guard = self.policy_swap_lock.lock().await;
+        if self.is_closed() {
+            return Err(AppError::InvalidState(
+                "本地传输端点已关闭，无法更新中继策略".to_owned(),
+            ));
+        }
+
+        let effective_hint = if matches!(policy, RelayPolicy::Custom(_)) {
+            hint
+        } else {
+            CustomRelayHint::default()
+        };
+
+        {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.relay_policy == policy && guard.relay_hint == effective_hint {
+                return Ok(());
+            }
+        }
+
+        let mut next_config = self.config.clone();
+        next_config.relay_policy = policy.clone();
+        next_config.custom_relay_hint = effective_hint.clone();
+        let new_endpoint = bind_raw_endpoint(
+            &self.secret_key,
+            &next_config,
+            &validated_mode,
+            &effective_hint,
+        )
+        .await?;
+
+        let old_endpoint = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.is_closed() {
+                drop(guard);
+                let _ = tokio::time::timeout(POLICY_SWAP_CLOSE_BUDGET, new_endpoint.close()).await;
+                return Err(AppError::Cancelled("切换中继策略期间端点已关闭".to_owned()));
+            }
+            guard.relay_policy = policy.clone();
+            guard.relay_hint = effective_hint;
+            std::mem::replace(&mut guard.endpoint, new_endpoint)
+        };
+
+        debug!(
+            endpoint_id = %self.local_id.short_label(),
+            new_policy = ?policy,
+            "热更新 RelayPolicy 与自定义中继提示成功，开始有界回收旧 Iroh Endpoint"
+        );
+        let _ = tokio::time::timeout(POLICY_SWAP_CLOSE_BUDGET, old_endpoint.close()).await;
+        Ok(())
     }
 
     /// 返回当前端点是否已关闭。
@@ -366,45 +471,8 @@ impl TransportEndpoint for IrohTransportEndpoint {
 
     /// 热更新中继策略：先严格校验新策略，再复用同一 `SecretKey` 重建底层端点并有界关闭旧端点。
     async fn apply_relay_policy(&self, policy: RelayPolicy) -> Result<(), AppError> {
-        let validated_mode = validate_relay_policy(&policy)?;
-        let _swap_guard = self.policy_swap_lock.lock().await;
-        if self.is_closed() {
-            return Err(AppError::InvalidState(
-                "本地传输端点已关闭，无法更新中继策略".to_owned(),
-            ));
-        }
-
-        let current_policy = self.relay_policy();
-        if current_policy == policy {
-            return Ok(());
-        }
-
-        let mut next_config = self.config.clone();
-        next_config.relay_policy = policy.clone();
-        let new_endpoint =
-            bind_raw_endpoint(&self.secret_key, &next_config, &validated_mode).await?;
-
-        let old_endpoint = {
-            let mut guard = self
-                .state
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.is_closed() {
-                drop(guard);
-                let _ = tokio::time::timeout(POLICY_SWAP_CLOSE_BUDGET, new_endpoint.close()).await;
-                return Err(AppError::Cancelled("切换中继策略期间端点已关闭".to_owned()));
-            }
-            guard.relay_policy = policy.clone();
-            std::mem::replace(&mut guard.endpoint, new_endpoint)
-        };
-
-        debug!(
-            endpoint_id = %self.local_id.short_label(),
-            new_policy = ?policy,
-            "热更新 RelayPolicy 成功，开始有界回收旧 Iroh Endpoint"
-        );
-        let _ = tokio::time::timeout(POLICY_SWAP_CLOSE_BUDGET, old_endpoint.close()).await;
-        Ok(())
+        self.apply_relay_policy_with_hint(policy, CustomRelayHint::default())
+            .await
     }
 
     /// 在绝对截止时间前发起对目标节点的四平面 QUIC P2P 建链。
@@ -459,19 +527,41 @@ impl TransportEndpoint for IrohTransportEndpoint {
     }
 }
 
-/// 按校验后的中继策略构造底层 `iroh::Endpoint`：
+/// 按校验后的中继策略与自定义 QAD/证书提示构造底层 `iroh::Endpoint`：
 /// - `DefaultN0` 使用 `presets::N0` 并启用官方中继与打洞；
-/// - `Custom` / `Disabled` 严格使用 `presets::Minimal`，避免向公共 N0 DNS/Pkarr 发起隐式外联。
+/// - `Custom` / `Disabled` 严格使用 `presets::Minimal`，避免向公共 N0 DNS/Pkarr 发起隐式外联；
+/// - `Custom` 模式按 `hint` 写入自定义 QAD 端口（缺省为 `7842`）并叠加额外信任根证书用于精确证书固定。
 async fn bind_raw_endpoint(
     secret_key: &SecretKey,
     config: &EndpointConfig,
     mode: &ValidatedRelayMode,
+    hint: &CustomRelayHint,
 ) -> Result<Endpoint, AppError> {
     let mut builder = match mode {
         ValidatedRelayMode::DefaultN0 => Endpoint::builder(presets::N0),
         ValidatedRelayMode::Custom(urls) => {
-            let relay_map = RelayMap::from_iter(urls.iter().cloned());
-            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(relay_map))
+            let relay_configs: Vec<RelayConfig> = urls
+                .iter()
+                .cloned()
+                .map(|url| {
+                    let mut cfg = RelayConfig::from(url);
+                    if let Some(port) = hint.quic_port
+                        && let Some(quic) = cfg.quic.as_mut()
+                    {
+                        quic.port = port;
+                    }
+                    cfg
+                })
+                .collect();
+            let relay_map = RelayMap::from_iter(relay_configs);
+            let mut b =
+                Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(relay_map));
+            if !hint.extra_root_certs_der.is_empty() {
+                let ca_tls = CaTlsConfig::embedded()
+                    .with_extra_roots(hint.extra_root_certs_der.iter().cloned().map(Into::into));
+                b = b.ca_tls_config(ca_tls);
+            }
+            b
         }
         ValidatedRelayMode::Disabled => {
             Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)

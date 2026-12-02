@@ -13,6 +13,7 @@ pub mod video_queue;
 
 pub use abr::{
     AbrAdjustmentReason, AbrConfig, AbrController, AbrDecision, AbrSample, CongestionLevel,
+    initial_bitrate_for_path,
 };
 pub use bulk_stream::{BULK_WRITE_SLICE_BYTES, IrohBulkStream};
 pub use discovery::{
@@ -21,8 +22,8 @@ pub use discovery::{
     encode_mdns_user_data, parse_share_ticket, peer_address_to_endpoint_addr,
 };
 pub use endpoint::{
-    EndpointConfig, IrohTransportEndpoint, ValidatedRelayMode, parse_relay_policy_urls,
-    validate_relay_policy,
+    CustomRelayHint, EndpointConfig, IrohTransportEndpoint, ValidatedRelayMode,
+    parse_relay_policy_urls, validate_relay_policy,
 };
 pub use multiplexer::IrohPeerTransport;
 pub use nndesk_application::ports::transport::{
