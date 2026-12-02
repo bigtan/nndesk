@@ -5465,6 +5465,7 @@ dependencies = [
  "chrono",
  "dirs 7.0.0",
  "getrandom 0.4.3",
+ "image",
  "keyring",
  "nndesk-application",
  "nndesk-domain",
