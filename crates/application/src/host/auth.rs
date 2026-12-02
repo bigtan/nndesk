@@ -11,7 +11,7 @@ use nndesk_protocol::{
 };
 use uuid::Uuid;
 
-use crate::viewer::handshake::compute_auth_proof_digest;
+use crate::{ports::media::H264ProfileHint, viewer::handshake::compute_auth_proof_digest};
 
 /// 被控端鉴权核验器抽象，允许按需注入 Argon2 无人值守密码核验或系统密钥库核验。
 pub trait HostAuthVerifier: Send + Sync {
@@ -136,6 +136,16 @@ pub fn negotiate_stream_parameters(
         initial_bitrate_kbps,
         display_id,
         audio_enabled,
+    }
+}
+
+/// 根据对端解码能力推导 H.264 编码档次提示：当对端声明 `prefers_constrained_baseline` 时
+/// 自动降级为 `ConstrainedBaseline`，防止 OpenH264 软解遇到 High Profile 8x8 DCT 花屏或解不出帧。
+pub const fn resolve_h264_profile_hint(peer_caps: &CodecCapabilities) -> H264ProfileHint {
+    if peer_caps.prefers_constrained_baseline {
+        H264ProfileHint::ConstrainedBaseline
+    } else {
+        H264ProfileHint::High
     }
 }
 

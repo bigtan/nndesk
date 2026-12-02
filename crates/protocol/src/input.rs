@@ -96,6 +96,9 @@ pub enum ReliableInputEvent {
         display_id: u16,
         pos: Option<NormalizedCoord>,
     },
+    /// 鼠标滚轮与触控板滚动事件：
+    /// - `high_resolution == false`：`delta_x` / `delta_y` 表示离散滚轮格数（`±1` 为一个标准刻度，注入 Windows 时需乘以 `WHEEL_DELTA = 120`）；
+    /// - `high_resolution == true`：`delta_x` / `delta_y` 表示 `1/120` 精细微步（`±120` 等价于一标准格，供高精度滚轮与触控板平滑滚动）。
     MouseWheel {
         delta_x: i16,
         delta_y: i16,

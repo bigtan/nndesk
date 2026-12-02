@@ -250,6 +250,7 @@ pub fn build_capabilities_from_descriptors(
         max_fps: if has_hw { 144 } else { 60 },
         supports_virtual_display: false,
         supports_opus_audio: false,
+        prefers_constrained_baseline: !has_hw,
     }
 }
 
@@ -270,5 +271,6 @@ fn build_role_capabilities(descriptors: &[CodecDescriptor]) -> CodecCapabilities
         max_fps: if has_hw { 144 } else { 60 },
         supports_virtual_display: false,
         supports_opus_audio: false,
+        prefers_constrained_baseline: !has_hw,
     }
 }

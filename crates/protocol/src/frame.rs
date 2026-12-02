@@ -8,8 +8,8 @@ use crate::error::ProtocolError;
 
 /// NNDesk QUIC TLS 1.3 ALPN 标识。
 pub const PROTOCOL_ALPN: &[u8] = b"nndesk/1";
-/// 当前冻结协议主版本。
-pub const PROTOCOL_VERSION: u16 = 1;
+/// 当前协议主版本（v2 纳入 `HostInfo`、`SystemControlAck` 与跨平台编解码约束协商字段）。
+pub const PROTOCOL_VERSION: u16 = 2;
 /// 视频 Uni-Stream 固定帧头字节数（大端编码）。
 pub const VIDEO_FRAME_HEADER_SIZE: usize = 24;
 /// 单帧视频编码载荷上限（32 MiB），防止恶意长度字段导致接收端无界分配。

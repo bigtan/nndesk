@@ -5,5 +5,10 @@
 pub mod auth;
 pub mod host_orchestrator;
 
-pub use auth::{DefaultHostAuthVerifier, HostAuthVerifier, negotiate_stream_parameters};
-pub use host_orchestrator::{HostSessionConfig, HostSessionOrchestrator, HostSessionRecord};
+pub use auth::{
+    DefaultHostAuthVerifier, HostAuthVerifier, negotiate_stream_parameters,
+    resolve_h264_profile_hint,
+};
+pub use host_orchestrator::{
+    AssistAuthMode, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
+};

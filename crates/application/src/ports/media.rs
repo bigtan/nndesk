@@ -86,6 +86,15 @@ pub struct EncoderConfig {
     pub intra_refresh: bool,
 }
 
+/// H.264 编码档次协商提示：当对端仅具备 OpenH264 软解等受限解码器时切换 `ConstrainedBaseline`，
+/// 自动避开 High Profile 8x8 DCT / CABAC 等不兼容特性。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum H264ProfileHint {
+    #[default]
+    High,
+    ConstrainedBaseline,
+}
+
 /// 单帧编码完成后的元数据摘要。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EncodedPacketMeta {
@@ -165,6 +174,9 @@ pub trait VideoEncoder: Send {
     /// 热更新分辨率、帧率、码率或色度配置，尽可能不中断既有会话。
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError>;
 
+    /// 根据对端解码能力动态提示 H.264 档次约束（默认空实现以保持非 H.264 及轻量实现零负担）。
+    fn set_h264_profile_hint(&mut self, _hint: H264ProfileHint) {}
+
     /// 标记下一帧强制输出带 SPS/PPS 的 IDR 关键帧，用于丢包恢复或切屏同步。
     fn request_keyframe(&mut self);
 
@@ -230,6 +242,9 @@ pub trait InputInjector: Send {
 
     /// 注入游戏锁鼠模式下的未加速相对位移增量。
     fn inject_mouse_relative(&mut self, dx: i16, dy: i16) -> Result<(), AppError>;
+
+    /// 热更新被控端显示器拓扑（切屏、DPI 变更、虚拟显示器激活或物理恢复后同步坐标映射基准）。
+    fn update_displays(&mut self, _displays: Vec<DisplayInfo>) {}
 
     /// 强制释放所有可能卡住的修饰键（Shift/Ctrl/Alt/Win）。
     fn release_all_modifiers(&mut self) -> Result<(), AppError>;

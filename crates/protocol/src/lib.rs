@@ -8,6 +8,7 @@ pub mod bulk;
 pub mod control;
 pub mod error;
 pub mod frame;
+pub mod hid;
 pub mod input;
 
 pub use bulk::{
@@ -16,12 +17,16 @@ pub use bulk::{
 };
 pub use control::{
     AuthMethod, AuthProof, ClipboardPayload, CodecCapabilities, ControlMessage, CursorShapeUpdate,
-    DisplayDescriptor, HandshakeHello, IdrReason, MAX_CONTROL_FRAME_BYTES, RemotePowerAction,
-    StreamNegotiation, decode_control_frame, encode_control_frame, try_decode_control_frame,
+    DisplayDescriptor, HandshakeHello, HostPlatformCapabilities, IdrReason,
+    MAX_CONTROL_FRAME_BYTES, RemotePowerAction, StreamNegotiation, SystemControlKind,
+    decode_control_frame, encode_control_frame, try_decode_control_frame,
 };
 pub use error::ProtocolError;
 pub use frame::{
     DatagramPacket, FrameFlags, MAX_DATAGRAM_BYTES, MAX_VIDEO_PAYLOAD_BYTES, PROTOCOL_ALPN,
     PROTOCOL_VERSION, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, WireVideoCodec,
+};
+pub use hid::{
+    MacKeyMapping, MacKeyboardLayout, MacModifierTarget, ModifierMappingPolicy, WinScancode,
 };
 pub use input::{KeyState, ModifierFlags, MouseButton, NormalizedCoord, ReliableInputEvent};

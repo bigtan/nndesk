@@ -133,6 +133,7 @@ pub fn h264_software_caps() -> CodecCapabilities {
         max_fps: 60,
         supports_virtual_display: false,
         supports_opus_audio: false,
+        prefers_constrained_baseline: true,
     }
 }
 

@@ -21,7 +21,7 @@ pub enum AuthMethod {
     TrustedPeerKey,
 }
 
-/// 编解码与显示能力声明，用于建链时求交集与 4:4:4 / HDR10 优雅降级。
+/// 编解码与显示能力声明，用于建链时求交集与 4:4:4 / HDR10 / H.264 Profile 优雅降级。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CodecCapabilities {
     pub supported_codecs: Vec<VideoCodecKind>,
@@ -32,6 +32,8 @@ pub struct CodecCapabilities {
     pub max_fps: u16,
     pub supports_virtual_display: bool,
     pub supports_opus_audio: bool,
+    /// 对端仅具备 OpenH264 软解等受限解码器时置 `true`，指示编码端自动回落 Constrained Baseline（避开 High Profile 8x8 DCT）。
+    pub prefers_constrained_baseline: bool,
 }
 
 impl CodecCapabilities {
@@ -46,8 +48,22 @@ impl CodecCapabilities {
             max_fps: 60,
             supports_virtual_display: false,
             supports_opus_audio: true,
+            prefers_constrained_baseline: false,
         }
     }
+}
+
+/// 被控端操作系统平台能力与缺失权限声明，供主控端按真实能力控制工具栏与权限提示。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostPlatformCapabilities {
+    pub supports_privacy_screen: bool,
+    pub supports_lock_input: bool,
+    pub supports_host_mute: bool,
+    pub supports_virtual_display: bool,
+    pub supports_ctrl_alt_del: bool,
+    pub supports_system_audio: bool,
+    pub supports_clipboard: bool,
+    pub missing_permissions: Vec<String>,
 }
 
 /// 客户端握手首包，携带协议版本、设备信息、能力矩阵与期望控制模式。
@@ -160,6 +176,17 @@ pub enum RemotePowerAction {
     SendCtrlAltDel,
 }
 
+/// 系统控制指令分类，用于 `ControlMessage::SystemControlAck` 精确回执每项操作结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum SystemControlKind {
+    PrivacyScreen,
+    LockRemoteInput,
+    MuteHostAudio,
+    VirtualDisplay,
+    RestoreDisplays,
+    PowerAction(RemotePowerAction),
+}
+
 /// Plane 0 可靠控制消息枚举，使用 4 字节大端长度前缀 + `postcard` 编码。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
@@ -216,6 +243,18 @@ pub enum ControlMessage {
     /// 切换被控端宿主机物理扬声器静音状态（仅控制被控端本机外放，不影响主控端收听静音）。
     MuteHostAudio {
         muted: bool,
+    },
+    /// 被控端握手认证通过后主动下发的宿主操作系统、主机名与平台能力矩阵。
+    HostInfo {
+        host_os: DeviceOs,
+        host_name: String,
+        capabilities: HostPlatformCapabilities,
+    },
+    /// 被控端对隐私屏、锁输入、宿主机静音、虚拟屏或电源动作的执行回执。
+    SystemControlAck {
+        action: SystemControlKind,
+        accepted: bool,
+        detail: Option<String>,
     },
 }
 

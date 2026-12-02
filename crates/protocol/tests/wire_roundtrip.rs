@@ -9,18 +9,20 @@ use nndesk_domain::{
 use nndesk_protocol::{
     AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload, CodecCapabilities,
     ControlMessage, CursorShapeUpdate, DatagramPacket, DisplayDescriptor, FileTransferFrame,
-    FrameFlags, HandshakeHello, IdrReason, KeyState, MAX_CONTROL_FRAME_BYTES,
-    MAX_VIDEO_PAYLOAD_BYTES, ModifierFlags, MouseButton, NormalizedCoord, PROTOCOL_ALPN,
-    PROTOCOL_VERSION, PortForwardFrame, ProtocolError, ReliableInputEvent, RemotePowerAction,
-    RemoteTerminalFrame, StreamNegotiation, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader,
-    WireVideoCodec, bulk::compute_blake3, decode_bulk_frame, decode_control_frame,
-    encode_bulk_frame, encode_control_frame, try_decode_control_frame,
+    FrameFlags, HandshakeHello, HostPlatformCapabilities, IdrReason, KeyState,
+    MAX_CONTROL_FRAME_BYTES, MAX_VIDEO_PAYLOAD_BYTES, ModifierFlags, MouseButton, NormalizedCoord,
+    PROTOCOL_ALPN, PROTOCOL_VERSION, PortForwardFrame, ProtocolError, ReliableInputEvent,
+    RemotePowerAction, RemoteTerminalFrame, StreamNegotiation, SystemControlKind,
+    VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, WireVideoCodec, bulk::compute_blake3,
+    decode_bulk_frame, decode_control_frame, encode_bulk_frame, encode_control_frame,
+    try_decode_control_frame,
 };
 use uuid::Uuid;
 
 #[test]
 fn video_frame_header_encodes_exact_24_bytes_and_rejects_corrupted_headers() {
     assert_eq!(PROTOCOL_ALPN, b"nndesk/1");
+    assert_eq!(PROTOCOL_VERSION, 2);
     assert_eq!(VIDEO_FRAME_HEADER_SIZE, 24);
 
     let flags = FrameFlags::empty()
@@ -220,11 +222,45 @@ fn control_messages_roundtrip_stream_framing_and_cursor_validation() {
             display_id: 0,
             pos: Some(NormalizedCoord::from_unit_f32(0.5, 0.25)),
         }),
+        ControlMessage::InputReliable(ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: -1,
+            high_resolution: false,
+        }),
+        ControlMessage::InputReliable(ReliableInputEvent::MouseWheel {
+            delta_x: 30,
+            delta_y: 120,
+            high_resolution: true,
+        }),
         ControlMessage::InputReliable(ReliableInputEvent::ReleaseAllModifiers),
         ControlMessage::ClipboardUpdate(ClipboardPayload::Text("NNDesk".to_owned())),
         ControlMessage::PowerAction(RemotePowerAction::SendCtrlAltDel),
         ControlMessage::MuteHostAudio { muted: true },
         ControlMessage::MuteHostAudio { muted: false },
+        ControlMessage::HostInfo {
+            host_os: DeviceOs::MacOs,
+            host_name: "MacBook-Pro".to_owned(),
+            capabilities: HostPlatformCapabilities {
+                supports_privacy_screen: false,
+                supports_lock_input: false,
+                supports_host_mute: true,
+                supports_virtual_display: false,
+                supports_ctrl_alt_del: false,
+                supports_system_audio: true,
+                supports_clipboard: true,
+                missing_permissions: vec!["ScreenRecording".to_owned()],
+            },
+        },
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::PowerAction(RemotePowerAction::LockScreen),
+            accepted: true,
+            detail: None,
+        },
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::PrivacyScreen,
+            accepted: false,
+            detail: Some("当前平台不支持隐私黑屏".to_owned()),
+        },
         ControlMessage::SessionClosing {
             reason: "user exit".to_owned(),
         },

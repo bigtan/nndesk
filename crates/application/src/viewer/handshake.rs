@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
-use nndesk_domain::AccessMode;
+use nndesk_domain::{AccessMode, DeviceOs};
 use nndesk_protocol::{
-    AuthProof, ControlMessage, DisplayDescriptor, HandshakeHello, PROTOCOL_VERSION,
-    StreamNegotiation,
+    AuthProof, ControlMessage, DisplayDescriptor, HandshakeHello, HostPlatformCapabilities,
+    PROTOCOL_VERSION, StreamNegotiation,
 };
 use uuid::Uuid;
 
@@ -128,12 +128,21 @@ pub async fn execute_viewer_auth(
     }
 }
 
-/// 执行主控端 `UpdateProfile` → `DisplayTopology` + `NegotiateStream` 流参数协商子流程。
+/// 主控端流协商阶段收到的初始会话引导数据（含可选 `HostInfo`、显示器拓扑与协商流参数）。
+#[derive(Clone, Debug)]
+pub struct NegotiatedSessionBootstrap {
+    pub displays: Vec<DisplayDescriptor>,
+    pub negotiated: StreamNegotiation,
+    pub remote_os: Option<DeviceOs>,
+    pub remote_capabilities: Option<HostPlatformCapabilities>,
+}
+
+/// 执行主控端 `UpdateProfile` → `HostInfo` + `DisplayTopology` + `NegotiateStream` 流参数协商子流程。
 pub async fn execute_viewer_stream_negotiation(
     transport: &Arc<dyn PeerTransport>,
     request: &ViewerConnectRequest,
     deadline: ShutdownDeadline,
-) -> Result<(Vec<DisplayDescriptor>, StreamNegotiation), AppError> {
+) -> Result<NegotiatedSessionBootstrap, AppError> {
     send_control_with_deadline(
         transport,
         &ControlMessage::UpdateProfile(request.profile.clone()),
@@ -142,8 +151,18 @@ pub async fn execute_viewer_stream_negotiation(
     .await?;
 
     let mut displays = Vec::new();
+    let mut remote_os = None;
+    let mut remote_capabilities = None;
     let negotiated = loop {
         match recv_control_with_deadline(transport, deadline).await? {
+            ControlMessage::HostInfo {
+                host_os,
+                capabilities,
+                ..
+            } => {
+                remote_os = Some(host_os);
+                remote_capabilities = Some(capabilities);
+            }
             ControlMessage::DisplayTopology(list) => displays = list,
             ControlMessage::NegotiateStream(negotiation) => break negotiation,
             ControlMessage::SessionClosing { reason } => {
@@ -152,5 +171,10 @@ pub async fn execute_viewer_stream_negotiation(
             _ => {}
         }
     };
-    Ok((displays, negotiated))
+    Ok(NegotiatedSessionBootstrap {
+        displays,
+        negotiated,
+        remote_os,
+        remote_capabilities,
+    })
 }

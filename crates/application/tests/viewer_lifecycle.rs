@@ -71,6 +71,7 @@ async fn viewer_and_host_complete_handshake_fallback_hot_profile_reconnect_and_d
             max_fps: 120,
             supports_virtual_display: true,
             supports_opus_audio: true,
+            prefers_constrained_baseline: false,
         },
         displays: sample_displays(),
         default_profile: StreamProfile::balanced(),

@@ -13,9 +13,10 @@ use nndesk_domain::{
     SessionId, StreamProfile, TemporaryPin,
 };
 use nndesk_protocol::{
-    AuthMethod, CodecCapabilities, ControlMessage, DisplayDescriptor, PROTOCOL_VERSION,
-    StreamNegotiation,
+    AuthMethod, CodecCapabilities, ControlMessage, DisplayDescriptor, HostPlatformCapabilities,
+    PROTOCOL_VERSION, StreamNegotiation,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     error::AppError,
@@ -27,6 +28,19 @@ use crate::{
     },
     viewer::handshake::{recv_control_with_deadline, send_control_with_deadline},
 };
+
+/// 远程协助鉴权方式门控策略：严格约束入站连接允许使用的交互式认证方式，
+/// 根治切换为 `UnattendedOnly` 后仍可凭内存残留临时 PIN 登录的安全漏洞。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum AssistAuthMode {
+    /// 仅允许 6 位临时验证码（即使已配置无人值守密码也绝不放行密码鉴权）。
+    TempPinOnly,
+    /// 仅允许固定无人值守密码（即使内存中存在未过期临时 PIN 也绝不放行 PIN 鉴权）。
+    UnattendedOnly,
+    /// 临时验证码与无人值守密码两者均可（默认兼容既有会话与测试）。
+    #[default]
+    Both,
+}
 
 /// 被控端静态能力与初始显示器配置。
 #[derive(Clone, Debug)]
@@ -59,6 +73,8 @@ struct ActiveHostSession {
 
 struct HostInternalState {
     policy: AccessPolicy,
+    assist_auth_mode: AssistAuthMode,
+    platform_capabilities: HostPlatformCapabilities,
     brute_force: BruteForceGuard,
     temporary_pin: Option<TemporaryPin>,
     unattended_secret: Option<Vec<u8>>,
@@ -86,6 +102,8 @@ impl HostSessionOrchestrator {
         Ok(Self {
             state: Mutex::new(HostInternalState {
                 policy,
+                assist_auth_mode: AssistAuthMode::Both,
+                platform_capabilities: HostPlatformCapabilities::default(),
                 brute_force: BruteForceGuard::new(),
                 temporary_pin: None,
                 unattended_secret: None,
@@ -95,6 +113,35 @@ impl HostSessionOrchestrator {
             verifier,
             virtual_display_port,
         })
+    }
+
+    /// 热更新远程协助鉴权模式（`TempPinOnly` / `UnattendedOnly` / `Both`），立即作用于后续全部入站握手。
+    pub fn set_assist_auth_mode(&self, mode: AssistAuthMode) {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        guard.assist_auth_mode = mode;
+    }
+
+    /// 查询当前生效的远程协助鉴权模式。
+    pub fn assist_auth_mode(&self) -> AssistAuthMode {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .assist_auth_mode
+    }
+
+    /// 热更新宿主机平台能力与缺失权限声明，供握手通过后通过 `ControlMessage::HostInfo` 如实下发。
+    pub fn set_platform_capabilities(&self, capabilities: HostPlatformCapabilities) {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        guard.platform_capabilities = capabilities;
+    }
+
+    /// 查询当前缓存的宿主机平台能力矩阵快照。
+    pub fn platform_capabilities(&self) -> HostPlatformCapabilities {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .platform_capabilities
+            .clone()
     }
 
     /// 轮换本机 6 位临时协助 PIN 并返回新 PIN 供远程协助页展示。
@@ -263,7 +310,16 @@ impl HostSessionOrchestrator {
             }
         };
 
-        let (verified, granted_mode, displays, host_caps, default_profile) = {
+        let (
+            verified,
+            granted_mode,
+            displays,
+            host_caps,
+            default_profile,
+            host_os,
+            host_name,
+            platform_capabilities,
+        ) = {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
             let method_allowed = methods.contains(&proof.method);
             let ok = method_allowed
@@ -286,6 +342,9 @@ impl HostSessionOrchestrator {
                     Vec::new(),
                     guard.config.capabilities.clone(),
                     guard.config.default_profile.clone(),
+                    guard.config.host_os,
+                    guard.config.host_name.clone(),
+                    guard.platform_capabilities.clone(),
                 )
             } else {
                 guard.brute_force.record_success(&peer_id);
@@ -309,6 +368,9 @@ impl HostSessionOrchestrator {
                     guard.config.displays.clone(),
                     guard.config.capabilities.clone(),
                     guard.config.default_profile.clone(),
+                    guard.config.host_os,
+                    guard.config.host_name.clone(),
+                    guard.platform_capabilities.clone(),
                 )
             }
         };
@@ -350,6 +412,16 @@ impl HostSessionOrchestrator {
             &displays,
         );
 
+        send_control_with_deadline(
+            &transport,
+            &ControlMessage::HostInfo {
+                host_os,
+                host_name,
+                capabilities: platform_capabilities,
+            },
+            deadline,
+        )
+        .await?;
         send_control_with_deadline(
             &transport,
             &ControlMessage::DisplayTopology(displays),
@@ -556,7 +628,8 @@ async fn reject_and_close(
     let _ = transport.close(close_reason, deadline.as_instant()).await;
 }
 
-/// 根据准入决策与当前时刻仍有效的凭据组装允许的鉴权方式列表，过滤已过期/已消耗 PIN。
+/// 根据准入决策、`AssistAuthMode` 门控与当前时刻仍有效的凭据组装允许的鉴权方式列表，
+/// 严格过滤被模式禁用的认证通道及已过期/已消耗 PIN。
 fn build_allowed_methods(
     decision: &AccessDecision,
     state: &HostInternalState,
@@ -566,14 +639,23 @@ fn build_allowed_methods(
     if matches!(decision, AccessDecision::TrustedDirect { .. }) {
         methods.push(AuthMethod::TrustedPeerKey);
     }
-    if state
-        .temporary_pin
-        .as_ref()
-        .is_some_and(|pin| pin.is_active(now))
+    let pin_allowed = matches!(
+        state.assist_auth_mode,
+        AssistAuthMode::TempPinOnly | AssistAuthMode::Both
+    );
+    if pin_allowed
+        && state
+            .temporary_pin
+            .as_ref()
+            .is_some_and(|pin| pin.is_active(now))
     {
         methods.push(AuthMethod::TemporaryPin);
     }
-    if state.policy.allow_unattended && state.unattended_secret.is_some() {
+    let unattended_allowed = matches!(
+        state.assist_auth_mode,
+        AssistAuthMode::UnattendedOnly | AssistAuthMode::Both
+    );
+    if unattended_allowed && state.policy.allow_unattended && state.unattended_secret.is_some() {
         methods.push(AuthMethod::UnattendedPassword);
     }
     methods

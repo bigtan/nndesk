@@ -13,8 +13,8 @@ use nndesk_domain::{
     SessionPhase, StreamProfile, TelemetrySnapshot,
 };
 use nndesk_protocol::{
-    AuthMethod, CodecCapabilities, ControlMessage, DatagramPacket, DisplayDescriptor, IdrReason,
-    ReliableInputEvent, StreamNegotiation,
+    AuthMethod, CodecCapabilities, ControlMessage, DatagramPacket, DisplayDescriptor,
+    HostPlatformCapabilities, IdrReason, ReliableInputEvent, StreamNegotiation,
 };
 
 use crate::{
@@ -50,6 +50,8 @@ pub struct ViewerSessionSnapshot {
     pub negotiated: Option<StreamNegotiation>,
     pub displays: Vec<DisplayDescriptor>,
     pub active_display_id: Option<u16>,
+    pub remote_os: Option<DeviceOs>,
+    pub remote_capabilities: Option<HostPlatformCapabilities>,
     pub telemetry: TelemetrySnapshot,
     pub last_error: Option<String>,
 }
@@ -60,6 +62,8 @@ struct ViewerRuntimeState {
     negotiated: Option<StreamNegotiation>,
     displays: Vec<DisplayDescriptor>,
     active_display_id: Option<u16>,
+    remote_os: Option<DeviceOs>,
+    remote_capabilities: Option<HostPlatformCapabilities>,
 }
 
 /// 主控端远程会话用例编排器，串行推进状态机并与 `PeerTransport` 协作执行四平面协议。
@@ -88,6 +92,8 @@ impl ViewerSessionOrchestrator {
                 negotiated: None,
                 displays: Vec::new(),
                 active_display_id: None,
+                remote_os: None,
+                remote_capabilities: None,
             }),
             mouse_seq: AtomicU32::new(1),
         })
@@ -145,6 +151,8 @@ impl ViewerSessionOrchestrator {
             let transition = guard.session.enter_reconnecting(reason, now)?;
             guard.session.update_profile(request.profile.clone(), now)?;
             guard.negotiated = None;
+            guard.remote_os = None;
+            guard.remote_capabilities = None;
             (guard.transport.take(), can_input, transition.generation)
         };
 
@@ -327,6 +335,20 @@ impl ViewerSessionOrchestrator {
         Ok(())
     }
 
+    /// 按会话代次更新远端宿主机操作系统与平台能力矩阵（用于运行期收到 `ControlMessage::HostInfo` 增量刷新）。
+    pub fn update_remote_host_info(
+        &self,
+        generation: SessionGeneration,
+        host_os: DeviceOs,
+        capabilities: HostPlatformCapabilities,
+    ) -> Result<(), AppError> {
+        let mut guard = self.state.lock().expect("viewer state mutex poisoned");
+        self.ensure_generation(&guard.session, generation)?;
+        guard.remote_os = Some(host_os);
+        guard.remote_capabilities = Some(capabilities);
+        Ok(())
+    }
+
     /// 有界优雅断开（对 `Disconnecting`/终态幂等）：递增代次、尽力释放修饰键并在共享截止时间内关闭传输。
     pub async fn disconnect(
         &self,
@@ -410,14 +432,14 @@ impl ViewerSessionOrchestrator {
         let handshake_result = async {
             let granted_mode = execute_viewer_auth(&transport, &request, deadline).await?;
             self.transition_if_current(expected_gen, SessionPhase::NegotiatingStream)?;
-            let (displays, negotiated) =
+            let bootstrap =
                 execute_viewer_stream_negotiation(&transport, &request, deadline).await?;
-            Ok::<_, AppError>((granted_mode, displays, negotiated))
+            Ok::<_, AppError>((granted_mode, bootstrap))
         }
         .await;
 
         match handshake_result {
-            Ok((granted_mode, displays, negotiated)) => {
+            Ok((granted_mode, bootstrap)) => {
                 let commit_result = {
                     let mut guard = self.state.lock().expect("viewer state mutex poisoned");
                     match self.ensure_generation(&guard.session, expected_gen) {
@@ -429,9 +451,11 @@ impl ViewerSessionOrchestrator {
                                 .session
                                 .transition_to(SessionPhase::Streaming, Utc::now())
                                 .map(|_| {
-                                    guard.active_display_id = Some(negotiated.display_id);
-                                    guard.displays = displays;
-                                    guard.negotiated = Some(negotiated);
+                                    guard.active_display_id = Some(bootstrap.negotiated.display_id);
+                                    guard.displays = bootstrap.displays;
+                                    guard.negotiated = Some(bootstrap.negotiated);
+                                    guard.remote_os = bootstrap.remote_os;
+                                    guard.remote_capabilities = bootstrap.remote_capabilities;
                                     guard.transport = Some(Arc::clone(&transport));
                                     self.snapshot_locked(&guard)
                                 })
@@ -528,6 +552,8 @@ impl ViewerSessionOrchestrator {
             negotiated: guard.negotiated.clone(),
             displays: guard.displays.clone(),
             active_display_id: guard.active_display_id,
+            remote_os: guard.remote_os,
+            remote_capabilities: guard.remote_capabilities.clone(),
             telemetry: guard.session.telemetry().clone(),
             last_error: guard.session.last_error().map(str::to_owned),
         }

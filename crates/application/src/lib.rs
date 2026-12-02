@@ -16,13 +16,16 @@ pub use directory::{DeviceDirectoryService, ShareTicket};
 pub use error::AppError;
 pub use executor::{ApplicationTaskExecutor, ShutdownDeadline, TaskHandle, TokioTaskExecutor};
 pub use host::{
-    DefaultHostAuthVerifier, HostAuthVerifier, HostSessionConfig, HostSessionOrchestrator,
-    HostSessionRecord, negotiate_stream_parameters,
+    AssistAuthMode, DefaultHostAuthVerifier, HostAuthVerifier, HostSessionConfig,
+    HostSessionOrchestrator, HostSessionRecord, negotiate_stream_parameters,
+    resolve_h264_profile_hint,
 };
 pub use nndesk_protocol::{
     AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload, CodecCapabilities,
-    ControlMessage, CursorShapeUpdate, DisplayDescriptor, IdrReason, KeyState, ModifierFlags,
-    MouseButton, NormalizedCoord, ReliableInputEvent, RemotePowerAction, StreamNegotiation,
+    ControlMessage, CursorShapeUpdate, DisplayDescriptor, HostPlatformCapabilities, IdrReason,
+    KeyState, MacKeyMapping, MacKeyboardLayout, MacModifierTarget, ModifierFlags,
+    ModifierMappingPolicy, MouseButton, NormalizedCoord, ReliableInputEvent, RemotePowerAction,
+    StreamNegotiation, SystemControlKind, WinScancode, hid,
 };
 pub use tools::{FileTransferService, PortForwardService, SendBytesOptions};
 pub use viewer::{ViewerConnectRequest, ViewerSessionOrchestrator, ViewerSessionSnapshot};

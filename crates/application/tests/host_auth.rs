@@ -488,6 +488,7 @@ fn negotiate_stream_parameters_clamps_h264_to_420_8bit_even_when_hevc_caps_exist
         max_fps: 120,
         supports_virtual_display: true,
         supports_opus_audio: true,
+        prefers_constrained_baseline: false,
     };
 
     let mut h264_req = StreamProfile::office_true_color();
