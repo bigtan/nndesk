@@ -5,7 +5,7 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString,
+    AnyElement, Context, FontWeight, MouseButton, SharedString,
     assets::IconName,
     component::{Icon, Sizable as _},
     div,
@@ -54,6 +54,7 @@ pub fn render_device_detail(
     let online = device.status == DeviceStatus::Online;
     let active_sessions = view.bridge.active_session_count(&device.id);
     let default_profile = device.default_profile.clone();
+    let device_name = device.name.clone();
 
     div()
         .id("console-pane-device-detail")
@@ -75,14 +76,7 @@ pub fn render_device_detail(
                 cx.notify();
             }
         }))
-        .child(render_device_header(
-            view,
-            device,
-            online,
-            active_sessions,
-            theme,
-            cx,
-        ))
+        .child(render_device_header(view, device, online, theme, cx))
         .child(render_hero_card(
             view,
             device,
@@ -92,6 +86,15 @@ pub fn render_device_detail(
             theme,
             cx,
         ))
+        .when(view.device_menu_open, |pane| {
+            pane.child(render_device_context_menu(
+                device_id,
+                device_name,
+                active_sessions,
+                theme,
+                cx,
+            ))
+        })
         .into_any_element()
 }
 
@@ -100,11 +103,9 @@ fn render_device_header(
     view: &MainConsoleView,
     device: &Device,
     online: bool,
-    active_sessions: usize,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let device_id = device.id;
     let device_name = device.name.clone();
 
     div()
@@ -130,7 +131,7 @@ fn render_device_header(
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme.foreground)
                         .truncate()
-                        .child(device_name.clone()),
+                        .child(device_name),
                 )
                 .child(
                     div()
@@ -154,19 +155,10 @@ fn render_device_header(
                         .child(Icon::new(IconName::EllipsisVertical).small()),
                 ),
         )
-        .when(view.device_menu_open, |header| {
-            header.child(render_device_context_menu(
-                device_id,
-                device_name,
-                active_sessions,
-                theme,
-                cx,
-            ))
-        })
         .into_any_element()
 }
 
-/// 渲染设备标题旁 `⋮` 干净三项弹出菜单：`刷新` / `重命名` / `删除设备`（远控活跃时置灰禁止误删）。
+/// 渲染设备标题旁 `⋮` 干净三项弹出菜单（置于 Hero 卡片之后确保最顶层可见）：`刷新` / `重命名` / `删除设备`。
 fn render_device_context_menu(
     device_id: DeviceId,
     device_name: String,
@@ -180,8 +172,9 @@ fn render_device_context_menu(
     div()
         .id("device-context-menu-popover")
         .absolute()
-        .top(px(36.0))
-        .left(px(120.0))
+        .top(px(60.0))
+        .left(px(152.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(
             popup_surface(theme, px(176.0))
