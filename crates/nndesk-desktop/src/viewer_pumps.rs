@@ -183,7 +183,6 @@ pub(crate) async fn start_viewer_pipelines(
                         player = CpalAudioPlayer::new().ok();
                     }
                     if let Some(player) = player.as_mut() {
-                        player.set_muted(session_dgram.host_muted.load(Ordering::Relaxed));
                         let _ = player.play(&AudioFrame {
                             seq,
                             timestamp_us,

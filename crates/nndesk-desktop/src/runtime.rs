@@ -66,6 +66,12 @@ pub enum WindowCommand {
         session_id: SessionId,
     },
     FocusConsoleWindow,
+    OpenConsoleFileDrawer {
+        device_id: Option<DeviceId>,
+    },
+    OpenConsolePortForwardDrawer {
+        device_id: Option<DeviceId>,
+    },
     RefreshAllThemes {
         preference: ThemePreference,
         reduce_motion: bool,

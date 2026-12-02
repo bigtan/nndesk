@@ -12,7 +12,8 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// `GET /api/v1/health` 响应体。
 #[derive(Clone, Debug, Deserialize)]
@@ -129,10 +130,11 @@ pub struct ServerApiClient {
 }
 
 impl ServerApiClient {
-    /// 创建带固定请求超时的 HTTP 客户端（确保进程已安装 `ring` rustls 加密提供者）。
+    /// 创建带快速建连与请求超时的 HTTP 客户端（确保进程已安装 `ring` rustls 加密提供者）。
     pub fn new() -> Result<Self, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = Client::builder()
+            .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT)
             .timeout(DEFAULT_HTTP_TIMEOUT)
             .build()
             .map_err(|err| format!("初始化 HTTP 客户端失败：{err}"))?;

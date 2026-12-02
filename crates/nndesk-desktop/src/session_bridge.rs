@@ -169,6 +169,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
 
     fn set_host_muted(&self, muted: bool) -> Result<(), String> {
+        self.spawn_control(ControlMessage::MuteHostAudio { muted }, "set_host_muted")?;
         self.session.host_muted.store(muted, Ordering::Relaxed);
         Ok(())
     }
@@ -302,7 +303,9 @@ impl SessionCommandBridge for DesktopSessionBridge {
 
     fn open_file_transfer(&self) -> Result<(), String> {
         if let Some(tx) = &self.window_cmd_tx {
-            let _ = tx.send(WindowCommand::FocusConsoleWindow);
+            let _ = tx.send(WindowCommand::OpenConsoleFileDrawer {
+                device_id: self.session.device_id(),
+            });
             return Ok(());
         }
         Err("当前会话未挂载主控制台窗口".to_owned())
@@ -310,7 +313,9 @@ impl SessionCommandBridge for DesktopSessionBridge {
 
     fn open_port_forward(&self) -> Result<(), String> {
         if let Some(tx) = &self.window_cmd_tx {
-            let _ = tx.send(WindowCommand::FocusConsoleWindow);
+            let _ = tx.send(WindowCommand::OpenConsolePortForwardDrawer {
+                device_id: self.session.device_id(),
+            });
             return Ok(());
         }
         Err("当前会话未挂载主控制台窗口".to_owned())

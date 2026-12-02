@@ -302,6 +302,28 @@ fn handle_window_command(
                 });
             }
         }
+        WindowCommand::OpenConsoleFileDrawer { device_id } => {
+            let entry = registry.borrow().console.clone();
+            if let Some((handle, weak_console)) = entry {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _ = weak_console.update(cx, |view, cx| {
+                        view.open_file_drawer_for(device_id, cx);
+                    });
+                });
+            }
+        }
+        WindowCommand::OpenConsolePortForwardDrawer { device_id } => {
+            let entry = registry.borrow().console.clone();
+            if let Some((handle, weak_console)) = entry {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _ = weak_console.update(cx, |view, cx| {
+                        view.open_port_forward_drawer_for(device_id, cx);
+                    });
+                });
+            }
+        }
         WindowCommand::RefreshAllThemes {
             preference,
             reduce_motion,

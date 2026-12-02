@@ -328,6 +328,20 @@ async fn apply_post_authorized_side_effects(ctx: &ControlRxContext, msg: &Contro
                 }
             }
         }
+        ControlMessage::MuteHostAudio { muted } => {
+            let sys = ctx.system_control.clone();
+            let mute = *muted;
+            let sid = ctx.session_id;
+            match tokio::task::spawn_blocking(move || sys.set_host_audio_muted(mute)).await {
+                Ok(Ok(_prev)) => {}
+                Ok(Err(err)) => {
+                    warn!(session_id = %sid, muted = mute, "切换被控端物理扬声器静音失败：{err}");
+                }
+                Err(err) => {
+                    warn!(session_id = %sid, muted = mute, "被控端扬声器静音阻塞任务调度异常：{err}");
+                }
+            }
+        }
         ControlMessage::RequestVirtualDisplay { .. } | ControlMessage::RestoreDisplays => {
             let target_display = ctx
                 .orchestrator

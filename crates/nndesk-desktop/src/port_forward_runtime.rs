@@ -160,6 +160,28 @@ impl PortForwardRuntime {
             .map(|item| item.local_addr)
     }
 
+    /// 返回当前全部活跃端口映射规则及其实际绑定的本地监听地址快照。
+    pub async fn snapshot_bound_addrs(&self) -> HashMap<Uuid, SocketAddr> {
+        self.listeners
+            .lock()
+            .await
+            .iter()
+            .map(|(id, item)| (*id, item.local_addr))
+            .collect()
+    }
+
+    /// 停止并回收指定规则对应的本地 TCP 监听器；若规则未在监听则返回 `false`。
+    pub async fn stop_tcp_forward(&self, rule_id: Uuid) -> bool {
+        let removed = self.listeners.lock().await.remove(&rule_id);
+        let Some(item) = removed else {
+            return false;
+        };
+        item.cancel.cancel();
+        item.task.abort();
+        let _ = tokio::time::timeout(Duration::from_millis(500), item.task).await;
+        true
+    }
+
     /// 停止全部本地 TCP 端口映射监听器并回收后台任务。
     pub async fn shutdown_all(&self) {
         let active: Vec<ActiveForwardListener> = {

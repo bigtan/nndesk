@@ -14,13 +14,17 @@ use nndesk_application::{
         transport::{DiscoveredLanPeer, LanDiscovery, RelayPolicy, TransportEndpoint},
     },
 };
-use nndesk_domain::{AccessMode, Device, DeviceId, QuickLaunchPreset, TransferId};
+use nndesk_domain::{
+    AccessMode, Device, DeviceId, PortForwardDirection, PortMappingRule, PortProtocol,
+    QuickLaunchPreset, TransferId,
+};
 use nndesk_transport::validate_relay_policy;
 use nndesk_ui::{
-    AccountSessionSnapshot, LocalNodeStatus, ServerProbeResult, SessionLaunchRequest,
-    TransferProgressItem, UiAppBridge, UiExtraPreferences,
+    AccountSessionSnapshot, LocalNodeStatus, PortForwardRuleView, ServerProbeResult,
+    SessionLaunchRequest, TransferProgressItem, UiAppBridge, UiExtraPreferences,
 };
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::{
     runtime::{DesktopRuntime, WindowCommand},
@@ -579,5 +583,161 @@ impl UiAppBridge for DesktopUiBridge {
             .host_orchestrator
             .set_unattended_secret(Some(secret.to_vec()));
         Ok(())
+    }
+
+    fn port_forward_rules(&self) -> Vec<PortForwardRuleView> {
+        let bound_addrs = self
+            .runtime
+            .runtime_handle
+            .block_on(self.runtime.port_forward_runtime.snapshot_bound_addrs());
+        self.runtime
+            .port_forward
+            .list_rules()
+            .into_iter()
+            .map(|rule| {
+                let active_local_addr = bound_addrs.get(&rule.id).map(ToString::to_string);
+                PortForwardRuleView {
+                    rule,
+                    active_local_addr,
+                }
+            })
+            .collect()
+    }
+
+    fn add_port_forward_rule(
+        &self,
+        device_id: DeviceId,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<PortForwardRuleView, String> {
+        let target_host = {
+            let trimmed = remote_host.trim();
+            if trimmed.is_empty() {
+                "127.0.0.1".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let target_ep = self.device_endpoint_str(device_id);
+        let active_transport = self
+            .runtime
+            .active_sessions_for_device(device_id, &target_ep)
+            .into_iter()
+            .find_map(|s| s.active_transport());
+
+        let rule = PortMappingRule {
+            id: Uuid::new_v4(),
+            name: format!("TCP {local_port}->{remote_port}"),
+            protocol: PortProtocol::Tcp,
+            direction: PortForwardDirection::LocalToRemote,
+            bind_host: "127.0.0.1".to_owned(),
+            bind_port: local_port,
+            target_host,
+            target_port: remote_port,
+            enabled: active_transport.is_some(),
+        };
+        self.runtime
+            .port_forward
+            .upsert_rule(rule.clone())
+            .map_err(|err| err.to_string())?;
+
+        if let Some(transport) = active_transport {
+            match self.runtime.runtime_handle.block_on(
+                self.runtime
+                    .port_forward_runtime
+                    .start_tcp_forward(rule.clone(), transport),
+            ) {
+                Ok(addr) => Ok(PortForwardRuleView {
+                    rule,
+                    active_local_addr: Some(addr.to_string()),
+                }),
+                Err(err) => {
+                    self.runtime.port_forward.remove_rule(rule.id);
+                    Err(err.to_string())
+                }
+            }
+        } else {
+            Ok(PortForwardRuleView {
+                rule,
+                active_local_addr: None,
+            })
+        }
+    }
+
+    fn toggle_port_forward_rule(
+        &self,
+        device_id: DeviceId,
+        rule_id: Uuid,
+        enabled: bool,
+    ) -> Result<PortForwardRuleView, String> {
+        let existing = self
+            .runtime
+            .port_forward
+            .list_rules()
+            .into_iter()
+            .find(|r| r.id == rule_id)
+            .ok_or_else(|| "未找到指定的端口映射规则".to_owned())?;
+
+        if enabled {
+            let target_ep = self.device_endpoint_str(device_id);
+            let transport = self
+                .runtime
+                .active_sessions_for_device(device_id, &target_ep)
+                .into_iter()
+                .find_map(|s| s.active_transport())
+                .ok_or_else(|| "请先建立该设备的远程桌面会话再启用端口映射隧道".to_owned())?;
+            let next_rule = PortMappingRule {
+                enabled: true,
+                ..existing.clone()
+            };
+            self.runtime
+                .port_forward
+                .upsert_rule(next_rule.clone())
+                .map_err(|err| err.to_string())?;
+            match self.runtime.runtime_handle.block_on(
+                self.runtime
+                    .port_forward_runtime
+                    .start_tcp_forward(next_rule.clone(), transport),
+            ) {
+                Ok(addr) => Ok(PortForwardRuleView {
+                    rule: next_rule,
+                    active_local_addr: Some(addr.to_string()),
+                }),
+                Err(err) => {
+                    let _ = self.runtime.port_forward.upsert_rule(existing);
+                    Err(err.to_string())
+                }
+            }
+        } else {
+            let _ = self
+                .runtime
+                .runtime_handle
+                .block_on(self.runtime.port_forward_runtime.stop_tcp_forward(rule_id));
+            let next_rule = PortMappingRule {
+                enabled: false,
+                ..existing
+            };
+            self.runtime
+                .port_forward
+                .upsert_rule(next_rule.clone())
+                .map_err(|err| err.to_string())?;
+            Ok(PortForwardRuleView {
+                rule: next_rule,
+                active_local_addr: None,
+            })
+        }
+    }
+
+    fn remove_port_forward_rule(&self, rule_id: Uuid) -> Result<(), String> {
+        let _ = self
+            .runtime
+            .runtime_handle
+            .block_on(self.runtime.port_forward_runtime.stop_tcp_forward(rule_id));
+        if self.runtime.port_forward.remove_rule(rule_id) {
+            Ok(())
+        } else {
+            Err("未找到指定的端口映射规则".to_owned())
+        }
     }
 }

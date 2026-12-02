@@ -186,6 +186,11 @@ impl SystemControlBackend for RecordingSystemControl {
         self.record(&format!("privacy_screen:{enabled}"));
         Ok(())
     }
+
+    fn set_host_audio_muted(&self, muted: bool) -> Result<bool, InfraError> {
+        self.record(&format!("host_audio_muted:{muted}"));
+        Ok(false)
+    }
 }
 
 /// 真实双端 Iroh 端点与被控端运行服务的组合夹具。

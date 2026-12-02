@@ -270,6 +270,20 @@ async fn apply_authorized_control_side_effects(args: &ControlRxArgs, msg: &Contr
                 }
             }
         }
+        ControlMessage::MuteHostAudio { muted } if args.granted_mode == AccessMode::FullControl => {
+            let control = args.system_control.clone();
+            let muted = *muted;
+            let sid = args.session_id;
+            match tokio::task::spawn_blocking(move || control.set_host_audio_muted(muted)).await {
+                Ok(Ok(_prev)) => {}
+                Ok(Err(err)) => {
+                    warn!(session_id = %sid, muted, "切换被控端物理扬声器静音失败：{err}");
+                }
+                Err(err) => {
+                    warn!(session_id = %sid, muted, "切换被控端扬声器静音阻塞任务异常：{err}");
+                }
+            }
+        }
         _ => {}
     }
 }
