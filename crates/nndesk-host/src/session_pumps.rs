@@ -1,22 +1,30 @@
-//! 无头被控端单会话四平面任务泵（视频发送、光标同步、控制消息、双向剪贴板、Datagram 输入、Plane 3 批量通道、ABR 与音频）。
+//! 无头被控端单会话四平面任务泵（Windows VRAM 零拷贝编码管线、视频发送、光标同步、控制消息、
+//! 双向剪贴板、Datagram 输入、Plane 3 批量通道、ABR 与会话中可热开关的系统音频采集）。
 //!
 //! @author kongweiguang
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use nndesk_application::{
-    AppError, ControlMessage, FileTransferService, HostSessionOrchestrator, HostSessionRecord,
-    ShutdownDeadline, StreamNegotiation,
+    AppError, CodecCapabilities, ControlMessage, FileTransferService, HostSessionOrchestrator,
+    HostSessionRecord, ShutdownDeadline, StreamNegotiation,
     ports::{
-        media::{AudioCapturer, DisplayInfo, EncoderConfig, InputInjector, ScreenCapturer},
+        media::{
+            AudioCapturer, CursorInfo, DisplayInfo, EncodedFrame, EncoderConfig, InputInjector,
+            ScreenCapturer,
+        },
         transport::PeerTransport,
     },
+    resolve_h264_profile_hint,
 };
-use nndesk_domain::{AccessMode, SessionId, StreamProfile};
+use nndesk_domain::{AccessMode, SessionId, StreamProfile, VideoCodecKind};
 use nndesk_infrastructure::{SessionSystemControlGuard, SystemClipboardPort, SystemControlAdapter};
 use nndesk_media::{
     CpalAudioCapturer, EncoderFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
@@ -25,9 +33,12 @@ use nndesk_protocol::DatagramPacket;
 use nndesk_transport::{
     AbrConfig, AbrController, AbrSample, IrohPeerTransport, initial_bitrate_for_path,
 };
-use tokio::task::JoinHandle;
+use tokio::{
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use crate::{
     bulk_handler::spawn_bulk_rx_task,
@@ -55,8 +66,10 @@ pub struct SessionPumpDeps {
     pub system_control: SystemControlAdapter,
     pub default_profile: StreamProfile,
     pub displays: Vec<DisplayInfo>,
+    pub displays_override: Option<Vec<DisplayInfo>>,
     pub download_dir: PathBuf,
     pub prefer_hardware_encoder: bool,
+    pub prefer_vram_zero_copy: bool,
     pub enable_audio_capture: bool,
     pub capturer_factory: CapturerFactoryFn,
     pub injector_factory: InjectorFactoryFn,
@@ -165,7 +178,147 @@ pub fn build_negotiated_abr_controller(
     AbrController::new(cfg)
 }
 
-/// 为通过鉴权的单条入站连接拉起 `HostMediaRunner` 与 Plane 0/1/2/3、双向剪贴板及 ABR/音频泵。
+/// 在后台阻塞线程拉起无头被控端媒体运行器：
+/// Windows 生产路径按 `Native NVENC VRAM 零拷贝 → MF Hardware MFT VRAM 零拷贝 → 标准采集/编码工厂`
+/// 三级透明回退，同时按对端能力透传 `H264ProfileHint` 保证跨平台 OpenH264 软解兼容。
+pub(crate) async fn start_host_media_runner(
+    deps: &SessionPumpDeps,
+    codec: VideoCodecKind,
+    enc_cfg: EncoderConfig,
+    media_config: HostMediaConfig,
+    pool: FrameBufferPool,
+    peer_capabilities: &CodecCapabilities,
+) -> Result<HostMediaRunner, AppError> {
+    let prefer_hw = deps.prefer_hardware_encoder;
+    let prefer_vram = deps.prefer_vram_zero_copy;
+    let capturer_factory = Arc::clone(&deps.capturer_factory);
+    let h264_hint = resolve_h264_profile_hint(peer_capabilities);
+
+    tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        if prefer_vram && prefer_hw {
+            if nndesk_media::is_native_nvenc_dll_available() {
+                match nndesk_media::NvencNativeEncoder::new_with_profile_hint(
+                    codec,
+                    enc_cfg.clone(),
+                    h264_hint,
+                ) {
+                    Ok(native_encoder) => {
+                        match HostMediaRunner::spawn_native_nvenc_zero_copy(
+                            native_encoder,
+                            media_config.clone(),
+                            pool.clone(),
+                        ) {
+                            Ok(runner) => {
+                                info!(
+                                    ?codec,
+                                    ?h264_hint,
+                                    width = enc_cfg.width,
+                                    height = enc_cfg.height,
+                                    fps = enc_cfg.target_fps,
+                                    "无头被控端已启用原生 NVIDIA NVENC 显存零拷贝编码管线"
+                                );
+                                return Ok(runner);
+                            }
+                            Err(err) => {
+                                warn!(
+                                    "原生 NVENC 显存零拷贝管线启动失败，回退 MF 硬件零拷贝：{err}"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!("原生 NVENC 初始化失败，回退 MF 硬件零拷贝：{err}");
+                    }
+                }
+            }
+
+            match nndesk_media::MfHardwareEncoder::new_with_profile_hint(
+                codec,
+                enc_cfg.clone(),
+                h264_hint,
+            ) {
+                Ok(hw_encoder) => {
+                    match HostMediaRunner::spawn_vram_zero_copy(
+                        hw_encoder,
+                        media_config.clone(),
+                        pool.clone(),
+                    ) {
+                        Ok(runner) => {
+                            info!(
+                                ?codec,
+                                ?h264_hint,
+                                width = enc_cfg.width,
+                                height = enc_cfg.height,
+                                fps = enc_cfg.target_fps,
+                                "无头被控端已启用 Windows MF 硬件 MFT 显存零拷贝编码管线"
+                            );
+                            return Ok(runner);
+                        }
+                        Err(err) => {
+                            warn!("MF 硬件 MFT 零拷贝管线启动失败，回退标准采集编码路径：{err}");
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!("Media Foundation 硬件编码器初始化失败，回退标准编码工厂路径：{err}");
+                }
+            }
+        }
+
+        let capturer = (capturer_factory)(media_config.initial_display_id, pool.clone())?;
+        let (_, mut encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
+        encoder.set_h264_profile_hint(h264_hint);
+        HostMediaRunner::spawn(capturer, encoder, media_config, Some(pool))
+    })
+    .await
+    .map_err(|err| AppError::Internal(format!("后台启动无头被控端媒体管线异常：{err}")))?
+}
+
+/// 为单个 `HostMediaRunner` 挂载编码帧与光标增量桥接任务，供初始启动与 H.264↔HEVC 热切换无缝复用同一发送管道。
+pub(crate) fn spawn_runner_bridges(
+    runner: &HostMediaRunner,
+    video_tx: mpsc::Sender<EncodedFrame>,
+    cursor_tx: mpsc::Sender<CursorInfo>,
+    bridge_cancel: CancellationToken,
+) -> (JoinHandle<()>, JoinHandle<()>) {
+    let encoded_rx = runner.encoded_receiver().clone();
+    let cursor_rx = runner.cursor_receiver().clone();
+    let video_cancel = bridge_cancel.clone();
+    let video_bridge = tokio::task::spawn_blocking(move || {
+        while !video_cancel.is_cancelled() {
+            match encoded_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(frame) => {
+                    if video_tx.blocking_send(frame).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.is_timeout() => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let cursor_bridge = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            tokio::select! {
+                _ = bridge_cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    while let Ok(cursor) = cursor_rx.try_recv() {
+                        if cursor_tx.send(cursor).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    (video_bridge, cursor_bridge)
+}
+
+/// 为通过鉴权的单条入站连接拉起 `HostMediaRunner` 与 Plane 0/1/2/3、双向剪贴板、ABR 及可热开关音频泵。
 pub async fn spawn_session_pumps(
     deps: &SessionPumpDeps,
     parent_cancel: &CancellationToken,
@@ -174,7 +327,6 @@ pub async fn spawn_session_pumps(
 ) -> Result<RunningHostSession, AppError> {
     let session_cancel = parent_cancel.child_token();
     let pool = FrameBufferPool::new(4, 16 * 1024 * 1024);
-    let capturer = (deps.capturer_factory)(record.negotiated.display_id, pool.clone())?;
     let negotiated_profile =
         build_negotiated_stream_profile(&deps.default_profile, &record.negotiated);
     let initial_stats = peer.stats();
@@ -198,11 +350,6 @@ pub async fn spawn_session_pumps(
         color_depth: record.negotiated.color_depth,
         intra_refresh: true,
     };
-    let (_, encoder) = EncoderFactory::create(
-        record.negotiated.selected_codec,
-        enc_cfg.clone(),
-        deps.prefer_hardware_encoder,
-    )?;
     let media_config = HostMediaConfig {
         initial_display_id: record.negotiated.display_id,
         target_fps: record.negotiated.target_fps,
@@ -210,34 +357,41 @@ pub async fn spawn_session_pumps(
         encoded_queue_depth: 4,
         cursor_queue_depth: 16,
     };
-    let runner = HostMediaRunner::spawn(capturer, encoder, media_config, Some(pool))?;
+    let runner = start_host_media_runner(
+        deps,
+        record.negotiated.selected_codec,
+        enc_cfg.clone(),
+        media_config,
+        pool,
+        &record.peer_capabilities,
+    )
+    .await?;
     runner.request_idr();
-    let encoded_rx = runner.encoded_receiver().clone();
-    let cursor_rx = runner.cursor_receiver().clone();
+
+    let (video_tx, mut video_rx) = mpsc::channel(4);
+    let (cursor_tx, mut cursor_rx) = mpsc::channel(16);
+    let initial_bridge_cancel = session_cancel.child_token();
+    let (video_bridge, cursor_bridge) = spawn_runner_bridges(
+        &runner,
+        video_tx.clone(),
+        cursor_tx.clone(),
+        initial_bridge_cancel.clone(),
+    );
+    let runner_bridge_cancel = Arc::new(Mutex::new(initial_bridge_cancel));
     let media_runner = Arc::new(Mutex::new(Some(runner)));
 
     let injector = Arc::new(Mutex::new((deps.injector_factory)(deps.displays.clone())?));
     let abr = Arc::new(Mutex::new(AbrController::new(abr_cfg)));
     let clipboard_sync_enabled = Arc::new(AtomicBool::new(negotiated_profile.clipboard_sync));
+    let audio_enabled = Arc::new(AtomicBool::new(
+        record.negotiated.audio_enabled && deps.enable_audio_capture,
+    ));
+    let audio_notify = Arc::new(Notify::new());
     let active_enc_cfg = Arc::new(Mutex::new(enc_cfg));
-    let mut tasks = Vec::new();
+    let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
+    let mut tasks = vec![video_bridge, cursor_bridge];
 
-    // 1. Plane 2 视频发送泵（使用 `is_timeout()` 避免直接依赖 crossbeam-channel）。
-    let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(4);
-    let bridge_cancel = session_cancel.clone();
-    tasks.push(tokio::task::spawn_blocking(move || {
-        while !bridge_cancel.is_cancelled() {
-            match encoded_rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(frame) => {
-                    if video_tx.blocking_send(frame).is_err() {
-                        break;
-                    }
-                }
-                Err(err) if err.is_timeout() => {}
-                Err(_) => break,
-            }
-        }
-    }));
+    // 1. Plane 2 视频发送泵（热切编码器时通过桥接任务无缝喂入同一 `video_rx`）。
     let peer_video = Arc::clone(&peer);
     let cancel_video = session_cancel.clone();
     tasks.push(tokio::spawn(async move {
@@ -261,34 +415,42 @@ pub async fn spawn_session_pumps(
     let peer_cursor = Arc::clone(&peer);
     let cancel_cursor = session_cancel.clone();
     tasks.push(tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
         loop {
             tokio::select! {
                 _ = cancel_cursor.cancelled() => break,
-                _ = interval.tick() => {
-                    while let Ok(cursor) = cursor_rx.try_recv() {
+                maybe_cursor = cursor_rx.recv() => match maybe_cursor {
+                    Some(cursor) => {
                         if let Some(shape) = cursor.shape_update
                             && peer_cursor.send_control(&ControlMessage::CursorShape(shape)).await.is_err()
                         {
-                            return;
+                            break;
                         }
                     }
+                    None => break,
                 }
             }
         }
     }));
 
-    // 3. Plane 0 控制消息接收泵（含电源/锁屏/输入锁/隐私屏真实系统控制与权限门禁）。
+    // 3. Plane 0 控制消息接收泵（含能力求交集热切编码器、虚拟屏拓扑同步与全量真实 SystemControlAck）。
     tasks.push(spawn_control_rx_task(ControlRxArgs {
+        deps: deps.clone(),
         peer: Arc::clone(&peer),
         orchestrator: Arc::clone(&deps.orchestrator),
         clipboard: deps.clipboard.clone(),
         clipboard_sync_enabled: Arc::clone(&clipboard_sync_enabled),
+        audio_enabled: Arc::clone(&audio_enabled),
+        audio_notify: Arc::clone(&audio_notify),
         system_control: deps.system_control.clone(),
         media_runner: Arc::clone(&media_runner),
+        runner_bridge_cancel,
+        video_tx,
+        cursor_tx,
         injector: Arc::clone(&injector),
         abr: Arc::clone(&abr),
         active_enc_cfg: Arc::clone(&active_enc_cfg),
+        active_codec,
+        peer_capabilities: record.peer_capabilities,
         session_id: record.session_id,
         granted_mode: record.granted_mode,
         cancel: session_cancel.clone(),
@@ -314,7 +476,7 @@ pub async fn spawn_session_pumps(
         session_cancel.clone(),
     ));
 
-    // 6. Plane 3 批量通道接收泵。
+    // 6. Plane 3 批量通道接收泵（64 KiB 流式文件接收 + 真实 TCP 端口转发）。
     tasks.push(spawn_bulk_rx_task(
         Arc::clone(&peer),
         Arc::clone(&deps.file_transfer),
@@ -332,10 +494,12 @@ pub async fn spawn_session_pumps(
         session_cancel.clone(),
     ));
 
-    // 8. 可选系统音频环回采集发送泵。
-    if record.negotiated.audio_enabled && deps.enable_audio_capture {
+    // 8. 支持会话中 `UpdateProfile.audio_enabled` 热开关的系统音频环回采集发送泵。
+    if deps.enable_audio_capture {
         tasks.push(spawn_audio_tx_task(
             Arc::clone(&peer),
+            audio_enabled,
+            audio_notify,
             session_cancel.clone(),
         ));
     }
@@ -452,53 +616,90 @@ fn spawn_abr_task(
     })
 }
 
-/// 生成系统音频环回采集发送任务，退出时取消子令牌并有界回收阻塞采集线程。
+/// 生成支持会话中 `UpdateProfile.audio_enabled` 热启停的系统音频环回采集发送任务：
+/// 关闭时零占用挂起等待通知，开启时即时打开环回采集，关闭或退出时有界回收阻塞采集线程。
 fn spawn_audio_tx_task(
     peer_audio: Arc<IrohPeerTransport>,
+    audio_enabled: Arc<AtomicBool>,
+    audio_notify: Arc<Notify>,
     session_cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let Ok(mut capturer) = CpalAudioCapturer::new_system_loopback() else {
-            return;
-        };
-        let audio_stop = session_cancel.child_token();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let c_audio = audio_stop.clone();
-        let cap_handle = tokio::task::spawn_blocking(move || {
-            while !c_audio.is_cancelled() {
-                match capturer.capture_next(20) {
-                    Ok(Some(frame)) => {
-                        if tx.blocking_send(frame).is_err() {
-                            break;
-                        }
+        loop {
+            if session_cancel.is_cancelled() {
+                break;
+            }
+            if !audio_enabled.load(Ordering::SeqCst) {
+                let notified = audio_notify.notified();
+                if !audio_enabled.load(Ordering::SeqCst) {
+                    tokio::select! {
+                        _ = session_cancel.cancelled() => break,
+                        _ = notified => continue,
                     }
-                    Ok(None) => {}
-                    Err(_) => break,
                 }
             }
-        });
-        loop {
-            tokio::select! {
-                _ = audio_stop.cancelled() => break,
-                maybe = rx.recv() => match maybe {
-                    Some(frame) => {
-                        let pkt = DatagramPacket::OpusAudio {
-                            seq: frame.seq,
-                            timestamp_us: frame.timestamp_us,
-                            channels: frame.channels,
-                            frame_ms: frame.frame_ms,
-                            payload: frame.payload,
-                        };
-                        if peer_audio.send_datagram(&pkt).await.is_err() {
+
+            let Ok(mut capturer) = CpalAudioCapturer::new_system_loopback() else {
+                tokio::select! {
+                    _ = session_cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                }
+            };
+            let audio_stop = session_cancel.child_token();
+            let (tx, mut rx) = mpsc::channel(8);
+            let c_audio = audio_stop.clone();
+            let enabled_cap = Arc::clone(&audio_enabled);
+            let cap_handle = tokio::task::spawn_blocking(move || {
+                while !c_audio.is_cancelled() && enabled_cap.load(Ordering::SeqCst) {
+                    match capturer.capture_next(20) {
+                        Ok(Some(frame)) => {
+                            if tx.blocking_send(frame).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let mut transport_closed = false;
+            loop {
+                if !audio_enabled.load(Ordering::SeqCst) {
+                    break;
+                }
+                let notified = audio_notify.notified();
+                tokio::select! {
+                    _ = audio_stop.cancelled() => break,
+                    _ = notified => {
+                        if !audio_enabled.load(Ordering::SeqCst) {
                             break;
                         }
                     }
-                    None => break,
+                    maybe = rx.recv() => match maybe {
+                        Some(frame) => {
+                            let pkt = DatagramPacket::OpusAudio {
+                                seq: frame.seq,
+                                timestamp_us: frame.timestamp_us,
+                                channels: frame.channels,
+                                frame_ms: frame.frame_ms,
+                                payload: frame.payload,
+                            };
+                            if peer_audio.send_datagram(&pkt).await.is_err() {
+                                transport_closed = true;
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
                 }
+            }
+            audio_stop.cancel();
+            drop(rx);
+            let _ = tokio::time::timeout(Duration::from_millis(500), cap_handle).await;
+            if transport_closed {
+                break;
             }
         }
-        audio_stop.cancel();
-        drop(rx);
-        let _ = tokio::time::timeout(Duration::from_millis(500), cap_handle).await;
     })
 }

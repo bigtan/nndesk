@@ -3,13 +3,13 @@
 //!
 //! @author kongweiguang
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nndesk_application::{
     AppError,
     ports::media::{
-        CapturedFrame, DecodedFrame, EncodedFrame, EncodedPacketMeta, EncoderConfig, PixelFormat,
-        VideoDecoder, VideoEncoder,
+        CapturedFrame, DecodedFrame, EncodedFrame, EncodedPacketMeta, EncoderConfig,
+        H264ProfileHint, PixelFormat, VideoDecoder, VideoEncoder,
     },
 };
 use nndesk_domain::VideoCodecKind;
@@ -31,14 +31,44 @@ use crate::{
     },
 };
 
+/// OpenH264 仅码率变化时触发重建的最小时间冷却窗口（2 秒），防止 250ms ABR 轮询引发 IDR 风暴。
+pub const OPENH264_REBUILD_MIN_INTERVAL: Duration = Duration::from_secs(2);
+/// OpenH264 仅码率变化时触发重建的相对码率变化阈值（25%）。
+pub const OPENH264_REBUILD_BITRATE_RATIO_PERCENT: u64 = 25;
+
+/// 判断 OpenH264 软编码器在给定新配置与距上次重建耗时下是否应当重建底层实例：
+/// - 分辨率或帧率变化时必须立即重建；
+/// - 分辨率与帧率不变时，仅当码率相对变化 ≥25% 且距上次重建 ≥2s 才重建，根治 ABR 每 250ms 抖动重建。
+pub fn should_rebuild_openh264(
+    current: &EncoderConfig,
+    next: &EncoderConfig,
+    elapsed_since_rebuild: Duration,
+) -> bool {
+    if current.width != next.width
+        || current.height != next.height
+        || current.target_fps != next.target_fps
+    {
+        return true;
+    }
+    if elapsed_since_rebuild < OPENH264_REBUILD_MIN_INTERVAL {
+        return false;
+    }
+    let cur_kbps = u64::from(current.bitrate_kbps.max(1));
+    let diff_kbps = u64::from(current.bitrate_kbps.abs_diff(next.bitrate_kbps));
+    diff_kbps.saturating_mul(100) >= cur_kbps.saturating_mul(OPENH264_REBUILD_BITRATE_RATIO_PERCENT)
+}
+
 /// 基于 OpenH264 的低延迟软件 H.264 编码器，复用内部 I420 暂存缓冲以消除稳态每帧堆分配。
 pub struct OpenH264Encoder {
     encoder: Encoder,
     config: EncoderConfig,
+    h264_profile_hint: H264ProfileHint,
     color_space: ColorSpace,
     i420_scratch: Vec<u8>,
     force_next_keyframe: bool,
     param_cache: ParameterSetCache,
+    last_rebuild_at: Instant,
+    rebuild_count: u64,
 }
 
 impl OpenH264Encoder {
@@ -48,11 +78,44 @@ impl OpenH264Encoder {
         Ok(Self {
             encoder,
             config,
+            h264_profile_hint: H264ProfileHint::ConstrainedBaseline,
             color_space: ColorSpace::Bt709Limited,
             i420_scratch: Vec::new(),
             force_next_keyframe: true,
             param_cache: ParameterSetCache::new(),
+            last_rebuild_at: Instant::now(),
+            rebuild_count: 1,
         })
+    }
+
+    /// 返回当前已生效的底层编码器配置快照（仅在实际重建后更新，确保累计码率偏移准确收敛）。
+    pub fn active_config(&self) -> &EncoderConfig {
+        &self.config
+    }
+
+    /// 返回当前记录的 H.264 档次提示。
+    pub fn h264_profile_hint(&self) -> H264ProfileHint {
+        self.h264_profile_hint
+    }
+
+    /// 返回该编码器自创建以来的底层实例化总次数（初始为 1），供诊断与外置回归测试校验防抖逻辑。
+    pub fn rebuild_count(&self) -> u64 {
+        self.rebuild_count
+    }
+
+    /// 在指定单调时间戳 `now` 下执行防抖重配：若命中阈值并完成重建返回 `Ok(true)`，跳过重建返回 `Ok(false)`。
+    pub fn reconfigure_at(&mut self, cfg: &EncoderConfig, now: Instant) -> Result<bool, AppError> {
+        let elapsed = now.saturating_duration_since(self.last_rebuild_at);
+        if !should_rebuild_openh264(&self.config, cfg, elapsed) {
+            return Ok(false);
+        }
+        self.encoder = build_openh264_encoder(cfg)?;
+        self.config = cfg.clone();
+        self.force_next_keyframe = true;
+        self.param_cache.clear();
+        self.last_rebuild_at = now;
+        self.rebuild_count = self.rebuild_count.saturating_add(1);
+        Ok(true)
     }
 
     /// 构造复用内部 `i420_scratch` 缓冲的 `YUVSlices` 输入视图。
@@ -105,11 +168,13 @@ impl VideoEncoder for OpenH264Encoder {
     }
 
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
-        self.encoder = build_openh264_encoder(cfg)?;
-        self.config = cfg.clone();
-        self.force_next_keyframe = true;
-        self.param_cache.clear();
+        let _ = self.reconfigure_at(cfg, Instant::now())?;
         Ok(())
+    }
+
+    fn set_h264_profile_hint(&mut self, hint: H264ProfileHint) {
+        // OpenH264 软编原生输出 Constrained Baseline 兼容码流，记录档次提示保持统一状态语义。
+        self.h264_profile_hint = hint;
     }
 
     fn request_keyframe(&mut self) {

@@ -1,6 +1,6 @@
 //! Windows 原生 `SendInput` 键鼠注入器：
-//! 支持硬件扫描码 + `KEYEVENTF_EXTENDEDKEY` + UTF-16 Unicode 双通道键盘注入、
-//! 多显示器虚拟桌面 `0..=65535` 精确绝对坐标映射、游戏相对鼠标 delta，以及彻底防卡键的修饰键全释放。
+//! 支持 USB HID 0x07 优先映射（`Pause/Break` 走 `VK_PAUSE` 避免与 `NumLock` 混淆）+ Set-1 扫描码兜底 + UTF-16 Unicode 双通道键盘注入、
+//! 120×120 滚轮微步/离散格契约对齐、多显示器虚拟桌面 `0..=65535` 绝对坐标与拓扑热更新，以及防弹出开始菜单的修饰键全释放。
 //!
 //! @author kongweiguang
 
@@ -13,7 +13,10 @@ use nndesk_application::{
     AppError,
     ports::media::{DisplayInfo, InputInjector},
 };
-use nndesk_protocol::{KeyState, MouseButton, ReliableInputEvent};
+use nndesk_protocol::{
+    KeyState, MouseButton, ReliableInputEvent,
+    hid::{hid_to_win_scancode, usage as hid_usage},
+};
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -29,52 +32,186 @@ use windows::Win32::UI::{
     },
 };
 
-use crate::input::{
-    DesktopRect, HardwareScancode, VirtualDesktopBounds, decode_hardware_scancode,
-    map_normalized_to_virtual_desktop,
-};
+use crate::input::{DesktopRect, VirtualDesktopBounds, map_normalized_to_virtual_desktop};
 
-/// 全部标准 Windows 修饰键扫描码集合（左右 Shift / Ctrl / Alt / Win），用于断开/失焦无遗漏全释放。
-const ALL_MODIFIER_SCANCODES: [HardwareScancode; 8] = [
-    HardwareScancode {
+/// Win32 `VK_PAUSE` 虚拟键码：用于替代无单字节 Set-1 扫描码的 `Pause/Break`，避免被系统误判为 `NumLock (0x45)`。
+pub const VK_PAUSE_CODE: u16 = 0x13;
+/// Win32 `VK_LWIN` / `VK_RWIN` 虚拟键码。
+const VK_LWIN_CODE: u16 = 0x5B;
+const VK_RWIN_CODE: u16 = 0x5C;
+/// Win32 未分配无害虚拟键码（`0xFF`），用于在释放 Win 键前轻击以抑制 Windows 开始菜单弹出。
+pub const VK_START_MENU_SUPPRESS_MASK: u16 = 0xFF;
+
+/// 解析后的 Windows 物理键注入目标：常规键走硬件扫描码，`Pause/Break` 等特殊键走虚拟键码兜底。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ResolvedWinKey {
+    /// PS/2 Set-1 硬件扫描码（`KEYEVENTF_SCANCODE`，按需附加 `KEYEVENTF_EXTENDEDKEY`）。
+    Scancode { code: u16, extended: bool },
+    /// Win32 虚拟键码（不置 `KEYEVENTF_SCANCODE`，用于 `VK_PAUSE` 或无稳定单字节扫描码的特殊键）。
+    VirtualKey { vk: u16, extended: bool },
+}
+
+impl ResolvedWinKey {
+    /// 判断该键是否为左右 Windows 徽标键（用于 `release_all_modifiers` 决定是否注入开始菜单抑制掩码）。
+    pub const fn is_win_key(self) -> bool {
+        matches!(
+            self,
+            Self::Scancode {
+                code: 0x5B | 0x5C,
+                extended: true
+            } | Self::VirtualKey {
+                vk: VK_LWIN_CODE | VK_RWIN_CODE,
+                ..
+            }
+        )
+    }
+}
+
+/// 单条待下发至 `SendInput` 的键盘动作描述（便于外部回归测试直接校验释放顺序与掩码注入）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WinKeyAction {
+    pub key: ResolvedWinKey,
+    pub pressed: bool,
+}
+
+/// 全部标准 Windows 修饰键集合（左右 Shift / Ctrl / Alt / Win），用于断开/失焦无遗漏全释放。
+const ALL_MODIFIER_KEYS: [ResolvedWinKey; 8] = [
+    ResolvedWinKey::Scancode {
         code: 0x2A,
         extended: false,
     }, // LShift
-    HardwareScancode {
+    ResolvedWinKey::Scancode {
         code: 0x36,
         extended: false,
     }, // RShift
-    HardwareScancode {
+    ResolvedWinKey::Scancode {
         code: 0x1D,
         extended: false,
     }, // LCtrl
-    HardwareScancode {
+    ResolvedWinKey::Scancode {
         code: 0x1D,
         extended: true,
     }, // RCtrl
-    HardwareScancode {
+    ResolvedWinKey::Scancode {
         code: 0x38,
         extended: false,
     }, // LAlt
-    HardwareScancode {
+    ResolvedWinKey::Scancode {
         code: 0x38,
         extended: true,
     }, // RAlt
-    HardwareScancode {
+    ResolvedWinKey::Scancode {
         code: 0x5B,
         extended: true,
     }, // LWin
-    HardwareScancode {
+    ResolvedWinKey::Scancode {
         code: 0x5C,
         extended: true,
     }, // RWin
 ];
 
+/// 按滚轮协议契约计算 Win32 `MOUSEINPUT.mouseData` 有符号滚动量：
+/// - `high_resolution == false`：`delta` 为离散滚轮格数（`±1`），乘以标准 `WHEEL_DELTA (120)`；
+/// - `high_resolution == true`：`delta` 已为 `1/120` 精细微步值，直接透传，根治 120×120 倍率错误。
+pub fn compute_wheel_mouse_data(delta: i16, high_resolution: bool) -> i32 {
+    let scale = if high_resolution {
+        1i32
+    } else {
+        WHEEL_DELTA as i32
+    };
+    i32::from(delta).saturating_mul(scale)
+}
+
+/// 优先经 `nndesk_protocol::hid::hid_to_win_scancode` 解析 Windows 注入键位，缺失或未收录时回退到 `scancode`。
+///
+/// 特殊约束：
+/// - `Pause/Break`（HID `0x48` 或历史 `0xE11D`/`0xE145`）在 PS/2 Set-1 中为三字节序列，
+///   单字节 `0x45` 会被 `SendInput` 误判为 `NumLock`，因此强制路由至 `VK_PAUSE (0x13)` 虚拟键注入。
+pub fn resolve_win_key(scancode: u32, hid_usage_opt: Option<u16>) -> Option<ResolvedWinKey> {
+    if let Some(hid) = hid_usage_opt.filter(|usage| *usage != 0)
+        && let Some(win_sc) = hid_to_win_scancode(hid)
+    {
+        if hid == hid_usage::PAUSE {
+            return Some(ResolvedWinKey::VirtualKey {
+                vk: win_sc.vk_fallback.unwrap_or(VK_PAUSE_CODE),
+                extended: false,
+            });
+        }
+        if win_sc.code == 0 {
+            return win_sc.vk_fallback.map(|vk| ResolvedWinKey::VirtualKey {
+                vk,
+                extended: win_sc.extended,
+            });
+        }
+        return Some(ResolvedWinKey::Scancode {
+            code: win_sc.code,
+            extended: win_sc.extended,
+        });
+    }
+
+    if scancode != 0 {
+        let prefix = (scancode >> 8) & 0xFF;
+        let low = (scancode & 0xFF) as u16;
+        if prefix == 0xE1 && (low == 0x1D || low == 0x45) {
+            return Some(ResolvedWinKey::VirtualKey {
+                vk: VK_PAUSE_CODE,
+                extended: false,
+            });
+        }
+        if low != 0 {
+            let extended = prefix == 0xE0 || prefix == 0xE1 || (scancode & 0x0100_0000) != 0;
+            return Some(ResolvedWinKey::Scancode {
+                code: low,
+                extended,
+            });
+        }
+    }
+    None
+}
+
+/// 生成 `release_all_modifiers` 的确定性键位释放计划：
+/// 1. 若检测到 `LWin` / `RWin` 处于按下态，先注入无害 `VK=0xFF`（Down + Up）抑制开始菜单弹出；
+/// 2. 先释放所有已按下的非修饰普通键，防止快捷键状态残留；
+/// 3. 最后统一释放全部 8 个标准左右修饰键，彻底杜绝卡键。
+pub fn plan_release_all_modifiers(held: &[ResolvedWinKey]) -> Vec<WinKeyAction> {
+    let has_win = held.iter().any(|key| key.is_win_key());
+    let mut plan = Vec::with_capacity(held.len() + ALL_MODIFIER_KEYS.len() + 2);
+    if has_win {
+        let mask = ResolvedWinKey::VirtualKey {
+            vk: VK_START_MENU_SUPPRESS_MASK,
+            extended: false,
+        };
+        plan.push(WinKeyAction {
+            key: mask,
+            pressed: true,
+        });
+        plan.push(WinKeyAction {
+            key: mask,
+            pressed: false,
+        });
+    }
+    for &key in held {
+        if !ALL_MODIFIER_KEYS.contains(&key) {
+            plan.push(WinKeyAction {
+                key,
+                pressed: false,
+            });
+        }
+    }
+    for modifier in ALL_MODIFIER_KEYS {
+        plan.push(WinKeyAction {
+            key: modifier,
+            pressed: false,
+        });
+    }
+    plan
+}
+
 /// Windows `SendInput` 键鼠注入器。
 pub struct WinSendInputInjector {
     displays: HashMap<u16, DesktopRect>,
     primary_display_id: Option<u16>,
-    pressed_keys: HashSet<HardwareScancode>,
+    pressed_keys: HashSet<ResolvedWinKey>,
 }
 
 impl WinSendInputInjector {
@@ -85,12 +222,27 @@ impl WinSendInputInjector {
             primary_display_id: None,
             pressed_keys: HashSet::new(),
         };
-        injector.update_displays(displays);
+        injector.apply_display_topology(displays);
         injector
     }
 
     /// 热更新显示器拓扑（切屏、DPI 变更或虚拟屏增删后即时生效）。
     pub fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
+        self.apply_display_topology(displays);
+    }
+
+    /// 查询已缓存的指定显示器矩形，供单测验证 `InputInjector::update_displays` 拓扑热更新生效。
+    pub fn display_rect(&self, display_id: u16) -> Option<DesktopRect> {
+        self.displays.get(&display_id).copied()
+    }
+
+    /// 返回当前解析出的主显示器编号。
+    pub fn primary_display_id(&self) -> Option<u16> {
+        self.primary_display_id
+    }
+
+    /// 内部刷新显示器映射表与主屏编号；若拓扑未显式标记主屏则取最小 `display_id` 兜底。
+    fn apply_display_topology(&mut self, displays: Vec<DisplayInfo>) {
         self.displays.clear();
         self.primary_display_id = None;
         for info in displays {
@@ -106,7 +258,11 @@ impl WinSendInputInjector {
     }
 
     /// 解析目标显示器桌面矩形，未命中时优雅回退到主显示器或当前虚拟桌面全屏矩形。
-    fn resolve_display_rect(&self, display_id: u16, vdesk: VirtualDesktopBounds) -> DesktopRect {
+    pub fn resolve_display_rect(
+        &self,
+        display_id: u16,
+        vdesk: VirtualDesktopBounds,
+    ) -> DesktopRect {
         if let Some(rect) = self.displays.get(&display_id) {
             return *rect;
         }
@@ -124,16 +280,9 @@ impl WinSendInputInjector {
         }
     }
 
-    /// 通过 `SendInput` 注入单个硬件扫描码按键事件（自动携带 `KEYEVENTF_EXTENDEDKEY`）。
-    fn send_scancode_key(&self, key: HardwareScancode, pressed: bool) -> Result<(), AppError> {
-        let mut flags = KEYEVENTF_SCANCODE;
-        if key.extended {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        if !pressed {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        let input = build_keyboard_input(VIRTUAL_KEY(0), key.code, flags);
+    /// 通过 `SendInput` 注入单个解析后的键位事件（自动区分硬件扫描码与虚拟键码路径）。
+    fn send_resolved_key(&self, key: ResolvedWinKey, pressed: bool) -> Result<(), AppError> {
+        let input = win_key_action_to_input(WinKeyAction { key, pressed });
         dispatch_inputs(&[input])
     }
 
@@ -157,13 +306,6 @@ impl WinSendInputInjector {
         }
         dispatch_inputs(&batch)
     }
-
-    /// 发送未分配的 0xFF 虚键轻击以抑制释放单独按住的 Win 键时弹出开始菜单。
-    fn suppress_start_menu_mask(&self) {
-        let mask_down = build_keyboard_input(VIRTUAL_KEY(0xFF), 0, KEYBD_EVENT_FLAGS(0));
-        let mask_up = build_keyboard_input(VIRTUAL_KEY(0xFF), 0, KEYEVENTF_KEYUP);
-        let _ = dispatch_inputs(&[mask_down, mask_up]);
-    }
 }
 
 impl InputInjector for WinSendInputInjector {
@@ -175,16 +317,16 @@ impl InputInjector for WinSendInputInjector {
                 state,
                 ..
             } => {
-                let Some(hw) = decode_hardware_scancode(*scancode, *hid_usage) else {
+                let Some(resolved) = resolve_win_key(*scancode, *hid_usage) else {
                     return Ok(());
                 };
                 let pressed = *state == KeyState::Pressed;
                 if pressed {
-                    self.pressed_keys.insert(hw);
+                    self.pressed_keys.insert(resolved);
                 } else {
-                    self.pressed_keys.remove(&hw);
+                    self.pressed_keys.remove(&resolved);
                 }
-                self.send_scancode_key(hw, pressed)
+                self.send_resolved_key(resolved, pressed)
             }
             ReliableInputEvent::UnicodeText { text } => self.send_unicode_text(text),
             ReliableInputEvent::MouseButton {
@@ -247,18 +389,13 @@ impl InputInjector for WinSendInputInjector {
                 delta_y,
                 high_resolution,
             } => {
-                let scale = if *high_resolution {
-                    1i32
-                } else {
-                    WHEEL_DELTA as i32
-                };
                 let mut batch = Vec::with_capacity(2);
                 if *delta_y != 0 {
-                    let amount = i32::from(*delta_y).saturating_mul(scale);
+                    let amount = compute_wheel_mouse_data(*delta_y, *high_resolution);
                     batch.push(build_mouse_input(0, 0, amount as u32, MOUSEEVENTF_WHEEL));
                 }
                 if *delta_x != 0 {
-                    let amount = i32::from(*delta_x).saturating_mul(scale);
+                    let amount = compute_wheel_mouse_data(*delta_x, *high_resolution);
                     batch.push(build_mouse_input(0, 0, amount as u32, MOUSEEVENTF_HWHEEL));
                 }
                 if !batch.is_empty() {
@@ -296,34 +433,41 @@ impl InputInjector for WinSendInputInjector {
         dispatch_inputs(&[input])
     }
 
-    fn release_all_modifiers(&mut self) -> Result<(), AppError> {
-        let held: Vec<HardwareScancode> = self.pressed_keys.drain().collect();
-        let has_win = held
-            .iter()
-            .any(|k| k.extended && (k.code == 0x5B || k.code == 0x5C));
-        if has_win {
-            self.suppress_start_menu_mask();
-        }
+    fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
+        self.apply_display_topology(displays);
+    }
 
-        // 先释放所有按住的非修饰普通键，再统一释放全部 8 个标准修饰键，彻底杜绝卡键。
-        let mut batch = Vec::with_capacity(held.len() + ALL_MODIFIER_SCANCODES.len());
-        for key in held {
-            if !ALL_MODIFIER_SCANCODES.contains(&key) {
-                let mut flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
-                if key.extended {
-                    flags |= KEYEVENTF_EXTENDEDKEY;
-                }
-                batch.push(build_keyboard_input(VIRTUAL_KEY(0), key.code, flags));
-            }
-        }
-        for modifier in ALL_MODIFIER_SCANCODES {
-            let mut flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
-            if modifier.extended {
+    fn release_all_modifiers(&mut self) -> Result<(), AppError> {
+        let held: Vec<ResolvedWinKey> = self.pressed_keys.drain().collect();
+        let plan = plan_release_all_modifiers(&held);
+        let batch: Vec<INPUT> = plan.into_iter().map(win_key_action_to_input).collect();
+        dispatch_inputs(&batch)
+    }
+}
+
+/// 将单条 `WinKeyAction` 编码为 Win32 `INPUT` 结构体（统一扫描码与虚拟键码标志装配）。
+fn win_key_action_to_input(action: WinKeyAction) -> INPUT {
+    match action.key {
+        ResolvedWinKey::Scancode { code, extended } => {
+            let mut flags = KEYEVENTF_SCANCODE;
+            if extended {
                 flags |= KEYEVENTF_EXTENDEDKEY;
             }
-            batch.push(build_keyboard_input(VIRTUAL_KEY(0), modifier.code, flags));
+            if !action.pressed {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            build_keyboard_input(VIRTUAL_KEY(0), code, flags)
         }
-        dispatch_inputs(&batch)
+        ResolvedWinKey::VirtualKey { vk, extended } => {
+            let mut flags = KEYBD_EVENT_FLAGS(0);
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if !action.pressed {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            build_keyboard_input(VIRTUAL_KEY(vk), 0, flags)
+        }
     }
 }
 

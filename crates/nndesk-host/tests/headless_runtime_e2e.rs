@@ -253,7 +253,10 @@ fn isolated_host_config_with_io(
         layout,
         loopback_only: true,
         prefer_hardware_encoder: false,
+        prefer_vram_zero_copy: false,
         enable_audio_capture: false,
+        assist_auth_mode: None,
+        platform_capabilities_override: None,
         displays_override: Some(vec![DisplayInfo {
             id: 0,
             name: "Synthetic-Display".to_owned(),

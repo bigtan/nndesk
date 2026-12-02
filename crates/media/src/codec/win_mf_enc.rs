@@ -12,7 +12,9 @@ use std::{
 
 use nndesk_application::{
     AppError,
-    ports::media::{CapturedFrame, EncodedPacketMeta, EncoderConfig, VideoEncoder},
+    ports::media::{
+        CapturedFrame, EncodedPacketMeta, EncoderConfig, H264ProfileHint, VideoEncoder,
+    },
 };
 use nndesk_domain::VideoCodecKind;
 use tracing::{debug, warn};
@@ -51,7 +53,9 @@ use crate::{
         },
         win_mf_d3d::{MfD3d11Context, codec_api_set_u32, try_attach_d3d11_manager},
         win_mf_tuning::{
-            NegotiatedInputFormat, apply_low_latency_codec_api, configure_encoder_types,
+            D3d11VideoScalingConverter, NegotiatedInputFormat, VideoScaleSpec,
+            apply_low_latency_codec_api_with_hint, clamp_encode_dimensions,
+            configure_encoder_types_with_hint, downscale_captured_frame_into,
             prepare_cpu_input_bytes, renegotiate_encoder_output_type,
         },
     },
@@ -66,6 +70,7 @@ const ASYNC_ENCODE_EVENT_TIMEOUT_MS: u64 = 400;
 pub struct MfHardwareEncoder {
     events: AsyncMftEvents,
     vp_converter: Option<D3d11VideoColorConverter>,
+    vp_scaler: Option<D3d11VideoScalingConverter>,
     codec_api: Option<ICodecAPI>,
     transform: IMFTransform,
     activate: IMFActivate,
@@ -74,12 +79,16 @@ pub struct MfHardwareEncoder {
     backend: CodecBackendKind,
     friendly_name: String,
     config: EncoderConfig,
+    h264_profile_hint: H264ProfileHint,
+    max_width: u32,
+    max_height: u32,
     negotiated: NegotiatedInputFormat,
     vram_input_disabled: bool,
     provides_output_samples: bool,
     output_sample_size: u32,
     nv12_scratch: Vec<u8>,
     alt_format_scratch: Vec<u8>,
+    scaled_cpu_scratch: Vec<u8>,
     fallback_pool: FrameBufferPool,
     force_next_keyframe: bool,
     frame_index: u64,
@@ -93,6 +102,15 @@ unsafe impl Send for MfHardwareEncoder {}
 impl MfHardwareEncoder {
     /// 按优先顺序尝试激活本机最高分硬件 MFT 编码器并完成超低延迟与格式协商配置。
     pub fn new(codec: VideoCodecKind, config: EncoderConfig) -> Result<Self, AppError> {
+        Self::new_with_profile_hint(codec, config, H264ProfileHint::High)
+    }
+
+    /// 以指定 `H264ProfileHint` 激活硬件 MFT 编码器（对端为 OpenH264 软解时使用 `ConstrainedBaseline` 避开 8x8 DCT/CABAC）。
+    pub fn new_with_profile_hint(
+        codec: VideoCodecKind,
+        config: EncoderConfig,
+        h264_profile_hint: H264ProfileHint,
+    ) -> Result<Self, AppError> {
         let _probe_rt = MfRuntimeGuard::acquire()?;
         let candidates = find_hardware_mfts(codec, true)?;
         if candidates.is_empty() {
@@ -109,6 +127,7 @@ impl MfHardwareEncoder {
                 cand.descriptor.backend,
                 cand.descriptor.friendly_name,
                 config.clone(),
+                h264_profile_hint,
             ) {
                 Ok(encoder) => return Ok(encoder),
                 Err(err) => {
@@ -120,6 +139,22 @@ impl MfHardwareEncoder {
         Err(AppError::Media(format!(
             "所有 {codec:?} 硬件编码器候选均初始化失败：{last_error}"
         )))
+    }
+
+    /// 返回当前生效的 H.264 档次提示。
+    pub fn h264_profile_hint(&self) -> H264ProfileHint {
+        self.h264_profile_hint
+    }
+
+    /// 返回当前协商编码分辨率上限 `(max_width, max_height)`。
+    pub fn resolution_cap(&self) -> (u32, u32) {
+        (self.max_width, self.max_height)
+    }
+
+    /// 显式更新协商分辨率上限，确保后续超出该上限的采集帧自动按比例缩放而不强推原尺寸。
+    pub fn set_resolution_cap(&mut self, max_width: u32, max_height: u32) {
+        self.max_width = max_width.max(2) & !1;
+        self.max_height = max_height.max(2) & !1;
     }
 
     /// 返回当前激活硬件编码器所属厂商后端类型。
@@ -165,11 +200,10 @@ impl MfHardwareEncoder {
         // SAFETY: `texture` 为有效 COM 接口引用。
         unsafe { texture.GetDesc(&mut desc) };
 
-        if desc.Width != self.config.width || desc.Height != self.config.height {
-            let mut next_cfg = self.config.clone();
-            next_cfg.width = desc.Width;
-            next_cfg.height = desc.Height;
-            self.reconfigure(&next_cfg)?;
+        let (target_w, target_h) =
+            clamp_encode_dimensions(desc.Width, desc.Height, self.max_width, self.max_height);
+        if target_w != self.config.width || target_h != self.config.height {
+            self.reconfigure_preserving_cap(target_w, target_h)?;
         }
 
         let same_device = self
@@ -207,8 +241,11 @@ impl MfHardwareEncoder {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    warn!("D3D11VideoProcessor 显存色彩转换失败，透明回退至 CPU SIMD 路径：{err}");
+                    warn!(
+                        "D3D11VideoProcessor 显存色彩/缩放转换失败，透明回退至 CPU SIMD 路径：{err}"
+                    );
                     self.vp_converter = None;
+                    self.vp_scaler = None;
                 }
             }
         }
@@ -224,22 +261,63 @@ impl MfHardwareEncoder {
         res
     }
 
-    /// 尝试在同设备 VRAM 内准备好与编码器协商格式一致的 GPU 纹理；无需 CPU 回读返回 `Ok(Some(tex))`。
+    /// 尝试在同设备 VRAM 内准备好与编码器协商分辨率和格式一致的 GPU 纹理；超限时经 `D3D11VideoProcessor` 硬件缩降至协商上限。
     fn try_prepare_vram_surface(
         &mut self,
         texture: &ID3D11Texture2D,
         desc: &D3D11_TEXTURE2D_DESC,
     ) -> Result<Option<ID3D11Texture2D>, AppError> {
-        if desc.Format == self.negotiated.dxgi_format {
+        let target_w = self.config.width;
+        let target_h = self.config.height;
+        let target_fmt = self.negotiated.dxgi_format;
+        let needs_scale = desc.Width != target_w || desc.Height != target_h;
+        if !needs_scale && desc.Format == target_fmt {
             return Ok(Some(texture.clone()));
         }
+
         let is_bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
             || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-        if !is_bgra {
+        let is_yuv = desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010;
+        if target_fmt != DXGI_FORMAT_NV12 && target_fmt != DXGI_FORMAT_P010 {
             return Ok(None);
         }
-        let target_fmt = self.negotiated.dxgi_format;
-        if target_fmt != DXGI_FORMAT_NV12 && target_fmt != DXGI_FORMAT_P010 {
+
+        if needs_scale {
+            if !is_bgra && !is_yuv {
+                return Ok(None);
+            }
+            let scale_spec = VideoScaleSpec {
+                input_width: desc.Width,
+                input_height: desc.Height,
+                input_is_rgb: is_bgra,
+                output_width: target_w,
+                output_height: target_h,
+                output_format: target_fmt,
+            };
+            let needs_rebuild = match &self.vp_scaler {
+                Some(vp) => !vp.matches(scale_spec),
+                None => true,
+            };
+            if needs_rebuild {
+                let d3d = self
+                    .d3d11
+                    .as_ref()
+                    .ok_or_else(|| AppError::Media("缺少编码器 D3D11 上下文".to_owned()))?;
+                self.vp_scaler = Some(D3d11VideoScalingConverter::new(
+                    d3d.device.clone(),
+                    &d3d.context,
+                    scale_spec,
+                )?);
+            }
+            let scaler = self
+                .vp_scaler
+                .as_mut()
+                .ok_or_else(|| AppError::Media("VideoProcessor 缩放器初始化异常".to_owned()))?;
+            let scaled_tex = scaler.scale_and_convert(texture)?;
+            return Ok(Some(scaled_tex));
+        }
+
+        if !is_bgra {
             return Ok(None);
         }
         let needs_rebuild = match &self.vp_converter {
@@ -267,6 +345,21 @@ impl MfHardwareEncoder {
         Ok(Some(yuv_tex))
     }
 
+    /// 仅针对实际输入目标尺寸重建底层 MFT，严格保留当前会话协商分辨率上限与 H.264 档次提示。
+    fn reconfigure_preserving_cap(&mut self, target_w: u32, target_h: u32) -> Result<(), AppError> {
+        let cap_w = self.max_width;
+        let cap_h = self.max_height;
+        let hint = self.h264_profile_hint;
+        let mut next_cfg = self.config.clone();
+        next_cfg.width = target_w;
+        next_cfg.height = target_h;
+        let mut rebuilt = Self::new_with_profile_hint(self.codec, next_cfg, hint)?;
+        rebuilt.max_width = cap_w;
+        rebuilt.max_height = cap_h;
+        *self = rebuilt;
+        Ok(())
+    }
+
     /// 激活单个候选 `IMFActivate`，配置低延迟输出/输入媒体类型并启动流式会话（失败自动释放硬件槽位）。
     fn activate_candidate(
         activate: IMFActivate,
@@ -274,6 +367,7 @@ impl MfHardwareEncoder {
         backend: CodecBackendKind,
         friendly_name: String,
         config: EncoderConfig,
+        h264_profile_hint: H264ProfileHint,
     ) -> Result<Self, AppError> {
         let runtime = MfRuntimeGuard::acquire()?;
         // SAFETY: 激活 COM 硬件 MFT，并立即交由 `ActivatedMftGuard` 保护防止中途失败泄漏。
@@ -289,11 +383,24 @@ impl MfHardwareEncoder {
         let codec_api = transform.cast::<ICodecAPI>().ok();
 
         if let Some(api) = &codec_api {
-            apply_low_latency_codec_api(api, codec, &config, NegotiatedInputFormat::nv12());
+            apply_low_latency_codec_api_with_hint(
+                api,
+                codec,
+                &config,
+                NegotiatedInputFormat::nv12(),
+                h264_profile_hint,
+            );
         }
-        let negotiated = configure_encoder_types(&transform, codec, &config)?;
+        let negotiated =
+            configure_encoder_types_with_hint(&transform, codec, &config, h264_profile_hint)?;
         if let Some(api) = &codec_api {
-            apply_low_latency_codec_api(api, codec, &config, negotiated);
+            apply_low_latency_codec_api_with_hint(
+                api,
+                codec,
+                &config,
+                negotiated,
+                h264_profile_hint,
+            );
         }
 
         let (provides_output_samples, output_sample_size) =
@@ -309,6 +416,7 @@ impl MfHardwareEncoder {
         debug!(
             ?codec,
             ?backend,
+            ?h264_profile_hint,
             name = %friendly_name,
             is_async,
             d3d11 = d3d11.is_some(),
@@ -316,9 +424,12 @@ impl MfHardwareEncoder {
             "MF 硬件编码器启动完成"
         );
 
+        let max_width = config.width.max(2) & !1;
+        let max_height = config.height.max(2) & !1;
         Ok(Self {
             events,
             vp_converter: None,
+            vp_scaler: None,
             codec_api,
             transform,
             activate: guard.into_inner(),
@@ -327,12 +438,16 @@ impl MfHardwareEncoder {
             backend,
             friendly_name,
             config,
+            h264_profile_hint,
+            max_width,
+            max_height,
             negotiated,
             vram_input_disabled: false,
             provides_output_samples,
             output_sample_size,
             nv12_scratch: Vec::new(),
             alt_format_scratch: Vec::new(),
+            scaled_cpu_scratch: Vec::new(),
             fallback_pool: FrameBufferPool::new(4, 32 * 1024 * 1024),
             force_next_keyframe: true,
             frame_index: 0,
@@ -502,9 +617,9 @@ impl VideoEncoder for MfHardwareEncoder {
     }
 
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
+        // 仅分辨率/色度/位深变化时才重建 MFT；ABR 调帧率由采集节奏控制、码率经 ICodecAPI 热更新，避免频繁重建引发 IDR 风暴。
         let same_pipeline = self.config.width == cfg.width
             && self.config.height == cfg.height
-            && self.config.target_fps == cfg.target_fps
             && self.config.chroma == cfg.chroma
             && self.config.color_depth == cfg.color_depth;
         if same_pipeline {
@@ -520,9 +635,33 @@ impl VideoEncoder for MfHardwareEncoder {
             self.config = cfg.clone();
             return Ok(());
         }
-        let rebuilt = Self::new(self.codec, cfg.clone())?;
+        let rebuilt = Self::new_with_profile_hint(self.codec, cfg.clone(), self.h264_profile_hint)?;
         *self = rebuilt;
         Ok(())
+    }
+
+    fn set_h264_profile_hint(&mut self, hint: H264ProfileHint) {
+        if self.h264_profile_hint == hint {
+            return;
+        }
+        self.h264_profile_hint = hint;
+        if self.codec == VideoCodecKind::H264 {
+            let cap_w = self.max_width;
+            let cap_h = self.max_height;
+            match Self::new_with_profile_hint(self.codec, self.config.clone(), hint) {
+                Ok(mut rebuilt) => {
+                    rebuilt.max_width = cap_w;
+                    rebuilt.max_height = cap_h;
+                    *self = rebuilt;
+                }
+                Err(err) => {
+                    warn!(
+                        ?hint,
+                        "切换 MF H.264 档次提示失败，维持现有硬件编码会话：{err}"
+                    );
+                }
+            }
+        }
     }
 
     fn request_keyframe(&mut self) {
@@ -535,15 +674,31 @@ impl VideoEncoder for MfHardwareEncoder {
         out: &mut Vec<u8>,
     ) -> Result<EncodedPacketMeta, AppError> {
         let started = Instant::now();
-        if frame.width != self.config.width || frame.height != self.config.height {
-            let mut next_cfg = self.config.clone();
-            next_cfg.width = frame.width;
-            next_cfg.height = frame.height;
-            self.reconfigure(&next_cfg)?;
+        let (target_w, target_h) =
+            clamp_encode_dimensions(frame.width, frame.height, self.max_width, self.max_height);
+        if target_w != self.config.width || target_h != self.config.height {
+            self.reconfigure_preserving_cap(target_w, target_h)?;
         }
 
         let (timestamp_100ns, duration_100ns) = self.peek_next_sample_timing();
-        let sample = {
+        let sample = if frame.width != target_w || frame.height != target_h {
+            let mut scaled = downscale_captured_frame_into(
+                frame,
+                target_w,
+                target_h,
+                &mut self.scaled_cpu_scratch,
+            )?;
+            let bytes = prepare_cpu_input_bytes(
+                &scaled,
+                self.negotiated,
+                &mut self.nv12_scratch,
+                &mut self.alt_format_scratch,
+            )?;
+            let sample = create_memory_sample(bytes, timestamp_100ns, duration_100ns)?;
+            // 归还缩放暂存缓冲给 `self.scaled_cpu_scratch`，稳态零重复堆分配。
+            self.scaled_cpu_scratch = std::mem::take(&mut scaled.data);
+            sample
+        } else {
             let bytes = prepare_cpu_input_bytes(
                 frame,
                 self.negotiated,

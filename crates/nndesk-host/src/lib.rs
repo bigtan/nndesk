@@ -9,9 +9,13 @@ pub mod service_runner;
 pub(crate) mod session_control;
 pub mod session_pumps;
 pub mod shared_peer;
+pub mod streaming_blake3;
 pub mod supervisor;
 
 pub use cli::{HostCliOptions, HostRunMode, format_usage, parse_cli_args};
-pub use headless_host::{HeadlessHostConfig, HeadlessHostRuntime};
+pub use headless_host::{
+    HeadlessHostConfig, HeadlessHostRuntime, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY,
+    detect_host_platform_capabilities,
+};
 pub use service_runner::{VirtualDisplayRestoreGuard, execute_cli, resolve_layout};
 pub use supervisor::{Session0Supervisor, SupervisorConfig, SupervisorMetricsSnapshot};

@@ -8,7 +8,9 @@ use std::{ffi::c_void, time::Instant};
 
 use nndesk_application::{
     AppError,
-    ports::media::{CapturedFrame, EncodedPacketMeta, EncoderConfig, PixelFormat, VideoEncoder},
+    ports::media::{
+        CapturedFrame, EncodedPacketMeta, EncoderConfig, H264ProfileHint, PixelFormat, VideoEncoder,
+    },
 };
 use nndesk_domain::VideoCodecKind;
 use tracing::{debug, warn};
@@ -74,6 +76,7 @@ pub struct NvencNativeEncoder {
     device: ID3D11Device,
     codec: VideoCodecKind,
     config: EncoderConfig,
+    h264_profile_hint: H264ProfileHint,
     negotiated: NegotiatedInputFormat,
     nv_buffer_format: u32,
     enc_cfg: NvEncBuf<3584>,
@@ -92,9 +95,24 @@ unsafe impl Send for NvencNativeEncoder {}
 impl NvencNativeEncoder {
     /// 在本机 NVIDIA GPU 上初始化原生 NVENC DirectX 11 编码器（支持 NV12 / P010 / 真 4:4:4 AYUV）。
     pub fn new(codec: VideoCodecKind, config: EncoderConfig) -> Result<Self, AppError> {
+        Self::new_with_profile_hint(codec, config, H264ProfileHint::High)
+    }
+
+    /// 以指定 `H264ProfileHint` 初始化原生 NVENC DirectX 11 编码器；
+    /// 当对端声明 `ConstrainedBaseline` 时自动切换 Baseline + CAVLC 零 8x8 DCT 配置，兼容 OpenH264 软解。
+    pub fn new_with_profile_hint(
+        codec: VideoCodecKind,
+        config: EncoderConfig,
+        h264_profile_hint: H264ProfileHint,
+    ) -> Result<Self, AppError> {
         let api = load_nvenc_api()?;
         let (device, context) = create_nvidia_d3d11_device()?;
-        Self::new_with_device(api, codec, config, device, context)
+        Self::new_with_device(api, codec, config, h264_profile_hint, device, context)
+    }
+
+    /// 返回当前生效的 H.264 编码档次提示。
+    pub fn h264_profile_hint(&self) -> H264ProfileHint {
+        self.h264_profile_hint
     }
 
     /// 返回绑定到当前原生 NVENC 会话的 NVIDIA `ID3D11Device`（供同设备 DXGI 采集共享零拷贝）。
@@ -162,6 +180,7 @@ impl NvencNativeEncoder {
         api: &'static NvEncodeApi,
         codec: VideoCodecKind,
         config: EncoderConfig,
+        h264_profile_hint: H264ProfileHint,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
     ) -> Result<Self, AppError> {
@@ -216,12 +235,13 @@ impl NvencNativeEncoder {
         ) != 0;
 
         let (negotiated, nv_buffer_format) =
-            negotiate_nvenc_format(codec, &config, caps_444, caps_10bit);
+            negotiate_nvenc_format(codec, &config, h264_profile_hint, caps_444, caps_10bit);
         let spec = NvencBuildSpec {
             codec,
             encode_guid,
             cfg: &config,
             negotiated,
+            h264_profile_hint,
             caps_cabac,
             caps_custom_vbv,
         };
@@ -291,6 +311,7 @@ impl NvencNativeEncoder {
             device,
             codec,
             config,
+            h264_profile_hint,
             negotiated,
             nv_buffer_format,
             enc_cfg,
@@ -563,9 +584,9 @@ impl VideoEncoder for NvencNativeEncoder {
     }
 
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
+        // 仅分辨率/色度/位深变化时才重建硬编会话；ABR 调整码率与帧率均通过热重配完成，避免弱网降帧率引发 4K IDR 风暴。
         let same_pipeline = self.config.width == cfg.width
             && self.config.height == cfg.height
-            && self.config.target_fps == cfg.target_fps
             && self.config.chroma == cfg.chroma
             && self.config.color_depth == cfg.color_depth;
         if same_pipeline {
@@ -580,7 +601,8 @@ impl VideoEncoder for NvencNativeEncoder {
 
             let mut reconf = NvEncBuf::<1824>::with_version(NV_ENC_RECONFIGURE_PARAMS_VER);
             reconf.as_bytes_mut()[8..8 + 1808].copy_from_slice(self.init_params.as_bytes());
-            reconf.update_bits_u32(1816, 0x3, 0x2);
+            // 热调码率与帧率时不强行 `resetEncoder` 或 `forceIDR`，保持平滑连续 P 帧编码。
+            reconf.update_bits_u32(1816, 0x3, 0x0);
             // SAFETY: 热更新当前活跃 NVENC 会话码率参数（零重建 D3D11 设备）。
             let status = unsafe {
                 (self.handle.api.reconfigure_encoder)(self.handle.session, reconf.as_mut_ptr())
@@ -596,9 +618,27 @@ impl VideoEncoder for NvencNativeEncoder {
             self.config = cfg.clone();
             return Ok(());
         }
-        let rebuilt = Self::new(self.codec, cfg.clone())?;
+        let rebuilt = Self::new_with_profile_hint(self.codec, cfg.clone(), self.h264_profile_hint)?;
         *self = rebuilt;
         Ok(())
+    }
+
+    fn set_h264_profile_hint(&mut self, hint: H264ProfileHint) {
+        if self.h264_profile_hint == hint {
+            return;
+        }
+        self.h264_profile_hint = hint;
+        if self.codec == VideoCodecKind::H264 {
+            match Self::new_with_profile_hint(self.codec, self.config.clone(), hint) {
+                Ok(rebuilt) => *self = rebuilt,
+                Err(err) => {
+                    warn!(
+                        ?hint,
+                        "切换原生 NVENC H.264 档次提示失败，保持现有会话：{err}"
+                    );
+                }
+            }
+        }
     }
 
     fn request_keyframe(&mut self) {

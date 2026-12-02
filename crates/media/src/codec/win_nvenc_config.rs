@@ -9,7 +9,10 @@ use std::{
     sync::OnceLock,
 };
 
-use nndesk_application::{AppError, ports::media::EncoderConfig};
+use nndesk_application::{
+    AppError,
+    ports::media::{EncoderConfig, H264ProfileHint},
+};
 use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 use windows::{
     Win32::Graphics::{
@@ -50,6 +53,56 @@ use crate::codec::{
 
 /// NVIDIA PCI VendorId（仅在真实 NVIDIA GPU 上激活原生 NVENC，非 NVIDIA 显卡自动透明回退）。
 const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
+
+/// NVIDIA NVENC H.264 Baseline Profile GUID（`0727bcaa-78c4-4c83-8c2f-ef3dff267c6a`，无 B 帧、无 8x8 DCT、无 CABAC）。
+pub const NV_ENC_H264_PROFILE_BASELINE_GUID: GUID = GUID::from_values(
+    0x0727_bcaa,
+    0x78c4,
+    0x4c83,
+    [0x8c, 0x2f, 0xef, 0x3d, 0xff, 0x26, 0x7c, 0x6a],
+);
+
+/// NVIDIA NVENC H.264 CAVLC 熵编码模式枚举值（与 `nvEncodeAPI.h` `NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC` 一致）。
+pub const NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC: u32 = 2;
+
+/// NVENC H.264 档次与熵编码策略解析结果（供编码会话配置与外置回归测试共享校验）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NvencH264ProfilePolicy {
+    pub profile_guid: GUID,
+    pub entropy_coding_mode: u32,
+    pub allow_yuv444: bool,
+}
+
+/// 按对端 `H264ProfileHint` 与硬件能力推导 NVENC H.264 Profile GUID 与熵编码模式：
+/// - `ConstrainedBaseline` 强制采用 Baseline Profile + CAVLC（自动禁用 8x8 DCT、CABAC 与 4:4:4），
+///   确保 macOS/Linux OpenH264 软解端稳定解码；
+/// - `High` 保持 `HIGH` / `HIGH_444` + `CABAC` 高锐度模式。
+pub fn resolve_nvenc_h264_profile_policy(
+    hint: H264ProfileHint,
+    is_chroma_444: bool,
+    caps_cabac: bool,
+) -> NvencH264ProfilePolicy {
+    match hint {
+        H264ProfileHint::ConstrainedBaseline => NvencH264ProfilePolicy {
+            profile_guid: NV_ENC_H264_PROFILE_BASELINE_GUID,
+            entropy_coding_mode: NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC,
+            allow_yuv444: false,
+        },
+        H264ProfileHint::High => NvencH264ProfilePolicy {
+            profile_guid: if is_chroma_444 {
+                NV_ENC_H264_PROFILE_HIGH_444_GUID
+            } else {
+                NV_ENC_H264_PROFILE_HIGH_GUID
+            },
+            entropy_coding_mode: if caps_cabac {
+                NV_ENC_H264_ENTROPY_CODING_MODE_CABAC
+            } else {
+                NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC
+            },
+            allow_yuv444: true,
+        },
+    }
+}
 
 /// 原生 NVENC 硬件能力查询结果（支持 H.264 / HEVC 的 4:4:4 与 10-bit 真实探测）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -109,6 +162,7 @@ pub(crate) struct NvencBuildSpec<'a> {
     pub(crate) encode_guid: GUID,
     pub(crate) cfg: &'a EncoderConfig,
     pub(crate) negotiated: NegotiatedInputFormat,
+    pub(crate) h264_profile_hint: H264ProfileHint,
     pub(crate) caps_cabac: bool,
     pub(crate) caps_custom_vbv: bool,
 }
@@ -277,13 +331,18 @@ pub(crate) fn query_encode_cap(
     if status == NV_ENC_SUCCESS { val } else { 0 }
 }
 
-/// 按请求色度/色深与真实硬件能力协商最终 NVENC D3D11 表面格式（不虚报、不崩溃）。
+/// 按请求色度/色深、H.264 档次约束与真实硬件能力协商最终 NVENC D3D11 表面格式（不虚报、不崩溃）。
 pub(crate) fn negotiate_nvenc_format(
     codec: VideoCodecKind,
     cfg: &EncoderConfig,
+    h264_profile_hint: H264ProfileHint,
     caps_444: bool,
     caps_10bit: bool,
 ) -> (NegotiatedInputFormat, u32) {
+    // H.264 Constrained Baseline 仅支持 8-bit 4:2:0，强制回落 NV12 防止对端 OpenH264 软解黑屏。
+    if codec == VideoCodecKind::H264 && h264_profile_hint == H264ProfileHint::ConstrainedBaseline {
+        return (NegotiatedInputFormat::nv12(), NV_ENC_BUFFER_FORMAT_NV12);
+    }
     if cfg.chroma == ChromaSubsampling::Yuv444 && caps_444 {
         return (
             NegotiatedInputFormat {
@@ -334,6 +393,7 @@ pub(crate) fn build_nvenc_configs(
         encode_guid,
         cfg,
         negotiated,
+        h264_profile_hint,
         caps_cabac,
         caps_custom_vbv,
     } = *spec;
@@ -372,9 +432,13 @@ pub(crate) fn build_nvenc_configs(
         .copy_from_slice(&preset_cfg.as_bytes()[8..8 + 3584]);
     enc_cfg.write_u32(0, NV_ENC_CONFIG_VER);
 
+    let h264_policy = resolve_nvenc_h264_profile_policy(
+        h264_profile_hint,
+        negotiated.is_chroma_444(),
+        caps_cabac,
+    );
     let profile_guid = match (codec, negotiated.is_chroma_444(), negotiated.is_hdr10()) {
-        (VideoCodecKind::H264, true, _) => NV_ENC_H264_PROFILE_HIGH_444_GUID,
-        (VideoCodecKind::H264, false, _) => NV_ENC_H264_PROFILE_HIGH_GUID,
+        (VideoCodecKind::H264, _, _) => h264_policy.profile_guid,
         (VideoCodecKind::Hevc, true, _) => NV_ENC_HEVC_PROFILE_FREXT_GUID,
         (VideoCodecKind::Hevc, false, true) => NV_ENC_HEVC_PROFILE_MAIN10_GUID,
         (VideoCodecKind::Hevc, false, false) => NV_ENC_HEVC_PROFILE_MAIN_GUID,
@@ -403,10 +467,15 @@ pub(crate) fn build_nvenc_configs(
         VideoCodecKind::H264 => {
             enc_cfg.update_bits_u32(168, 0x0000_1000, 0x0000_1000);
             enc_cfg.write_u32(176, gop_length);
-            if caps_cabac {
-                enc_cfg.write_u32(212, NV_ENC_H264_ENTROPY_CODING_MODE_CABAC);
-            }
-            enc_cfg.write_u32(360, if negotiated.is_chroma_444() { 3 } else { 1 });
+            enc_cfg.write_u32(212, h264_policy.entropy_coding_mode);
+            enc_cfg.write_u32(
+                360,
+                if h264_policy.allow_yuv444 && negotiated.is_chroma_444() {
+                    3
+                } else {
+                    1
+                },
+            );
             enc_cfg.update_bits_u32(248, 0x1, 0x1);
             enc_cfg.update_bits_u32(256, 0x1, 0x0);
             enc_cfg.update_bits_u32(260, 0x1, 0x1);

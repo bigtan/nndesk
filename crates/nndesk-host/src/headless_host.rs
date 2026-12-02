@@ -2,6 +2,7 @@
 //! 完整装配 `IrohTransportEndpoint`、`HostSessionOrchestrator`、`HostMediaRunner`、
 //! `SqliteDeviceRepository`、`TomlSettingsStore`、`EncryptedSecretVault`、`NodeIdentityStore`、
 //! `UnattendedPasswordStore`、`SystemClipboardPort` 与 `SystemVirtualDisplayPort`，
+//! 启动时自动从加密 Vault 恢复无人值守挑战密钥、配置 `AssistAuthMode` 与真实平台能力矩阵，
 //! 并在停止或异常退出时严格按 `ShutdownDeadline` 回收并强制调用 `virtual_display.restore_all()`。
 //!
 //! @author kongweiguang
@@ -17,7 +18,7 @@ use std::{
 
 use chrono::Utc;
 use nndesk_application::{
-    AppError, DefaultHostAuthVerifier, FileTransferService, HostSessionConfig,
+    AppError, AssistAuthMode, DefaultHostAuthVerifier, FileTransferService, HostSessionConfig,
     HostSessionOrchestrator, ShutdownDeadline,
     ports::{
         media::{DisplayInfo, VirtualDisplayPort},
@@ -32,6 +33,7 @@ use nndesk_infrastructure::{
     TomlSettingsStore, UnattendedPasswordStore,
 };
 use nndesk_media::{CaptureFactory, InputInjectorFactory, probe_local_codecs};
+use nndesk_protocol::HostPlatformCapabilities;
 use nndesk_transport::{
     EndpointConfig, IrohPeerTransport, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
 };
@@ -52,13 +54,92 @@ use crate::{
 const DEFAULT_PIN_TTL_SECS: u64 = 1800;
 const SESSION_RECLAIM_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// 加密 Vault 中持久化无人值守挑战响应密钥的命名键（与桌面端共用同一 Vault 契约，重启自动恢复）。
+pub const UNATTENDED_CHALLENGE_SECRET_VAULT_KEY: &str = "nndesk/unattended/challenge-secret/v1";
+
+/// 按当前操作系统与启用模块构建真实宿主机平台能力声明，杜绝向主控端虚报不支持的系统控制能力。
+pub fn detect_host_platform_capabilities(
+    supports_virtual_display: bool,
+    supports_system_audio: bool,
+    supports_clipboard: bool,
+) -> HostPlatformCapabilities {
+    #[cfg(target_os = "windows")]
+    {
+        HostPlatformCapabilities {
+            supports_privacy_screen: true,
+            supports_lock_input: true,
+            supports_host_mute: true,
+            supports_virtual_display,
+            supports_ctrl_alt_del: true,
+            supports_system_audio,
+            supports_clipboard,
+            missing_permissions: Vec::new(),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = supports_virtual_display;
+        HostPlatformCapabilities {
+            supports_privacy_screen: false,
+            supports_lock_input: false,
+            supports_host_mute: true,
+            supports_virtual_display: false,
+            supports_ctrl_alt_del: false,
+            supports_system_audio,
+            supports_clipboard,
+            missing_permissions: Vec::new(),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = supports_virtual_display;
+        HostPlatformCapabilities {
+            supports_privacy_screen: false,
+            supports_lock_input: false,
+            supports_host_mute: true,
+            supports_virtual_display: false,
+            supports_ctrl_alt_del: false,
+            supports_system_audio,
+            supports_clipboard,
+            missing_permissions: Vec::new(),
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (supports_virtual_display, supports_system_audio);
+        HostPlatformCapabilities {
+            supports_clipboard,
+            ..HostPlatformCapabilities::default()
+        }
+    }
+}
+
+/// 根据显式覆盖、访问策略与 Vault 无人值守密钥加载结果推导生效的 `AssistAuthMode`。
+pub fn resolve_assist_auth_mode(
+    explicit: Option<AssistAuthMode>,
+    allow_unattended: bool,
+    has_unattended_secret: bool,
+) -> AssistAuthMode {
+    if let Some(mode) = explicit {
+        return mode;
+    }
+    if allow_unattended && has_unattended_secret {
+        AssistAuthMode::Both
+    } else {
+        AssistAuthMode::TempPinOnly
+    }
+}
+
 /// 无头被控端运行装配选项，允许测试注入隔离主密钥、模拟虚拟屏与无副作用采集/输入后端。
 #[derive(Clone)]
 pub struct HeadlessHostConfig {
     pub layout: DataDirLayout,
     pub loopback_only: bool,
     pub prefer_hardware_encoder: bool,
+    pub prefer_vram_zero_copy: bool,
     pub enable_audio_capture: bool,
+    pub assist_auth_mode: Option<AssistAuthMode>,
+    pub platform_capabilities_override: Option<HostPlatformCapabilities>,
     pub displays_override: Option<Vec<DisplayInfo>>,
     pub master_key_provider: Option<Arc<dyn MasterKeyProvider>>,
     pub virtual_display: Option<Arc<dyn VirtualDisplayPort>>,
@@ -69,13 +150,16 @@ pub struct HeadlessHostConfig {
 }
 
 impl HeadlessHostConfig {
-    /// 构造标准生产环境无头被控端装配选项。
+    /// 构造标准生产环境无头被控端装配选项（Windows 默认优先启用 VRAM 零拷贝编码管线）。
     pub fn production(layout: DataDirLayout, loopback_only: bool) -> Self {
         Self {
             layout,
             loopback_only,
             prefer_hardware_encoder: true,
+            prefer_vram_zero_copy: cfg!(windows),
             enable_audio_capture: true,
+            assist_auth_mode: None,
+            platform_capabilities_override: None,
             displays_override: None,
             master_key_provider: None,
             virtual_display: None,
@@ -87,7 +171,7 @@ impl HeadlessHostConfig {
     }
 }
 
-/// 生产级无头被控端运行实例，支持并发多会话入站管理、热轮换 PIN 与有界停机全量恢复物理屏。
+/// 生产级无头被控端运行实例，支持并发多会话入站管理、无人值守 Vault 恢复、热轮换 PIN 与有界停机全量恢复物理屏。
 pub struct HeadlessHostRuntime {
     layout: DataDirLayout,
     device_repo: Arc<SqliteDeviceRepository>,
@@ -102,6 +186,7 @@ pub struct HeadlessHostRuntime {
     orchestrator: Arc<HostSessionOrchestrator>,
     pump_deps: SessionPumpDeps,
     initial_pin: String,
+    unattended_secret_loaded: bool,
     cancel: CancellationToken,
     accept_task: AsyncMutex<Option<JoinHandle<()>>>,
     active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
@@ -109,7 +194,7 @@ pub struct HeadlessHostRuntime {
 }
 
 impl HeadlessHostRuntime {
-    /// 完整初始化并启动无头被控端服务（持久化设备簿、加密身份、Iroh 传输端点、mDNS、编排器与入站监听）。
+    /// 完整初始化并启动无头被控端服务（持久化设备簿、加密身份与无人值守密钥、Iroh 传输端点、mDNS、编排器与入站监听）。
     pub async fn start(
         runtime: &tokio::runtime::Handle,
         config: HeadlessHostConfig,
@@ -134,6 +219,7 @@ impl HeadlessHostRuntime {
         let password_store = UnattendedPasswordStore::new(Arc::clone(&vault_port));
         let seed = identity_store.load_or_create_seed().await?;
 
+        let has_virtual_display = config.virtual_display.is_some() || cfg!(target_os = "windows");
         let virtual_display: Arc<dyn VirtualDisplayPort> = config
             .virtual_display
             .unwrap_or_else(|| Arc::new(SystemVirtualDisplayPort::new()));
@@ -147,6 +233,7 @@ impl HeadlessHostRuntime {
             .unwrap_or_else(SystemControlAdapter::system);
 
         let codec_report = probe_local_codecs();
+        let displays_override = config.displays_override.clone();
         let displays: Vec<DisplayInfo> = match config.displays_override {
             Some(overridden) => overridden,
             None => CaptureFactory::enumerate_displays().unwrap_or_default(),
@@ -205,6 +292,39 @@ impl HeadlessHostRuntime {
             Arc::new(DefaultHostAuthVerifier),
             Some(Arc::clone(&virtual_display)),
         )?);
+
+        // 从加密 Vault 恢复无人值守挑战响应密钥并注入编排器（与桌面端共用同一命名键）。
+        let unattended_secret_loaded = match vault
+            .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
+            .await
+        {
+            Ok(Some(raw_secret)) if !raw_secret.is_empty() => {
+                orchestrator.set_unattended_secret(Some(raw_secret));
+                true
+            }
+            Ok(_) => false,
+            Err(err) => {
+                warn!("加载加密 Vault 无人值守挑战密钥失败，将继续以当前策略运行：{err}");
+                false
+            }
+        };
+
+        let effective_auth_mode = resolve_assist_auth_mode(
+            config.assist_auth_mode,
+            settings.access_policy.allow_unattended,
+            unattended_secret_loaded,
+        );
+        orchestrator.set_assist_auth_mode(effective_auth_mode);
+
+        let platform_capabilities = config.platform_capabilities_override.unwrap_or_else(|| {
+            detect_host_platform_capabilities(
+                has_virtual_display,
+                config.enable_audio_capture,
+                clipboard.is_some(),
+            )
+        });
+        orchestrator.set_platform_capabilities(platform_capabilities.clone());
+
         let initial_pin = orchestrator
             .rotate_temporary_pin(
                 generate_pin_entropy()?,
@@ -231,9 +351,11 @@ impl HeadlessHostRuntime {
             clipboard,
             system_control: system_control.clone(),
             default_profile: settings.default_profile.clone(),
-            displays,
+            displays: displays.clone(),
+            displays_override,
             download_dir: config.layout.root().join("downloads"),
             prefer_hardware_encoder: config.prefer_hardware_encoder,
+            prefer_vram_zero_copy: config.prefer_vram_zero_copy,
             enable_audio_capture: config.enable_audio_capture,
             capturer_factory,
             injector_factory,
@@ -253,6 +375,7 @@ impl HeadlessHostRuntime {
             orchestrator,
             pump_deps,
             initial_pin,
+            unattended_secret_loaded,
             cancel: CancellationToken::new(),
             accept_task: AsyncMutex::new(None),
             active_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -265,8 +388,18 @@ impl HeadlessHostRuntime {
         });
         *host.accept_task.lock().await = Some(accept_handle);
 
+        let ticket_summary = format_peer_ticket_summary(&host.endpoint);
         info!(
             endpoint_id = %host.local_endpoint_id().short_label(),
+            ticket_summary = %ticket_summary,
+            assist_auth_mode = ?effective_auth_mode,
+            unattended_secret_loaded = host.unattended_secret_loaded,
+            displays = displays.len(),
+            hw_encoder = codec_report.has_hardware_encoder(),
+            vram_zero_copy = config.prefer_vram_zero_copy,
+            supports_privacy_screen = platform_capabilities.supports_privacy_screen,
+            supports_lock_input = platform_capabilities.supports_lock_input,
+            supports_virtual_display = platform_capabilities.supports_virtual_display,
             root = %host.layout.root().display(),
             "NNDesk 无头被控端主机已就绪并开始监听入站连接"
         );
@@ -286,6 +419,21 @@ impl HeadlessHostRuntime {
     /// 返回启动时签发的临时协助 PIN。
     pub fn initial_pin(&self) -> &str {
         &self.initial_pin
+    }
+
+    /// 返回启动时是否成功从加密 Vault 加载了无人值守挑战密钥。
+    pub fn unattended_secret_loaded(&self) -> bool {
+        self.unattended_secret_loaded
+    }
+
+    /// 返回当前编排器生效的远程协助鉴权模式。
+    pub fn assist_auth_mode(&self) -> AssistAuthMode {
+        self.orchestrator.assist_auth_mode()
+    }
+
+    /// 返回当前编排器对外宣告的宿主机平台能力矩阵。
+    pub fn platform_capabilities(&self) -> HostPlatformCapabilities {
+        self.orchestrator.platform_capabilities()
     }
 
     /// 返回底层 Iroh 传输端点句柄（供测试解析直连地址与观测状态）。
@@ -492,5 +640,24 @@ impl Drop for HeadlessHostRuntime {
             let _ = self.virtual_display.restore_all();
             let _ = self.system_control.restore_safe_defaults();
         }
+    }
+}
+
+/// 生成供启动日志输出的脱敏连接票据摘要（含节点短标识、中继节点与直连地址数量，绝不泄露凭据）。
+fn format_peer_ticket_summary(endpoint: &IrohTransportEndpoint) -> String {
+    match endpoint.local_peer_address() {
+        Ok(addr) => {
+            let relay = addr.relay_url.as_deref().unwrap_or("none");
+            format!(
+                "node={} relay={} direct_addrs={}",
+                addr.endpoint_id.short_label(),
+                relay,
+                addr.direct_addrs.len()
+            )
+        }
+        Err(err) => format!(
+            "node={} addr_unavailable=({err})",
+            endpoint.local_endpoint_id().short_label()
+        ),
     }
 }
