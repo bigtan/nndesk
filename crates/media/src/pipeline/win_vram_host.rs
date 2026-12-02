@@ -37,8 +37,8 @@ use crate::{
     pipeline::{
         elevate_current_thread_priority,
         host_runner::{
-            HostMediaConfig, HostMediaRunner, HostPipelineCommand, SharedHostCounters,
-            target_frame_interval,
+            EncoderPipelineShape, HostMediaConfig, HostMediaRunner, HostPipelineCommand,
+            SharedHostCounters, sleep_for_frame_pacing, target_frame_interval,
         },
     },
 };
@@ -201,6 +201,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
     let mut encoded_scratch = Vec::with_capacity(256 * 1024);
     let mut cursor_tracker = CursorStateTracker::new();
     let mut frame_interval = target_frame_interval(config.target_fps);
+    let mut last_pipeline_shape: Option<EncoderPipelineShape> = None;
 
     while !stop_flag.load(Ordering::Acquire) {
         if drain_vram_commands(
@@ -208,6 +209,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
             &mut capturer,
             &mut encoder,
             &mut frame_interval,
+            &mut last_pipeline_shape,
             &mut cursor_tracker,
         ) {
             break;
@@ -287,11 +289,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                     }
                 }
 
-                let elapsed = tick_start.elapsed();
-                if elapsed < frame_interval && !stop_flag.load(Ordering::Acquire) {
-                    let sleep_for = (frame_interval - elapsed).min(Duration::from_millis(8));
-                    thread::sleep(sleep_for);
-                }
+                sleep_for_frame_pacing(tick_start, frame_interval, &stop_flag, &cmd_rx);
             }
             Err(err) => {
                 warn!("VRAM 零拷贝 DXGI 采集发生错误：{err}");
@@ -302,12 +300,13 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
 }
 
 /// 排空 VRAM 运行器控制指令；仅当编码器重建实际更换了 `ID3D11Device` 时才重绑采集器，
-/// 纯改码率热重配零重建采集会话、无采集抖动。
+/// 纯改码率/帧率热重配零重建采集会话、不强插多余 IDR。
 fn drain_vram_commands(
     cmd_rx: &Receiver<HostPipelineCommand>,
     capturer: &mut DxgiScreenCapturer,
     encoder: &mut VramEncoderBackend,
     frame_interval: &mut Duration,
+    last_pipeline_shape: &mut Option<EncoderPipelineShape>,
     cursor_tracker: &mut CursorStateTracker,
 ) -> bool {
     while let Ok(cmd) = cmd_rx.try_recv() {
@@ -315,13 +314,21 @@ fn drain_vram_commands(
             HostPipelineCommand::RequestIdr => encoder.request_keyframe(),
             HostPipelineCommand::Reconfigure(cfg) => {
                 *frame_interval = target_frame_interval(cfg.target_fps);
+                let next_shape = EncoderPipelineShape::from_config(&cfg);
+                let shape_changed = last_pipeline_shape.is_some_and(|prev| prev != next_shape);
+                *last_pipeline_shape = Some(next_shape);
                 let prev_dev_raw = device_raw_addr(encoder.d3d11_device());
+                let mut device_changed = false;
                 if let Err(err) = encoder.reconfigure(&cfg) {
                     warn!("VRAM 编码器热重配失败：{err}");
                 } else {
+                    device_changed = device_raw_addr(encoder.d3d11_device()) != prev_dev_raw;
                     sync_capturer_device_if_changed(capturer, encoder, prev_dev_raw);
                 }
-                encoder.request_keyframe();
+                // 仅当结构签名变化或底层 D3D11 设备重建时补发 IDR；ABR 纯调码率/帧率保持平滑 P 帧。
+                if shape_changed || device_changed {
+                    encoder.request_keyframe();
+                }
             }
             HostPipelineCommand::SwitchDisplay(display_id) => {
                 if let Err(err) = capturer.select_display(display_id) {

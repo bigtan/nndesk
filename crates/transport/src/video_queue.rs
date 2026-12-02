@@ -11,8 +11,8 @@ use bytes::Bytes;
 use nndesk_domain::TransportPathKind;
 use nndesk_protocol::{FrameFlags, VideoFrameHeader};
 
-/// 默认视频待发队列上限：最多保留 2 帧，超出即刻丢旧保新。
-pub const DEFAULT_MAX_PENDING_VIDEO_FRAMES: usize = 2;
+/// 默认视频待发队列上限：最多保留 4 帧（容忍 30fps 下约 130ms 瞬时抖动，避免误丢 P 帧破坏参考链）。
+pub const DEFAULT_MAX_PENDING_VIDEO_FRAMES: usize = 4;
 /// 默认单帧视频发送超时预算（毫秒），超时触发流 `reset()` 防止陈旧帧阻塞新帧。
 pub const DEFAULT_VIDEO_FRAME_TIMEOUT: Duration = Duration::from_millis(120);
 

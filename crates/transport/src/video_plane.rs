@@ -1,17 +1,18 @@
-//! Plane 2 视频独立 Uni-Stream 后台发送与接收引擎。
+//! Plane 2 视频独立 Uni-Stream 流水线发送与保序接收引擎。
 //!
-//! 发送侧结合 `VideoFrameBacklog` 在超时或新帧积压抢占时调用 `SendStream::reset()` 弃旧保新；
-//! 接收侧通过 `JoinSet` 受管并发消费每帧独立流，对发送端主动 `reset()` 优雅静默跳过，绝不中断连接或泄漏协程。
+//! 发送侧结合 `VideoFrameBacklog` 与按链路 RTT 自适应的受控在途预算（并发流数 + 总在途字节），
+//! 在避免 QUIC 16 MiB 发送窗 bufferbloat 的同时维持多帧流水线吞吐，杜绝 56ms 中继因停等协议被锁死
+//! 及挤丢中间 P 帧破坏参考链；接收侧通过 `JoinSet` 受管并发读取并在 20ms 微窗内按 `frame_seq`
+//! 轻量保序交付，消除多流轻微乱序误触发 `RequestIdr` 风暴。
 //!
 //! @author kongweiguang
 
 use std::{
-    collections::VecDeque,
+    collections::BTreeMap,
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
 use iroh::endpoint::{
     Connection, ReadError, ReadExactError, RecvStream, SendStream, StoppedError, VarInt,
 };
@@ -32,14 +33,47 @@ pub(crate) const VIDEO_DELTA_PRIORITY: i32 = 30;
 pub(crate) const VIDEO_RESET_ERROR_CODE: u32 = 0x1002;
 
 const MAX_CONCURRENT_VIDEO_RECEIVERS: usize = 16;
-const MAX_BUFFERED_INCOMING_VIDEO_FRAMES: usize = 4;
+const MAX_BUFFERED_INCOMING_VIDEO_FRAMES: usize = 6;
+/// 多条 Uni-Stream 并发发送时，接收端容忍相邻帧轻微乱序到达的最大等待窗口（20ms）。
+const INCOMING_REORDER_GRACE: Duration = Duration::from_millis(20);
+
+/// 按当前活跃链路路径与实时 RTT 计算 Plane 2 允许的最大并发在途流数与最大在途总字节数。
+///
+/// 设计约束：
+/// - 局域网/公网直连提供充足并发窗口支撑 4K 60–120fps；
+/// - 国内低延迟中继（如 56ms 阿里云）放行 4 路并发 + 384 KiB 字节窗，轻松跑满 30fps 且零缓冲膨胀；
+/// - 海外高延迟慢中继（>= 400ms）收紧至 2 路 + 192 KiB，既防数秒 bufferbloat 又不饿死首帧 140 KiB IDR。
+pub fn in_flight_budget_for_link(path: TransportPathKind, rtt_ms: u32) -> (usize, usize) {
+    match path {
+        TransportPathKind::DirectLan => (6, 1_536 * 1024),
+        TransportPathKind::DirectWan => (5, 768 * 1024),
+        TransportPathKind::Relay | TransportPathKind::Connecting => {
+            if rtt_ms >= 400 {
+                (2, 192 * 1024)
+            } else if rtt_ms >= 150 {
+                (3, 256 * 1024)
+            } else {
+                (4, 384 * 1024)
+            }
+        }
+    }
+}
+
+struct BufferedIncomingFrame {
+    frame: IncomingVideoFrame,
+    arrived_at: Instant,
+}
 
 struct IncomingVideoState {
-    frames: VecDeque<IncomingVideoFrame>,
+    frames: BTreeMap<u64, BufferedIncomingFrame>,
+    last_delivered_seq: Option<u64>,
     closed: bool,
 }
 
-/// 接收端有界视频帧缓冲队列：满队时优先淘汰最旧非关键帧，防止慢消费导致内存与延迟膨胀。
+/// 接收端有界轻量保序视频帧队列：
+/// - 正常顺序帧与新 IDR 零延迟立即交付；
+/// - 并发 Uni-Stream 造成相邻帧轻微乱序时最多等待 20ms 重排后按序交付，避免误报 `seq_gap` 与花屏；
+/// - 迟到旧帧静默丢弃，绝不倒灌解码器污染参考链。
 pub(crate) struct IncomingVideoQueue {
     state: StdMutex<IncomingVideoState>,
     notify: Notify,
@@ -50,14 +84,15 @@ impl IncomingVideoQueue {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: StdMutex::new(IncomingVideoState {
-                frames: VecDeque::with_capacity(MAX_BUFFERED_INCOMING_VIDEO_FRAMES + 1),
+                frames: BTreeMap::new(),
+                last_delivered_seq: None,
                 closed: false,
             }),
             notify: Notify::new(),
         })
     }
 
-    /// 推入完整解码输入帧，并在队满或新关键帧到达时主动修剪过期非关键帧。
+    /// 推入完整解码输入帧：新 IDR 清空旧帧、丢弃已过期旧序号、满队优先淘汰最旧非关键帧。
     pub(crate) fn push(&self, frame: IncomingVideoFrame) {
         let mut state = self
             .state
@@ -66,22 +101,39 @@ impl IncomingVideoQueue {
         if state.closed {
             return;
         }
+        let seq = frame.header.frame_seq;
         let is_keyframe = (frame.header.flags & FrameFlags::KEY_FRAME) != 0;
         if is_keyframe {
-            state
-                .frames
-                .retain(|existing| (existing.header.flags & FrameFlags::KEY_FRAME) != 0);
+            // 新关键帧刷新解码参考链，立即清理所有更旧的残余帧避免重复解码或倒序交付。
+            state.frames.retain(|existing_seq, _| *existing_seq >= seq);
+        } else if state.last_delivered_seq.is_some_and(|last| seq <= last) {
+            trace!(
+                frame_seq = seq,
+                last_delivered = ?state.last_delivered_seq,
+                "丢弃迟到乱序旧视频帧，避免污染解码器参考链"
+            );
+            return;
         }
-        state.frames.push_back(frame);
+
+        state.frames.insert(
+            seq,
+            BufferedIncomingFrame {
+                frame,
+                arrived_at: Instant::now(),
+            },
+        );
+
         while state.frames.len() > MAX_BUFFERED_INCOMING_VIDEO_FRAMES {
-            if let Some(pos) = state
+            let evict_seq = state
                 .frames
                 .iter()
-                .position(|existing| (existing.header.flags & FrameFlags::KEY_FRAME) == 0)
-            {
-                let _ = state.frames.remove(pos);
+                .find(|(_, entry)| (entry.frame.header.flags & FrameFlags::KEY_FRAME) == 0)
+                .map(|(k, _)| *k)
+                .or_else(|| state.frames.keys().next().copied());
+            if let Some(evict_seq) = evict_seq {
+                let _ = state.frames.remove(&evict_seq);
             } else {
-                let _ = state.frames.pop_front();
+                break;
             }
         }
         drop(state);
@@ -99,26 +151,61 @@ impl IncomingVideoQueue {
         self.notify.notify_waiters();
     }
 
-    /// 等待并弹出下一帧视频包；加锁检查前先 `enable()` 注册 waiter，彻底消除 `notify_waiters` 唤醒丢失死锁。
+    /// 等待并按序弹出下一帧视频包；加锁检查前先 `enable()` 注册 waiter，彻底消除 `notify_waiters` 唤醒丢失死锁。
     pub(crate) async fn pop(&self) -> Option<IncomingVideoFrame> {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             // 必须在读取 `closed` 之前将 waiter 注册到链表，确保并发 `close()` 绝不会丢通知。
             notified.as_mut().enable();
-            {
+
+            let wait_for: Option<Duration> = {
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(frame) = state.frames.pop_front() {
-                    return Some(frame);
+                let decision = state.frames.first_key_value().map(|(&min_seq, entry)| {
+                    let is_keyframe = (entry.frame.header.flags & FrameFlags::KEY_FRAME) != 0;
+                    let in_order = state
+                        .last_delivered_seq
+                        .is_none_or(|last| min_seq <= last.saturating_add(1));
+                    let buffer_full = state.frames.len() >= MAX_BUFFERED_INCOMING_VIDEO_FRAMES;
+                    let elapsed = entry.arrived_at.elapsed();
+                    let grace_expired = elapsed >= INCOMING_REORDER_GRACE;
+                    if is_keyframe || in_order || buffer_full || grace_expired || state.closed {
+                        (min_seq, None)
+                    } else {
+                        (min_seq, Some(INCOMING_REORDER_GRACE.saturating_sub(elapsed)))
+                    }
+                });
+
+                match decision {
+                    Some((min_seq, None)) => {
+                        if let Some(entry) = state.frames.remove(&min_seq) {
+                            state.last_delivered_seq = Some(entry.frame.header.frame_seq);
+                            return Some(entry.frame);
+                        }
+                        None
+                    }
+                    Some((_, Some(delay))) => Some(delay),
+                    None => {
+                        if state.closed {
+                            return None;
+                        }
+                        None
+                    }
                 }
-                if state.closed {
-                    return None;
+            };
+
+            if let Some(delay) = wait_for {
+                tokio::select! {
+                    biased;
+                    _ = notified => {}
+                    _ = tokio::time::sleep(delay) => {}
                 }
+            } else {
+                notified.await;
             }
-            notified.await;
         }
     }
 }
@@ -140,7 +227,136 @@ pub enum VideoWriteOutcome {
     ConnectionClosed,
 }
 
-/// 后台 Plane 2 视频帧零积压发送循环：每帧独立 Uni-Stream，超时或新帧积压抢占时立即 `reset()`。
+/// 单条后台等待对端 ACK 的在途视频流结束汇总，供主发送循环回收在途额度并刷新指标。
+struct InFlightResult {
+    bytes: usize,
+    delivered: bool,
+    connection_lost: bool,
+}
+
+/// 在途流水线预算与后台 ACK 收割状态机：将并发流数与总在途字节集中封装，避免主循环状态散落。
+struct InFlightPipeline {
+    tasks: JoinSet<InFlightResult>,
+    streams: usize,
+    bytes: usize,
+    delta_cancel: CancellationToken,
+}
+
+impl InFlightPipeline {
+    /// 创建空的在途视频流追踪器。
+    fn new() -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            streams: 0,
+            bytes: 0,
+            delta_cancel: CancellationToken::new(),
+        }
+    }
+
+    /// 非阻塞收割所有已完成 ACK 的在途流并更新指标；若检测到连接已断返回 `true`。
+    fn drain_completed(&mut self, backlog: &Arc<StdMutex<VideoFrameBacklog>>) -> bool {
+        while let Some(joined) = self.tasks.try_join_next() {
+            if self.apply_result(joined, backlog) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 阻塞等待下一条在途流完成（可被 `shutdown` 取消）；若应退出发送循环返回 `true`。
+    async fn wait_one(
+        &mut self,
+        backlog: &Arc<StdMutex<VideoFrameBacklog>>,
+        shutdown: &CancellationToken,
+    ) -> bool {
+        if self.tasks.is_empty() {
+            return shutdown.is_cancelled();
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => true,
+            joined = self.tasks.join_next() => match joined {
+                Some(res) => self.apply_result(res, backlog),
+                None => false,
+            }
+        }
+    }
+
+    /// 当新 IDR 到达且已送达首帧时，立刻取消所有仍在途等 ACK 的旧 P 帧以腾出发送窗口。
+    fn cancel_in_flight_deltas(&mut self) {
+        self.delta_cancel.cancel();
+        self.delta_cancel = CancellationToken::new();
+    }
+
+    /// 将已 `finish()` 的单条视频流交由后台异步等待对端 ACK（`send.stopped()`），不阻塞主循环流水线。
+    fn track_stream(
+        &mut self,
+        send: SendStream,
+        frame_bytes: usize,
+        is_keyframe: bool,
+        ack_budget: Duration,
+        reset_code: VarInt,
+        shutdown: CancellationToken,
+    ) {
+        self.streams = self.streams.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(frame_bytes);
+        let cancel_delta = if is_keyframe {
+            None
+        } else {
+            Some(self.delta_cancel.clone())
+        };
+        self.tasks.spawn(async move {
+            await_in_flight_ack(
+                send,
+                frame_bytes,
+                ack_budget,
+                reset_code,
+                cancel_delta,
+                shutdown,
+            )
+            .await
+        });
+    }
+
+    /// 将单个在途任务结果回写到在途计数器与 `VideoFrameBacklog` 指标；连接断开时返回 `true`。
+    fn apply_result(
+        &mut self,
+        joined: Result<InFlightResult, tokio::task::JoinError>,
+        backlog: &Arc<StdMutex<VideoFrameBacklog>>,
+    ) -> bool {
+        match joined {
+            Ok(outcome) => {
+                self.streams = self.streams.saturating_sub(1);
+                self.bytes = self.bytes.saturating_sub(outcome.bytes);
+                let mut guard = backlog
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if outcome.delivered {
+                    guard.record_sent();
+                } else if !outcome.connection_lost {
+                    guard.record_in_flight_reset();
+                }
+                outcome.connection_lost
+            }
+            Err(_) => {
+                self.streams = self.streams.saturating_sub(1);
+                false
+            }
+        }
+    }
+
+    /// 退出前优雅中止并回收全部在途 ACK 追踪任务，杜绝协程泄漏。
+    async fn abort_all(&mut self) {
+        self.delta_cancel.cancel();
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+        self.streams = 0;
+        self.bytes = 0;
+    }
+}
+
+/// 后台 Plane 2 视频帧流水线发送循环：
+/// 在受控在途流数/字节窗约束下按序写入独立 Uni-Stream 并异步追踪对端 ACK，兼顾流畅帧率与零 bufferbloat。
 pub(crate) async fn run_video_sender(
     conn: Connection,
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
@@ -149,13 +365,22 @@ pub(crate) async fn run_video_sender(
     shutdown: CancellationToken,
 ) {
     let reset_code = VarInt::from_u32(VIDEO_RESET_ERROR_CODE);
+    let mut pipeline = InFlightPipeline::new();
+
     loop {
+        if pipeline.drain_completed(&backlog) {
+            break;
+        }
+
         let wake = video_notify.notified();
         tokio::pin!(wake);
         wake.as_mut().enable();
 
         let link_snap = inspect_connection_path(&conn);
-        let next_frame = {
+        let (max_streams, max_bytes) =
+            in_flight_budget_for_link(link_snap.path_kind, link_snap.rtt_ms);
+
+        let (has_pending_kf, has_first_frame, is_empty) = {
             let mut guard = backlog
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -163,18 +388,70 @@ pub(crate) async fn run_video_sender(
                 Duration::from_millis(u64::from(link_snap.rtt_ms)),
                 link_snap.path_kind,
             );
-            guard.pop_next(Instant::now())
+            (
+                guard.should_preempt_awaiting_ack(),
+                guard.has_delivered_first_frame(),
+                guard.is_empty(),
+            )
         };
 
-        let Some(frame) = next_frame else {
+        if is_empty {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
+                joined = pipeline.tasks.join_next(), if !pipeline.tasks.is_empty() => {
+                    if let Some(res) = joined && pipeline.apply_result(res, &backlog) {
+                        break;
+                    }
+                    continue;
+                }
                 _ = wake => continue,
             }
+        }
+
+        // 若已送达首帧且队列有更新的关键帧，立即中止仍在途等 ACK 的旧 P 帧腾出带宽给新 IDR。
+        if has_pending_kf && has_first_frame && pipeline.streams > 0 {
+            pipeline.cancel_in_flight_deltas();
+        }
+
+        // 在途流数或总在途字节已触达当前链路窗口上限时，等待一条在途流 ACK 完成再继续发送。
+        if pipeline.streams >= max_streams || (pipeline.streams > 0 && pipeline.bytes >= max_bytes)
+        {
+            if pipeline.wait_one(&backlog, &shutdown).await {
+                break;
+            }
+            continue;
+        }
+
+        let next_frame = {
+            let mut guard = backlog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.pop_next(Instant::now())
+        };
+        let Some(frame) = next_frame else {
+            continue;
         };
 
         let is_keyframe = frame.is_keyframe();
+        let frame_bytes = VIDEO_FRAME_HEADER_SIZE.saturating_add(frame.payload.len());
+
+        // 对新关键帧（已有首帧后）再次清理残余在途旧 P 帧，避免与关键帧争抢中继上行带宽。
+        if is_keyframe && has_first_frame && pipeline.streams > 0 {
+            pipeline.cancel_in_flight_deltas();
+        }
+
+        // 非关键帧若叠加后超过字节窗上限，短暂等待在途流释放后再发出，杜绝突发撑爆 QUIC 缓冲。
+        while !is_keyframe
+            && pipeline.streams > 0
+            && pipeline.bytes.saturating_add(frame_bytes) > max_bytes
+        {
+            if pipeline.wait_one(&backlog, &shutdown).await {
+                pipeline.abort_all().await;
+                return;
+            }
+        }
+
         let budget = {
             let guard = backlog
                 .lock()
@@ -236,15 +513,6 @@ pub(crate) async fn run_video_sender(
             continue;
         }
 
-        // 在中继、建链中、跨网高 RTT（>= 20ms）或发送关键帧时，严格等待对端 QUIC 确认本帧送达（`send.stopped()`）
-        // 再发送下一帧，彻底杜绝将数十条 4K Uni-Stream 塞满 16MiB QUIC 发送窗引发数秒 bufferbloat 并饿死 QNT 打洞信令。
-        let await_delivery = is_keyframe
-            || matches!(
-                link_snap.path_kind,
-                TransportPathKind::Relay | TransportPathKind::Connecting
-            )
-            || link_snap.rtt_ms >= 20;
-
         let ctx = VideoWriteGuard {
             budget: write_budget,
             is_keyframe,
@@ -252,23 +520,32 @@ pub(crate) async fn run_video_sender(
             preempt_notify: &preempt_notify,
             shutdown: &shutdown,
         };
-        let outcome = send_single_video_stream(
-            &mut send,
-            &header_bytes,
-            &frame.payload,
-            frame.enqueued_at,
-            budget,
-            await_delivery,
-            ctx,
-        )
-        .await;
+        let write_outcome = {
+            let write_fut = async {
+                send.write_all(&header_bytes).await?;
+                send.write_all(&frame.payload).await?;
+                let _ = send.finish();
+                Ok::<(), iroh::endpoint::WriteError>(())
+            };
+            execute_guarded_video_write(write_fut, ctx, |err| {
+                matches!(err, iroh::endpoint::WriteError::ConnectionLost(_))
+            })
+            .await
+        };
 
-        match outcome {
+        match write_outcome {
             VideoWriteOutcome::Sent => {
-                backlog
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .record_sent();
+                let ack_budget = budget
+                    .saturating_sub(frame.enqueued_at.elapsed())
+                    .max(Duration::from_millis(80));
+                pipeline.track_stream(
+                    send,
+                    frame_bytes,
+                    is_keyframe,
+                    ack_budget,
+                    reset_code,
+                    shutdown.clone(),
+                );
             }
             VideoWriteOutcome::Reset => {
                 let _ = send.reset(reset_code);
@@ -283,97 +560,53 @@ pub(crate) async fn run_video_sender(
             }
         }
     }
+
+    pipeline.abort_all().await;
 }
 
-/// 在单帧超时预算与抢占信号约束下，将 24 字节视频头与载荷写入独立 Uni-Stream 并收尾；
-/// 当 `await_delivery == true` 时继续等待对端 QUIC ACK（`send.stopped()`），实现真实网络背压与零缓冲膨胀。
-async fn send_single_video_stream(
-    send: &mut SendStream,
-    header_bytes: &[u8; VIDEO_FRAME_HEADER_SIZE],
-    payload: &Bytes,
-    enqueued_at: Instant,
-    total_budget: Duration,
-    await_delivery: bool,
-    guard: VideoWriteGuard<'_>,
-) -> VideoWriteOutcome {
-    let backlog = guard.backlog;
-    let preempt_notify = guard.preempt_notify;
-    let shutdown = guard.shutdown;
-
-    let write_outcome = {
-        let write_fut = async {
-            send.write_all(header_bytes).await?;
-            send.write_all(payload).await?;
-            let _ = send.finish();
-            Ok::<(), iroh::endpoint::WriteError>(())
-        };
-        execute_guarded_video_write(write_fut, guard, |err| {
-            matches!(err, iroh::endpoint::WriteError::ConnectionLost(_))
-        })
-        .await
-    };
-
-    if write_outcome != VideoWriteOutcome::Sent || !await_delivery {
-        return write_outcome;
-    }
-
-    let ack_remaining = total_budget.saturating_sub(enqueued_at.elapsed());
-    if ack_remaining.is_zero() {
-        return VideoWriteOutcome::Reset;
-    }
-
-    await_stream_delivery_ack(send, ack_remaining, backlog, preempt_notify, shutdown).await
-}
-
-/// 等待对端确认接收整条视频 Uni-Stream（`SendStream::stopped()`），受剩余帧预算与新 IDR 抢占保护。
+/// 后台异步等待单条已 `finish()` 视频流的对端送达确认（`SendStream::stopped()`）。
 ///
-/// 仅在“已有首帧且队列出现更新的 IDR”或预算耗尽时中止等待，避免普通 P 帧入队误杀正常传输中的帧。
-async fn await_stream_delivery_ack(
-    send: &mut SendStream,
-    remaining_budget: Duration,
-    backlog: &Arc<StdMutex<VideoFrameBacklog>>,
-    preempt_notify: &Arc<Notify>,
-    shutdown: &CancellationToken,
-) -> VideoWriteOutcome {
-    let deadline = tokio::time::sleep(remaining_budget);
+/// 超时或收到新 IDR 抢占取消信号时主动 `reset()` 释放在途额度，绝不阻塞主循环并发流水线。
+async fn await_in_flight_ack(
+    mut send: SendStream,
+    frame_bytes: usize,
+    ack_budget: Duration,
+    reset_code: VarInt,
+    delta_cancel: Option<CancellationToken>,
+    shutdown: CancellationToken,
+) -> InFlightResult {
+    let deadline = tokio::time::sleep(ack_budget);
     tokio::pin!(deadline);
     let stopped_fut = send.stopped();
     tokio::pin!(stopped_fut);
 
-    loop {
-        let preempted = preempt_notify.notified();
-        tokio::pin!(preempted);
-        preempted.as_mut().enable();
-
-        let should_preempt = backlog
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .should_preempt_awaiting_ack();
-        if should_preempt {
-            return VideoWriteOutcome::Reset;
+    let delta_cancelled = async {
+        match delta_cancel {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending::<()>().await,
         }
+    };
+    tokio::pin!(delta_cancelled);
 
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return VideoWriteOutcome::ConnectionClosed,
-            res = &mut stopped_fut => {
-                return match res {
-                    Ok(None) => VideoWriteOutcome::Sent,
-                    Ok(Some(_stop_code)) => VideoWriteOutcome::Reset,
-                    Err(StoppedError::ConnectionLost(_)) => VideoWriteOutcome::ConnectionClosed,
-                    Err(_) => VideoWriteOutcome::Reset,
-                };
-            }
-            _ = &mut deadline => return VideoWriteOutcome::Reset,
-            _ = preempted => {
-                let preempt_now = backlog
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .should_preempt_awaiting_ack();
-                if preempt_now {
-                    return VideoWriteOutcome::Reset;
-                }
-            }
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {
+            let _ = send.reset(reset_code);
+            InFlightResult { bytes: frame_bytes, delivered: false, connection_lost: true }
+        }
+        res = &mut stopped_fut => match res {
+            Ok(None) => InFlightResult { bytes: frame_bytes, delivered: true, connection_lost: false },
+            Ok(Some(_)) => InFlightResult { bytes: frame_bytes, delivered: false, connection_lost: false },
+            Err(StoppedError::ConnectionLost(_)) => InFlightResult { bytes: frame_bytes, delivered: false, connection_lost: true },
+            Err(_) => InFlightResult { bytes: frame_bytes, delivered: false, connection_lost: false },
+        },
+        _ = &mut delta_cancelled => {
+            let _ = send.reset(reset_code);
+            InFlightResult { bytes: frame_bytes, delivered: false, connection_lost: false }
+        }
+        _ = &mut deadline => {
+            let _ = send.reset(reset_code);
+            InFlightResult { bytes: frame_bytes, delivered: false, connection_lost: false }
         }
     }
 }

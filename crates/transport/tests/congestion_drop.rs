@@ -13,7 +13,9 @@ use nndesk_domain::TransportPathKind;
 use nndesk_protocol::{ControlMessage, FrameFlags, VideoFrameHeader, WireVideoCodec};
 use nndesk_transport::{
     EndpointConfig, IrohTransportEndpoint, QueuedVideoFrame, VideoFrameBacklog, VideoQueueConfig,
-    video_plane::{VideoWriteGuard, VideoWriteOutcome, execute_guarded_video_write},
+    video_plane::{
+        VideoWriteGuard, VideoWriteOutcome, execute_guarded_video_write, in_flight_budget_for_link,
+    },
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -415,4 +417,74 @@ fn awaiting_delivery_ack_never_preempts_on_delta_frames() {
         now,
     );
     assert!(backlog.should_preempt_awaiting_ack());
+}
+
+/// 回归测试：流水线在途流数与字节窗按路径和 RTT 精确缩放，
+/// 低延迟国内中继（如 56ms）放行 4 路并发打破停等锁死，高延迟海外中继仍严格限流防 bufferbloat。
+#[test]
+fn in_flight_budget_scales_with_path_and_rtt() {
+    let (lan_streams, lan_bytes) = in_flight_budget_for_link(TransportPathKind::DirectLan, 1);
+    let (wan_streams, wan_bytes) = in_flight_budget_for_link(TransportPathKind::DirectWan, 35);
+    let (fast_relay_s, fast_relay_b) = in_flight_budget_for_link(TransportPathKind::Relay, 56);
+    let (mid_relay_s, mid_relay_b) = in_flight_budget_for_link(TransportPathKind::Relay, 220);
+    let (slow_relay_s, slow_relay_b) = in_flight_budget_for_link(TransportPathKind::Relay, 450);
+
+    assert!(lan_streams >= wan_streams && wan_streams >= fast_relay_s);
+    assert_eq!((fast_relay_s, fast_relay_b), (4, 384 * 1024));
+    assert_eq!((mid_relay_s, mid_relay_b), (3, 256 * 1024));
+    assert_eq!((slow_relay_s, slow_relay_b), (2, 192 * 1024));
+    assert!(lan_bytes > wan_bytes && wan_bytes > fast_relay_b);
+}
+
+/// 回归测试：30fps 1080P 连续帧（1 帧 IDR + 29 帧 P 帧）在流水线发送与接收保序门控下，
+/// 必须严格按 `1..=30` 递增顺序零丢帧送达，杜绝中间 P 帧丢失或乱序触发参考链断裂。
+#[tokio::test]
+async fn pipelined_loopback_30fps_delivers_ordered_p_frames_without_drops()
+-> Result<(), Box<dyn std::error::Error>> {
+    let host_ep = IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?;
+    let viewer_ep = IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?;
+    let host_addr = host_ep.local_peer_address()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    let (viewer_res, host_res) = tokio::join!(
+        viewer_ep.connect_peer(host_addr, deadline),
+        host_ep.accept_peer()
+    );
+    let viewer = viewer_res?;
+    let host = host_res?;
+
+    let recv_task = tokio::spawn(async move {
+        let mut seqs = Vec::with_capacity(30);
+        for _ in 0..30 {
+            match tokio::time::timeout(Duration::from_secs(3), viewer.recv_video_frame()).await {
+                Ok(Ok(Some(frame))) => seqs.push(frame.header.frame_seq),
+                _ => break,
+            }
+        }
+        (viewer, seqs)
+    });
+
+    let idr = vec![0xA5u8; 90 * 1024];
+    let delta = vec![0x5Au8; 12 * 1024];
+    for seq in 1..=30u64 {
+        let is_kf = seq == 1;
+        let payload = if is_kf { &idr } else { &delta };
+        let header = make_video_header(seq, is_kf, payload.len());
+        host.send_video_frame(&header, payload).await?;
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+
+    let (viewer, received_seqs) = recv_task.await?;
+    let expected: Vec<u64> = (1..=30).collect();
+    assert_eq!(
+        received_seqs, expected,
+        "流水线传输 30 帧连续码流必须严格有序且零丢失"
+    );
+
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    viewer.close("ordered test done", close_deadline).await?;
+    host.close("ordered test done", close_deadline).await?;
+    viewer_ep.shutdown(close_deadline).await?;
+    host_ep.shutdown(close_deadline).await?;
+    Ok(())
 }

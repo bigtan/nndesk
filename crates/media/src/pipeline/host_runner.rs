@@ -267,6 +267,7 @@ fn run_host_loop(ctx: HostLoopContext) {
     let mut encoded_scratch = Vec::with_capacity(256 * 1024);
     let mut cursor_tracker = CursorStateTracker::new();
     let mut frame_interval = target_frame_interval(config.target_fps);
+    let mut last_pipeline_shape: Option<EncoderPipelineShape> = None;
 
     while !stop_flag.load(Ordering::Acquire) {
         if drain_host_commands(
@@ -275,6 +276,7 @@ fn run_host_loop(ctx: HostLoopContext) {
             &mut encoder,
             &mut active_display_id,
             &mut frame_interval,
+            &mut last_pipeline_shape,
             &mut cursor_tracker,
         ) {
             break;
@@ -352,11 +354,7 @@ fn run_host_loop(ctx: HostLoopContext) {
                     }
                 }
 
-                let elapsed = tick_start.elapsed();
-                if elapsed < frame_interval && !stop_flag.load(Ordering::Acquire) {
-                    let sleep_for = (frame_interval - elapsed).min(Duration::from_millis(8));
-                    thread::sleep(sleep_for);
-                }
+                sleep_for_frame_pacing(tick_start, frame_interval, &stop_flag, &cmd_rx);
             }
             Err(err) => {
                 warn!("被控端采集发生错误：{err}");
@@ -367,6 +365,46 @@ fn run_host_loop(ctx: HostLoopContext) {
     let _ = active_display_id;
 }
 
+/// 编码管线结构签名（分辨率/色度/位深）：仅当该签名变化时热重配才需刷新 IDR，
+/// 纯 ABR 码率/帧率调节保持平滑连续 P 帧，避免每 250ms 触发超大关键帧风暴冲垮中继带宽。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EncoderPipelineShape {
+    width: u32,
+    height: u32,
+    chroma: nndesk_domain::ChromaSubsampling,
+    color_depth: nndesk_domain::ColorDepth,
+}
+
+impl EncoderPipelineShape {
+    /// 从 `EncoderConfig` 提取影响编码器会话重建的结构签名。
+    pub(crate) fn from_config(cfg: &EncoderConfig) -> Self {
+        Self {
+            width: cfg.width,
+            height: cfg.height,
+            chroma: cfg.chroma,
+            color_depth: cfg.color_depth,
+        }
+    }
+}
+
+/// 按目标帧间隔分片睡眠限速，确保 ABR 降至 30/20/15 fps 时真正按对应周期采集编码；
+/// 以 4ms 短片循环同时监听 `stop_flag` 与控制指令通道，兼顾精准帧率节流与毫秒级退出/切屏响应。
+pub(crate) fn sleep_for_frame_pacing(
+    tick_start: Instant,
+    frame_interval: Duration,
+    stop_flag: &AtomicBool,
+    cmd_rx: &Receiver<HostPipelineCommand>,
+) {
+    while !stop_flag.load(Ordering::Acquire) && cmd_rx.is_empty() {
+        let elapsed = tick_start.elapsed();
+        if elapsed >= frame_interval {
+            break;
+        }
+        let step = (frame_interval - elapsed).min(Duration::from_millis(4));
+        thread::sleep(step);
+    }
+}
+
 /// 非阻塞排空所有待处理控制指令；若收到 `Stop` 返回 `true`。
 fn drain_host_commands(
     cmd_rx: &Receiver<HostPipelineCommand>,
@@ -374,6 +412,7 @@ fn drain_host_commands(
     encoder: &mut Box<dyn VideoEncoder>,
     active_display_id: &mut u16,
     frame_interval: &mut Duration,
+    last_pipeline_shape: &mut Option<EncoderPipelineShape>,
     cursor_tracker: &mut CursorStateTracker,
 ) -> bool {
     while let Ok(cmd) = cmd_rx.try_recv() {
@@ -383,10 +422,16 @@ fn drain_host_commands(
             }
             HostPipelineCommand::Reconfigure(cfg) => {
                 *frame_interval = target_frame_interval(cfg.target_fps);
+                let next_shape = EncoderPipelineShape::from_config(&cfg);
+                let shape_changed = last_pipeline_shape.is_some_and(|prev| prev != next_shape);
+                *last_pipeline_shape = Some(next_shape);
                 if let Err(err) = encoder.reconfigure(&cfg) {
                     warn!("热重配编码器失败：{err}");
                 }
-                encoder.request_keyframe();
+                // 仅当分辨率/色度/位深变化时才补发 IDR；ABR 纯调码率与帧率不强插关键帧。
+                if shape_changed {
+                    encoder.request_keyframe();
+                }
             }
             HostPipelineCommand::SwitchDisplay(display_id) => {
                 if let Err(err) = capturer.select_display(display_id) {
