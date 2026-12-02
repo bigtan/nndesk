@@ -1,5 +1,8 @@
 //! QUIC 连接路径观测与滑动窗口链路统计采样（DirectLan / DirectWan / Relay / RTT / 丢包 / 码率）。
 //!
+//! 优先基于当前活跃路径的 `PathStats` 扣除 PLPMTUD MTU 探针包计算真实业务丢包率，
+//! 并在路径切换时自动重置滑动基线，避免历史旧路径丢包污染新打通路径的 ABR 决策。
+//!
 //! @author kongweiguang
 
 use std::{
@@ -9,14 +12,18 @@ use std::{
 
 use iroh::{
     TransportAddr,
-    endpoint::{Connection, PathStats},
+    endpoint::{Connection, PathId, PathStats},
 };
 use nndesk_application::ports::transport::PeerConnectionStats;
 use nndesk_domain::TransportPathKind;
 
+const MIN_STATS_WINDOW_SECS: f64 = 0.05;
+const MIN_RELIABLE_LOSS_SAMPLE_PACKETS: u64 = 5;
+
 /// 活跃连接路径实时快照。
 #[derive(Clone, Debug)]
 pub struct ConnectionPathSnapshot {
+    pub path_id: Option<PathId>,
     pub path_kind: TransportPathKind,
     pub rtt_ms: u32,
     pub path_stats: Option<PathStats>,
@@ -60,7 +67,7 @@ fn is_lan_ipv6(addr: Ipv6Addr) -> bool {
     addr.is_loopback() || (segments[0] & 0xfe00) == 0xfc00 || (segments[0] & 0xffc0) == 0xfe80
 }
 
-/// 从 Iroh `Connection` 采样当前选中的活跃网络路径类型与 RTT。
+/// 从 Iroh `Connection` 采样当前选中的活跃网络路径标识、类型与 RTT。
 pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
     let paths = conn.paths();
     let selected = paths
@@ -70,12 +77,14 @@ pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
 
     let Some(path) = selected else {
         return ConnectionPathSnapshot {
+            path_id: None,
             path_kind: TransportPathKind::Connecting,
             rtt_ms: 0,
             path_stats: None,
         };
     };
 
+    let path_id = Some(path.id());
     let path_kind = match path.remote_addr() {
         TransportAddr::Ip(socket_addr) => classify_ip_path_kind(socket_addr.ip()),
         TransportAddr::Relay(_) => TransportPathKind::Relay,
@@ -85,16 +94,49 @@ pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
     let rtt_ms = u32::try_from(stats.rtt.as_millis()).unwrap_or(u32::MAX);
 
     ConnectionPathSnapshot {
+        path_id,
         path_kind,
         rtt_ms,
         path_stats: Some(stats),
     }
 }
 
-/// 基于连接累计计数器计算实时窗口丢包率与上下行码率的滑动采样器。
+/// 提取当前活跃路径扣除 PLPMTUD MTU 探针后的有效已发包与真实丢包计数。
+///
+/// MTU 探针故意发送超长包检测黑洞，其丢失属于正常探测而非网络拥塞，必须剔除以防 ABR 误降码率。
+pub fn effective_path_packet_counters(stats: &PathStats) -> (u64, u64) {
+    let sent = stats.sent_packets.saturating_sub(stats.sent_plpmtud_probes);
+    let lost = stats.lost_packets.saturating_sub(stats.lost_plpmtud_probes);
+    (sent, lost.min(sent))
+}
+
+/// 根据单个采样窗口的增量发送/丢包计数计算实时丢包率（百分比 `[0.0, 100.0]`）。
+///
+/// - 无新发包时按 0.75 平滑衰减并在 `< 0.05%` 时归零，防止静态画面锁死历史丢包；
+/// - 极小包样本（`< 5` 包，如低频心跳）采用保守加权避免单包丢失制造 100% 伪尖刺；
+/// - 正常流媒体包量（`>= 5` 包）直接反映真实实时丢包比例。
+pub fn compute_window_loss_pct(delta_sent: u64, delta_lost: u64, prev_loss_pct: f32) -> f32 {
+    let prev = prev_loss_pct.clamp(0.0, 100.0);
+    if delta_sent == 0 {
+        let decayed = prev * 0.75;
+        return if decayed < 0.05 { 0.0 } else { decayed };
+    }
+    let bounded_lost = delta_lost.min(delta_sent);
+    let instant_pct =
+        ((bounded_lost as f64) / (delta_sent as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    if delta_sent < MIN_RELIABLE_LOSS_SAMPLE_PACKETS {
+        (prev * 0.6 + instant_pct * 0.4).clamp(0.0, 100.0)
+    } else {
+        instant_pct
+    }
+}
+
+/// 基于连接与活跃路径累计计数器计算实时窗口丢包率与上下行码率的滑动采样器。
 #[derive(Debug)]
 pub struct ConnectionStatsTracker {
     last_sample_at: Instant,
+    last_path_id: Option<PathId>,
+    last_path_kind: TransportPathKind,
     last_tx_bytes: u64,
     last_rx_bytes: u64,
     last_sent_packets: u64,
@@ -105,15 +147,23 @@ pub struct ConnectionStatsTracker {
 }
 
 impl ConnectionStatsTracker {
-    /// 以连接建立时刻的初始计数器构造统计采样器。
+    /// 以连接建立时刻的初始路径与计数器构造统计采样器。
     pub fn new(conn: &Connection) -> Self {
-        let stats = conn.stats();
+        let path = inspect_connection_path(conn);
+        let raw = conn.stats();
+        let (sent_packets, lost_packets) = path
+            .path_stats
+            .as_ref()
+            .map(effective_path_packet_counters)
+            .unwrap_or((raw.sent_packets, raw.lost_packets));
         Self {
             last_sample_at: Instant::now(),
-            last_tx_bytes: stats.udp_tx.bytes,
-            last_rx_bytes: stats.udp_rx.bytes,
-            last_sent_packets: stats.sent_packets,
-            last_lost_packets: stats.lost_packets,
+            last_path_id: path.path_id,
+            last_path_kind: path.path_kind,
+            last_tx_bytes: raw.udp_tx.bytes,
+            last_rx_bytes: raw.udp_rx.bytes,
+            last_sent_packets: sent_packets,
+            last_lost_packets: lost_packets,
             last_tx_kbps: 0,
             last_rx_kbps: 0,
             last_loss_pct: 0.0,
@@ -125,32 +175,42 @@ impl ConnectionStatsTracker {
         let path = inspect_connection_path(conn);
         let raw = conn.stats();
         let now = Instant::now();
+        let (cur_sent, cur_lost) = path
+            .path_stats
+            .as_ref()
+            .map(effective_path_packet_counters)
+            .unwrap_or((raw.sent_packets, raw.lost_packets));
+
+        // 活跃路径切换（如 Relay -> DirectLan）时立即重置丢包基线，避免旧路径历史丢包污染新路径。
+        if path.path_id != self.last_path_id || path.path_kind != self.last_path_kind {
+            self.last_path_id = path.path_id;
+            self.last_path_kind = path.path_kind;
+            self.last_sent_packets = cur_sent;
+            self.last_lost_packets = cur_lost;
+            self.last_loss_pct = 0.0;
+        }
+
         let elapsed_secs = now
             .saturating_duration_since(self.last_sample_at)
             .as_secs_f64();
 
         // 采样间隔至少 50ms 再刷新速率与丢包窗口，避免高频轮询产生除零尖刺。
-        if elapsed_secs >= 0.05 {
+        if elapsed_secs >= MIN_STATS_WINDOW_SECS {
             let delta_tx = raw.udp_tx.bytes.saturating_sub(self.last_tx_bytes);
             let delta_rx = raw.udp_rx.bytes.saturating_sub(self.last_rx_bytes);
-            let delta_sent = raw.sent_packets.saturating_sub(self.last_sent_packets);
-            let delta_lost = raw.lost_packets.saturating_sub(self.last_lost_packets);
+            let delta_sent = cur_sent.saturating_sub(self.last_sent_packets);
+            let delta_lost = cur_lost.saturating_sub(self.last_lost_packets);
 
             self.last_tx_kbps = bytes_to_kbps(delta_tx, elapsed_secs);
             self.last_rx_kbps = bytes_to_kbps(delta_rx, elapsed_secs);
-            if delta_sent > 0 {
-                let pct = ((delta_lost as f64) / (delta_sent as f64) * 100.0).clamp(0.0, 100.0);
-                self.last_loss_pct = pct as f32;
-            } else {
-                // 无新发包时缓慢衰减历史丢包，避免静态画面锁死高丢包状态。
-                self.last_loss_pct *= 0.8;
-            }
+            self.last_loss_pct =
+                compute_window_loss_pct(delta_sent, delta_lost, self.last_loss_pct);
 
             self.last_sample_at = now;
             self.last_tx_bytes = raw.udp_tx.bytes;
             self.last_rx_bytes = raw.udp_rx.bytes;
-            self.last_sent_packets = raw.sent_packets;
-            self.last_lost_packets = raw.lost_packets;
+            self.last_sent_packets = cur_sent;
+            self.last_lost_packets = cur_lost;
         }
 
         PeerConnectionStats {

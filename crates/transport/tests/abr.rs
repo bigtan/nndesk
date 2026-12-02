@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use nndesk_application::ports::transport::PeerConnectionStats;
 use nndesk_domain::{StreamProfile, TransportPathKind};
-use nndesk_transport::{AbrAdjustmentReason, AbrConfig, AbrController, AbrSample, CongestionLevel};
+use nndesk_transport::{
+    AbrAdjustmentReason, AbrConfig, AbrController, AbrSample, CongestionLevel,
+    compute_window_loss_pct,
+};
 
 /// 构造指定路径、RTT、丢包与丢帧反馈的采样输入。
 fn sample(
@@ -191,4 +194,159 @@ fn queue_backpressure_throttling_and_profile_reconfigure() {
     assert!(abr.current_bitrate_kbps() >= balanced.min_bitrate_kbps);
     assert!(abr.current_bitrate_kbps() <= balanced.max_bitrate_kbps);
     assert!(abr.current_fps() <= balanced.target_fps);
+}
+
+/// 验证丢包突增（0% -> 12%）与 RTT 瞬间飙升（5ms -> 180ms）在首拍即判定 Severe 并立即止血降码率。
+#[test]
+fn sudden_loss_spike_and_rtt_surge_back_off_on_first_sample() {
+    let mut abr = AbrController::new(AbrConfig {
+        min_bitrate_kbps: 1_500,
+        max_bitrate_kbps: 100_000,
+        initial_bitrate_kbps: 60_000,
+        min_fps: 30,
+        max_fps: 120,
+        ..AbrConfig::default()
+    });
+    let mut now = Instant::now();
+
+    // 建立稳定低延迟基线（5ms, 0% 丢包）。
+    let _ = abr.observe(&sample(TransportPathKind::DirectWan, 5, 0.0, 0, now));
+    now += Duration::from_millis(300);
+    let healthy_bitrate = abr.current_bitrate_kbps();
+
+    // 突发 12% 丢包 + 180ms RTT 飙升：首拍必须直接进入 Severe 并大幅止血（不能被慢 EMA 拖延）。
+    let first_spike = abr.observe(&sample(TransportPathKind::DirectWan, 180, 12.0, 0, now));
+    assert_eq!(first_spike.congestion_level, CongestionLevel::Severe);
+    assert!(first_spike.should_request_idr);
+    assert!(
+        first_spike.recommended_bitrate_kbps <= (healthy_bitrate as f32 * 0.60) as u32,
+        "12% 极端丢包首拍应快速止血，healthy={healthy_bitrate}, first_spike={}",
+        first_spike.recommended_bitrate_kbps
+    );
+
+    // 持续 15% 丢包下应迅速收敛至接近最低保护码率而不卡死在过高档位。
+    for _ in 0..8 {
+        now += Duration::from_millis(300);
+        let _ = abr.observe(&sample(TransportPathKind::DirectWan, 190, 15.0, 0, now));
+    }
+    assert!(
+        abr.current_bitrate_kbps() <= 4_000,
+        "持续 15% 丢包下应压低至安全低码率，实际={}",
+        abr.current_bitrate_kbps()
+    );
+    assert_eq!(abr.current_fps(), 30);
+}
+
+/// 验证从 `DirectLan(120fps)` 骤降至 `Relay` 且同时伴随 10% 丢包时，帧率与码率均被严格钳位在 Relay 上限内。
+#[test]
+fn direct_to_relay_with_simultaneous_loss_still_clamps_fps_and_bitrate() {
+    let mut abr = AbrController::new(AbrConfig {
+        min_bitrate_kbps: 1_500,
+        max_bitrate_kbps: 120_000,
+        initial_bitrate_kbps: 90_000,
+        relay_cap_bitrate_kbps: 10_000,
+        min_fps: 30,
+        max_fps: 120,
+        ..AbrConfig::default()
+    });
+    let mut now = Instant::now();
+
+    let _ = abr.observe(&sample(TransportPathKind::DirectLan, 3, 0.0, 0, now));
+    assert_eq!(abr.current_fps(), 120);
+
+    // 路径切至 Relay 同时携带 10% 丢包：必须同时触发拥塞降速且帧率严守 Relay <= 60fps 上限。
+    now += Duration::from_millis(300);
+    let decision = abr.observe(&sample(TransportPathKind::Relay, 95, 10.0, 0, now));
+    assert_eq!(decision.congestion_level, CongestionLevel::Severe);
+    assert!(decision.recommended_bitrate_kbps <= 10_000);
+    assert!(
+        decision.recommended_fps <= 60,
+        "跌落至 Relay 且伴随丢包时帧率绝不能超过 60fps，实际={}",
+        decision.recommended_fps
+    );
+}
+
+/// 验证严重拥塞后的冷却保持期与高抖动门禁可有效抑制锯齿震荡，待链路平稳后再平滑回升。
+#[test]
+fn high_jitter_and_post_congestion_cooldown_prevent_sawtooth_oscillation() {
+    let mut abr = AbrController::new(AbrConfig {
+        min_bitrate_kbps: 2_000,
+        max_bitrate_kbps: 60_000,
+        initial_bitrate_kbps: 30_000,
+        min_fps: 30,
+        max_fps: 120,
+        recovery_hold_ticks: 2,
+        jitter_hold_threshold_ms: 25.0,
+        ..AbrConfig::default()
+    });
+    let mut now = Instant::now();
+
+    // 建立稳定基线。
+    let _ = abr.observe(&sample(TransportPathKind::DirectWan, 15, 0.0, 0, now));
+    now += Duration::from_millis(300);
+
+    // 经历一次突发丢包降速。
+    let dropped = abr.observe(&sample(TransportPathKind::DirectWan, 160, 9.0, 0, now));
+    assert_eq!(dropped.congestion_level, CongestionLevel::Severe);
+    let post_drop_bitrate = dropped.recommended_bitrate_kbps;
+
+    // 紧接着切回干净低 RTT，冷却保持期（recovery_hold_ticks）内应先稳住码率不立刻反冲。
+    // 由于非对称 EMA 恢复较慢，先喂入干净样本让 smoothed_loss 与 smoothed_rtt 回到健康区后验证冷却与平稳恢复。
+    let mut saw_steady_hold = false;
+    let mut prev_bitrate = post_drop_bitrate;
+    for _ in 0..8 {
+        now += Duration::from_millis(300);
+        let d = abr.observe(&sample(TransportPathKind::DirectWan, 15, 0.0, 0, now));
+        if d.congestion_level == CongestionLevel::Healthy && d.reason == AbrAdjustmentReason::Steady
+        {
+            saw_steady_hold = true;
+            assert_eq!(d.recommended_bitrate_kbps, prev_bitrate);
+        }
+        prev_bitrate = d.recommended_bitrate_kbps;
+    }
+    assert!(
+        saw_steady_hold,
+        "从严重拥塞恢复时应经过冷却保持期避免锯齿震荡"
+    );
+
+    // 注入高抖动（15ms <-> 55ms 交替，未达严重拥塞但抖动剧烈），码率应保持克制不盲目飙升。
+    let before_jitter = abr.current_bitrate_kbps();
+    for idx in 0..6 {
+        now += Duration::from_millis(300);
+        let rtt = if idx % 2 == 0 { 55 } else { 15 };
+        let _ = abr.observe(&sample(TransportPathKind::DirectWan, rtt, 0.0, 0, now));
+    }
+    assert!(abr.smoothed_jitter_ms() >= 25.0);
+    assert!(
+        abr.current_bitrate_kbps() <= before_jitter,
+        "高抖动链路下不应盲目拉升码率：before={before_jitter}, after={}",
+        abr.current_bitrate_kbps()
+    );
+
+    // 抖动彻底平息后，码率应平滑恢复上升。
+    let after_jitter = abr.current_bitrate_kbps();
+    for _ in 0..12 {
+        now += Duration::from_millis(300);
+        let _ = abr.observe(&sample(TransportPathKind::DirectWan, 15, 0.0, 0, now));
+    }
+    assert!(abr.current_bitrate_kbps() > after_jitter);
+}
+
+/// 验证统计窗口丢包率函数：小包样本不产生 100% 伪尖刺、静默期平滑衰减归零、大样本精准还原丢包率。
+#[test]
+fn stats_window_loss_handles_small_samples_and_idle_decay() {
+    // 仅有 1 个心跳包丢失时，不应直接把 0% 拉成 100%，应平滑抑制在 40%。
+    let small_spike = compute_window_loss_pct(1, 1, 0.0);
+    assert!((small_spike - 40.0).abs() < 0.01);
+
+    // 正常流媒体大样本（100 发 12 丢）应精准反馈 12.0%。
+    let exact = compute_window_loss_pct(100, 12, 0.0);
+    assert!((exact - 12.0).abs() < 0.01);
+
+    // 静默无包期间逐步衰减直至完全归零。
+    let mut loss = exact;
+    for _ in 0..30 {
+        loss = compute_window_loss_pct(0, 0, loss);
+    }
+    assert_eq!(loss, 0.0);
 }

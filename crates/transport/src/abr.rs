@@ -1,7 +1,8 @@
 //! AIMD / GCC-Lite 自适应码率（ABR）与拥塞反馈控制器。
 //!
-//! 基于 Iroh QUIC 连接实时统计（路径类型、RTT、丢包率）与视频队列丢帧反馈，
-//! 平滑输出目标码率与推荐帧率，避免弱网抖动或 Relay 回落时产生剧烈震荡。
+//! 基于 Iroh QUIC 连接实时统计（路径类型、RTT、丢包率、抖动）与视频队列丢帧反馈，
+//! 采用非对称快降慢升滤波 + 拥塞冷却期，确保丢包突增/RTT 飙升/Relay 回落时首拍迅速止血，
+//! 链路恢复后平滑回升绝不产生锯齿震荡。
 //!
 //! @author kongweiguang
 
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use nndesk_application::ports::transport::PeerConnectionStats;
 use nndesk_domain::{StreamProfile, TransportPathKind};
 
-/// ABR 控制器调优参数，严格约束码率、帧率区间与升降速滞回节奏。
+/// ABR 控制器调优参数，严格约束码率、帧率区间、非对称滤波系数与滞回节奏。
 #[derive(Clone, Debug, PartialEq)]
 pub struct AbrConfig {
     pub min_bitrate_kbps: u32,
@@ -23,19 +24,26 @@ pub struct AbrConfig {
     pub relay_cap_bitrate_kbps: u32,
     pub mild_queue_delay_ms: f32,
     pub severe_queue_delay_ms: f32,
+    pub instant_severe_queue_delay_ms: f32,
     pub mild_loss_pct: f32,
     pub severe_loss_pct: f32,
+    pub instant_severe_loss_pct: f32,
+    pub extreme_loss_pct: f32,
+    pub jitter_hold_threshold_ms: f32,
     pub additive_increase_ratio: f32,
     pub mild_decrease_factor: f32,
     pub severe_decrease_factor: f32,
+    pub extreme_decrease_factor: f32,
     pub max_step_change_ratio: f32,
     pub ema_alpha: f32,
+    pub fast_degrade_alpha: f32,
     pub min_update_interval: Duration,
     pub fps_recovery_ticks: u8,
+    pub recovery_hold_ticks: u8,
 }
 
 impl Default for AbrConfig {
-    /// 返回适配 1080p/4K 实时远控的默认 ABR 配置。
+    /// 返回适配 1080p/4K 实时远控的默认 ABR 配置（快降止血、慢升防震荡）。
     fn default() -> Self {
         Self {
             min_bitrate_kbps: 1_500,
@@ -48,15 +56,22 @@ impl Default for AbrConfig {
             relay_cap_bitrate_kbps: 12_000,
             mild_queue_delay_ms: 35.0,
             severe_queue_delay_ms: 80.0,
+            instant_severe_queue_delay_ms: 120.0,
             mild_loss_pct: 2.0,
             severe_loss_pct: 5.0,
+            instant_severe_loss_pct: 8.0,
+            extreme_loss_pct: 10.0,
+            jitter_hold_threshold_ms: 25.0,
             additive_increase_ratio: 0.08,
             mild_decrease_factor: 0.88,
             severe_decrease_factor: 0.70,
+            extreme_decrease_factor: 0.55,
             max_step_change_ratio: 0.30,
             ema_alpha: 0.30,
+            fast_degrade_alpha: 0.65,
             min_update_interval: Duration::from_millis(250),
             fps_recovery_ticks: 4,
+            recovery_hold_ticks: 2,
         }
     }
 }
@@ -126,7 +141,14 @@ pub struct AbrDecision {
     pub reason: AbrAdjustmentReason,
 }
 
-/// 基于延迟梯度（GCC-Lite）与丢包反馈（AIMD）的自适应码率控制器。
+struct CongestionSignals {
+    smoothed_queue_delay_ms: f32,
+    instant_queue_delay_ms: f32,
+    instant_loss_pct: f32,
+    delta_dropped: u64,
+}
+
+/// 基于延迟梯度（GCC-Lite）、抖动感知与非对称 AIMD 的自适应码率控制器。
 #[derive(Clone, Debug)]
 pub struct AbrController {
     config: AbrConfig,
@@ -135,9 +157,12 @@ pub struct AbrController {
     last_path: TransportPathKind,
     baseline_rtt_ms: Option<f32>,
     smoothed_rtt_ms: Option<f32>,
+    last_raw_rtt_ms: Option<f32>,
+    smoothed_jitter_ms: f32,
     smoothed_loss_pct: f32,
     last_dropped_frames: u64,
     healthy_streak: u8,
+    cooldown_ticks: u8,
     last_update_at: Option<Instant>,
 }
 
@@ -155,9 +180,12 @@ impl AbrController {
             last_path: TransportPathKind::Connecting,
             baseline_rtt_ms: None,
             smoothed_rtt_ms: None,
+            last_raw_rtt_ms: None,
+            smoothed_jitter_ms: 0.0,
             smoothed_loss_pct: 0.0,
             last_dropped_frames: 0,
             healthy_streak: 0,
+            cooldown_ticks: 0,
             last_update_at: None,
         }
     }
@@ -195,7 +223,17 @@ impl AbrController {
         self.baseline_rtt_ms
     }
 
-    /// 输入一条新的链路采样，执行 GCC-Lite 排队延迟评估 + AIMD 平滑调速。
+    /// 返回当前平滑估算的 RTT 抖动（毫秒），供诊断高抖动抑制逻辑。
+    pub fn smoothed_jitter_ms(&self) -> f32 {
+        self.smoothed_jitter_ms
+    }
+
+    /// 返回当前平滑后的丢包率百分比。
+    pub fn smoothed_loss_pct(&self) -> f32 {
+        self.smoothed_loss_pct
+    }
+
+    /// 输入一条新的链路采样，执行 GCC-Lite 排队延迟/抖动评估与非对称 AIMD 平滑调速。
     pub fn observe(&mut self, sample: &AbrSample) -> AbrDecision {
         let path_changed =
             self.last_update_at.is_some() && sample.stats.path_kind != self.last_path;
@@ -208,7 +246,12 @@ impl AbrController {
             return AbrDecision {
                 recommended_bitrate_kbps: self.current_bitrate_kbps(),
                 recommended_fps: self.current_fps,
-                congestion_level: self.classify_congestion(0.0, 0),
+                congestion_level: self.classify_congestion(&CongestionSignals {
+                    smoothed_queue_delay_ms: 0.0,
+                    instant_queue_delay_ms: 0.0,
+                    instant_loss_pct: 0.0,
+                    delta_dropped: 0,
+                }),
                 should_request_idr: false,
                 reason: AbrAdjustmentReason::Throttled,
             };
@@ -221,25 +264,38 @@ impl AbrController {
         self.last_update_at = Some(sample.sampled_at);
 
         if path_changed {
-            // 路径发生切换（例如 Direct <-> Relay），重置基线 RTT 避免将新路径物理传播时延误判为排队拥塞。
+            // 路径切换时重置 RTT/抖动基线，避免把新路径固有传播时延误判为排队拥塞。
             self.baseline_rtt_ms = None;
             self.smoothed_rtt_ms = None;
+            self.last_raw_rtt_ms = None;
+            self.smoothed_jitter_ms = 0.0;
             self.healthy_streak = 0;
+            self.cooldown_ticks = 0;
         }
         self.last_path = sample.stats.path_kind;
 
-        let queue_delay_ms = self.update_rtt_and_loss(&sample.stats);
-        let congestion = self.classify_congestion(queue_delay_ms, delta_dropped);
+        let (smoothed_queue_delay_ms, instant_queue_delay_ms) =
+            self.update_rtt_jitter_and_loss(&sample.stats);
+        let signals = CongestionSignals {
+            smoothed_queue_delay_ms,
+            instant_queue_delay_ms,
+            instant_loss_pct: sample.stats.packet_loss_pct.clamp(0.0, 100.0),
+            delta_dropped,
+        };
+        let congestion = self.classify_congestion(&signals);
         let cap_kbps = self.config.path_bitrate_cap(sample.stats.path_kind) as f32;
         let floor_kbps = self.config.min_bitrate_kbps as f32;
 
         let (raw_target, reason, should_request_idr) =
-            self.compute_target_bitrate(congestion, delta_dropped, path_changed, cap_kbps);
+            self.compute_target_bitrate(congestion, &signals, path_changed, cap_kbps);
 
+        let is_extreme = signals.instant_loss_pct >= self.config.extreme_loss_pct
+            || self.smoothed_loss_pct >= self.config.extreme_loss_pct;
         let bounded_target = self.apply_smoothing_and_slew_limit(
             raw_target.clamp(floor_kbps, cap_kbps),
             congestion,
             path_changed,
+            is_extreme,
         );
         self.current_bitrate_kbps = bounded_target.clamp(floor_kbps, cap_kbps);
 
@@ -254,26 +310,47 @@ impl AbrController {
         }
     }
 
-    /// 使用指数滑动平均更新 RTT 与丢包率，并缓慢追踪最小基线 RTT 以估算排队延迟。
-    fn update_rtt_and_loss(&mut self, stats: &PeerConnectionStats) -> f32 {
-        let alpha = self.config.ema_alpha.clamp(0.05, 0.95);
+    /// 采用非对称 EMA 更新 RTT、相邻采样抖动与丢包率：恶化时快响应，恢复时慢收敛。
+    fn update_rtt_jitter_and_loss(&mut self, stats: &PeerConnectionStats) -> (f32, f32) {
+        let slow_alpha = self.config.ema_alpha.clamp(0.05, 0.95);
+        let fast_alpha = self.config.fast_degrade_alpha.clamp(slow_alpha, 0.95);
+
         let raw_loss = stats.packet_loss_pct.clamp(0.0, 100.0);
+        let loss_alpha = if raw_loss > self.smoothed_loss_pct {
+            fast_alpha
+        } else {
+            slow_alpha
+        };
         self.smoothed_loss_pct = if self.smoothed_rtt_ms.is_none() {
             raw_loss
         } else {
-            self.smoothed_loss_pct * (1.0 - alpha) + raw_loss * alpha
+            self.smoothed_loss_pct * (1.0 - loss_alpha) + raw_loss * loss_alpha
         };
 
         let rtt = stats.rtt_ms as f32;
+        if let Some(prev_raw) = self.last_raw_rtt_ms {
+            let delta_rtt = (rtt - prev_raw).abs();
+            let jitter_alpha = if delta_rtt > self.smoothed_jitter_ms {
+                fast_alpha
+            } else {
+                slow_alpha
+            };
+            self.smoothed_jitter_ms =
+                self.smoothed_jitter_ms * (1.0 - jitter_alpha) + delta_rtt * jitter_alpha;
+        }
+        self.last_raw_rtt_ms = Some(rtt);
+
         let smoothed_rtt = match self.smoothed_rtt_ms {
-            Some(prev) => prev * (1.0 - alpha) + rtt * alpha,
+            Some(prev) => {
+                let rtt_alpha = if rtt > prev { fast_alpha } else { slow_alpha };
+                prev * (1.0 - rtt_alpha) + rtt * rtt_alpha
+            }
             None => rtt,
         };
         self.smoothed_rtt_ms = Some(smoothed_rtt);
 
         let baseline = match self.baseline_rtt_ms {
             Some(prev) if rtt > 0.0 => {
-                // 当真实 RTT 下降时立即收紧基线，上升时极慢漂移防止永久误判。
                 if rtt < prev {
                     rtt
                 } else {
@@ -285,19 +362,23 @@ impl AbrController {
         };
         self.baseline_rtt_ms = Some(baseline);
 
-        (smoothed_rtt - baseline).max(0.0)
+        let smoothed_queue_delay = (smoothed_rtt - baseline).max(0.0);
+        let instant_queue_delay = (rtt - baseline).max(0.0);
+        (smoothed_queue_delay, instant_queue_delay)
     }
 
-    /// 结合平滑丢包率、排队延迟梯度与视频队列丢帧数判定当前拥塞等级。
-    fn classify_congestion(&self, queue_delay_ms: f32, delta_dropped: u64) -> CongestionLevel {
+    /// 结合平滑与瞬时突发丢包、排队延迟梯度及队列丢帧数判定当前拥塞等级。
+    fn classify_congestion(&self, signals: &CongestionSignals) -> CongestionLevel {
         if self.smoothed_loss_pct >= self.config.severe_loss_pct
-            || queue_delay_ms >= self.config.severe_queue_delay_ms
-            || delta_dropped >= 3
+            || signals.instant_loss_pct >= self.config.instant_severe_loss_pct
+            || signals.smoothed_queue_delay_ms >= self.config.severe_queue_delay_ms
+            || signals.instant_queue_delay_ms >= self.config.instant_severe_queue_delay_ms
+            || signals.delta_dropped >= 3
         {
             CongestionLevel::Severe
         } else if self.smoothed_loss_pct >= self.config.mild_loss_pct
-            || queue_delay_ms >= self.config.mild_queue_delay_ms
-            || delta_dropped >= 1
+            || signals.smoothed_queue_delay_ms >= self.config.mild_queue_delay_ms
+            || signals.delta_dropped >= 1
         {
             CongestionLevel::Mild
         } else {
@@ -305,28 +386,37 @@ impl AbrController {
         }
     }
 
-    /// 按 AIMD 原则计算本次采样的未平滑目标码率、原因及是否建议请求 IDR。
+    /// 按非对称 AIMD 与冷却期门禁计算本次未平滑目标码率、原因及是否建议请求 IDR。
     fn compute_target_bitrate(
         &mut self,
         congestion: CongestionLevel,
-        delta_dropped: u64,
+        signals: &CongestionSignals,
         path_changed: bool,
         cap_kbps: f32,
     ) -> (f32, AbrAdjustmentReason, bool) {
         match congestion {
             CongestionLevel::Severe => {
                 self.healthy_streak = 0;
-                let reason = if delta_dropped >= 3 {
+                self.cooldown_ticks = self.config.recovery_hold_ticks;
+                let reason = if signals.delta_dropped >= 3 {
                     AbrAdjustmentReason::QueueBackpressure
                 } else {
                     AbrAdjustmentReason::SevereCongestion
                 };
-                let target = self.current_bitrate_kbps * self.config.severe_decrease_factor;
+                let is_extreme = signals.instant_loss_pct >= self.config.extreme_loss_pct
+                    || self.smoothed_loss_pct >= self.config.extreme_loss_pct;
+                let factor = if is_extreme {
+                    self.config.extreme_decrease_factor
+                } else {
+                    self.config.severe_decrease_factor
+                };
+                let target = self.current_bitrate_kbps * factor;
                 (target, reason, true)
             }
             CongestionLevel::Mild => {
                 self.healthy_streak = 0;
-                let reason = if delta_dropped >= 1 {
+                self.cooldown_ticks = self.cooldown_ticks.max(1);
+                let reason = if signals.delta_dropped >= 1 {
                     AbrAdjustmentReason::QueueBackpressure
                 } else {
                     AbrAdjustmentReason::MildCongestion
@@ -335,15 +425,31 @@ impl AbrController {
                 (target, reason, false)
             }
             CongestionLevel::Healthy => {
-                self.healthy_streak = self.healthy_streak.saturating_add(1);
                 if path_changed {
+                    self.healthy_streak = 1;
                     let target = self.current_bitrate_kbps.min(cap_kbps);
                     return (target, AbrAdjustmentReason::PathChanged, true);
                 }
+                if self.cooldown_ticks > 0 {
+                    self.cooldown_ticks -= 1;
+                    return (
+                        self.current_bitrate_kbps.min(cap_kbps),
+                        AbrAdjustmentReason::Steady,
+                        false,
+                    );
+                }
+                if self.smoothed_jitter_ms >= self.config.jitter_hold_threshold_ms {
+                    // 高抖动期间暂缓拉升码率，防止在链路波动中引发锯齿震荡。
+                    return (
+                        self.current_bitrate_kbps.min(cap_kbps),
+                        AbrAdjustmentReason::Steady,
+                        false,
+                    );
+                }
+                self.healthy_streak = self.healthy_streak.saturating_add(1);
                 if self.current_bitrate_kbps >= cap_kbps - 1.0 {
                     return (cap_kbps, AbrAdjustmentReason::Steady, false);
                 }
-                // 加性增长（AI）：在低码率区间保留最小步进，保证恢复速度而不出现锯齿震荡。
                 let additive_step =
                     (self.current_bitrate_kbps * self.config.additive_increase_ratio).max(500.0);
                 let target = (self.current_bitrate_kbps + additive_step).min(cap_kbps);
@@ -352,19 +458,21 @@ impl AbrController {
         }
     }
 
-    /// 对目标码率施加单步最大变化比例限制，彻底消除剧烈锯齿抖动。
+    /// 对目标码率施加单步最大变化比例限制：极端丢包允许更快止血，健康回升严格限速。
     fn apply_smoothing_and_slew_limit(
         &self,
         target: f32,
         congestion: CongestionLevel,
         path_changed: bool,
+        is_extreme: bool,
     ) -> f32 {
         let current = self.current_bitrate_kbps;
         if current <= 0.0 {
             return target;
         }
-        // 发生严重拥塞或路径跌落（例如 Direct -> Relay）允许稍大的收敛步幅，健康回升严格限速。
-        let max_ratio = if matches!(congestion, CongestionLevel::Severe) || path_changed {
+        let max_ratio = if is_extreme {
+            self.config.max_step_change_ratio.max(0.45)
+        } else if matches!(congestion, CongestionLevel::Severe) || path_changed {
             self.config.max_step_change_ratio.max(0.35)
         } else {
             self.config.max_step_change_ratio
@@ -377,11 +485,10 @@ impl AbrController {
         }
     }
 
-    /// 带滞回门禁地调整目标帧率：拥塞时阶梯回退，连续多个健康周期后才阶梯恢复。
+    /// 带滞回门禁地调整目标帧率，并在全部分支末尾强制受当前路径 `path_max_fps` 钳位。
     fn update_target_fps(&mut self, congestion: CongestionLevel, path: TransportPathKind) {
         let path_max_fps = match path {
-            TransportPathKind::Relay => self.config.max_fps.min(60),
-            TransportPathKind::Connecting => self.config.max_fps.min(60),
+            TransportPathKind::Relay | TransportPathKind::Connecting => self.config.max_fps.min(60),
             TransportPathKind::DirectLan | TransportPathKind::DirectWan => self.config.max_fps,
         }
         .max(self.config.min_fps);
@@ -396,9 +503,9 @@ impl AbrController {
                 }
             }
             CongestionLevel::Healthy => {
-                if self.current_fps > path_max_fps {
-                    self.current_fps = path_max_fps;
-                } else if self.current_fps < path_max_fps
+                if self.current_fps < path_max_fps
+                    && self.cooldown_ticks == 0
+                    && self.smoothed_jitter_ms < self.config.jitter_hold_threshold_ms
                     && self.healthy_streak >= self.config.fps_recovery_ticks
                 {
                     self.current_fps = step_up_fps(self.current_fps, path_max_fps);
@@ -406,6 +513,7 @@ impl AbrController {
                 }
             }
         }
+        self.current_fps = self.current_fps.clamp(self.config.min_fps, path_max_fps);
     }
 }
 

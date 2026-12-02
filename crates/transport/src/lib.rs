@@ -14,7 +14,7 @@ pub mod video_queue;
 pub use abr::{
     AbrAdjustmentReason, AbrConfig, AbrController, AbrDecision, AbrSample, CongestionLevel,
 };
-pub use bulk_stream::IrohBulkStream;
+pub use bulk_stream::{BULK_WRITE_SLICE_BYTES, IrohBulkStream};
 pub use discovery::{
     LanDiscoveryConfig, MdnsLanDiscovery, NNDESK_MDNS_SERVICE_NAME,
     build_peer_address_from_endpoint, build_share_ticket, decode_mdns_user_data,
@@ -29,7 +29,10 @@ pub use nndesk_application::ports::transport::{
     BulkStream, DiscoveredLanPeer, IncomingVideoFrame, LanDiscovery, PeerAddress,
     PeerConnectionStats, PeerTransport, RelayPolicy, TransportEndpoint,
 };
-pub use stats::{ConnectionPathSnapshot, classify_ip_path_kind, inspect_connection_path};
+pub use stats::{
+    ConnectionPathSnapshot, classify_ip_path_kind, compute_window_loss_pct,
+    effective_path_packet_counters, inspect_connection_path,
+};
 pub use video_queue::{
     DEFAULT_MAX_PENDING_VIDEO_FRAMES, DEFAULT_VIDEO_FRAME_TIMEOUT, QueuedVideoFrame,
     VideoFrameBacklog, VideoQueueConfig, VideoQueueMetrics,

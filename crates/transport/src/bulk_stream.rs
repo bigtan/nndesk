@@ -1,6 +1,7 @@
 //! Plane 3 低优先级批量子流适配器与长度前缀帧读写辅助。
 //!
-//! 读写双方分别持有独立的 `SendStream` 与 `RecvStream` 异步锁，支持文件传输、端口映射和远端终端全双工并发。
+//! 读写双方分别持有独立的 `SendStream` 与 `RecvStream` 异步锁，支持文件传输、端口映射和远端终端全双工并发；
+//! 发送侧对大帧执行 16 KiB 温和切片与协作让出，配合低 QUIC 流优先级确保高优控制与视频帧永不被饿死。
 //!
 //! @author kongweiguang
 
@@ -13,10 +14,15 @@ use tokio::sync::Mutex;
 
 const LENGTH_PREFIX_BYTES: usize = 4;
 
+/// Plane 3 单次写入切片上限（16 KiB）：每片写完后主动让出一次调度片，
+/// 避免单条 4 MiB 文件块在满载灌流时抢占 Tokio worker 或塞满 QUIC 待发窗口导致 Plane 0/1/2 尾延迟抖动。
+pub const BULK_WRITE_SLICE_BYTES: usize = 16 * 1024;
+
 /// 基于 Iroh 独立低优先级 Bi-Stream 的 Plane 3 批量子流实现。
 pub struct IrohBulkStream {
     send: Mutex<SendStream>,
     recv: Mutex<RecvStream>,
+    write_slice_bytes: usize,
 }
 
 impl IrohBulkStream {
@@ -25,19 +31,43 @@ impl IrohBulkStream {
         Self {
             send: Mutex::new(send),
             recv: Mutex::new(recv),
+            write_slice_bytes: BULK_WRITE_SLICE_BYTES,
         }
+    }
+
+    /// 返回当前批量子流生效的单次写切片字节数，供诊断与压测确认 QoS 切片生效。
+    pub fn write_slice_bytes(&self) -> usize {
+        self.write_slice_bytes
     }
 }
 
 #[async_trait::async_trait]
 impl BulkStream for IrohBulkStream {
-    /// 将 `BulkFrame` 编码为 4 字节大端长度前缀帧并写入独立发送流。
+    /// 将 `BulkFrame` 编码为 4 字节大端长度前缀帧，并按 `write_slice_bytes` 温和切片写入低优先级流。
     async fn send_frame(&self, frame: &BulkFrame) -> Result<(), AppError> {
         let encoded = encode_bulk_frame(frame)?;
+        let slice_len = self.write_slice_bytes.max(1024);
         let mut send = self.send.lock().await;
-        send.write_all(&encoded)
-            .await
-            .map_err(|err| AppError::Transport(format!("发送批量流帧失败：{err}")))
+        if encoded.len() <= slice_len {
+            return send
+                .write_all(&encoded)
+                .await
+                .map_err(|err| AppError::Transport(format!("发送批量流帧失败：{err}")));
+        }
+
+        let mut offset = 0usize;
+        while offset < encoded.len() {
+            let end = (offset + slice_len).min(encoded.len());
+            send.write_all(&encoded[offset..end])
+                .await
+                .map_err(|err| AppError::Transport(format!("发送批量流帧切片失败：{err}")))?;
+            offset = end;
+            if offset < encoded.len() {
+                // 温和让出调度片，保证高优 Plane 0 控制与 Plane 2 视频帧在满速传文件期间持续获得发送机会。
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(())
     }
 
     /// 从独立接收流读取下一条完整 `BulkFrame`；对端优雅关闭返回 `Ok(None)`。
