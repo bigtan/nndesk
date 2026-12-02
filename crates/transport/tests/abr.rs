@@ -410,3 +410,33 @@ fn relay_default_cap_high_rtt_throttling_and_initial_bitrate_for_path() {
     let lan_init = initial_bitrate_for_path(&balanced, TransportPathKind::DirectLan, 3);
     assert!(lan_init > relay_low_rtt);
 }
+
+/// 验证海外慢速 Relay 出现极端高延迟（如 4165ms）时，ABR 可突破 2000kbps 常规下限压降至 <= 500kbps & 15fps 排空缓冲，
+/// 打洞升级至 DirectWan 后立即恢复高码率与流畅帧率。
+#[test]
+fn relay_extreme_rtt_breaks_profile_floor_to_drain_bufferbloat() {
+    let balanced = StreamProfile::balanced();
+    assert_eq!(balanced.min_bitrate_kbps, 2_000);
+    assert!(initial_bitrate_for_path(&balanced, TransportPathKind::Relay, 1_500) <= 500);
+
+    let mut abr = AbrController::from_profile(&balanced);
+    let mut now = Instant::now();
+    for _ in 0..8 {
+        let _ = abr.observe(&sample(TransportPathKind::Relay, 4_165, 0.0, 0, now));
+        now += Duration::from_millis(300);
+    }
+    assert!(
+        abr.current_bitrate_kbps() <= 500,
+        "4165ms 极端慢中继必须突破 2000kbps 下限排空缓冲，实际={}",
+        abr.current_bitrate_kbps()
+    );
+    assert_eq!(abr.current_fps(), 15);
+
+    // 升级为公网 P2P 直连（28ms RTT）后，码率应迅速恢复至正常区间以上且帧率回升。
+    for _ in 0..16 {
+        let _ = abr.observe(&sample(TransportPathKind::DirectWan, 28, 0.0, 0, now));
+        now += Duration::from_millis(300);
+    }
+    assert!(abr.current_bitrate_kbps() >= balanced.min_bitrate_kbps);
+    assert!(abr.current_fps() >= 30);
+}

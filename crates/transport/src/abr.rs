@@ -11,6 +11,12 @@ use std::time::{Duration, Instant};
 use nndesk_application::ports::transport::PeerConnectionStats;
 use nndesk_domain::{StreamProfile, TransportPathKind};
 
+/// Relay / Connecting 极端高延迟（>= 500ms）下的紧急保活码率下限（kbps），
+/// 允许在慢速海外中继上突破常规 `min_bitrate_kbps`（如 2 Mbps）排空数秒级缓冲膨胀并避免饿死 QNT 打洞信令。
+const RELAY_EMERGENCY_MIN_BITRATE_KBPS: u32 = 350;
+/// Relay 极端高延迟下的紧急保活帧率下限（fps）。
+const RELAY_EMERGENCY_MIN_FPS: u16 = 15;
+
 /// ABR 控制器调优参数，严格约束码率、帧率区间、非对称滤波系数与滞回节奏。
 #[derive(Clone, Debug, PartialEq)]
 pub struct AbrConfig {
@@ -101,36 +107,52 @@ impl AbrConfig {
         raw_cap.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
     }
 
-    /// 结合传输路径与绝对 RTT 计算有效码率上限：解决 Relay 稳态高 RTT 时 `queue_delay == 0` 盲目拉高码率的问题。
+    /// 结合传输路径与绝对 RTT 计算有效码率上限：解决 Relay 稳态高 RTT 时 `queue_delay == 0` 盲目拉高码率，
+    /// 以及海外慢速中继 RTT >= 500ms/1000ms 时被 `min_bitrate_kbps = 2000` 锁死引发数秒缓冲膨胀的问题。
     pub fn effective_path_bitrate_cap(&self, path: TransportPathKind, rtt_ms: u32) -> u32 {
         let base = self.path_bitrate_cap(path);
-        let rtt_adjusted = match path {
+        let emergency_floor = self
+            .min_bitrate_kbps
+            .min(RELAY_EMERGENCY_MIN_BITRATE_KBPS)
+            .min(self.max_bitrate_kbps);
+        match path {
             TransportPathKind::Relay => {
-                if rtt_ms >= 250 {
+                if rtt_ms >= 1_000 {
+                    base.min(500).clamp(emergency_floor, self.max_bitrate_kbps)
+                } else if rtt_ms >= 500 {
+                    base.min(1_000)
+                        .clamp(emergency_floor, self.max_bitrate_kbps)
+                } else if rtt_ms >= 250 {
                     base.min(2_000)
+                        .clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
                 } else if rtt_ms >= 150 {
                     base.min(3_000)
+                        .clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
                 } else {
-                    base
+                    base.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
                 }
             }
             TransportPathKind::Connecting => {
-                if rtt_ms >= 250 {
+                if rtt_ms >= 1_000 {
+                    base.min(500).clamp(emergency_floor, self.max_bitrate_kbps)
+                } else if rtt_ms >= 500 {
+                    base.min(1_000)
+                        .clamp(emergency_floor, self.max_bitrate_kbps)
+                } else if rtt_ms >= 250 {
                     base.min(2_000)
+                        .clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
                 } else {
-                    base
+                    base.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
                 }
             }
             TransportPathKind::DirectWan => {
-                if rtt_ms >= 250 {
-                    base.min(8_000)
-                } else {
-                    base
-                }
+                let rtt_adjusted = if rtt_ms >= 250 { base.min(8_000) } else { base };
+                rtt_adjusted.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
             }
-            TransportPathKind::DirectLan => base,
-        };
-        rtt_adjusted.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
+            TransportPathKind::DirectLan => {
+                base.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps)
+            }
+        }
     }
 }
 
@@ -156,9 +178,19 @@ pub fn initial_bitrate_for_path(
         TransportPathKind::Connecting => 2_500,
         TransportPathKind::DirectLan | TransportPathKind::DirectWan => config.initial_bitrate_kbps,
     };
-    preferred
-        .min(cap)
-        .clamp(config.min_bitrate_kbps, config.max_bitrate_kbps)
+    let floor = if matches!(
+        path,
+        TransportPathKind::Relay | TransportPathKind::Connecting
+    ) && rtt_ms >= 500
+    {
+        config
+            .min_bitrate_kbps
+            .min(RELAY_EMERGENCY_MIN_BITRATE_KBPS)
+            .min(config.max_bitrate_kbps)
+    } else {
+        config.min_bitrate_kbps
+    };
+    preferred.min(cap).clamp(floor, config.max_bitrate_kbps)
 }
 
 /// 采样到的实时链路拥塞等级。
@@ -346,12 +378,24 @@ impl AbrController {
             .config
             .effective_path_bitrate_cap(sample.stats.path_kind, sample.stats.rtt_ms)
             as f32;
-        let floor_kbps = self.config.min_bitrate_kbps as f32;
+        let relay_emergency = matches!(
+            sample.stats.path_kind,
+            TransportPathKind::Relay | TransportPathKind::Connecting
+        ) && sample.stats.rtt_ms >= 500;
+        let floor_kbps = if relay_emergency {
+            self.config
+                .min_bitrate_kbps
+                .min(RELAY_EMERGENCY_MIN_BITRATE_KBPS)
+                .min(self.config.max_bitrate_kbps) as f32
+        } else {
+            self.config.min_bitrate_kbps as f32
+        };
 
         let (raw_target, reason, should_request_idr) =
             self.compute_target_bitrate(congestion, &signals, path_changed, cap_kbps);
 
-        let is_extreme = signals.instant_loss_pct >= self.config.extreme_loss_pct
+        let is_extreme = relay_emergency
+            || signals.instant_loss_pct >= self.config.extreme_loss_pct
             || self.smoothed_loss_pct >= self.config.extreme_loss_pct;
         let bounded_target = self.apply_smoothing_and_slew_limit(
             raw_target.clamp(floor_kbps, cap_kbps),
@@ -547,16 +591,30 @@ impl AbrController {
         }
     }
 
-    /// 带滞回门禁地调整目标帧率，并按路径类型与绝对 RTT 严格钳位 `path_max_fps`。
+    /// 带滞回门禁地调整目标帧率，并按路径类型与绝对 RTT 严格钳位 `path_max_fps`（极端慢中继允许降至 15–20 fps 保活）。
     fn update_target_fps(
         &mut self,
         congestion: CongestionLevel,
         path: TransportPathKind,
         rtt_ms: u32,
     ) {
+        let effective_min_fps = if matches!(
+            path,
+            TransportPathKind::Relay | TransportPathKind::Connecting
+        ) && rtt_ms >= 500
+        {
+            self.config.min_fps.min(RELAY_EMERGENCY_MIN_FPS)
+        } else {
+            self.config.min_fps
+        };
+
         let path_max_fps = match path {
             TransportPathKind::Relay | TransportPathKind::Connecting => {
-                if rtt_ms >= 250 {
+                if rtt_ms >= 1_000 {
+                    self.config.max_fps.min(15)
+                } else if rtt_ms >= 500 {
+                    self.config.max_fps.min(20)
+                } else if rtt_ms >= 250 {
                     self.config.max_fps.min(30)
                 } else if rtt_ms >= 150 {
                     self.config.max_fps.min(45)
@@ -566,15 +624,15 @@ impl AbrController {
             }
             TransportPathKind::DirectLan | TransportPathKind::DirectWan => self.config.max_fps,
         }
-        .max(self.config.min_fps);
+        .max(effective_min_fps);
 
         match congestion {
             CongestionLevel::Severe => {
-                self.current_fps = step_down_fps(self.current_fps, self.config.min_fps);
+                self.current_fps = step_down_fps(self.current_fps, effective_min_fps);
             }
             CongestionLevel::Mild => {
                 if self.current_fps > 60 {
-                    self.current_fps = step_down_fps(self.current_fps, self.config.min_fps);
+                    self.current_fps = step_down_fps(self.current_fps, effective_min_fps);
                 }
             }
             CongestionLevel::Healthy => {
@@ -588,7 +646,7 @@ impl AbrController {
                 }
             }
         }
-        self.current_fps = self.current_fps.clamp(self.config.min_fps, path_max_fps);
+        self.current_fps = self.current_fps.clamp(effective_min_fps, path_max_fps);
     }
 }
 

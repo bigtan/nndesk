@@ -3,7 +3,7 @@
 //! @author kongweiguang
 
 use std::{
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
     time::{Duration, Instant},
 };
@@ -17,9 +17,10 @@ use nndesk_domain::{DeviceOs, EndpointIdentity, TransportPathKind};
 use nndesk_transport::{
     CustomRelayHint, EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
     RelayConnectionSnapshot, RelayPolicy, ValidatedRelayMode, build_share_ticket,
-    classify_ip_path_kind, decode_mdns_user_data, diagnose_connect_failure, encode_mdns_user_data,
-    normalize_http_proxy_url, parse_share_ticket, parse_windows_proxy_server,
-    peer_address_to_endpoint_addr, validate_relay_policy,
+    build_stun_binding_request, classify_ip_path_kind, decode_mdns_user_data,
+    diagnose_connect_failure, encode_mdns_user_data, normalize_http_proxy_url, parse_share_ticket,
+    parse_stun_binding_response, parse_windows_proxy_server, peer_address_to_endpoint_addr,
+    select_cone_external_addr, validate_relay_policy,
 };
 
 /// 验证三态 `RelayPolicy` 的解析、去重与非法配置拦截规则。
@@ -378,4 +379,60 @@ fn diagnose_connect_failure_covers_all_wan_root_causes() -> Result<(), Box<dyn s
     assert!(missing_relay_msg.contains("未附带中继地址"));
     assert!(missing_relay_msg.contains("nnd1:"));
     Ok(())
+}
+
+/// 验证 RFC 5389 STUN 报文编解码、事务 ID 校验及锥形/对称型 NAT 候选筛选逻辑。
+#[test]
+fn stun_rfc5389_request_response_and_cone_nat_selection() {
+    let tx_id = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let req = build_stun_binding_request(tx_id);
+    assert_eq!(&req[0..2], &[0x00, 0x01]);
+    assert_eq!(&req[4..8], &0x2112_A442u32.to_be_bytes());
+    assert_eq!(&req[8..20], &tx_id);
+
+    // 构造含 XOR-MAPPED-ADDRESS (61.183.115.203:51486) 的合法 STUN Binding Success 响应。
+    let ip = Ipv4Addr::new(61, 183, 115, 203);
+    let port: u16 = 51_486;
+    let x_port = port ^ 0x2112;
+    let cookie = 0x2112_A442u32.to_be_bytes();
+    let ip_bytes = ip.octets();
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&0x0101u16.to_be_bytes());
+    resp.extend_from_slice(&12u16.to_be_bytes());
+    resp.extend_from_slice(&cookie);
+    resp.extend_from_slice(&tx_id);
+    // Attribute: XOR-MAPPED-ADDRESS (0x0020), len 8
+    resp.extend_from_slice(&0x0020u16.to_be_bytes());
+    resp.extend_from_slice(&8u16.to_be_bytes());
+    resp.push(0x00);
+    resp.push(0x01); // IPv4
+    resp.extend_from_slice(&x_port.to_be_bytes());
+    for i in 0..4 {
+        resp.push(ip_bytes[i] ^ cookie[i]);
+    }
+
+    let expected = SocketAddr::new(IpAddr::V4(ip), port);
+    assert_eq!(parse_stun_binding_response(&resp, &tx_id), Some(expected));
+    let wrong_tx = [9u8; 12];
+    assert_eq!(parse_stun_binding_response(&resp, &wrong_tx), None);
+
+    // 1. 两台 STUN 返回完全一致公网 IP:Port -> 确认锥形 NAT（即便与本地端口不同也可复用热映射）。
+    assert_eq!(
+        select_cone_external_addr(40_000, &[expected, expected]),
+        Some((expected, true))
+    );
+    // 2. 单台响应且 1:1 端口保持 -> 允许注入。
+    assert_eq!(
+        select_cone_external_addr(port, &[expected]),
+        Some((expected, false))
+    );
+    // 3. 两台返回不同端口（对称型 NAT）-> 拒绝注入避免污染打洞候选。
+    let other_port = SocketAddr::new(IpAddr::V4(ip), 60_404);
+    assert_eq!(
+        select_cone_external_addr(port, &[expected, other_port]),
+        None
+    );
+    // 4. 私有/CGNAT 地址 -> 过滤丢弃。
+    let cgnat = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2)), port);
+    assert_eq!(select_cone_external_addr(port, &[cgnat, cgnat]), None);
 }

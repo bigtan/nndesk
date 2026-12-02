@@ -3,7 +3,7 @@
 //! @author kongweiguang
 
 use std::{
-    net::Ipv4Addr,
+    net::{Ipv4Addr, Ipv6Addr},
     str::FromStr,
     sync::{
         RwLock as StdRwLock,
@@ -14,7 +14,7 @@ use std::{
 
 use iroh::{
     Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher as _,
-    endpoint::{QuicTransportConfig, VarInt, presets},
+    endpoint::{BindOpts, QuicTransportConfig, VarInt, presets},
     tls::CaTlsConfig,
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
@@ -35,6 +35,7 @@ use crate::{
     multiplexer::IrohPeerTransport,
     proxy::{normalize_http_proxy_url, resolve_system_http_proxy},
     stats::classify_ip_path_kind,
+    stun::{StunNatProbeResult, probe_domestic_stun_mapping},
     video_queue::VideoQueueConfig,
 };
 
@@ -159,6 +160,10 @@ pub struct EndpointConfig {
     /// 为 `true` 时若超过 `online_timeout` 仍未连上 Home Relay 则直接失败；
     /// 为 `false`（默认）时仅记录告警并允许端点降级启动，由 Iroh 在后台自动重连。
     pub strict_online_check: bool,
+    /// 是否在 `DefaultN0` 非环回模式下启用国内 STUN 锥形 NAT 探测并注入真实国内公网直连候选地址。
+    ///
+    /// 可有效绕过海外代理分流对 N0 QAD 探测的污染，让处于透明代理/旁路由环境下的双国内家庭网秒级打通 P2P 直连。
+    pub enable_domestic_stun_probe: bool,
     /// 仅绑定 `127.0.0.1:0` 环回套接字（适用于本机环回与自动化集成测试）。
     pub bind_loopback_only: bool,
     /// Plane 2 视频零积压队列配置，传递给该端点建链后的全部 `IrohPeerTransport`。
@@ -177,6 +182,7 @@ impl Default for EndpointConfig {
             enable_mdns: true,
             online_timeout: DEFAULT_ONLINE_TIMEOUT,
             strict_online_check: false,
+            enable_domestic_stun_probe: true,
             bind_loopback_only: false,
             video_queue: VideoQueueConfig::default(),
         }
@@ -195,6 +201,7 @@ impl EndpointConfig {
             enable_mdns: false,
             online_timeout: Duration::ZERO,
             strict_online_check: false,
+            enable_domestic_stun_probe: false,
             bind_loopback_only: true,
             video_queue: VideoQueueConfig::default(),
         }
@@ -239,6 +246,12 @@ impl EndpointConfig {
     /// 配置中继预热超时后是否直接阻断启动（默认 `false`，避免国内弱网/离线时桌面程序静默闪退）。
     pub fn with_strict_online_check(mut self, strict: bool) -> Self {
         self.strict_online_check = strict;
+        self
+    }
+
+    /// 配置是否启用国内 STUN 锥形 NAT 探测（仅 `DefaultN0` 非环回模式生效）。
+    pub fn with_domestic_stun_probe(mut self, enabled: bool) -> Self {
+        self.enable_domestic_stun_probe = enabled;
         self
     }
 
@@ -598,9 +611,10 @@ impl TransportEndpoint for IrohTransportEndpoint {
     }
 }
 
-/// 按校验后的中继策略与自定义 QAD/证书提示构造底层 `iroh::Endpoint`：
-/// - `DefaultN0` 使用 `presets::N0` 并启用官方中继与打洞，自动继承环境变量或 Windows 系统 HTTP 代理；
-/// - `Custom` / `Disabled` 严格使用 `presets::Minimal`，避免向公共 N0 DNS/Pkarr 发起隐式外联；
+/// 按校验后的中继策略、国内 STUN 探测与自定义 QAD/证书提示构造底层 `iroh::Endpoint`：
+/// - `DefaultN0` 使用 `presets::N0` 并启用官方中继与打洞，自动继承环境变量或 Windows 系统 HTTP 代理，
+///   同时在非环回模式下执行国内 STUN 并发探测并复用同一本地 IPv4 端口注入真实国内公网 `external_addr`；
+/// - `Custom` / `Disabled` 严格使用 `presets::Minimal`，避免向公共 N0 DNS/Pkarr 或公网 STUN 发起隐式外联；
 /// - `Custom` 模式按 `hint` 写入自定义 QAD 端口（缺省为 `7842`）并叠加额外信任根证书用于精确证书固定。
 async fn bind_raw_endpoint(
     secret_key: &SecretKey,
@@ -608,6 +622,75 @@ async fn bind_raw_endpoint(
     mode: &ValidatedRelayMode,
     hint: &CustomRelayHint,
 ) -> Result<Endpoint, AppError> {
+    let stun_probe = if matches!(mode, ValidatedRelayMode::DefaultN0)
+        && !config.bind_loopback_only
+        && config.enable_domestic_stun_probe
+    {
+        probe_domestic_stun_mapping().await
+    } else {
+        None
+    };
+
+    let endpoint = if let Some(probe) = stun_probe {
+        let builder = build_endpoint_builder(secret_key, config, mode, hint, Some(probe))?;
+        match builder.bind().await {
+            Ok(ep) => ep,
+            Err(err) => {
+                warn!(
+                    local_port = probe.local_port,
+                    error = %err,
+                    "复用 STUN 探测 UDP 端口绑定失败，已自动回退随机端口继续启动"
+                );
+                build_endpoint_builder(secret_key, config, mode, hint, None)?
+                    .bind()
+                    .await
+                    .map_err(|bind_err| {
+                        AppError::Transport(format!("绑定本地 Iroh 端点失败：{bind_err}"))
+                    })?
+            }
+        }
+    } else {
+        build_endpoint_builder(secret_key, config, mode, hint, None)?
+            .bind()
+            .await
+            .map_err(|err| AppError::Transport(format!("绑定本地 Iroh 端点失败：{err}")))?
+    };
+
+    if mode.allows_relay()
+        && !config.online_timeout.is_zero()
+        && tokio::time::timeout(config.online_timeout, endpoint.online())
+            .await
+            .is_err()
+    {
+        if config.strict_online_check {
+            // 严格模式下超时后立即关闭刚绑定的端点，防止失败路径泄漏 UDP 套接字与后台任务。
+            if tokio::time::timeout(Duration::from_secs(1), endpoint.close())
+                .await
+                .is_err()
+            {
+                spawn_bounded_endpoint_close(endpoint);
+            }
+            return Err(AppError::Timeout("等待 Home Relay 上线超时".to_owned()));
+        }
+        let snap = inspect_relay_connection(&endpoint);
+        warn!(
+            wait_ms = config.online_timeout.as_millis() as u64,
+            last_error = ?snap.last_error,
+            "Home Relay 在预热窗口内尚未完成握手，端点已降级就绪并将由 Iroh 在后台自动重连"
+        );
+    }
+
+    Ok(endpoint)
+}
+
+/// 组装 `iroh::endpoint::Builder`，集中处理代理、自定义中继证书固定、环回与 STUN 端口复用绑定。
+fn build_endpoint_builder(
+    secret_key: &SecretKey,
+    config: &EndpointConfig,
+    mode: &ValidatedRelayMode,
+    hint: &CustomRelayHint,
+    stun_probe: Option<StunNatProbeResult>,
+) -> Result<iroh::endpoint::Builder, AppError> {
     let mut builder = match mode {
         ValidatedRelayMode::DefaultN0 => {
             let mut b = Endpoint::builder(presets::N0);
@@ -674,6 +757,17 @@ async fn bind_raw_endpoint(
             .clear_ip_transports()
             .bind_addr((Ipv4Addr::LOCALHOST, 0))
             .map_err(|err| AppError::Transport(format!("配置环回监听地址失败：{err}")))?;
+    } else if let Some(probe) = stun_probe {
+        builder = builder
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::UNSPECIFIED, probe.local_port))
+            .map_err(|err| AppError::Transport(format!("绑定 STUN 复用 IPv4 端口失败：{err}")))?
+            .bind_addr_with_opts(
+                (Ipv6Addr::UNSPECIFIED, 0),
+                BindOpts::default().set_is_required(false),
+            )
+            .map_err(|err| AppError::Transport(format!("配置可选 IPv6 监听地址失败：{err}")))?
+            .external_addr(probe.external_addr);
     }
 
     if config.enable_mdns {
@@ -681,36 +775,7 @@ async fn bind_raw_endpoint(
             .address_lookup(MdnsAddressLookup::builder().service_name(NNDESK_MDNS_SERVICE_NAME));
     }
 
-    let endpoint = builder
-        .bind()
-        .await
-        .map_err(|err| AppError::Transport(format!("绑定本地 Iroh 端点失败：{err}")))?;
-
-    if mode.allows_relay()
-        && !config.online_timeout.is_zero()
-        && tokio::time::timeout(config.online_timeout, endpoint.online())
-            .await
-            .is_err()
-    {
-        if config.strict_online_check {
-            // 严格模式下超时后立即关闭刚绑定的端点，防止失败路径泄漏 UDP 套接字与后台任务。
-            if tokio::time::timeout(Duration::from_secs(1), endpoint.close())
-                .await
-                .is_err()
-            {
-                spawn_bounded_endpoint_close(endpoint);
-            }
-            return Err(AppError::Timeout("等待 Home Relay 上线超时".to_owned()));
-        }
-        let snap = inspect_relay_connection(&endpoint);
-        warn!(
-            wait_ms = config.online_timeout.as_millis() as u64,
-            last_error = ?snap.last_error,
-            "Home Relay 在预热窗口内尚未完成握手，端点已降级就绪并将由 Iroh 在后台自动重连"
-        );
-    }
-
-    Ok(endpoint)
+    Ok(builder)
 }
 
 /// 读取底层 `iroh::Endpoint` 的实时 Home Relay 连接状态与公网直连地址数量。

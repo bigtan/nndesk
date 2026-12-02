@@ -9,6 +9,7 @@ pub mod endpoint;
 pub mod multiplexer;
 pub mod proxy;
 pub mod stats;
+pub mod stun;
 pub mod video_plane;
 pub mod video_queue;
 
@@ -36,6 +37,10 @@ pub use proxy::{normalize_http_proxy_url, parse_windows_proxy_server, resolve_sy
 pub use stats::{
     ConnectionPathSnapshot, classify_ip_path_kind, compute_window_loss_pct,
     effective_path_packet_counters, inspect_connection_path,
+};
+pub use stun::{
+    DEFAULT_DOMESTIC_STUN_SERVERS, StunNatProbeResult, build_stun_binding_request,
+    parse_stun_binding_response, probe_domestic_stun_mapping, select_cone_external_addr,
 };
 pub use video_queue::{
     DEFAULT_MAX_PENDING_VIDEO_FRAMES, DEFAULT_VIDEO_FRAME_TIMEOUT, QueuedVideoFrame,
