@@ -591,12 +591,15 @@ impl VideoEncoder for NvencNativeEncoder {
             && self.config.color_depth == cfg.color_depth;
         if same_pipeline {
             let (mean_bps, max_bps, vbv_bits) = compute_rate_control_budget(cfg);
+            let fps = u32::from(cfg.target_fps.clamp(1, 240));
             self.enc_cfg.write_u32(60, mean_bps);
             self.enc_cfg.write_u32(64, max_bps);
             if self.caps_custom_vbv {
                 self.enc_cfg.write_u32(68, vbv_bits);
                 self.enc_cfg.write_u32(72, vbv_bits);
             }
+            // 同步更新 NVENC 帧率分子（frameRateNum）：避免 ABR 降至 30fps 后仍按 60fps 分配单帧比特预算造成画质腰斩。
+            self.init_params.write_u32(52, fps);
             self.init_params.write_ptr(88, self.enc_cfg.as_ptr());
 
             let mut reconf = NvEncBuf::<1824>::with_version(NV_ENC_RECONFIGURE_PARAMS_VER);

@@ -249,11 +249,139 @@ struct HostLoopContext {
     counters: Arc<SharedHostCounters>,
 }
 
-/// 被控端媒体专用线程主循环：处理控制指令 → 采集画面 → 编码输出 → 回收帧内存。
+/// 画面从动态转为静止后自动补编的细化 P 帧数量：消除运动末帧残留的低画质模糊，随后恢复 0fps 静默省流。
+pub(crate) const STILL_FRAME_REFINEMENT_COUNT: u8 = 3;
+/// 静帧细化补帧的最小时间间隔（65ms），让编码器 VBV 与网络队列充分排空后以极低 QP 洗清画面文字细节。
+pub(crate) const STILL_FRAME_REFINEMENT_INTERVAL: Duration = Duration::from_millis(65);
+
+/// 被控端媒体线程跨帧可变运行状态，聚合帧序、节拍、静帧画质收敛与编码暂存缓冲，避免长参数列表。
+struct HostLoopState {
+    capturer: Box<dyn ScreenCapturer>,
+    encoder: Box<dyn VideoEncoder>,
+    recycle_pool: Option<FrameBufferPool>,
+    encoded_tx: Sender<EncodedFrame>,
+    counters: Arc<SharedHostCounters>,
+    active_display_id: u16,
+    frame_seq: u64,
+    encoded_scratch: Vec<u8>,
+    cursor_tracker: CursorStateTracker,
+    frame_interval: Duration,
+    last_pipeline_shape: Option<EncoderPipelineShape>,
+    still_frame: Option<nndesk_application::ports::media::CapturedFrame>,
+    still_refinements_left: u8,
+    last_encoded_at: Instant,
+}
+
+impl HostLoopState {
+    /// 清空静帧细化缓存并将帧像素缓冲安全归还至 `FrameBufferPool`。
+    fn clear_still_frame(&mut self) {
+        if let Some(prev) = self.still_frame.take()
+            && let Some(pool) = &self.recycle_pool
+        {
+            pool.recycle(prev.data);
+        }
+        self.still_refinements_left = 0;
+    }
+
+    /// 编码单帧并投递至输出通道；当下游通道已断开时返回 `true`。
+    fn encode_and_dispatch(&mut self, frame: &nndesk_application::ports::media::CapturedFrame) -> bool {
+        let encode_res = self.encoder.encode(frame, &mut self.encoded_scratch);
+        match encode_res {
+            Ok(meta) if !self.encoded_scratch.is_empty() => {
+                let mut flags = FrameFlags::empty().with(FrameFlags::END_OF_ACCESS_UNIT);
+                if meta.is_keyframe {
+                    flags = flags.with(FrameFlags::KEY_FRAME);
+                    self.counters.keyframes.fetch_add(1, Ordering::Relaxed);
+                }
+                if meta.is_hdr10 {
+                    flags = flags.with(FrameFlags::HDR10);
+                }
+                if meta.is_chroma_444 {
+                    flags = flags.with(FrameFlags::CHROMA_444);
+                }
+                let payload = self.encoded_scratch.clone();
+                let header = VideoFrameHeader::new(
+                    self.frame_seq,
+                    frame.capture_timestamp_us,
+                    frame.display_id,
+                    WireVideoCodec::from_domain(self.encoder.kind()),
+                    flags,
+                    payload.len() as u32,
+                );
+                self.frame_seq = self.frame_seq.saturating_add(1);
+                self.counters
+                    .last_encode_time_us
+                    .store(meta.encode_time_us, Ordering::Relaxed);
+                self.counters.encoded_frames.fetch_add(1, Ordering::Relaxed);
+
+                match self.encoded_tx.try_send(EncodedFrame { header, payload }) {
+                    Ok(()) => false,
+                    Err(TrySendError::Full(_)) => {
+                        self.counters
+                            .dropped_encoded_packets
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.encoder.request_keyframe();
+                        false
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        debug!("被控端编码输出通道已关闭，主动结束媒体线程");
+                        true
+                    }
+                }
+            }
+            Ok(_) => false,
+            Err(err) => {
+                warn!("被控端单帧编码失败：{err}");
+                self.encoder.request_keyframe();
+                false
+            }
+        }
+    }
+
+    /// 非阻塞排空所有待处理控制指令；若收到 `Stop` 返回 `true`。
+    fn drain_commands(&mut self, cmd_rx: &Receiver<HostPipelineCommand>) -> bool {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                HostPipelineCommand::RequestIdr => {
+                    self.encoder.request_keyframe();
+                }
+                HostPipelineCommand::Reconfigure(cfg) => {
+                    self.frame_interval = target_frame_interval(cfg.target_fps);
+                    let next_shape = EncoderPipelineShape::from_config(&cfg);
+                    let shape_changed = self
+                        .last_pipeline_shape
+                        .is_some_and(|prev| prev != next_shape);
+                    self.last_pipeline_shape = Some(next_shape);
+                    if let Err(err) = self.encoder.reconfigure(&cfg) {
+                        warn!("热重配编码器失败：{err}");
+                    }
+                    // 仅当分辨率/色度/位深变化时才补发 IDR；ABR 纯调码率与帧率不强插关键帧。
+                    if shape_changed {
+                        self.encoder.request_keyframe();
+                    }
+                }
+                HostPipelineCommand::SwitchDisplay(display_id) => {
+                    if let Err(err) = self.capturer.select_display(display_id) {
+                        warn!("切换采集显示器 #{display_id} 失败：{err}");
+                    } else {
+                        self.active_display_id = display_id;
+                        self.clear_still_frame();
+                        self.cursor_tracker.reset();
+                        self.encoder.request_keyframe();
+                    }
+                }
+                HostPipelineCommand::Stop => return true,
+            }
+        }
+        false
+    }
+}
+
+/// 被控端媒体专用线程主循环：处理控制指令 → 采集画面 → 编码输出 → 静帧画质收敛与帧内存回收。
 fn run_host_loop(ctx: HostLoopContext) {
     let HostLoopContext {
-        mut capturer,
-        mut encoder,
+        capturer,
+        encoder,
         config,
         recycle_pool,
         cmd_rx,
@@ -262,99 +390,81 @@ fn run_host_loop(ctx: HostLoopContext) {
         stop_flag,
         counters,
     } = ctx;
-    let mut active_display_id = config.initial_display_id;
-    let mut frame_seq = 1u64;
-    let mut encoded_scratch = Vec::with_capacity(256 * 1024);
-    let mut cursor_tracker = CursorStateTracker::new();
-    let mut frame_interval = target_frame_interval(config.target_fps);
-    let mut last_pipeline_shape: Option<EncoderPipelineShape> = None;
+    let mut state = HostLoopState {
+        capturer,
+        encoder,
+        recycle_pool,
+        encoded_tx,
+        counters,
+        active_display_id: config.initial_display_id,
+        frame_seq: 1,
+        encoded_scratch: Vec::with_capacity(256 * 1024),
+        cursor_tracker: CursorStateTracker::new(),
+        frame_interval: target_frame_interval(config.target_fps),
+        last_pipeline_shape: None,
+        still_frame: None,
+        still_refinements_left: 0,
+        last_encoded_at: Instant::now(),
+    };
 
     while !stop_flag.load(Ordering::Acquire) {
-        if drain_host_commands(
-            &cmd_rx,
-            &mut capturer,
-            &mut encoder,
-            &mut active_display_id,
-            &mut frame_interval,
-            &mut last_pipeline_shape,
-            &mut cursor_tracker,
-        ) {
+        if state.drain_commands(&cmd_rx) {
             break;
         }
 
         let tick_start = Instant::now();
-        match capturer.capture_next(config.capture_timeout_ms) {
+        match state.capturer.capture_next(config.capture_timeout_ms) {
             Ok(CaptureOutcome::Unchanged) => {
-                counters.unchanged_polls.fetch_add(1, Ordering::Relaxed);
+                state
+                    .counters
+                    .unchanged_polls
+                    .fetch_add(1, Ordering::Relaxed);
+                if state.still_refinements_left > 0
+                    && state.last_encoded_at.elapsed() >= STILL_FRAME_REFINEMENT_INTERVAL
+                    && let Some(cached) = state.still_frame.take()
+                {
+                    let disconnected = state.encode_and_dispatch(&cached);
+                    state.last_encoded_at = Instant::now();
+                    state.still_refinements_left = state.still_refinements_left.saturating_sub(1);
+                    if state.still_refinements_left > 0 && !disconnected {
+                        state.still_frame = Some(cached);
+                    } else if let Some(pool) = &state.recycle_pool {
+                        pool.recycle(cached.data);
+                    }
+                    if disconnected {
+                        break;
+                    }
+                }
             }
             Ok(CaptureOutcome::AccessLost) => {
-                counters.access_lost_events.fetch_add(1, Ordering::Relaxed);
-                encoder.request_keyframe();
+                state
+                    .counters
+                    .access_lost_events
+                    .fetch_add(1, Ordering::Relaxed);
+                state.clear_still_frame();
+                state.encoder.request_keyframe();
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(CaptureOutcome::Frame(frame)) => {
                 if let Some(cursor) = frame.cursor.clone()
-                    && let Some(delta) = cursor_tracker.filter_delta(cursor)
+                    && let Some(delta) = state.cursor_tracker.filter_delta(cursor)
                 {
                     let _ = cursor_tx.try_send(delta);
                 }
-                let encode_res = encoder.encode(&frame, &mut encoded_scratch);
-                let frame_display_id = frame.display_id;
-                let capture_ts = frame.capture_timestamp_us;
-                if let Some(pool) = &recycle_pool {
-                    pool.recycle(frame.data);
+                let disconnected = state.encode_and_dispatch(&frame);
+                state.last_encoded_at = Instant::now();
+                state.clear_still_frame();
+                if !disconnected {
+                    state.still_frame = Some(frame);
+                    state.still_refinements_left = STILL_FRAME_REFINEMENT_COUNT;
+                } else {
+                    if let Some(pool) = &state.recycle_pool {
+                        pool.recycle(frame.data);
+                    }
+                    break;
                 }
 
-                match encode_res {
-                    Ok(meta) if !encoded_scratch.is_empty() => {
-                        let mut flags = FrameFlags::empty().with(FrameFlags::END_OF_ACCESS_UNIT);
-                        if meta.is_keyframe {
-                            flags = flags.with(FrameFlags::KEY_FRAME);
-                            counters.keyframes.fetch_add(1, Ordering::Relaxed);
-                        }
-                        if meta.is_hdr10 {
-                            flags = flags.with(FrameFlags::HDR10);
-                        }
-                        if meta.is_chroma_444 {
-                            flags = flags.with(FrameFlags::CHROMA_444);
-                        }
-                        let payload = encoded_scratch.clone();
-                        let header = VideoFrameHeader::new(
-                            frame_seq,
-                            capture_ts,
-                            frame_display_id,
-                            WireVideoCodec::from_domain(encoder.kind()),
-                            flags,
-                            payload.len() as u32,
-                        );
-                        frame_seq = frame_seq.saturating_add(1);
-                        counters
-                            .last_encode_time_us
-                            .store(meta.encode_time_us, Ordering::Relaxed);
-                        counters.encoded_frames.fetch_add(1, Ordering::Relaxed);
-
-                        match encoded_tx.try_send(EncodedFrame { header, payload }) {
-                            Ok(()) => {}
-                            Err(TrySendError::Full(_)) => {
-                                counters
-                                    .dropped_encoded_packets
-                                    .fetch_add(1, Ordering::Relaxed);
-                                encoder.request_keyframe();
-                            }
-                            Err(TrySendError::Disconnected(_)) => {
-                                debug!("被控端编码输出通道已关闭，主动结束媒体线程");
-                                break;
-                            }
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        warn!("被控端单帧编码失败：{err}");
-                        encoder.request_keyframe();
-                    }
-                }
-
-                sleep_for_frame_pacing(tick_start, frame_interval, &stop_flag, &cmd_rx);
+                sleep_for_frame_pacing(tick_start, state.frame_interval, &stop_flag, &cmd_rx);
             }
             Err(err) => {
                 warn!("被控端采集发生错误：{err}");
@@ -362,7 +472,8 @@ fn run_host_loop(ctx: HostLoopContext) {
             }
         }
     }
-    let _ = active_display_id;
+    state.clear_still_frame();
+    let _ = state.active_display_id;
 }
 
 /// 编码管线结构签名（分辨率/色度/位深）：仅当该签名变化时热重配才需刷新 IDR，
@@ -403,49 +514,6 @@ pub(crate) fn sleep_for_frame_pacing(
         let step = (frame_interval - elapsed).min(Duration::from_millis(4));
         thread::sleep(step);
     }
-}
-
-/// 非阻塞排空所有待处理控制指令；若收到 `Stop` 返回 `true`。
-fn drain_host_commands(
-    cmd_rx: &Receiver<HostPipelineCommand>,
-    capturer: &mut Box<dyn ScreenCapturer>,
-    encoder: &mut Box<dyn VideoEncoder>,
-    active_display_id: &mut u16,
-    frame_interval: &mut Duration,
-    last_pipeline_shape: &mut Option<EncoderPipelineShape>,
-    cursor_tracker: &mut CursorStateTracker,
-) -> bool {
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        match cmd {
-            HostPipelineCommand::RequestIdr => {
-                encoder.request_keyframe();
-            }
-            HostPipelineCommand::Reconfigure(cfg) => {
-                *frame_interval = target_frame_interval(cfg.target_fps);
-                let next_shape = EncoderPipelineShape::from_config(&cfg);
-                let shape_changed = last_pipeline_shape.is_some_and(|prev| prev != next_shape);
-                *last_pipeline_shape = Some(next_shape);
-                if let Err(err) = encoder.reconfigure(&cfg) {
-                    warn!("热重配编码器失败：{err}");
-                }
-                // 仅当分辨率/色度/位深变化时才补发 IDR；ABR 纯调码率与帧率不强插关键帧。
-                if shape_changed {
-                    encoder.request_keyframe();
-                }
-            }
-            HostPipelineCommand::SwitchDisplay(display_id) => {
-                if let Err(err) = capturer.select_display(display_id) {
-                    warn!("切换采集显示器 #{display_id} 失败：{err}");
-                } else {
-                    *active_display_id = display_id;
-                    cursor_tracker.reset();
-                    encoder.request_keyframe();
-                }
-            }
-            HostPipelineCommand::Stop => return true,
-        }
-    }
-    false
 }
 
 /// 根据目标帧率计算期望帧间隔（限制在 1..=240 Hz 合法区间）。

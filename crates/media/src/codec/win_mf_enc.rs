@@ -28,9 +28,10 @@ use windows::{
             },
         },
         Media::MediaFoundation::{
-            CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
-            CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFActivate, IMFSample, IMFTransform,
-            MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+            CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
+            CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI,
+            IMFActivate, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
+            MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
             MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
             MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
         },
@@ -91,7 +92,8 @@ pub struct MfHardwareEncoder {
     scaled_cpu_scratch: Vec<u8>,
     fallback_pool: FrameBufferPool,
     force_next_keyframe: bool,
-    frame_index: u64,
+    /// 单调递增的下一帧媒体时间戳（100ns 单位），避免 ABR 变帧率时乘法倒流扰乱编码器 VBV 码控。
+    next_sample_time_100ns: i64,
     param_cache: ParameterSetCache,
     _runtime: MfRuntimeGuard,
 }
@@ -221,7 +223,9 @@ impl MfHardwareEncoder {
                             self.apply_pending_keyframe_request();
                             match self.feed_input_sample(&sample) {
                                 Ok(()) => {
-                                    self.frame_index = self.frame_index.saturating_add(1);
+                                    self.next_sample_time_100ns = self
+                                        .next_sample_time_100ns
+                                        .saturating_add(duration_100ns);
                                     return self.finish_encoded_frame(started, out);
                                 }
                                 Err(err) => {
@@ -450,18 +454,17 @@ impl MfHardwareEncoder {
             scaled_cpu_scratch: Vec::new(),
             fallback_pool: FrameBufferPool::new(4, 32 * 1024 * 1024),
             force_next_keyframe: true,
-            frame_index: 0,
+            next_sample_time_100ns: 0,
             param_cache: ParameterSetCache::new(),
             _runtime: runtime,
         })
     }
 
-    /// 预览下一帧时间戳与帧时长（100ns 单位），仅在实际成功投喂输入后才递增 `frame_index`。
+    /// 预览下一帧单调递增时间戳与当前目标帧率对应的帧时长（100ns 单位）。
     fn peek_next_sample_timing(&self) -> (i64, i64) {
         let fps = u64::from(self.config.target_fps.max(1));
         let duration_100ns = (10_000_000 / fps) as i64;
-        let timestamp_100ns = (self.frame_index as i64).saturating_mul(duration_100ns);
-        (timestamp_100ns, duration_100ns)
+        (self.next_sample_time_100ns, duration_100ns)
     }
 
     /// 若挂起强制 IDR 请求，在投喂前通过 `CODECAPI_AVEncVideoForceKeyFrame` 下发并清零标记。
@@ -629,8 +632,10 @@ impl VideoEncoder for MfHardwareEncoder {
                     .saturating_mul(1000)
                     .clamp(256_000, 200_000_000);
                 let max_bps = bps.saturating_add(bps / 2).clamp(bps, 240_000_000);
+                let vbv_bytes = ((bps / 8) / 2).clamp(65_536, 4_000_000);
                 let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonMeanBitRate, bps);
                 let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonMaxBitRate, max_bps);
+                let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonBufferSize, vbv_bytes);
             }
             self.config = cfg.clone();
             return Ok(());
@@ -709,7 +714,7 @@ impl VideoEncoder for MfHardwareEncoder {
         };
         self.apply_pending_keyframe_request();
         self.feed_input_sample(&sample)?;
-        self.frame_index = self.frame_index.saturating_add(1);
+        self.next_sample_time_100ns = self.next_sample_time_100ns.saturating_add(duration_100ns);
         self.finish_encoded_frame(started, out)
     }
 }

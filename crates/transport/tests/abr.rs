@@ -393,11 +393,16 @@ fn relay_default_cap_high_rtt_throttling_and_initial_bitrate_for_path() {
         now += Duration::from_millis(300);
     }
 
-    // 180ms 中等高 RTT Relay：限速 <= 3000 kbps & <= 45 fps。
+    // 180ms 中等高 RTT Relay：默认 4 Mbps 上限下优先锁定 <= 30 fps 保护单帧清晰度，码率 <= 3000 kbps。
     let mut abr_mid = AbrController::new(AbrConfig::default());
     let mid_decision = abr_mid.observe(&sample(TransportPathKind::Relay, 180, 0.0, 0, now));
     assert!(mid_decision.recommended_bitrate_kbps <= 3_000);
-    assert!(mid_decision.recommended_fps <= 45);
+    assert!(mid_decision.recommended_fps <= 30);
+
+    // 56ms 低延迟国内中继（默认 4 Mbps 上限）：主动锁定 30 fps 把单帧画质预算翻倍，杜绝 60fps 稀释糊屏。
+    let mut abr_cn_relay = AbrController::new(AbrConfig::default());
+    let cn_decision = abr_cn_relay.observe(&sample(TransportPathKind::Relay, 56, 0.0, 0, now));
+    assert_eq!(cn_decision.recommended_fps, 30);
 
     // 验证 `initial_bitrate_for_path` 对 Relay / Connecting / DirectLan 与 profile 上下限钳位。
     let balanced = StreamProfile::balanced();

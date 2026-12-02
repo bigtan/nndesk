@@ -291,20 +291,18 @@ pub fn apply_low_latency_codec_api_with_hint(
     let max_bps = mean_bps
         .saturating_add(mean_bps / 2)
         .clamp(mean_bps, 240_000_000);
-    // 紧缩 VBV 缓冲至约 2 帧预算，兼顾超低排队延迟与关键帧突发容纳能力。
-    let vbv_bytes = ((mean_bps / 8) / fps.max(1))
-        .saturating_mul(2)
-        .clamp(16_384, 4_000_000);
-    // 2 秒 GOP（120 帧 @ 60fps），既省静态带宽又避免长周期漂移；断包场景由按需 IDR 立即修复。
-    let gop_size = fps.saturating_mul(2).clamp(30, 480);
-    // 高码率锐利办公/4:4:4/10-bit 请求偏重画质细节（70），标准实时串流偏重极限编码速度（35）。
+    // 0.5 秒稳态 VBV 缓冲（最低 64 KiB），避免滚屏或按需 IDR 瞬间打穿 2 帧小缓冲造成 QP 暴涨糊屏。
+    let vbv_bytes = ((mean_bps / 8) / 2).clamp(65_536, 4_000_000);
+    // 60 秒长 GOP：在按需 `RequestIdr` 保障下避免每 2 秒平白强插大 I 帧制造清晰↔模糊呼吸效应。
+    let gop_size = fps.saturating_mul(60).clamp(300, 7_200);
+    // 高码率/4:4:4/10-bit 偏重极致锐度（70），标准与中继低码率采用均衡偏清晰档位（55）提升文字清晰度。
     let quality_vs_speed = if cfg.chroma == ChromaSubsampling::Yuv444
         || cfg.color_depth == ColorDepth::Bit10
         || cfg.bitrate_kbps >= 20_000
     {
         70u32
     } else {
-        35u32
+        55u32
     };
 
     let _ = codec_api_set_bool(api, &CODECAPI_AVLowLatencyMode, true);

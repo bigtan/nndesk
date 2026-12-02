@@ -614,7 +614,9 @@ impl AbrController {
                     self.config.max_fps.min(15)
                 } else if rtt_ms >= 500 {
                     self.config.max_fps.min(20)
-                } else if rtt_ms >= 250 {
+                } else if rtt_ms >= 250 || self.config.relay_cap_bitrate_kbps < 8_000 {
+                    // 常规中继（<= 4–6 Mbps）优先锁定 30fps：同等带宽下把单帧码率预算翻倍，
+                    // 彻底避免 60fps 过度稀释单帧比特导致滚屏与文字频繁发糊及锯齿震荡。
                     self.config.max_fps.min(30)
                 } else if rtt_ms >= 150 {
                     self.config.max_fps.min(45)

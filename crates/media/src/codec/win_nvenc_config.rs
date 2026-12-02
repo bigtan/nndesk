@@ -366,9 +366,14 @@ pub(crate) fn negotiate_nvenc_format(
     (NegotiatedInputFormat::nv12(), NV_ENC_BUFFER_FORMAT_NV12)
 }
 
-/// 计算目标平均码率、突发码率上限及 2 帧紧缩 VBV 缓冲预算（bits）。
+/// NVENC SDK 官方无限 GOP 常量：远控在按需 `RequestIdr` 保障下不插周期大 I 帧，彻底消除每 2 秒呼吸糊屏。
+const NVENC_INFINITE_GOPLENGTH: u32 = 0xFFFF_FFFF;
+
+/// 计算目标平均码率、突发码率上限及 0.5 秒稳态 VBV 缓冲预算（bits）。
+///
+/// 采用 0.5 秒（最低 512 Kbits = 64 KiB）VBV 水库而非旧 2 帧极小缓冲（12.5 KiB），
+/// 确保滚屏、切窗与按需 IDR 关键帧不会瞬间打穿 VBV 导致 QP 暴涨糊成马赛克。
 pub(crate) fn compute_rate_control_budget(cfg: &EncoderConfig) -> (u32, u32, u32) {
-    let fps = u32::from(cfg.target_fps.clamp(1, 240));
     let mean_bps = cfg
         .bitrate_kbps
         .saturating_mul(1000)
@@ -376,9 +381,7 @@ pub(crate) fn compute_rate_control_budget(cfg: &EncoderConfig) -> (u32, u32, u32
     let max_bps = mean_bps
         .saturating_add(mean_bps / 2)
         .clamp(mean_bps, 240_000_000);
-    let vbv_bits = (mean_bps / fps.max(1))
-        .saturating_mul(2)
-        .clamp(131_072, 32_000_000);
+    let vbv_bits = (mean_bps / 2).clamp(524_288, 32_000_000);
     (mean_bps, max_bps, vbv_bits)
 }
 
@@ -397,12 +400,10 @@ pub(crate) fn build_nvenc_configs(
         caps_cabac,
         caps_custom_vbv,
     } = *spec;
-    let preset_guid =
-        if negotiated.is_chroma_444() || negotiated.is_hdr10() || cfg.bitrate_kbps >= 20_000 {
-            NV_ENC_PRESET_P4_GUID
-        } else {
-            NV_ENC_PRESET_P1_GUID
-        };
+    // 统一采用 P4 均衡高质量预设：低码率（2–4 Mbps 中继）更依赖高压缩效率来保持文字与滚屏锐度，
+    // 现代 RTX GPU 编 1080P/4K P4 仅约 1.5–2ms，画质远优于最粗糙的 P1。
+    let _ = NV_ENC_PRESET_P1_GUID;
+    let preset_guid = NV_ENC_PRESET_P4_GUID;
     let tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
     let mut preset_cfg = NvEncBuf::<5128>::with_version(NV_ENC_PRESET_CONFIG_VER);
@@ -445,7 +446,7 @@ pub(crate) fn build_nvenc_configs(
         _ => NV_ENC_H264_PROFILE_HIGH_GUID,
     };
     let fps = u32::from(cfg.target_fps.clamp(1, 240));
-    let gop_length = fps.saturating_mul(2).clamp(30, 480);
+    let gop_length = NVENC_INFINITE_GOPLENGTH;
     let (mean_bps, max_bps, vbv_bits) = compute_rate_control_budget(cfg);
 
     enc_cfg.write_guid(4, profile_guid);
