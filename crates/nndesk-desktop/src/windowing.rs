@@ -57,7 +57,7 @@ impl AcceptanceLoopbackHost {
         let codec_caps = desktop_runtime.codec_report.host_capabilities();
         let displays = desktop_runtime.displays.clone();
         let download_dir = desktop_runtime.layout.root().join("acceptance-downloads");
-        rt.block_on(async move {
+        rt.block_on(rt.spawn(async move {
             let endpoint = Arc::new(
                 IrohTransportEndpoint::bind(EndpointConfig::loopback())
                     .await
@@ -106,16 +106,18 @@ impl AcceptanceLoopbackHost {
                 share_ticket,
                 pin,
             })
-        })
+        }))
+        .ok()
+        .flatten()
     }
 
     /// 验收窗口退出后有界关闭临时回环被控端，防止遗留后台线程或端口。
     fn shutdown(self, runtime: &tokio::runtime::Handle) {
         let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(3));
-        runtime.block_on(async move {
+        let _ = runtime.block_on(runtime.spawn(async move {
             let _ = self.service.shutdown(deadline).await;
             let _ = self.endpoint.shutdown(deadline.as_instant()).await;
-        });
+        }));
     }
 }
 

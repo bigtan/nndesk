@@ -46,15 +46,21 @@ pub fn run() {
         }
     };
 
-    let desktop_runtime = match tokio_rt.block_on(runtime::DesktopRuntime::start(
-        tokio_rt.handle().clone(),
-        layout,
-        false,
-    )) {
-        Ok(rt) => rt,
-        Err(err) => {
+    // 将组合根异步初始化与退出统一放到 Tokio 工作线程执行，确保主线程始终保持干净 COM 状态供 GPUI STA 初始化。
+    let rt_handle = tokio_rt.handle().clone();
+    let desktop_runtime = match tokio_rt.block_on(
+        tokio_rt
+            .spawn(async move { runtime::DesktopRuntime::start(rt_handle, layout, false).await }),
+    ) {
+        Ok(Ok(rt)) => rt,
+        Ok(Err(err)) => {
             error!("NNDesk 桌面端组合根启动失败：{err}");
             eprintln!("NNDesk 桌面端组合根启动失败：{err}");
+            std::process::exit(1);
+        }
+        Err(err) => {
+            error!("NNDesk 桌面端组合根初始化任务异常终止：{err}");
+            eprintln!("NNDesk 桌面端组合根初始化任务异常终止：{err}");
             std::process::exit(1);
         }
     };
@@ -67,8 +73,17 @@ pub fn run() {
     windowing::run_native_windows(std::sync::Arc::clone(&desktop_runtime));
 
     let shutdown_deadline = ShutdownDeadline::from_timeout(SHUTDOWN_BUDGET);
-    if let Err(err) = tokio_rt.block_on(desktop_runtime.shutdown(shutdown_deadline)) {
-        error!("NNDesk 退出回收超时或出现异常：{err}");
+    let rt_for_shutdown = std::sync::Arc::clone(&desktop_runtime);
+    match tokio_rt
+        .block_on(tokio_rt.spawn(async move { rt_for_shutdown.shutdown(shutdown_deadline).await }))
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            error!("NNDesk 退出回收超时或出现异常：{err}");
+        }
+        Err(err) => {
+            error!("NNDesk 退出回收任务异常终止：{err}");
+        }
     }
     tokio_rt.shutdown_timeout(Duration::from_secs(2));
 }

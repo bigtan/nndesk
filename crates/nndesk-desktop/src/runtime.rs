@@ -99,8 +99,15 @@ impl DesktopRuntime {
         let wol = Arc::new(UdpWakeOnLanPort::new());
         let virtual_display = Arc::new(SystemVirtualDisplayPort::new());
 
-        let codec_report = probe_local_codecs();
-        let displays = CaptureFactory::enumerate_displays().unwrap_or_default();
+        // 编解码与显示器探测在 Windows 上会以 MTA 初始化线程 COM，必须隔离在后台阻塞线程执行，
+        // 绝不污染主线程 COM 套间（GPUI / Win32 OleInitialize 强制要求主线程为 STA）。
+        let (codec_report, displays) = tokio::task::spawn_blocking(|| {
+            let report = probe_local_codecs();
+            let displays = CaptureFactory::enumerate_displays().unwrap_or_default();
+            (report, displays)
+        })
+        .await
+        .map_err(|err| AppError::Internal(format!("后台探测本机媒体能力失败：{err}")))?;
         let display_descriptors = display_infos_to_descriptors(&displays);
         info!(
             hw_encoder = codec_report.has_hardware_encoder(),
