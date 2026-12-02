@@ -1,0 +1,419 @@
+//! NNDesk 桌面端唯一组合根（`DesktopRuntime`）：
+//! 统一装配存储、加密身份、Iroh 传输、mDNS 局域网发现、硬件编解码探针、被控端宿主服务、
+//! 主控端会话管理器与共享 `TokioTaskExecutor`，并支持按同一 `ShutdownDeadline` 有界回收全部资源。
+//!
+//! @author kongweiguang
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use chrono::Utc;
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use nndesk_application::{
+    AppError, ApplicationTaskExecutor, AuthMethod, DefaultHostAuthVerifier, DeviceDirectoryService,
+    FileTransferService, HostSessionConfig, HostSessionOrchestrator, PortForwardService,
+    ShutdownDeadline, TokioTaskExecutor, ViewerConnectRequest,
+    ports::{
+        media::{DisplayInfo, VirtualDisplayPort},
+        storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore},
+        system::{ClipboardPort, WakeOnLanPort},
+        transport::{LanDiscovery, TransportEndpoint},
+    },
+};
+use nndesk_domain::{DeviceId, EndpointIdentity, SessionId};
+use nndesk_infrastructure::{
+    DataDirLayout, EncryptedSecretVault, NodeIdentityStore, SqliteDeviceRepository,
+    SystemClipboardPort, SystemVirtualDisplayPort, TomlSettingsStore, UdpWakeOnLanPort,
+    UnattendedPasswordStore,
+};
+use nndesk_media::{CaptureFactory, CodecProbeReport, probe_local_codecs};
+use nndesk_transport::{
+    EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
+};
+use nndesk_ui::{SessionLaunchRequest, UiAppBridge};
+use tracing::{info, warn};
+
+use crate::{
+    host_service::{HostRuntimeDeps, HostRuntimeService},
+    shared_peer::{current_device_os, display_infos_to_descriptors, generate_pin_entropy},
+    ui_bridge::DesktopUiBridge,
+    viewer_session::{LiveViewerSession, ViewerSessionInit},
+};
+
+const DEFAULT_PIN_TTL_SECS: u64 = 1800;
+
+/// 桌面端组合根发往 GPUI 前台窗口线程的原生窗口动作指令。
+pub enum WindowCommand {
+    OpenSessionWindow { session: Arc<LiveViewerSession> },
+}
+
+/// 桌面端唯一组合根：持有全部六层真实适配实例、共享执行器与活跃主控会话注册表。
+pub struct DesktopRuntime {
+    pub layout: DataDirLayout,
+    pub runtime_handle: tokio::runtime::Handle,
+    pub executor: Arc<TokioTaskExecutor>,
+    pub codec_report: CodecProbeReport,
+    pub displays: Vec<DisplayInfo>,
+    pub device_repo: Arc<SqliteDeviceRepository>,
+    pub settings_store: Arc<TomlSettingsStore>,
+    pub vault: Arc<EncryptedSecretVault>,
+    pub identity_store: NodeIdentityStore,
+    pub password_store: UnattendedPasswordStore,
+    pub clipboard: Arc<SystemClipboardPort>,
+    pub wol: Arc<UdpWakeOnLanPort>,
+    pub virtual_display: Arc<SystemVirtualDisplayPort>,
+    pub endpoint: Arc<IrohTransportEndpoint>,
+    pub lan_discovery: Option<Arc<MdnsLanDiscovery>>,
+    pub directory: Arc<DeviceDirectoryService>,
+    pub file_transfer: Arc<FileTransferService>,
+    pub port_forward: Arc<PortForwardService>,
+    pub host_orchestrator: Arc<HostSessionOrchestrator>,
+    pub host_service: Arc<HostRuntimeService>,
+    current_pin: Mutex<String>,
+    cached_settings: Mutex<AppSettings>,
+    viewer_sessions: Mutex<Vec<Arc<LiveViewerSession>>>,
+    window_cmd_tx: Sender<WindowCommand>,
+    window_cmd_rx: Mutex<Option<Receiver<WindowCommand>>>,
+}
+
+impl DesktopRuntime {
+    /// 启动完整桌面组合根：加载隔离或默认数据目录、持久节点身份、编解码探针、Iroh 端点、mDNS 与被控端服务。
+    pub async fn start(
+        runtime_handle: tokio::runtime::Handle,
+        layout: DataDirLayout,
+        loopback_only: bool,
+    ) -> Result<Arc<Self>, AppError> {
+        let executor = Arc::new(TokioTaskExecutor::new(runtime_handle.clone()));
+        let device_repo = Arc::new(SqliteDeviceRepository::open(layout.devices_db_path())?);
+        let settings_store = Arc::new(TomlSettingsStore::from_layout(&layout));
+        let settings = settings_store.load().await?;
+        let vault = Arc::new(EncryptedSecretVault::with_keyring_and_fallback(&layout));
+        let vault_port: Arc<dyn SecretVault> = vault.clone();
+        let identity_store = NodeIdentityStore::new(Arc::clone(&vault_port));
+        let password_store = UnattendedPasswordStore::new(Arc::clone(&vault_port));
+        let seed = identity_store.load_or_create_seed().await?;
+
+        let clipboard = Arc::new(SystemClipboardPort::system());
+        let wol = Arc::new(UdpWakeOnLanPort::new());
+        let virtual_display = Arc::new(SystemVirtualDisplayPort::new());
+
+        let codec_report = probe_local_codecs();
+        let displays = CaptureFactory::enumerate_displays().unwrap_or_default();
+        let display_descriptors = display_infos_to_descriptors(&displays);
+        info!(
+            hw_encoder = codec_report.has_hardware_encoder(),
+            hw_decoder = codec_report.has_hardware_decoder(),
+            displays = displays.len(),
+            "本机编解码器与显示器能力探测完成"
+        );
+
+        let ep_config = if loopback_only {
+            EndpointConfig::loopback().with_secret_key(*seed)
+        } else {
+            EndpointConfig::default()
+                .with_secret_key(*seed)
+                .with_relay_policy(settings.relay_policy.clone())
+                .with_mdns(false)
+                .with_online_timeout(Duration::from_secs(3))
+        };
+        let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
+
+        let lan_discovery = if !loopback_only {
+            match endpoint.current_endpoint() {
+                Ok(raw_ep) => match MdnsLanDiscovery::attach_to_endpoint(
+                    raw_ep,
+                    LanDiscoveryConfig::default(),
+                )
+                .await
+                {
+                    Ok(mdns) => {
+                        let mdns = Arc::new(mdns);
+                        if settings.enable_lan_discovery {
+                            let _ = mdns
+                                .start_advertising(&settings.device_name, current_device_os())
+                                .await;
+                        }
+                        Some(mdns)
+                    }
+                    Err(err) => {
+                        warn!("局域网 mDNS 发现初始化失败，已降级继续运行：{err}");
+                        None
+                    }
+                },
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let lan_port: Option<Arc<dyn LanDiscovery>> = lan_discovery
+            .as_ref()
+            .map(|mdns| Arc::clone(mdns) as Arc<dyn LanDiscovery>);
+        let repo_port: Arc<dyn DeviceRepository> = device_repo.clone();
+        let wol_port: Option<Arc<dyn WakeOnLanPort>> = Some(wol.clone());
+        let directory = Arc::new(DeviceDirectoryService::new(repo_port, lan_port, wol_port));
+
+        let file_transfer = Arc::new(FileTransferService::new());
+        let port_forward = Arc::new(PortForwardService::new());
+
+        let host_config = HostSessionConfig {
+            host_name: settings.device_name.clone(),
+            host_os: current_device_os(),
+            capabilities: codec_report.host_capabilities(),
+            displays: display_descriptors,
+            default_profile: settings.default_profile.clone(),
+        };
+        let vdisp_port: Arc<dyn VirtualDisplayPort> = virtual_display.clone();
+        let host_orchestrator = Arc::new(HostSessionOrchestrator::new(
+            settings.access_policy.clone(),
+            host_config,
+            Arc::new(DefaultHostAuthVerifier),
+            Some(vdisp_port),
+        )?);
+        let initial_pin = host_orchestrator.rotate_temporary_pin(
+            generate_pin_entropy()?,
+            Utc::now(),
+            DEFAULT_PIN_TTL_SECS,
+            false,
+        )?;
+
+        let clip_port: Option<Arc<dyn ClipboardPort>> = Some(clipboard.clone());
+        let host_deps = HostRuntimeDeps::production(
+            Arc::clone(&endpoint),
+            Arc::clone(&host_orchestrator),
+            Arc::clone(&file_transfer),
+            clip_port,
+            displays.clone(),
+            layout.root().join("downloads"),
+        );
+        let host_service = HostRuntimeService::start(&runtime_handle, host_deps);
+
+        let (window_cmd_tx, window_cmd_rx) = unbounded();
+        Ok(Arc::new(Self {
+            layout,
+            runtime_handle,
+            executor,
+            codec_report,
+            displays,
+            device_repo,
+            settings_store,
+            vault,
+            identity_store,
+            password_store,
+            clipboard,
+            wol,
+            virtual_display,
+            endpoint,
+            lan_discovery,
+            directory,
+            file_transfer,
+            port_forward,
+            host_orchestrator,
+            host_service,
+            current_pin: Mutex::new(initial_pin.code().to_owned()),
+            cached_settings: Mutex::new(settings),
+            viewer_sessions: Mutex::new(Vec::new()),
+            window_cmd_tx,
+            window_cmd_rx: Mutex::new(Some(window_cmd_rx)),
+        }))
+    }
+
+    /// 取出原生窗口命令接收端（由 GPUI 窗口编排层独占消费）。
+    pub fn take_window_command_receiver(&self) -> Option<Receiver<WindowCommand>> {
+        self.window_cmd_rx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    /// 构造注入 `MainConsoleView` 的真实 `UiAppBridge` 句柄。
+    pub fn ui_bridge(self: &Arc<Self>) -> Arc<dyn UiAppBridge> {
+        DesktopUiBridge::new(Arc::clone(self))
+    }
+
+    /// 返回当前已缓存的最新应用设置快照。
+    pub fn cached_settings(&self) -> AppSettings {
+        self.cached_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// 原子更新内存缓存的应用设置快照。
+    pub fn update_cached_settings(&self, settings: AppSettings) {
+        *self
+            .cached_settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = settings;
+    }
+
+    /// 按对端 `EndpointIdentity` 字符串查找最新一条处于非终态且具备活跃传输的主控端会话句柄。
+    pub fn find_viewer_session_by_endpoint(
+        &self,
+        endpoint: &str,
+    ) -> Option<Arc<LiveViewerSession>> {
+        self.viewer_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .rev()
+            .find(|s| {
+                let snap = s.snapshot();
+                snap.target_endpoint.as_str() == endpoint
+                    && !snap.phase.is_terminal()
+                    && s.active_transport().is_some()
+            })
+            .cloned()
+    }
+
+    /// 按会话主键从注册表摘除已关闭的主控端会话，避免窗口关闭后常驻僵尸引用与末帧缓冲。
+    pub fn remove_viewer_session(&self, session_id: SessionId) -> bool {
+        let mut guard = self
+            .viewer_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let before = guard.len();
+        guard.retain(|s| s.session_id() != session_id);
+        guard.len() != before
+    }
+
+    /// 返回当前注册表中登记的主控端会话数量，供资源回收测试观测。
+    pub fn viewer_session_count(&self) -> usize {
+        self.viewer_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    /// 返回当前有效的 6 位临时访问 PIN。
+    pub fn temporary_pin(&self) -> String {
+        self.current_pin
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// 刷新 6 位临时访问 PIN 并同步更新 `HostSessionOrchestrator`。
+    pub fn rotate_pin(&self) -> Result<String, AppError> {
+        let pin = self.host_orchestrator.rotate_temporary_pin(
+            generate_pin_entropy()?,
+            Utc::now(),
+            DEFAULT_PIN_TTL_SECS,
+            false,
+        )?;
+        let code = pin.code().to_owned();
+        *self.current_pin.lock().unwrap_or_else(|p| p.into_inner()) = code.clone();
+        Ok(code)
+    }
+
+    /// 启动一条新的主控端实时会话并通知 GPUI 前台打开独立原生会话窗口。
+    pub fn launch_viewer_session(
+        self: &Arc<Self>,
+        req: SessionLaunchRequest,
+    ) -> Result<Arc<LiveViewerSession>, AppError> {
+        let ticket = self.directory.parse_connect_target(&req.target_input)?;
+        let device_name = self.resolve_display_name(
+            req.device_id,
+            &ticket.address.endpoint_id,
+            ticket.device_name,
+        );
+        let (auth_method, credential_bytes) = match req
+            .credential
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pin) => (AuthMethod::TemporaryPin, pin.as_bytes().to_vec()),
+            None => (AuthMethod::TrustedPeerKey, b"trusted-peer".to_vec()),
+        };
+
+        let settings = self.cached_settings();
+        let connect_req = ViewerConnectRequest {
+            target: ticket.address,
+            device_id: req.device_id,
+            access_mode: req.access_mode,
+            profile: req.profile,
+            auth_method,
+            credential: credential_bytes,
+            capabilities: self.codec_report.viewer_capabilities(),
+            client_name: settings.device_name,
+            client_os: current_device_os(),
+        };
+
+        let endpoint_port: Arc<dyn TransportEndpoint> = self.endpoint.clone();
+        let clip_port: Option<Arc<dyn ClipboardPort>> = Some(self.clipboard.clone());
+        let session = LiveViewerSession::create(ViewerSessionInit {
+            device_name,
+            runtime: self.runtime_handle.clone(),
+            endpoint: endpoint_port,
+            request: connect_req,
+            file_transfer: Arc::clone(&self.file_transfer),
+            clipboard: clip_port,
+            diagnostics_dir: self.layout.root().to_path_buf(),
+            prefer_hardware_decoder: true,
+            enable_audio_playback: true,
+        })?;
+
+        {
+            let mut guard = self
+                .viewer_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.retain(|s| !s.snapshot().phase.is_terminal());
+            guard.push(Arc::clone(&session));
+        }
+
+        let session_for_connect = Arc::clone(&session);
+        self.runtime_handle.spawn(async move {
+            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(12));
+            if let Err(err) = session_for_connect.connect_and_start(deadline).await {
+                warn!("主控端会话建链失败：{err}");
+            }
+        });
+
+        let _ = self.window_cmd_tx.send(WindowCommand::OpenSessionWindow {
+            session: Arc::clone(&session),
+        });
+        Ok(session)
+    }
+
+    /// 按统一绝对 `ShutdownDeadline` 有界回收所有主控会话、被控宿主服务、mDNS、Iroh 端点、任务执行器与虚拟屏。
+    pub async fn shutdown(&self, deadline: ShutdownDeadline) -> Result<(), AppError> {
+        let sessions = {
+            let mut guard = self
+                .viewer_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for session in sessions {
+            let _ = session.disconnect_and_stop("app exit", deadline).await;
+        }
+        let _ = self.host_service.shutdown(deadline).await;
+        if let Some(mdns) = &self.lan_discovery {
+            let _ = mdns.stop_advertising().await;
+        }
+        let _ = self.endpoint.shutdown(deadline.as_instant()).await;
+        let _ = self.virtual_display.restore_all();
+        self.executor.shutdown(deadline).await
+    }
+
+    /// 依次按设备簿记录、票据名称、短节点 ID 推导会话窗口展示标题。
+    fn resolve_display_name(
+        &self,
+        device_id: Option<DeviceId>,
+        endpoint_id: &EndpointIdentity,
+        ticket_name: Option<String>,
+    ) -> String {
+        if let Some(id) = device_id
+            && let Ok(Some(dev)) = self
+                .runtime_handle
+                .block_on(self.device_repo.get_device(id))
+        {
+            return dev.name;
+        }
+        ticket_name.unwrap_or_else(|| endpoint_id.short_label())
+    }
+}

@@ -1,0 +1,299 @@
+//! 远程桌面会话窗口命令桥接实现（`DesktopSessionBridge`）：
+//! 将 `nndesk-ui::SessionCommandBridge` 全部同步交互桥接到 `LiveViewerSession` 的真实异步用例。
+//!
+//! @author kongweiguang
+
+use std::{
+    fs,
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use chrono::Utc;
+use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use nndesk_application::{
+    BulkChannelKind, ControlMessage, IdrReason, ReliableInputEvent, RemotePowerAction,
+    ShutdownDeadline, ports::media::VirtualDisplaySpec,
+};
+use nndesk_domain::StreamProfile;
+use nndesk_ui::SessionCommandBridge;
+use tracing::warn;
+
+use crate::viewer_session::LiveViewerSession;
+
+/// 实现 `SessionCommandBridge`，驱动真实 Iroh 控制流、Datagram、文件上传、截屏与诊断导出。
+pub struct DesktopSessionBridge {
+    session: Arc<LiveViewerSession>,
+}
+
+impl DesktopSessionBridge {
+    /// 绑定指定 `LiveViewerSession` 创建命令桥接句柄。
+    pub fn new(session: Arc<LiveViewerSession>) -> Arc<Self> {
+        Arc::new(Self { session })
+    }
+
+    /// 异步派发一条不阻塞 GPUI 前台渲染线程的控制指令，并在失败时写入诊断日志。
+    fn spawn_control(&self, message: ControlMessage, label: &'static str) -> Result<(), String> {
+        let transport = self
+            .session
+            .active_transport()
+            .ok_or_else(|| "当前会话尚未建立连接".to_owned())?;
+        self.session.runtime.spawn(async move {
+            if let Err(err) = transport.send_control(&message).await {
+                warn!(action = label, "发送会话控制消息失败：{err}");
+            }
+        });
+        Ok(())
+    }
+}
+
+impl SessionCommandBridge for DesktopSessionBridge {
+    fn send_reliable_input(&self, event: ReliableInputEvent) -> Result<(), String> {
+        let orch = Arc::clone(&self.session.orchestrator);
+        self.session.runtime.spawn(async move {
+            if let Err(err) = orch.send_reliable_input(event).await {
+                warn!("发送可靠输入事件失败：{err}");
+            }
+        });
+        Ok(())
+    }
+
+    fn send_mouse_move(&self, display_id: u16, x_norm: u16, y_norm: u16) -> Result<(), String> {
+        let orch = Arc::clone(&self.session.orchestrator);
+        self.session.runtime.spawn(async move {
+            let _ = orch.send_mouse_move(display_id, x_norm, y_norm).await;
+        });
+        Ok(())
+    }
+
+    fn send_mouse_relative(&self, dx: i16, dy: i16) -> Result<(), String> {
+        let orch = Arc::clone(&self.session.orchestrator);
+        self.session.runtime.spawn(async move {
+            let _ = orch.send_mouse_relative(dx, dy).await;
+        });
+        Ok(())
+    }
+
+    fn release_all_modifiers(&self) -> Result<(), String> {
+        let orch = Arc::clone(&self.session.orchestrator);
+        self.session.runtime.spawn(async move {
+            let _ = orch.release_all_modifiers().await;
+        });
+        Ok(())
+    }
+
+    fn switch_display(&self, display_id: u16) -> Result<(), String> {
+        let orch = Arc::clone(&self.session.orchestrator);
+        self.session.runtime.spawn(async move {
+            if let Err(err) = orch.switch_display(display_id).await {
+                warn!(display_id, "切换远端显示器失败：{err}");
+            }
+        });
+        Ok(())
+    }
+
+    fn request_virtual_display(&self, spec: VirtualDisplaySpec) -> Result<(), String> {
+        self.spawn_control(
+            ControlMessage::RequestVirtualDisplay {
+                width: spec.width,
+                height: spec.height,
+                refresh_hz: spec.refresh_hz,
+                make_primary: spec.make_primary,
+            },
+            "request_virtual_display",
+        )
+    }
+
+    fn restore_physical_displays(&self) -> Result<(), String> {
+        self.spawn_control(ControlMessage::RestoreDisplays, "restore_physical_displays")
+    }
+
+    fn update_profile(&self, profile: StreamProfile) -> Result<(), String> {
+        profile.validate().map_err(|err| err.to_string())?;
+        self.session.remember_profile(profile.clone());
+        let orch = Arc::clone(&self.session.orchestrator);
+        self.session.runtime.spawn(async move {
+            if let Err(err) = orch.update_profile_hot(profile).await {
+                warn!("热切换串流画质档位失败：{err}");
+            }
+        });
+        Ok(())
+    }
+
+    fn request_idr(&self, reason: IdrReason) -> Result<(), String> {
+        let orch = Arc::clone(&self.session.orchestrator);
+        self.session.runtime.spawn(async move {
+            if let Err(err) = orch.request_idr(reason).await {
+                warn!("请求远端 IDR 关键帧失败：{err}");
+            }
+        });
+        Ok(())
+    }
+
+    fn set_privacy_screen(&self, enabled: bool) -> Result<(), String> {
+        self.spawn_control(
+            ControlMessage::PrivacyScreen { enabled },
+            "set_privacy_screen",
+        )
+    }
+
+    fn set_lock_remote_input(&self, locked: bool) -> Result<(), String> {
+        self.spawn_control(
+            ControlMessage::LockRemoteInput { locked },
+            "set_lock_remote_input",
+        )
+    }
+
+    fn set_host_muted(&self, muted: bool) -> Result<(), String> {
+        self.session.host_muted.store(muted, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_mic_passthrough(&self, enabled: bool) -> Result<(), String> {
+        self.session
+            .mic_passthrough
+            .store(enabled, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_always_on_top(&self, _enabled: bool) -> Result<(), String> {
+        Err("当前 GPUI 窗口后端暂不支持运行期动态切换置顶状态".to_owned())
+    }
+
+    fn send_power_action(&self, action: RemotePowerAction) -> Result<(), String> {
+        self.spawn_control(ControlMessage::PowerAction(action), "send_power_action")
+    }
+
+    fn capture_screenshot(&self) -> Result<String, String> {
+        let frame = self
+            .session
+            .last_frame_snapshot()
+            .ok_or_else(|| "尚未收到可截取的远端桌面画面".to_owned())?;
+        let dir = self.session.diagnostics_dir.join("screenshots");
+        fs::create_dir_all(&dir).map_err(|err| format!("创建截屏目录失败：{err}"))?;
+        let filename = format!("nndesk-{}.png", Utc::now().format("%Y%m%d-%H%M%S"));
+        let path = dir.join(&filename);
+        let mut rgba = Vec::with_capacity((frame.width * frame.height * 4) as usize);
+        let stride = frame.stride as usize;
+        let row_bytes = (frame.width * 4) as usize;
+        for row in 0..frame.height as usize {
+            let start = row * stride;
+            let end = start + row_bytes;
+            if end > frame.data.len() {
+                return Err("当前画面缓冲区长度不足，无法编码 PNG".to_owned());
+            }
+            for px in frame.data[start..end].as_chunks::<4>().0 {
+                rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+        let mut png_bytes = Vec::new();
+        PngEncoder::new(&mut png_bytes)
+            .write_image(&rgba, frame.width, frame.height, ExtendedColorType::Rgba8)
+            .map_err(|err| format!("编码 PNG 截屏失败：{err}"))?;
+        fs::write(&path, &png_bytes).map_err(|err| format!("保存截屏文件失败：{err}"))?;
+        Ok(format!("截屏已保存至 {}", path.display()))
+    }
+
+    fn export_diagnostics(&self) -> Result<String, String> {
+        let dir = self.session.diagnostics_dir.join("diagnostics");
+        fs::create_dir_all(&dir).map_err(|err| format!("创建诊断目录失败：{err}"))?;
+        let snap = self.session.snapshot();
+        let report = serde_json::json!({
+            "exported_at": Utc::now().to_rfc3339(),
+            "device_name": self.session.device_name,
+            "session_id": snap.session_id.to_string(),
+            "generation": snap.generation.0,
+            "phase": format!("{:?}", snap.phase),
+            "access_mode": format!("{:?}", snap.access_mode),
+            "telemetry": snap.telemetry,
+            "displays": snap.displays,
+            "last_error": snap.last_error,
+        });
+        let path = dir.join(format!(
+            "nndesk-diag-{}.json",
+            Utc::now().format("%Y%m%d-%H%M%S")
+        ));
+        let content = serde_json::to_string_pretty(&report)
+            .map_err(|err| format!("序列化诊断报告失败：{err}"))?;
+        fs::write(&path, content).map_err(|err| format!("写入诊断报告失败：{err}"))?;
+        Ok(format!("诊断日志已导出至 {}", path.display()))
+    }
+
+    fn upload_dropped_files(&self, paths: Vec<String>) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("未提供待上传的本地文件路径".to_owned());
+        }
+        let transport = self
+            .session
+            .active_transport()
+            .ok_or_else(|| "会话未连接，无法上传文件".to_owned())?;
+        let ft = Arc::clone(&self.session.file_transfer);
+        self.session.runtime.spawn(async move {
+            for local_path in paths {
+                let data = match tokio::fs::read(&local_path).await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        warn!(path = %local_path, "读取待上传文件失败：{err}");
+                        continue;
+                    }
+                };
+                let file_name = Path::new(&local_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("upload.bin")
+                    .to_owned();
+                let Ok(stream) = transport
+                    .open_bulk_stream(BulkChannelKind::FileTransfer)
+                    .await
+                else {
+                    warn!("打开 Plane 3 文件传输流失败");
+                    continue;
+                };
+                let remote_path = format!("/incoming/{file_name}");
+                if let Err(err) = ft
+                    .send_bytes(&*stream, file_name, local_path, remote_path, &data, None)
+                    .await
+                {
+                    warn!("文件上传失败：{err}");
+                }
+                let _ = stream.close().await;
+            }
+        });
+        Ok(())
+    }
+
+    fn open_file_transfer(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn open_port_forward(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn reconnect(&self) -> Result<(), String> {
+        let session = Arc::clone(&self.session);
+        self.session.runtime.spawn(async move {
+            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(10));
+            if let Err(err) = session
+                .reconnect_and_restart("user requested reconnect", deadline)
+                .await
+            {
+                warn!("主控端手动重连失败：{err}");
+            }
+        });
+        Ok(())
+    }
+
+    fn disconnect(&self, reason: &str) -> Result<(), String> {
+        let session = Arc::clone(&self.session);
+        let reason = reason.to_owned();
+        self.session.runtime.spawn(async move {
+            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(4));
+            if let Err(err) = session.disconnect_and_stop(&reason, deadline).await {
+                warn!("主控端优雅断开失败：{err}");
+            }
+        });
+        Ok(())
+    }
+}

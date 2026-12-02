@@ -8,8 +8,17 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "nndesk_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nndesk-desktop"
+path = "src/main.rs"
+
 [dependencies]
 nndesk-domain.workspace = true
+nndesk-protocol.workspace = true
 nndesk-application.workspace = true
 nndesk-transport.workspace = true
 nndesk-media.workspace = true
@@ -17,3 +26,18 @@ nndesk-infrastructure.workspace = true
 nndesk-ui.workspace = true
 gpui_kit.workspace = true
 gpui_pre.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+crossbeam-channel.workspace = true
+getrandom.workspace = true
+image.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

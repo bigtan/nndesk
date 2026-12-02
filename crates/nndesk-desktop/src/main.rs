@@ -1,12 +1,13 @@
-//! NNDesk 桌面端唯一组合根入口（Wave 2 接入完整 GPUI 窗口、设备簿与 Iroh 会话接线）。
+//! NNDesk 桌面端可执行入口，委托给 `nndesk_desktop::run()` 完成全链路组合与事件循环。
 //!
 //! @author kongweiguang
 
-/// 启动桌面端组合根最小骨架，确保 Wave 0 工作区六层依赖和精确 GPUI 锁版本完整可编译。
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
+/// 启动 NNDesk 桌面客户端与内置 P2P 被控端组合根。
 fn main() {
-    let title = nndesk_ui::application_title();
-    let alpn = nndesk_transport::protocol_alpn();
-    let profile = nndesk_media::default_stream_profile();
-    let settings = nndesk_infrastructure::default_app_settings();
-    let _ = (title, alpn, profile.target_fps, settings.revision);
+    nndesk_desktop::run();
 }

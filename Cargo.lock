@@ -5421,14 +5421,28 @@ dependencies = [
 name = "nndesk-desktop"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "blake3",
+ "chrono",
+ "crossbeam-channel",
+ "getrandom 0.4.3",
  "gpui-kit",
  "gpui-pre",
+ "image",
  "nndesk-application",
  "nndesk-domain",
  "nndesk-infrastructure",
  "nndesk-media",
+ "nndesk-protocol",
  "nndesk-transport",
  "nndesk-ui",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -5445,11 +5459,19 @@ dependencies = [
 name = "nndesk-host"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "getrandom 0.4.3",
  "nndesk-application",
  "nndesk-domain",
  "nndesk-infrastructure",
  "nndesk-media",
+ "nndesk-protocol",
  "nndesk-transport",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

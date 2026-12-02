@@ -10,7 +10,15 @@ repository.workspace = true
 
 [dependencies]
 nndesk-domain.workspace = true
+nndesk-protocol.workspace = true
 nndesk-application.workspace = true
 nndesk-transport.workspace = true
 nndesk-media.workspace = true
 nndesk-infrastructure.workspace = true
+chrono.workspace = true
+getrandom.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
