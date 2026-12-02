@@ -18,7 +18,7 @@ use nndesk_domain::{
     AccessMode, Device, DeviceId, PortForwardDirection, PortMappingRule, PortProtocol,
     QuickLaunchPreset, TransferId,
 };
-use nndesk_transport::validate_relay_policy;
+use nndesk_transport::{CustomRelayHint, validate_relay_policy};
 use nndesk_ui::{
     AccountSessionSnapshot, LocalNodeStatus, PortForwardRuleView, ServerProbeResult,
     SessionLaunchRequest, TransferProgressItem, UiAppBridge, UiExtraPreferences,
@@ -153,12 +153,16 @@ impl UiAppBridge for DesktopUiBridge {
             )
             .map_err(|err| err.to_string())?;
 
+        let relay_hint = match &saved.relay_policy {
+            RelayPolicy::Custom(urls) => self.runtime.account_sync.custom_relay_hint_for(urls),
+            _ => CustomRelayHint::default(),
+        };
         self.runtime
             .runtime_handle
             .block_on(
                 self.runtime
                     .endpoint
-                    .apply_relay_policy(saved.relay_policy.clone()),
+                    .apply_relay_policy_with_hint(saved.relay_policy.clone(), relay_hint),
             )
             .map_err(|err| err.to_string())?;
         self.runtime
@@ -739,5 +743,41 @@ impl UiAppBridge for DesktopUiBridge {
         } else {
             Err("未找到指定的端口映射规则".to_owned())
         }
+    }
+
+    fn apply_custom_relay(&self, relay_url: &str) -> Result<AppSettings, String> {
+        let trimmed = relay_url.trim().trim_end_matches('/');
+        let policy = RelayPolicy::Custom(vec![trimmed.to_owned()]);
+        validate_relay_policy(&policy).map_err(|err| err.to_string())?;
+
+        let current = self
+            .runtime
+            .runtime_handle
+            .block_on(self.runtime.settings_store.load())
+            .map_err(|err| err.to_string())?;
+        let mut next = current.clone();
+        next.relay_policy = policy.clone();
+        let saved = self
+            .runtime
+            .runtime_handle
+            .block_on(
+                self.runtime
+                    .settings_store
+                    .save_if_revision_matches(&next, current.revision),
+            )
+            .map_err(|err| err.to_string())?;
+
+        let urls = vec![trimmed.to_owned()];
+        let hint = self.runtime.account_sync.custom_relay_hint_for(&urls);
+        self.runtime
+            .runtime_handle
+            .block_on(
+                self.runtime
+                    .endpoint
+                    .apply_relay_policy_with_hint(saved.relay_policy.clone(), hint),
+            )
+            .map_err(|err| err.to_string())?;
+        self.runtime.update_cached_settings(saved.clone());
+        Ok(saved)
     }
 }

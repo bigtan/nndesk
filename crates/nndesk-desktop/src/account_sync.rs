@@ -14,13 +14,13 @@ use chrono::{Local, Utc};
 use nndesk_application::{
     HostSessionOrchestrator,
     ports::{
-        storage::{DeviceRepository, SecretVault},
+        storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore},
         transport::{PeerAddress, RelayPolicy, TransportEndpoint},
     },
 };
 use nndesk_domain::{AccessMode, AccessPolicy, Device, EndpointIdentity, TrustRecord};
-use nndesk_infrastructure::{EncryptedSecretVault, SqliteDeviceRepository};
-use nndesk_transport::IrohTransportEndpoint;
+use nndesk_infrastructure::{EncryptedSecretVault, SqliteDeviceRepository, TomlSettingsStore};
+use nndesk_transport::{CustomRelayHint, IrohTransportEndpoint};
 use nndesk_ui::{AccountSessionSnapshot, ServerProbeResult};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -30,7 +30,8 @@ use tracing::{debug, info, warn};
 use crate::{
     server_client::{
         HeartbeatDeviceRequest, PatchDeviceRequest, RegisterDeviceRequest, ServerApiClient,
-        ServerDeviceView, api_to_device_os, device_os_to_api,
+        ServerDeviceView, ServerHealthResponse, api_to_device_os, device_os_to_api,
+        parse_pem_certs_to_der,
     },
     shared_peer::current_device_os,
 };
@@ -38,19 +39,32 @@ use crate::{
 const ACCOUNT_SESSION_VAULT_KEY: &str = "nndesk/account/session/v1";
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
-/// 加密存储在 `EncryptedSecretVault` 中的持久化账号会话凭据。
+/// 加密存储在 `EncryptedSecretVault` 中的持久化账号会话凭据（新增字段使用 `serde(default)` 兼容旧版本）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredAccountSession {
     server_url: String,
     username: String,
     token: String,
     relay_url: Option<String>,
+    #[serde(default)]
+    relay_quic_port: Option<u16>,
+    #[serde(default)]
+    relay_quic_cert_pem: Option<String>,
+}
+
+/// 最近一次从 `/api/v1/health` 发现的自建中继元信息（含 QAD UDP 端口与证书固定 PEM）。
+#[derive(Clone, Debug, Default)]
+struct DiscoveredRelayInfo {
+    relay_url: Option<String>,
+    relay_quic_port: Option<u16>,
+    relay_quic_cert_pem: Option<String>,
 }
 
 /// 账号同步运行时共享内存状态。
 #[derive(Default)]
 struct AccountRuntimeState {
     session: Option<StoredAccountSession>,
+    discovered_relay: DiscoveredRelayInfo,
     last_synced_at: Option<String>,
     last_sync_count: usize,
     peer_hints: HashMap<String, PeerAddress>,
@@ -63,6 +77,8 @@ pub struct AccountSyncManager {
     runtime_handle: tokio::runtime::Handle,
     vault: Arc<EncryptedSecretVault>,
     device_repo: Arc<SqliteDeviceRepository>,
+    settings_store: Arc<TomlSettingsStore>,
+    cached_settings: Arc<Mutex<AppSettings>>,
     endpoint: Arc<IrohTransportEndpoint>,
     host_orchestrator: Arc<HostSessionOrchestrator>,
     state: Mutex<AccountRuntimeState>,
@@ -77,6 +93,8 @@ pub struct AccountSyncInit {
     pub runtime_handle: tokio::runtime::Handle,
     pub vault: Arc<EncryptedSecretVault>,
     pub device_repo: Arc<SqliteDeviceRepository>,
+    pub settings_store: Arc<TomlSettingsStore>,
+    pub cached_settings: Arc<Mutex<AppSettings>>,
     pub endpoint: Arc<IrohTransportEndpoint>,
     pub host_orchestrator: Arc<HostSessionOrchestrator>,
     pub initial_policy: AccessPolicy,
@@ -92,6 +110,8 @@ impl AccountSyncManager {
             runtime_handle: init.runtime_handle,
             vault: init.vault,
             device_repo: init.device_repo,
+            settings_store: init.settings_store,
+            cached_settings: init.cached_settings,
             endpoint: init.endpoint,
             host_orchestrator: init.host_orchestrator,
             state: Mutex::new(AccountRuntimeState::default()),
@@ -102,7 +122,7 @@ impl AccountSyncManager {
         }))
     }
 
-    /// 启动时从 `EncryptedSecretVault` 静默恢复已保存的账号会话，并在后台启动注册与 30s 心跳。
+    /// 启动时从 `EncryptedSecretVault` 静默恢复已保存的账号会话，刷新健康检查 QAD 提示并启动 30s 心跳。
     pub async fn restore_saved_session(self: &Arc<Self>) {
         let Ok(Some(raw)) = self.vault.load_secret(ACCOUNT_SESSION_VAULT_KEY).await else {
             return;
@@ -113,12 +133,22 @@ impl AccountSyncManager {
         };
         {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.discovered_relay = DiscoveredRelayInfo {
+                relay_url: stored.relay_url.clone(),
+                relay_quic_port: stored.relay_quic_port,
+                relay_quic_cert_pem: stored.relay_quic_cert_pem.clone(),
+            };
             guard.session = Some(stored.clone());
         }
         // 校验令牌仍有效；若已失效（401）则静默清理本地缓存，网络不可达时保留离线快照待重试。
         match self.api.me(&stored.server_url, &stored.token).await {
             Ok(me) => {
                 info!(username = %me.username, "已自动恢复自建服务器账号登录态");
+                if let Ok((health, _)) = self.api.health(&stored.server_url).await {
+                    self.record_discovered_health(&health);
+                    self.update_session_relay_metadata(&health);
+                }
+                self.reapply_matching_custom_relay_hint().await;
                 let _ = self.register_local_and_sync().await;
                 self.restart_heartbeat_task().await;
             }
@@ -128,12 +158,13 @@ impl AccountSyncManager {
             }
             Err(err) => {
                 warn!("恢复账号态时暂未连通服务器，保留会话并在后台按心跳重试：{err}");
+                self.reapply_matching_custom_relay_hint().await;
                 self.restart_heartbeat_task().await;
             }
         }
     }
 
-    /// 返回当前面向 UI 的只读账号会话快照。
+    /// 返回当前面向 UI 的只读账号会话快照（含自建服务器通告的中继地址与 QAD 端口）。
     pub fn snapshot(&self) -> AccountSessionSnapshot {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         match &guard.session {
@@ -143,8 +174,45 @@ impl AccountSyncManager {
                 server_url: sess.server_url.clone(),
                 sync_summary: format!("已同步 {} 台账号设备 · 30s 在线心跳", guard.last_sync_count),
                 last_synced_at: guard.last_synced_at.clone(),
+                advertised_relay_url: sess
+                    .relay_url
+                    .clone()
+                    .or_else(|| guard.discovered_relay.relay_url.clone()),
+                relay_quic_port: sess
+                    .relay_quic_port
+                    .or(guard.discovered_relay.relay_quic_port),
             },
             None => AccountSessionSnapshot::default(),
+        }
+    }
+
+    /// 根据自定义中继 URL 列表查询匹配的 QAD UDP 端口与固定证书 DER 提示。
+    pub fn custom_relay_hint_for(&self, urls: &[String]) -> CustomRelayHint {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let candidate = if guard.discovered_relay.relay_url.is_some() {
+            (
+                guard.discovered_relay.relay_url.as_deref(),
+                guard.discovered_relay.relay_quic_port,
+                guard.discovered_relay.relay_quic_cert_pem.as_deref(),
+            )
+        } else if let Some(sess) = &guard.session {
+            (
+                sess.relay_url.as_deref(),
+                sess.relay_quic_port,
+                sess.relay_quic_cert_pem.as_deref(),
+            )
+        } else {
+            (None, None, None)
+        };
+        let Some(advertised) = candidate.0 else {
+            return CustomRelayHint::default();
+        };
+        if !urls_contain_relay(urls, advertised) {
+            return CustomRelayHint::default();
+        }
+        CustomRelayHint {
+            quic_port: candidate.1,
+            extra_root_certs_der: parse_pem_certs_to_der(candidate.2),
         }
     }
 
@@ -178,15 +246,22 @@ impl AccountSyncManager {
         self.apply_effective_access_policy()
     }
 
-    /// 探测自建服务器 `/api/v1/health` 连通性并返回实测延迟与中继节点状态描述。
+    /// 探测自建服务器 `/api/v1/health` 连通性，缓存 QAD 端口与证书固定信息并返回实测延迟与中继状态。
     pub async fn test_server_connection(
         &self,
         server_url: &str,
     ) -> Result<ServerProbeResult, String> {
         let (health, latency_ms) = self.api.health(server_url).await?;
-        let relay_status = match health.relay_url {
-            Some(url) => format!("中继可用：{url}（注册模式：{}）", health.registration_mode),
-            None => format!(
+        self.record_discovered_health(&health);
+        let relay_status = match (&health.relay_url, health.relay_quic_port) {
+            (Some(url), Some(port)) => format!(
+                "中继可用：{url}（QAD UDP {port} · 注册模式：{}）",
+                health.registration_mode
+            ),
+            (Some(url), None) => {
+                format!("中继可用：{url}（注册模式：{}）", health.registration_mode)
+            }
+            (None, _) => format!(
                 "纯目录/直连模式，未通告内置中继（注册模式：{}）",
                 health.registration_mode
             ),
@@ -194,6 +269,8 @@ impl AccountSyncManager {
         Ok(ServerProbeResult {
             latency_ms,
             relay_status,
+            relay_url: health.relay_url,
+            relay_quic_port: health.relay_quic_port,
         })
     }
 
@@ -305,34 +382,30 @@ impl AccountSyncManager {
         }
     }
 
-    /// 登录/注册成功后的公共落盘、中继发现、设备同步与心跳启动流程。
+    /// 登录/注册成功后的公共落盘、中继发现与自动切换、设备同步与心跳启动流程。
     async fn finish_auth_session(
         self: &Arc<Self>,
         server_url: String,
         username: String,
         token: String,
     ) -> Result<AccountSessionSnapshot, String> {
-        let relay_url = self
-            .api
-            .health(&server_url)
-            .await
-            .ok()
-            .and_then(|(health, _)| health.relay_url);
-
-        if let Some(url) = &relay_url
-            && matches!(self.endpoint.relay_policy(), RelayPolicy::Custom(_))
-        {
-            let _ = self
-                .endpoint
-                .apply_relay_policy(RelayPolicy::Custom(vec![url.clone()]))
-                .await;
+        let health_opt = self.api.health(&server_url).await.ok().map(|(h, _)| h);
+        if let Some(health) = &health_opt {
+            self.record_discovered_health(health);
         }
+        let relay_url = health_opt.as_ref().and_then(|h| h.relay_url.clone());
+        let relay_quic_port = health_opt.as_ref().and_then(|h| h.relay_quic_port);
+        let relay_quic_cert_pem = health_opt
+            .as_ref()
+            .and_then(|h| h.relay_quic_cert_pem.clone());
 
         let stored = StoredAccountSession {
             server_url,
             username,
             token,
-            relay_url,
+            relay_url: relay_url.clone(),
+            relay_quic_port,
+            relay_quic_cert_pem,
         };
         let encoded =
             serde_json::to_vec(&stored).map_err(|err| format!("编码账号会话失败：{err}"))?;
@@ -346,9 +419,113 @@ impl AccountSyncManager {
             guard.session = Some(stored);
         }
 
+        if let Some(url) = &relay_url {
+            self.auto_apply_advertised_relay(url).await;
+        }
+
         let _ = self.register_local_and_sync().await?;
         self.restart_heartbeat_task().await;
         Ok(self.snapshot())
+    }
+
+    /// 缓存健康检查通告的中继地址、QAD 端口与固定证书 PEM。
+    fn record_discovered_health(&self, health: &ServerHealthResponse) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.discovered_relay = DiscoveredRelayInfo {
+            relay_url: health.relay_url.clone(),
+            relay_quic_port: health.relay_quic_port,
+            relay_quic_cert_pem: health.relay_quic_cert_pem.clone(),
+        };
+    }
+
+    /// 刷新已登录会话内存快照中的中继元信息。
+    fn update_session_relay_metadata(&self, health: &ServerHealthResponse) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(sess) = guard.session.as_mut() {
+            sess.relay_url = health.relay_url.clone();
+            sess.relay_quic_port = health.relay_quic_port;
+            sess.relay_quic_cert_pem = health.relay_quic_cert_pem.clone();
+        }
+    }
+
+    /// 登录/注册发现自建中继后：若当前为默认公网 N0 则自动持久化切至自建中继并附带 QAD/证书提示；
+    /// 若当前已是指向同地址的 `Custom`，也重新应用以挂载最新 QAD 端口与证书固定；
+    /// 若用户显式选择了 `Disabled` 或其他 `Custom` 中继则尊重用户设置不覆盖。
+    async fn auto_apply_advertised_relay(&self, relay_url: &str) {
+        let current = match self.settings_store.load().await {
+            Ok(settings) => settings,
+            Err(_) => self
+                .cached_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        };
+        let urls = vec![relay_url.to_owned()];
+        let hint = self.custom_relay_hint_for(&urls);
+
+        match &current.relay_policy {
+            RelayPolicy::DefaultN0 => {
+                let mut next = current.clone();
+                next.relay_policy = RelayPolicy::Custom(urls);
+                match self
+                    .settings_store
+                    .save_if_revision_matches(&next, current.revision)
+                    .await
+                {
+                    Ok(saved) => {
+                        *self
+                            .cached_settings
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = saved.clone();
+                        if let Err(err) = self
+                            .endpoint
+                            .apply_relay_policy_with_hint(saved.relay_policy, hint)
+                            .await
+                        {
+                            warn!("登录后自动应用自建中继与 QAD 提示失败：{err}");
+                        } else {
+                            info!(%relay_url, "已从默认 N0 自动切换并持久化为自建中继");
+                        }
+                    }
+                    Err(err) => {
+                        warn!("持久化自建中继策略失败：{err}");
+                    }
+                }
+            }
+            RelayPolicy::Custom(existing) if urls_contain_relay(existing, relay_url) => {
+                if let Err(err) = self
+                    .endpoint
+                    .apply_relay_policy_with_hint(current.relay_policy.clone(), hint)
+                    .await
+                {
+                    warn!("为已有自建中继挂载 QAD 端口与证书提示失败：{err}");
+                }
+            }
+            RelayPolicy::Disabled | RelayPolicy::Custom(_) => {}
+        }
+    }
+
+    /// 启动恢复登录态后，若当前已持久化策略指向同服自建中继，则重新挂载 QAD 端口与固定证书提示。
+    async fn reapply_matching_custom_relay_hint(&self) {
+        let current = match self.settings_store.load().await {
+            Ok(settings) => settings,
+            Err(_) => self
+                .cached_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        };
+        if let RelayPolicy::Custom(urls) = &current.relay_policy {
+            let hint = self.custom_relay_hint_for(urls);
+            if hint != CustomRelayHint::default()
+                && let Err(err) = self
+                    .endpoint
+                    .apply_relay_policy_with_hint(current.relay_policy.clone(), hint)
+                    .await
+            {
+                warn!("启动恢复自建中继 QAD 端口与固定证书失败：{err}");
+            }
+        }
     }
 
     /// 绑定本机节点并拉取当前账号全部云端设备，合并入本地 SQLite 与同账号免 PIN 信任白名单。
@@ -585,4 +762,18 @@ impl AccountSyncManager {
         }
         self.apply_effective_access_policy()
     }
+}
+
+/// 忽略首尾空白与尾部斜杠，判断自定义中继 URL 列表是否指向指定通告中继地址。
+fn urls_contain_relay(urls: &[String], advertised: &str) -> bool {
+    let target = advertised.trim().trim_end_matches('/');
+    if target.is_empty() {
+        return false;
+    }
+    urls.iter().any(|entry| {
+        entry
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(target)
+    })
 }

@@ -22,7 +22,9 @@ use nndesk_domain::{AccessMode, SessionId};
 use nndesk_infrastructure::SessionSystemControlGuard;
 use nndesk_media::{CpalAudioCapturer, FrameBufferPool, HostMediaConfig, HostMediaRunner};
 use nndesk_protocol::DatagramPacket;
-use nndesk_transport::{AbrController, AbrSample, IrohPeerTransport};
+use nndesk_transport::{
+    AbrConfig, AbrController, AbrSample, IrohPeerTransport, initial_bitrate_for_path,
+};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -108,11 +110,23 @@ pub async fn spawn_session_pumps(
 ) -> Result<RunningHostSession, AppError> {
     let session_cancel = parent_cancel.child_token();
     let pool = FrameBufferPool::new(4, 16 * 1024 * 1024);
+    let initial_stats = peer.stats();
+    let path_initial_kbps = initial_bitrate_for_path(
+        &record.initial_profile,
+        initial_stats.path_kind,
+        initial_stats.rtt_ms,
+    );
+    let mut abr_cfg = AbrConfig::from_profile(&record.initial_profile);
+    let initial_bitrate_kbps = path_initial_kbps
+        .min(record.negotiated.initial_bitrate_kbps)
+        .clamp(abr_cfg.min_bitrate_kbps, abr_cfg.max_bitrate_kbps);
+    abr_cfg.initial_bitrate_kbps = initial_bitrate_kbps;
+
     let enc_cfg = EncoderConfig {
         width: record.negotiated.width,
         height: record.negotiated.height,
         target_fps: record.negotiated.target_fps,
-        bitrate_kbps: record.negotiated.initial_bitrate_kbps,
+        bitrate_kbps: initial_bitrate_kbps,
         chroma: record.negotiated.chroma,
         color_depth: record.negotiated.color_depth,
         intra_refresh: true,
@@ -138,9 +152,7 @@ pub async fn spawn_session_pumps(
     let media_runner = Arc::new(Mutex::new(Some(runner)));
 
     let injector = Arc::new(Mutex::new((deps.injector_builder)(deps.displays.clone())?));
-    let abr = Arc::new(Mutex::new(AbrController::from_profile(
-        &record.initial_profile,
-    )));
+    let abr = Arc::new(Mutex::new(AbrController::new(abr_cfg)));
     let active_enc_cfg = Arc::new(Mutex::new(enc_cfg));
     let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
     let audio_enabled = Arc::new(AtomicBool::new(

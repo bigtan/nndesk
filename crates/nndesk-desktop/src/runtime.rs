@@ -106,7 +106,7 @@ pub struct DesktopRuntime {
     pub account_sync: Arc<AccountSyncManager>,
     allow_file_transfer: Arc<AtomicBool>,
     current_pin: Mutex<String>,
-    cached_settings: Mutex<AppSettings>,
+    cached_settings: Arc<Mutex<AppSettings>>,
     viewer_sessions: Mutex<Vec<Arc<LiveViewerSession>>>,
     window_cmd_tx: Sender<WindowCommand>,
     window_cmd_rx: Mutex<Option<Receiver<WindowCommand>>>,
@@ -256,10 +256,13 @@ impl DesktopRuntime {
         host_deps.allow_file_transfer = Arc::clone(&allow_file_transfer);
         let host_service = HostRuntimeService::start(&runtime_handle, host_deps);
 
+        let cached_settings = Arc::new(Mutex::new(settings.clone()));
         let account_sync = AccountSyncManager::new(AccountSyncInit {
             runtime_handle: runtime_handle.clone(),
             vault: Arc::clone(&vault),
             device_repo: Arc::clone(&device_repo),
+            settings_store: Arc::clone(&settings_store),
+            cached_settings: Arc::clone(&cached_settings),
             endpoint: Arc::clone(&endpoint),
             host_orchestrator: Arc::clone(&host_orchestrator),
             initial_policy: settings.access_policy.clone(),
@@ -301,7 +304,7 @@ impl DesktopRuntime {
             account_sync,
             allow_file_transfer,
             current_pin: Mutex::new(initial_pin.code().to_owned()),
-            cached_settings: Mutex::new(settings),
+            cached_settings,
             viewer_sessions: Mutex::new(Vec::new()),
             window_cmd_tx,
             window_cmd_rx: Mutex::new(Some(window_cmd_rx)),

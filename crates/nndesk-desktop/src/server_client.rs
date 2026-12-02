@@ -10,6 +10,7 @@ use reqwest::{
     Client, Method, StatusCode,
     header::{AUTHORIZATION, CONTENT_TYPE},
 };
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -23,6 +24,21 @@ pub struct ServerHealthResponse {
     pub relay_url: Option<String>,
     pub embedded_relay_enabled: bool,
     pub registration_mode: String,
+    #[serde(default)]
+    pub relay_quic_port: Option<u16>,
+    #[serde(default)]
+    pub relay_quic_cert_pem: Option<String>,
+}
+
+/// 将服务端通告的 PEM 证书链解析为 X.509 DER 字节列表，供 `CustomRelayHint` 做 QAD 证书固定（跳过畸形块、绝不 panic）。
+pub fn parse_pem_certs_to_der(pem: Option<&str>) -> Vec<Vec<u8>> {
+    let Some(raw) = pem.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Vec::new();
+    };
+    CertificateDer::pem_slice_iter(raw.as_bytes())
+        .filter_map(Result::ok)
+        .map(|cert| cert.as_ref().to_vec())
+        .collect()
 }
 
 /// 账号登录/注册返回的精简用户概要。

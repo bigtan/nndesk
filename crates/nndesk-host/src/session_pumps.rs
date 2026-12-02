@@ -22,7 +22,9 @@ use nndesk_media::{
     CpalAudioCapturer, EncoderFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
 };
 use nndesk_protocol::DatagramPacket;
-use nndesk_transport::{AbrConfig, AbrController, AbrSample, IrohPeerTransport};
+use nndesk_transport::{
+    AbrConfig, AbrController, AbrSample, IrohPeerTransport, initial_bitrate_for_path,
+};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -173,11 +175,25 @@ pub async fn spawn_session_pumps(
     let session_cancel = parent_cancel.child_token();
     let pool = FrameBufferPool::new(4, 16 * 1024 * 1024);
     let capturer = (deps.capturer_factory)(record.negotiated.display_id, pool.clone())?;
+    let negotiated_profile =
+        build_negotiated_stream_profile(&deps.default_profile, &record.negotiated);
+    let initial_stats = peer.stats();
+    let path_initial_kbps = initial_bitrate_for_path(
+        &negotiated_profile,
+        initial_stats.path_kind,
+        initial_stats.rtt_ms,
+    );
+    let mut abr_cfg = AbrConfig::from_profile(&negotiated_profile);
+    let initial_bitrate_kbps = path_initial_kbps
+        .min(record.negotiated.initial_bitrate_kbps)
+        .clamp(abr_cfg.min_bitrate_kbps, abr_cfg.max_bitrate_kbps);
+    abr_cfg.initial_bitrate_kbps = initial_bitrate_kbps;
+
     let enc_cfg = EncoderConfig {
         width: record.negotiated.width,
         height: record.negotiated.height,
         target_fps: record.negotiated.target_fps,
-        bitrate_kbps: record.negotiated.initial_bitrate_kbps,
+        bitrate_kbps: initial_bitrate_kbps,
         chroma: record.negotiated.chroma,
         color_depth: record.negotiated.color_depth,
         intra_refresh: true,
@@ -201,12 +217,7 @@ pub async fn spawn_session_pumps(
     let media_runner = Arc::new(Mutex::new(Some(runner)));
 
     let injector = Arc::new(Mutex::new((deps.injector_factory)(deps.displays.clone())?));
-    let negotiated_profile =
-        build_negotiated_stream_profile(&deps.default_profile, &record.negotiated);
-    let abr = Arc::new(Mutex::new(build_negotiated_abr_controller(
-        &deps.default_profile,
-        &record.negotiated,
-    )));
+    let abr = Arc::new(Mutex::new(AbrController::new(abr_cfg)));
     let clipboard_sync_enabled = Arc::new(AtomicBool::new(negotiated_profile.clipboard_sync));
     let active_enc_cfg = Arc::new(Mutex::new(enc_cfg));
     let mut tasks = Vec::new();
