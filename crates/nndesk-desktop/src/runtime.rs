@@ -1,11 +1,14 @@
 //! NNDesk 桌面端唯一组合根（`DesktopRuntime`）：
-//! 统一装配存储、加密身份、Iroh 传输、mDNS 局域网发现、硬件编解码探针、被控端宿主服务、
-//! 主控端会话管理器与共享 `TokioTaskExecutor`，并支持按同一 `ShutdownDeadline` 有界回收全部资源。
+//! 统一装配存储、加密身份、账号云同步、Iroh 传输、mDNS 局域网发现、硬件编解码探针、
+//! 被控端宿主服务、主控端会话管理器、文件传输追踪器与 Plane 3 TCP 端口映射运行时。
 //!
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -17,7 +20,7 @@ use nndesk_application::{
     ShutdownDeadline, TokioTaskExecutor, ViewerConnectRequest,
     ports::{
         media::{DisplayInfo, VirtualDisplayPort},
-        storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore},
+        storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore, ThemePreference},
         system::{ClipboardPort, WakeOnLanPort},
         transport::{LanDiscovery, TransportEndpoint},
     },
@@ -36,17 +39,37 @@ use nndesk_ui::{SessionLaunchRequest, UiAppBridge};
 use tracing::{info, warn};
 
 use crate::{
+    account_sync::{AccountSyncInit, AccountSyncManager},
+    desktop_prefs::DesktopPrefsManager,
     host_service::{HostRuntimeDeps, HostRuntimeService},
+    port_forward_runtime::PortForwardRuntime,
     shared_peer::{current_device_os, display_infos_to_descriptors, generate_pin_entropy},
+    transfer_manager::TransferManager,
     ui_bridge::DesktopUiBridge,
     viewer_session::{LiveViewerSession, ViewerSessionInit},
 };
 
 const DEFAULT_PIN_TTL_SECS: u64 = 1800;
 
+/// 加密 Vault 中持久化无人值守挑战响应密钥的命名键（与 Argon2 校验哈希成对维护，重启自动恢复）。
+pub const UNATTENDED_CHALLENGE_SECRET_VAULT_KEY: &str = "nndesk/unattended/challenge-secret/v1";
+
 /// 桌面端组合根发往 GPUI 前台窗口线程的原生窗口动作指令。
 pub enum WindowCommand {
-    OpenSessionWindow { session: Arc<LiveViewerSession> },
+    OpenSessionWindow {
+        session: Arc<LiveViewerSession>,
+    },
+    FocusSessionWindow {
+        session_id: SessionId,
+    },
+    CloseSessionWindow {
+        session_id: SessionId,
+    },
+    FocusConsoleWindow,
+    RefreshAllThemes {
+        preference: ThemePreference,
+        reduce_motion: bool,
+    },
 }
 
 /// 桌面端唯一组合根：持有全部六层真实适配实例、共享执行器与活跃主控会话注册表。
@@ -61,6 +84,7 @@ pub struct DesktopRuntime {
     pub vault: Arc<EncryptedSecretVault>,
     pub identity_store: NodeIdentityStore,
     pub password_store: UnattendedPasswordStore,
+    pub prefs: Arc<DesktopPrefsManager>,
     pub clipboard: Arc<SystemClipboardPort>,
     pub wol: Arc<UdpWakeOnLanPort>,
     pub virtual_display: Arc<SystemVirtualDisplayPort>,
@@ -68,9 +92,13 @@ pub struct DesktopRuntime {
     pub lan_discovery: Option<Arc<MdnsLanDiscovery>>,
     pub directory: Arc<DeviceDirectoryService>,
     pub file_transfer: Arc<FileTransferService>,
+    pub transfer_manager: Arc<TransferManager>,
     pub port_forward: Arc<PortForwardService>,
+    pub port_forward_runtime: Arc<PortForwardRuntime>,
     pub host_orchestrator: Arc<HostSessionOrchestrator>,
     pub host_service: Arc<HostRuntimeService>,
+    pub account_sync: Arc<AccountSyncManager>,
+    allow_file_transfer: Arc<AtomicBool>,
     current_pin: Mutex<String>,
     cached_settings: Mutex<AppSettings>,
     viewer_sessions: Mutex<Vec<Arc<LiveViewerSession>>>,
@@ -79,7 +107,7 @@ pub struct DesktopRuntime {
 }
 
 impl DesktopRuntime {
-    /// 启动完整桌面组合根：加载隔离或默认数据目录、持久节点身份、编解码探针、Iroh 端点、mDNS 与被控端服务。
+    /// 启动完整桌面组合根：加载数据目录、持久节点身份、扩展偏好、编解码探针、Iroh、mDNS、账号同步与被控服务。
     pub async fn start(
         runtime_handle: tokio::runtime::Handle,
         layout: DataDirLayout,
@@ -94,13 +122,17 @@ impl DesktopRuntime {
         let identity_store = NodeIdentityStore::new(Arc::clone(&vault_port));
         let password_store = UnattendedPasswordStore::new(Arc::clone(&vault_port));
         let seed = identity_store.load_or_create_seed().await?;
+        let prefs = Arc::new(DesktopPrefsManager::load_with_isolation(
+            layout.root(),
+            loopback_only,
+        ));
+        let ui_prefs = prefs.ui_preferences();
 
         let clipboard = Arc::new(SystemClipboardPort::system());
         let wol = Arc::new(UdpWakeOnLanPort::new());
         let virtual_display = Arc::new(SystemVirtualDisplayPort::with_state_file(
             virtual_display_state_path(layout.root()),
         ));
-        // 若上次异常崩溃遗留了虚拟显示器持久化基线状态，启动时立即幂等还原物理屏拓扑；无状态文件时为空操作。
         if let Err(err) = virtual_display.restore_all() {
             warn!("启动自检还原历史虚拟显示器状态失败：{err}");
         }
@@ -169,7 +201,9 @@ impl DesktopRuntime {
         let directory = Arc::new(DeviceDirectoryService::new(repo_port, lan_port, wol_port));
 
         let file_transfer = Arc::new(FileTransferService::new());
+        let transfer_manager = TransferManager::new(Arc::clone(&file_transfer));
         let port_forward = Arc::new(PortForwardService::new());
+        let port_forward_runtime = Arc::new(PortForwardRuntime::new());
 
         let host_config = HostSessionConfig {
             host_name: settings.device_name.clone(),
@@ -185,6 +219,15 @@ impl DesktopRuntime {
             Arc::new(DefaultHostAuthVerifier),
             Some(vdisp_port),
         )?);
+        if let Ok(Some(raw_secret)) = vault
+            .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
+            .await
+        {
+            let secret = zeroize::Zeroizing::new(raw_secret);
+            if !secret.is_empty() {
+                host_orchestrator.set_unattended_secret(Some(secret.to_vec()));
+            }
+        }
         let initial_pin = host_orchestrator.rotate_temporary_pin(
             generate_pin_entropy()?,
             Utc::now(),
@@ -192,16 +235,37 @@ impl DesktopRuntime {
             false,
         )?;
 
+        let allow_file_transfer = Arc::new(AtomicBool::new(ui_prefs.allow_assist_file_transfer));
         let clip_port: Option<Arc<dyn ClipboardPort>> = Some(clipboard.clone());
-        let host_deps = HostRuntimeDeps::production(
+        let mut host_deps = HostRuntimeDeps::production(
             Arc::clone(&endpoint),
             Arc::clone(&host_orchestrator),
             Arc::clone(&file_transfer),
             clip_port,
             displays.clone(),
-            layout.root().join("downloads"),
+            prefs.resolve_download_dir(),
         );
+        let prefs_for_dir = Arc::clone(&prefs);
+        host_deps.download_dir_resolver = Arc::new(move || prefs_for_dir.resolve_download_dir());
+        host_deps.allow_file_transfer = Arc::clone(&allow_file_transfer);
         let host_service = HostRuntimeService::start(&runtime_handle, host_deps);
+
+        let account_sync = AccountSyncManager::new(AccountSyncInit {
+            runtime_handle: runtime_handle.clone(),
+            vault: Arc::clone(&vault),
+            device_repo: Arc::clone(&device_repo),
+            endpoint: Arc::clone(&endpoint),
+            host_orchestrator: Arc::clone(&host_orchestrator),
+            initial_policy: settings.access_policy.clone(),
+            allow_same_account: ui_prefs.allow_same_account_control,
+            device_name: settings.device_name.clone(),
+        })
+        .map_err(AppError::Internal)?;
+
+        let sync_restore = Arc::clone(&account_sync);
+        runtime_handle.spawn(async move {
+            sync_restore.restore_saved_session().await;
+        });
 
         let (window_cmd_tx, window_cmd_rx) = unbounded();
         Ok(Arc::new(Self {
@@ -215,6 +279,7 @@ impl DesktopRuntime {
             vault,
             identity_store,
             password_store,
+            prefs,
             clipboard,
             wol,
             virtual_display,
@@ -222,9 +287,13 @@ impl DesktopRuntime {
             lan_discovery,
             directory,
             file_transfer,
+            transfer_manager,
             port_forward,
+            port_forward_runtime,
             host_orchestrator,
             host_service,
+            account_sync,
+            allow_file_transfer,
             current_pin: Mutex::new(initial_pin.code().to_owned()),
             cached_settings: Mutex::new(settings),
             viewer_sessions: Mutex::new(Vec::new()),
@@ -239,6 +308,11 @@ impl DesktopRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
+    }
+
+    /// 克隆原生窗口命令发送端，供会话桥接与 UI 桥接触发聚焦、关闭与主题同步。
+    pub fn window_command_sender(&self) -> Sender<WindowCommand> {
+        self.window_cmd_tx.clone()
     }
 
     /// 构造注入 `MainConsoleView` 的真实 `UiAppBridge` 句柄。
@@ -262,6 +336,19 @@ impl DesktopRuntime {
             .unwrap_or_else(|p| p.into_inner()) = settings;
     }
 
+    /// 动态更新被控端远程协助文件传输开关。
+    pub fn set_allow_file_transfer(&self, allow: bool) {
+        self.allow_file_transfer.store(allow, Ordering::Relaxed);
+    }
+
+    /// 通知全部已打开的 GPUI 窗口（主控台与所有远程会话窗）立即同步最新浅/深/跟随系统主题。
+    pub fn notify_theme_changed(&self, preference: ThemePreference, reduce_motion: bool) {
+        let _ = self.window_cmd_tx.send(WindowCommand::RefreshAllThemes {
+            preference,
+            reduce_motion,
+        });
+    }
+
     /// 按对端 `EndpointIdentity` 字符串查找最新一条处于非终态且具备活跃传输的主控端会话句柄。
     pub fn find_viewer_session_by_endpoint(
         &self,
@@ -279,6 +366,26 @@ impl DesktopRuntime {
                     && s.active_transport().is_some()
             })
             .cloned()
+    }
+
+    /// 返回匹配指定设备主键或对端 `EndpointIdentity` 的全部非终态活跃主控会话。
+    pub fn active_sessions_for_device(
+        &self,
+        device_id: DeviceId,
+        endpoint: &str,
+    ) -> Vec<Arc<LiveViewerSession>> {
+        self.viewer_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|s| {
+                let snap = s.snapshot();
+                !snap.phase.is_terminal()
+                    && (s.device_id() == Some(device_id)
+                        || (!endpoint.is_empty() && snap.target_endpoint.as_str() == endpoint))
+            })
+            .cloned()
+            .collect()
     }
 
     /// 按会话主键从注册表摘除已关闭的主控端会话，避免窗口关闭后常驻僵尸引用与末帧缓冲。
@@ -326,7 +433,16 @@ impl DesktopRuntime {
         self: &Arc<Self>,
         req: SessionLaunchRequest,
     ) -> Result<Arc<LiveViewerSession>, AppError> {
-        let ticket = self.directory.parse_connect_target(&req.target_input)?;
+        let mut ticket = self.directory.parse_connect_target(&req.target_input)?;
+        if ticket.address.direct_addrs.is_empty()
+            && ticket.address.relay_url.is_none()
+            && let Some(hint) = self
+                .account_sync
+                .peer_address_hint(ticket.address.endpoint_id.as_str())
+        {
+            ticket.address.direct_addrs = hint.direct_addrs;
+            ticket.address.relay_url = hint.relay_url;
+        }
         let device_name = self.resolve_display_name(
             req.device_id,
             &ticket.address.endpoint_id,
@@ -338,7 +454,10 @@ impl DesktopRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(pin) => (AuthMethod::TemporaryPin, pin.as_bytes().to_vec()),
+            Some(secret) if secret.len() == 6 && secret.bytes().all(|b| b.is_ascii_digit()) => {
+                (AuthMethod::TemporaryPin, secret.as_bytes().to_vec())
+            }
+            Some(password) => (AuthMethod::UnattendedPassword, password.as_bytes().to_vec()),
             None => (AuthMethod::TrustedPeerKey, b"trusted-peer".to_vec()),
         };
 
@@ -392,8 +511,11 @@ impl DesktopRuntime {
         Ok(session)
     }
 
-    /// 按统一绝对 `ShutdownDeadline` 有界回收所有主控会话、被控宿主服务、mDNS、Iroh 端点、任务执行器与虚拟屏。
+    /// 按统一绝对 `ShutdownDeadline` 有界回收所有主控会话、账号心跳、端口映射、被控宿主服务、mDNS、Iroh 与虚拟屏。
     pub async fn shutdown(&self, deadline: ShutdownDeadline) -> Result<(), AppError> {
+        self.account_sync.shutdown().await;
+        self.port_forward_runtime.shutdown_all().await;
+        self.prefs.reset_sleep_state();
         let sessions = {
             let mut guard = self
                 .viewer_sessions

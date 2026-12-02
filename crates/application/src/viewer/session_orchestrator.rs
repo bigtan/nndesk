@@ -292,6 +292,41 @@ impl ViewerSessionOrchestrator {
         Ok(())
     }
 
+    /// 按会话代次动态更新远端推送的最新显示器拓扑（例如激活/还原超级屏后刷新顶栏 Tab）。
+    pub fn update_displays(
+        &self,
+        generation: SessionGeneration,
+        displays: Vec<DisplayDescriptor>,
+    ) -> Result<(), AppError> {
+        let mut guard = self.state.lock().expect("viewer state mutex poisoned");
+        self.ensure_generation(&guard.session, generation)?;
+        if let Some(active_id) = guard.active_display_id
+            && !displays.is_empty()
+            && !displays.iter().any(|d| d.id == active_id)
+        {
+            guard.active_display_id = displays
+                .iter()
+                .find(|d| d.is_primary)
+                .or_else(|| displays.first())
+                .map(|d| d.id);
+        }
+        guard.displays = displays;
+        Ok(())
+    }
+
+    /// 按会话代次动态更新远端热切编码器/色度/分辨率后的最新流协商参数。
+    pub fn update_negotiated(
+        &self,
+        generation: SessionGeneration,
+        negotiated: StreamNegotiation,
+    ) -> Result<(), AppError> {
+        let mut guard = self.state.lock().expect("viewer state mutex poisoned");
+        self.ensure_generation(&guard.session, generation)?;
+        guard.active_display_id = Some(negotiated.display_id);
+        guard.negotiated = Some(negotiated);
+        Ok(())
+    }
+
     /// 有界优雅断开（对 `Disconnecting`/终态幂等）：递增代次、尽力释放修饰键并在共享截止时间内关闭传输。
     pub async fn disconnect(
         &self,

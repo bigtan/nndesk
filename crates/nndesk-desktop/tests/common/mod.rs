@@ -5,7 +5,7 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
 use chrono::Utc;
@@ -21,6 +21,7 @@ use nndesk_desktop::{
     shared_peer::{current_device_os, now_unix_us},
 };
 use nndesk_domain::{AccessPolicy, StreamProfile, VideoCodecKind};
+use nndesk_infrastructure::{InfraError, SystemControlAdapter, SystemControlBackend};
 use nndesk_protocol::CodecCapabilities;
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint, TransportEndpoint};
 
@@ -89,6 +90,13 @@ pub struct CountingInjector {
     release_count: Arc<Mutex<u32>>,
 }
 
+impl CountingInjector {
+    /// 构造共享修饰键释放计数器的观测型输入注入器。
+    pub fn new(release_count: Arc<Mutex<u32>>) -> Self {
+        Self { release_count }
+    }
+}
+
 impl InputInjector for CountingInjector {
     fn inject_reliable(&mut self, _event: &ReliableInputEvent) -> Result<(), AppError> {
         Ok(())
@@ -128,6 +136,58 @@ pub fn h264_software_caps() -> CodecCapabilities {
     }
 }
 
+/// 观测型无副作用系统控制后端：记录锁屏、输入锁定与隐私屏事件，绝不触发真实 Win32 锁屏或关机。
+#[derive(Clone, Default)]
+pub struct RecordingSystemControl {
+    pub events: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordingSystemControl {
+    fn record(&self, event: &str) {
+        self.events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(event.to_owned());
+    }
+}
+
+impl SystemControlBackend for RecordingSystemControl {
+    fn lock_screen(&self) -> Result<(), InfraError> {
+        self.record("lock_screen");
+        Ok(())
+    }
+
+    fn sign_out(&self) -> Result<(), InfraError> {
+        self.record("sign_out");
+        Ok(())
+    }
+
+    fn send_ctrl_alt_del(&self) -> Result<(), InfraError> {
+        self.record("ctrl_alt_del");
+        Ok(())
+    }
+
+    fn restart(&self) -> Result<(), InfraError> {
+        self.record("restart");
+        Ok(())
+    }
+
+    fn shutdown(&self) -> Result<(), InfraError> {
+        self.record("shutdown");
+        Ok(())
+    }
+
+    fn set_remote_input_locked(&self, locked: bool) -> Result<(), InfraError> {
+        self.record(&format!("input_locked:{locked}"));
+        Ok(())
+    }
+
+    fn set_privacy_screen(&self, enabled: bool) -> Result<(), InfraError> {
+        self.record(&format!("privacy_screen:{enabled}"));
+        Ok(())
+    }
+}
+
 /// 真实双端 Iroh 端点与被控端运行服务的组合夹具。
 pub struct RealHostHarness {
     pub host_ep: Arc<IrohTransportEndpoint>,
@@ -136,6 +196,7 @@ pub struct RealHostHarness {
     pub host_service: Arc<HostRuntimeService>,
     pub pin: String,
     pub release_count: Arc<Mutex<u32>>,
+    pub system_control_events: Arc<Mutex<Vec<String>>>,
 }
 
 impl RealHostHarness {
@@ -156,6 +217,11 @@ impl RealHostHarness {
             .shutdown(sd.as_instant())
             .await
             .expect("host ep");
+        let _observed_sys_ctrl = self
+            .system_control_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
         *self.release_count.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
@@ -202,11 +268,15 @@ pub async fn setup_real_host(download_dir: PathBuf, policy: AccessPolicy) -> Rea
 
     let release_count = Arc::new(Mutex::new(0u32));
     let release_for_builder = Arc::clone(&release_count);
+    let recorder = RecordingSystemControl::default();
+    let system_control_events = Arc::clone(&recorder.events);
+    let dl_for_resolver = download_dir.clone();
     let deps = HostRuntimeDeps {
         endpoint: Arc::clone(&host_ep),
         orchestrator: Arc::clone(&host_orch),
         file_transfer: Arc::new(FileTransferService::new()),
         clipboard: None,
+        system_control: SystemControlAdapter::with_backend(Arc::new(recorder)),
         displays: vec![DisplayInfo {
             id: 0,
             name: "Regression Display".to_owned(),
@@ -220,14 +290,16 @@ pub async fn setup_real_host(download_dir: PathBuf, policy: AccessPolicy) -> Rea
             scale_percent: 100,
         }],
         download_dir,
+        download_dir_resolver: Arc::new(move || dl_for_resolver.clone()),
+        allow_file_transfer: Arc::new(AtomicBool::new(true)),
         prefer_hardware_encoder: false,
         prefer_vram_zero_copy: false,
         enable_audio_capture: false,
         capturer_builder: Arc::new(|_, _| Ok(Box::new(PatternCapturer::new()))),
         injector_builder: Arc::new(move |_| {
-            Ok(Box::new(CountingInjector {
-                release_count: Arc::clone(&release_for_builder),
-            }))
+            Ok(Box::new(CountingInjector::new(Arc::clone(
+                &release_for_builder,
+            ))))
         }),
     };
     let host_service = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
@@ -238,5 +310,6 @@ pub async fn setup_real_host(download_dir: PathBuf, policy: AccessPolicy) -> Rea
         host_service,
         pin,
         release_count,
+        system_control_events,
     }
 }

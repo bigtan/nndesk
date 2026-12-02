@@ -473,3 +473,36 @@ async fn directory_merges_lan_peers_and_tools_verify_blake3_and_port_conflicts()
         .expect_err("wildcard port conflict rejected");
     assert!(matches!(conflict, AppError::Conflict(_)));
 }
+
+#[test]
+fn negotiate_stream_parameters_clamps_h264_to_420_8bit_even_when_hevc_caps_exist() {
+    use nndesk_application::negotiate_stream_parameters;
+    use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
+
+    let full_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::Hevc, VideoCodecKind::H264],
+        supports_yuv444: true,
+        supports_hdr10: true,
+        max_width: 3840,
+        max_height: 2160,
+        max_fps: 120,
+        supports_virtual_display: true,
+        supports_opus_audio: true,
+    };
+
+    let mut h264_req = StreamProfile::office_true_color();
+    h264_req.preferred_codec = VideoCodecKind::H264;
+    h264_req.chroma = ChromaSubsampling::Yuv444;
+    h264_req.color_depth = ColorDepth::Bit10;
+    let h264_neg = negotiate_stream_parameters(&h264_req, &full_caps, &full_caps, &[]);
+    assert_eq!(h264_neg.selected_codec, VideoCodecKind::H264);
+    assert_eq!(h264_neg.chroma, ChromaSubsampling::Yuv420);
+    assert_eq!(h264_neg.color_depth, ColorDepth::Bit8);
+
+    let mut hevc_req = h264_req;
+    hevc_req.preferred_codec = VideoCodecKind::Hevc;
+    let hevc_neg = negotiate_stream_parameters(&hevc_req, &full_caps, &full_caps, &[]);
+    assert_eq!(hevc_neg.selected_codec, VideoCodecKind::Hevc);
+    assert_eq!(hevc_neg.chroma, ChromaSubsampling::Yuv444);
+    assert_eq!(hevc_neg.color_depth, ColorDepth::Bit10);
+}

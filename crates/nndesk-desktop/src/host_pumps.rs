@@ -1,9 +1,13 @@
-//! 被控端单会话四平面异步泵（视频发送、光标增量、控制指令、Datagram 输入、批量通道、ABR 与音频）。
+//! 被控端单会话四平面异步泵（视频发送、光标增量、控制指令、Datagram 输入、
+//! Plane 3 批量流、双向剪贴板轮询、协商态 ABR 与可热开关系统音频采集）。
 //!
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -14,7 +18,8 @@ use nndesk_application::{
         transport::PeerTransport,
     },
 };
-use nndesk_domain::{AccessMode, SessionId, StreamProfile};
+use nndesk_domain::{AccessMode, SessionId};
+use nndesk_infrastructure::SessionSystemControlGuard;
 use nndesk_media::{CpalAudioCapturer, FrameBufferPool, HostMediaConfig, HostMediaRunner};
 use nndesk_protocol::DatagramPacket;
 use nndesk_transport::{AbrController, AbrSample, IrohPeerTransport};
@@ -23,18 +28,20 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
-    host_bulk::spawn_bulk_rx_task,
+    host_bulk::{BulkRxConfig, spawn_bulk_rx_task},
+    host_control::{ControlRxContext, spawn_control_rx_task},
     host_service::{HostRuntimeDeps, start_host_media_runner},
     shared_peer::now_unix_us,
 };
 
-/// 单个正在推流的入站会话后台运行句柄，保证断开、顶替或整机退出时彻底回收媒体线程与全部任务。
+/// 单个正在推流的入站会话后台运行句柄，保证断开、顶替或整机退出时彻底回收媒体线程、任务与系统安全守卫。
 pub struct RunningHostSession {
     session_id: SessionId,
     granted_mode: AccessMode,
     cancel: CancellationToken,
     media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     injector: Arc<Mutex<Box<dyn InputInjector>>>,
+    _system_control_guard: SessionSystemControlGuard,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -92,7 +99,7 @@ impl RunningHostSession {
     }
 }
 
-/// 为通过鉴权的单个入站会话拉起采集编码线程、Plane 0/1/2/3 异步泵与 ABR 自适应调速任务。
+/// 为通过鉴权的单个入站会话拉起采集编码线程、Plane 0/1/2/3 异步泵、双向剪贴板泵与协商态 ABR 任务。
 pub async fn spawn_session_pumps(
     deps: &HostRuntimeDeps,
     parent_cancel: &CancellationToken,
@@ -126,30 +133,43 @@ pub async fn spawn_session_pumps(
     )
     .await?;
     runner.request_idr();
-    let encoded_rx = runner.encoded_receiver().clone();
-    let cursor_rx = runner.cursor_receiver().clone();
+    let encoded_rx_slot = Arc::new(Mutex::new(runner.encoded_receiver().clone()));
+    let cursor_rx_slot = Arc::new(Mutex::new(runner.cursor_receiver().clone()));
     let media_runner = Arc::new(Mutex::new(Some(runner)));
 
     let injector = Arc::new(Mutex::new((deps.injector_builder)(deps.displays.clone())?));
     let abr = Arc::new(Mutex::new(AbrController::from_profile(
-        &StreamProfile::balanced(),
+        &record.initial_profile,
     )));
     let active_enc_cfg = Arc::new(Mutex::new(enc_cfg));
+    let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
+    let audio_enabled = Arc::new(AtomicBool::new(
+        record.negotiated.audio_enabled && deps.enable_audio_capture,
+    ));
+    let clipboard_sync = Arc::new(AtomicBool::new(record.initial_profile.clipboard_sync));
+    let system_control_guard = deps.system_control.session_guard();
     let mut tasks = Vec::new();
 
-    // 1. Plane 2 视频帧发送泵。
+    // 1. Plane 2 视频帧发送泵（支持热切编码器后无缝切换 `encoded_rx_slot`）。
     let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(4);
     let video_bridge_cancel = session_cancel.clone();
+    let encoded_slot_bridge = Arc::clone(&encoded_rx_slot);
     tasks.push(tokio::task::spawn_blocking(move || {
         while !video_bridge_cancel.is_cancelled() {
-            match encoded_rx.recv_timeout(Duration::from_millis(25)) {
+            let rx = encoded_slot_bridge
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            match rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(frame) => {
                     if video_tx.blocking_send(frame).is_err() {
                         break;
                     }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
             }
         }
     }));
@@ -175,13 +195,18 @@ pub async fn spawn_session_pumps(
     // 2. 光标形状增量同步泵（Plane 0 可靠流）。
     let peer_cursor = Arc::clone(&peer);
     let cancel_cursor = session_cancel.clone();
+    let cursor_slot_tx = Arc::clone(&cursor_rx_slot);
     tasks.push(tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(20));
         loop {
             tokio::select! {
                 _ = cancel_cursor.cancelled() => break,
                 _ = interval.tick() => {
-                    while let Ok(cursor) = cursor_rx.try_recv() {
+                    let rx = cursor_slot_tx
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    while let Ok(cursor) = rx.try_recv() {
                         if let Some(shape) = cursor.shape_update
                             && peer_cursor.send_control(&ControlMessage::CursorShape(shape)).await.is_err()
                         {
@@ -193,15 +218,23 @@ pub async fn spawn_session_pumps(
         }
     }));
 
-    // 3. Plane 0 控制消息接收泵。
+    // 3. Plane 0 控制消息接收与热重配执行泵。
     tasks.push(spawn_control_rx_task(ControlRxContext {
+        deps: deps.clone(),
         peer_ctrl: Arc::clone(&peer),
         orchestrator: Arc::clone(&deps.orchestrator),
         clipboard: deps.clipboard.clone(),
+        system_control: deps.system_control.clone(),
         runner_for_ctrl: Arc::clone(&media_runner),
+        encoded_rx_slot,
+        cursor_rx_slot,
         injector_for_ctrl: Arc::clone(&injector),
         abr_for_ctrl: Arc::clone(&abr),
         cfg_for_ctrl: Arc::clone(&active_enc_cfg),
+        active_codec,
+        audio_enabled: Arc::clone(&audio_enabled),
+        clipboard_sync: Arc::clone(&clipboard_sync),
+        peer_capabilities: record.peer_capabilities,
         session_id: record.session_id,
         granted_mode: record.granted_mode,
         cancel_ctrl: session_cancel.clone(),
@@ -251,16 +284,17 @@ pub async fn spawn_session_pumps(
         }
     }));
 
-    // 5. Plane 3 批量子流接收泵（强制校验 ViewOnly 门控与安全文件名落盘）。
-    tasks.push(spawn_bulk_rx_task(
-        Arc::clone(&peer),
-        Arc::clone(&deps.file_transfer),
-        deps.download_dir.clone(),
-        record.granted_mode,
-        session_cancel.clone(),
-    ));
+    // 5. Plane 3 批量子流接收泵（强制校验 ViewOnly 门控、安全文件名落盘与真实 TCP 端口映射）。
+    tasks.push(spawn_bulk_rx_task(BulkRxConfig {
+        peer: Arc::clone(&peer),
+        file_transfer: Arc::clone(&deps.file_transfer),
+        download_dir_resolver: Arc::clone(&deps.download_dir_resolver),
+        allow_file_transfer: Arc::clone(&deps.allow_file_transfer),
+        granted_mode: record.granted_mode,
+        cancel: session_cancel.clone(),
+    }));
 
-    // 6. 250ms ABR 自适应码率调节循环。
+    // 6. 250ms ABR 自适应码率调节循环（以真实协商 `StreamProfile` 初始化）。
     let peer_abr = Arc::clone(&peer);
     let runner_abr = Arc::clone(&media_runner);
     let cfg_abr = Arc::clone(&active_enc_cfg);
@@ -309,10 +343,55 @@ pub async fn spawn_session_pumps(
         }
     }));
 
-    // 7. 可选系统音频环回采集发送泵（保留阻塞采集句柄并在退出时有界等待回收）。
-    if record.negotiated.audio_enabled && deps.enable_audio_capture {
+    // 7. 250ms 被控端剪贴板变化轮询发送泵（受 `clipboard_sync` 开关与 `blake3` 防回环保护）。
+    if let Some(clipboard) = deps.clipboard.clone()
+        && record.granted_mode == AccessMode::FullControl
+    {
+        let peer_clip = Arc::clone(&peer);
+        let cancel_clip = session_cancel.clone();
+        let clip_enabled = Arc::clone(&clipboard_sync);
+        tasks.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            let mut last_sent_digest: Option<blake3::Hash> = None;
+            loop {
+                tokio::select! {
+                    _ = cancel_clip.cancelled() => break,
+                    _ = interval.tick() => {
+                        if !clip_enabled.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        match clipboard.read().await {
+                            Ok(Some(payload)) => {
+                                let digest = nndesk_infrastructure::canonical_clipboard_digest(&payload)
+                                    .ok();
+                                if digest.is_some() && digest == last_sent_digest {
+                                    continue;
+                                }
+                                if peer_clip
+                                    .send_control(&ControlMessage::ClipboardUpdate(payload))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                last_sent_digest = digest;
+                            }
+                            Ok(None) => {
+                                last_sent_digest = None;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    // 8. 可热开关系统音频环回采集发送泵（保留阻塞采集句柄并在退出时有界等待回收）。
+    if deps.enable_audio_capture {
         tasks.push(spawn_audio_tx_task(
             Arc::clone(&peer),
+            audio_enabled,
             session_cancel.clone(),
         ));
     }
@@ -323,183 +402,82 @@ pub async fn spawn_session_pumps(
         cancel: session_cancel,
         media_runner,
         injector,
+        _system_control_guard: system_control_guard,
         tasks,
     })
 }
 
-/// 生成系统音频环回采集与 Plane 1 Datagram 发送任务，退出时取消子令牌并有界回收阻塞采集线程。
+/// 生成支持会话中热启停的系统音频环回采集与 Plane 1 Datagram 发送任务。
 fn spawn_audio_tx_task(
     peer_audio: Arc<IrohPeerTransport>,
+    audio_enabled: Arc<AtomicBool>,
     session_cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let Ok(mut capturer) = CpalAudioCapturer::new_system_loopback() else {
-            return;
-        };
-        let audio_stop = session_cancel.child_token();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let c_audio = audio_stop.clone();
-        let cap_handle = tokio::task::spawn_blocking(move || {
-            while !c_audio.is_cancelled() {
-                match capturer.capture_next(20) {
-                    Ok(Some(frame)) => {
-                        if tx.blocking_send(frame).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => break,
-                }
-            }
-        });
+        let mut idle_tick = tokio::time::interval(Duration::from_millis(200));
         loop {
-            tokio::select! {
-                _ = audio_stop.cancelled() => break,
-                maybe = rx.recv() => match maybe {
-                    Some(frame) => {
-                        let pkt = DatagramPacket::OpusAudio {
-                            seq: frame.seq,
-                            timestamp_us: frame.timestamp_us,
-                            channels: frame.channels,
-                            frame_ms: frame.frame_ms,
-                            payload: frame.payload,
-                        };
-                        if peer_audio.send_datagram(&pkt).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-        }
-        audio_stop.cancel();
-        drop(rx);
-        let _ = tokio::time::timeout(Duration::from_millis(500), cap_handle).await;
-    })
-}
-
-/// Plane 0 控制流接收泵所需的聚合上下文，保持函数签名清晰紧凑。
-struct ControlRxContext {
-    peer_ctrl: Arc<IrohPeerTransport>,
-    orchestrator: Arc<nndesk_application::HostSessionOrchestrator>,
-    clipboard: Option<Arc<dyn nndesk_application::ports::system::ClipboardPort>>,
-    runner_for_ctrl: Arc<Mutex<Option<HostMediaRunner>>>,
-    injector_for_ctrl: Arc<Mutex<Box<dyn InputInjector>>>,
-    abr_for_ctrl: Arc<Mutex<AbrController>>,
-    cfg_for_ctrl: Arc<Mutex<EncoderConfig>>,
-    session_id: SessionId,
-    granted_mode: AccessMode,
-    cancel_ctrl: CancellationToken,
-}
-
-/// 生成单会话 Plane 0 控制消息接收任务，退出时兜底释放修饰键、清理编排器并触发宿主会话自动回收。
-fn spawn_control_rx_task(ctx: ControlRxContext) -> JoinHandle<()> {
-    let ControlRxContext {
-        peer_ctrl,
-        orchestrator,
-        clipboard,
-        runner_for_ctrl,
-        injector_for_ctrl,
-        abr_for_ctrl,
-        cfg_for_ctrl,
-        session_id,
-        granted_mode,
-        cancel_ctrl,
-    } = ctx;
-    tokio::spawn(async move {
-        let mut handled_closing = false;
-        loop {
-            let msg = tokio::select! {
-                _ = cancel_ctrl.cancelled() => break,
-                received = peer_ctrl.recv_control() => match received {
-                    Ok(Some(msg)) => msg,
-                    Ok(None) | Err(_) => break,
-                }
-            };
-            match &msg {
-                ControlMessage::RequestIdr { .. } => {
-                    if let Some(runner) = runner_for_ctrl
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
-                    {
-                        runner.request_idr();
-                    }
-                }
-                ControlMessage::UpdateProfile(profile) if profile.validate().is_ok() => {
-                    let next_cfg = {
-                        let mut abr_guard = abr_for_ctrl.lock().unwrap_or_else(|p| p.into_inner());
-                        abr_guard.reconfigure_from_profile(profile);
-                        let mut cfg_guard = cfg_for_ctrl.lock().unwrap_or_else(|p| p.into_inner());
-                        cfg_guard.target_fps = profile.target_fps;
-                        cfg_guard.bitrate_kbps = abr_guard.current_bitrate_kbps();
-                        cfg_guard.chroma = profile.chroma;
-                        cfg_guard.color_depth = profile.color_depth;
-                        cfg_guard.clone()
-                    };
-                    if let Some(runner) = runner_for_ctrl
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
-                    {
-                        let _ = runner.reconfigure(next_cfg);
-                    }
-                }
-                ControlMessage::SwitchDisplay { display_id } => {
-                    if let Some(runner) = runner_for_ctrl
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
-                    {
-                        let _ = runner.switch_display(*display_id);
-                    }
-                }
-                ControlMessage::ClipboardUpdate(payload)
-                    if granted_mode == AccessMode::FullControl =>
-                {
-                    if let Some(clip) = &clipboard {
-                        let _ = clip.write(payload).await;
-                    }
-                }
-                ControlMessage::Ping { seq, client_ts_us } => {
-                    let _ = peer_ctrl
-                        .send_control(&ControlMessage::Pong {
-                            seq: *seq,
-                            client_ts_us: *client_ts_us,
-                            host_rx_us: now_unix_us(),
-                        })
-                        .await;
-                    continue;
-                }
-                _ => {}
-            }
-
-            let closing = matches!(msg, ControlMessage::SessionClosing { .. });
-            let handle_res = {
-                let mut inj = injector_for_ctrl.lock().unwrap_or_else(|p| p.into_inner());
-                orchestrator.handle_control_message(session_id, &msg, &mut **inj)
-            };
-            if let Err(err) = handle_res {
-                debug!(%session_id, "处理控制消息被拒绝或失败：{err}");
-            }
-            if closing {
-                handled_closing = true;
+            if session_cancel.is_cancelled() {
                 break;
             }
-        }
+            if !audio_enabled.load(Ordering::Relaxed) {
+                tokio::select! {
+                    _ = session_cancel.cancelled() => break,
+                    _ = idle_tick.tick() => continue,
+                }
+            }
 
-        if !handled_closing && granted_mode == AccessMode::FullControl {
-            let mut inj = injector_for_ctrl.lock().unwrap_or_else(|p| p.into_inner());
-            let _ = inj.release_all_modifiers();
+            let Ok(mut capturer) = CpalAudioCapturer::new_system_loopback() else {
+                tokio::select! {
+                    _ = session_cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                }
+            };
+            let audio_stop = session_cancel.child_token();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let c_audio = audio_stop.clone();
+            let enabled_cap = Arc::clone(&audio_enabled);
+            let cap_handle = tokio::task::spawn_blocking(move || {
+                while !c_audio.is_cancelled() && enabled_cap.load(Ordering::Relaxed) {
+                    match capturer.capture_next(20) {
+                        Ok(Some(frame)) => {
+                            if tx.blocking_send(frame).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+            loop {
+                if !audio_enabled.load(Ordering::Relaxed) {
+                    break;
+                }
+                tokio::select! {
+                    _ = audio_stop.cancelled() => break,
+                    maybe = rx.recv() => match maybe {
+                        Some(frame) => {
+                            let pkt = DatagramPacket::OpusAudio {
+                                seq: frame.seq,
+                                timestamp_us: frame.timestamp_us,
+                                channels: frame.channels,
+                                frame_ms: frame.frame_ms,
+                                payload: frame.payload,
+                            };
+                            if peer_audio.send_datagram(&pkt).await.is_err() {
+                                audio_stop.cancel();
+                                drop(rx);
+                                let _ = tokio::time::timeout(Duration::from_millis(500), cap_handle).await;
+                                return;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+            audio_stop.cancel();
+            drop(rx);
+            let _ = tokio::time::timeout(Duration::from_millis(500), cap_handle).await;
         }
-        let _ = orchestrator
-            .disconnect_session(
-                session_id,
-                "control channel ended",
-                ShutdownDeadline::from_timeout(Duration::from_secs(2)),
-            )
-            .await;
-        // 触发外层宿主服务的会话回收监听，立即停止 HostMediaRunner 并释放 GPU 编码槽位与 OS 线程。
-        cancel_ctrl.cancel();
     })
 }

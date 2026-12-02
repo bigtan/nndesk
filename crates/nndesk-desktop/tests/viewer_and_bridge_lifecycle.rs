@@ -157,13 +157,20 @@ async fn host_capture_access_denied_propagates_failed_phase_and_uac_warning() {
         .code()
         .to_owned();
 
+    let dl_dir = temp.path().join("downloads");
+    let dl_for_resolver = dl_dir.clone();
     let deps = nndesk_desktop::host_service::HostRuntimeDeps {
         endpoint: Arc::clone(&host_ep),
         orchestrator: Arc::clone(&host_orch),
         file_transfer: Arc::new(FileTransferService::new()),
         clipboard: None,
+        system_control: nndesk_infrastructure::SystemControlAdapter::with_backend(Arc::new(
+            common::RecordingSystemControl::default(),
+        )),
         displays: vec![],
-        download_dir: temp.path().join("downloads"),
+        download_dir: dl_dir,
+        download_dir_resolver: Arc::new(move || dl_for_resolver.clone()),
+        allow_file_transfer: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         prefer_hardware_encoder: false,
         prefer_vram_zero_copy: false,
         enable_audio_capture: false,

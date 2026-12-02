@@ -70,7 +70,8 @@ impl HostAuthVerifier for DefaultHostAuthVerifier {
     }
 }
 
-/// 双方编解码能力求交集：在任一端不支持 4:4:4 或 HDR10 时自动优雅降级，绝不硬编码失败。
+/// 双方编解码能力求交集：在任一端不支持 4:4:4 或 HDR10 时自动优雅降级，绝不硬编码失败；
+/// 对 `H264` 强制钳制为 `Yuv420` + `Bit8`，防止 Windows MFT / OpenH264 解码器因不支持 H.264 10-bit/4:4:4 导致黑屏。
 pub fn negotiate_stream_parameters(
     requested: &StreamProfile,
     client_caps: &CodecCapabilities,
@@ -82,7 +83,9 @@ pub fn negotiate_stream_parameters(
         &client_caps.supported_codecs,
         &host_caps.supported_codecs,
     );
-    let chroma = if requested.chroma == ChromaSubsampling::Yuv444
+    let codec_supports_extended_format = selected_codec != VideoCodecKind::H264;
+    let chroma = if codec_supports_extended_format
+        && requested.chroma == ChromaSubsampling::Yuv444
         && client_caps.supports_yuv444
         && host_caps.supports_yuv444
     {
@@ -90,7 +93,8 @@ pub fn negotiate_stream_parameters(
     } else {
         ChromaSubsampling::Yuv420
     };
-    let color_depth = if requested.color_depth == ColorDepth::Bit10
+    let color_depth = if codec_supports_extended_format
+        && requested.color_depth == ColorDepth::Bit10
         && client_caps.supports_hdr10
         && host_caps.supports_hdr10
     {

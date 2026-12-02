@@ -5,5 +5,5 @@
 pub mod file_transfer;
 pub mod port_forward;
 
-pub use file_transfer::FileTransferService;
+pub use file_transfer::{FileTransferService, SendBytesOptions};
 pub use port_forward::PortForwardService;

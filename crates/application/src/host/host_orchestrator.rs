@@ -45,6 +45,8 @@ pub struct HostSessionRecord {
     pub peer_endpoint: EndpointIdentity,
     pub granted_mode: AccessMode,
     pub negotiated: StreamNegotiation,
+    pub peer_capabilities: CodecCapabilities,
+    pub initial_profile: StreamProfile,
     pub active_display_id: u16,
     pub accepted_at: DateTime<Utc>,
 }
@@ -121,6 +123,51 @@ impl HostSessionOrchestrator {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         guard.policy = policy;
         Ok(())
+    }
+
+    /// 返回当前生效的安全访问策略快照，供组合根叠加同账号免 PIN 信任节点。
+    pub fn access_policy(&self) -> AccessPolicy {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .policy
+            .clone()
+    }
+
+    /// 返回被控端当前宣告的编码器能力矩阵，供推流中热切 `UpdateProfile` 执行能力钳制。
+    pub fn host_capabilities(&self) -> CodecCapabilities {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .config
+            .capabilities
+            .clone()
+    }
+
+    /// 在虚拟显示器激活或物理拓扑恢复后原子刷新被控端显示器清单。
+    pub fn update_displays(&self, displays: Vec<DisplayDescriptor>) {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        guard.config.displays = displays;
+    }
+
+    /// 返回当前被控端已缓存的显示器拓扑快照。
+    pub fn displays(&self) -> Vec<DisplayDescriptor> {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .config
+            .displays
+            .clone()
+    }
+
+    /// 查询指定活跃会话当前绑定的目标显示器标识。
+    pub fn active_display_id(&self, session_id: SessionId) -> Option<u16> {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .sessions
+            .get(&session_id)
+            .map(|entry| entry.record.active_display_id)
     }
 
     /// 返回当前所有活跃入站会话快照。
@@ -322,6 +369,8 @@ impl HostSessionOrchestrator {
             granted_mode,
             active_display_id: negotiated.display_id,
             negotiated,
+            peer_capabilities: hello.capabilities,
+            initial_profile: requested_profile,
             accepted_at: now,
         };
 

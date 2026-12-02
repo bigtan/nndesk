@@ -1,5 +1,6 @@
 //! 远程桌面会话窗口命令桥接实现（`DesktopSessionBridge`）：
-//! 将 `nndesk-ui::SessionCommandBridge` 全部同步交互桥接到 `LiveViewerSession` 的真实异步用例。
+//! 将 `nndesk-ui::SessionCommandBridge` 全部同步交互桥接到 `LiveViewerSession` 的真实异步用例，
+//! 涵盖顺序化断开自动锁屏、统一文件传输追踪、窗口聚焦联动与如实能力反馈。
 //!
 //! @author kongweiguang
 
@@ -11,6 +12,7 @@ use std::{
 };
 
 use chrono::Utc;
+use crossbeam_channel::Sender;
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use nndesk_application::{
     BulkChannelKind, ControlMessage, IdrReason, ReliableInputEvent, RemotePowerAction,
@@ -20,17 +22,38 @@ use nndesk_domain::StreamProfile;
 use nndesk_ui::SessionCommandBridge;
 use tracing::warn;
 
-use crate::viewer_session::LiveViewerSession;
+use crate::{
+    runtime::WindowCommand, transfer_manager::TransferManager, viewer_session::LiveViewerSession,
+};
 
-/// 实现 `SessionCommandBridge`，驱动真实 Iroh 控制流、Datagram、文件上传、截屏与诊断导出。
+/// 实现 `SessionCommandBridge`，驱动真实 Iroh 控制流、Datagram、文件上传、截屏、诊断导出与窗口联动。
 pub struct DesktopSessionBridge {
     session: Arc<LiveViewerSession>,
+    window_cmd_tx: Option<Sender<WindowCommand>>,
+    transfer_manager: Option<Arc<TransferManager>>,
 }
 
 impl DesktopSessionBridge {
-    /// 绑定指定 `LiveViewerSession` 创建命令桥接句柄。
+    /// 绑定指定 `LiveViewerSession` 创建独立命令桥接句柄（常用于无窗口 E2E 测试）。
     pub fn new(session: Arc<LiveViewerSession>) -> Arc<Self> {
-        Arc::new(Self { session })
+        Arc::new(Self {
+            session,
+            window_cmd_tx: None,
+            transfer_manager: None,
+        })
+    }
+
+    /// 绑定桌面组合根窗口命令通道与文件传输追踪器，打通会话窗与主控台抽屉/速率联动。
+    pub fn with_desktop_hooks(
+        session: Arc<LiveViewerSession>,
+        window_cmd_tx: Sender<WindowCommand>,
+        transfer_manager: Arc<TransferManager>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            session,
+            window_cmd_tx: Some(window_cmd_tx),
+            transfer_manager: Some(transfer_manager),
+        })
     }
 
     /// 异步派发一条不阻塞 GPUI 前台渲染线程的控制指令，并在失败时写入诊断日志。
@@ -151,14 +174,19 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
 
     fn set_mic_passthrough(&self, enabled: bool) -> Result<(), String> {
-        self.session
-            .mic_passthrough
-            .store(enabled, Ordering::Relaxed);
+        if enabled {
+            self.session.mic_passthrough.store(false, Ordering::Relaxed);
+            return Err("当前版本暂未建立反向麦克风采集流，已保持关闭状态".to_owned());
+        }
+        self.session.mic_passthrough.store(false, Ordering::Relaxed);
         Ok(())
     }
 
-    fn set_always_on_top(&self, _enabled: bool) -> Result<(), String> {
-        Err("当前 GPUI 窗口后端暂不支持运行期动态切换置顶状态".to_owned())
+    fn set_always_on_top(&self, enabled: bool) -> Result<(), String> {
+        if enabled {
+            return Err("当前 GPUI 窗口后端暂不支持运行期动态切换置顶状态".to_owned());
+        }
+        Ok(())
     }
 
     fn send_power_action(&self, action: RemotePowerAction) -> Result<(), String> {
@@ -228,47 +256,68 @@ impl SessionCommandBridge for DesktopSessionBridge {
             .session
             .active_transport()
             .ok_or_else(|| "会话未连接，无法上传文件".to_owned())?;
+        if let Some(mgr) = &self.transfer_manager {
+            let endpoint_id = self.session.snapshot().target_endpoint.as_str().to_owned();
+            mgr.spawn_uploads(
+                &self.session.runtime,
+                transport,
+                self.session.device_id(),
+                endpoint_id,
+                paths,
+            );
+            return Ok(());
+        }
+
         let ft = Arc::clone(&self.session.file_transfer);
         self.session.runtime.spawn(async move {
             for local_path in paths {
-                let data = match tokio::fs::read(&local_path).await {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        warn!(path = %local_path, "读取待上传文件失败：{err}");
-                        continue;
-                    }
+                let Ok(data) = tokio::fs::read(&local_path).await else {
+                    continue;
                 };
                 let file_name = Path::new(&local_path)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("upload.bin")
                     .to_owned();
-                let Ok(stream) = transport
+                if let Ok(stream) = transport
                     .open_bulk_stream(BulkChannelKind::FileTransfer)
                     .await
-                else {
-                    warn!("打开 Plane 3 文件传输流失败");
-                    continue;
-                };
-                let remote_path = format!("/incoming/{file_name}");
-                if let Err(err) = ft
-                    .send_bytes(&*stream, file_name, local_path, remote_path, &data, None)
-                    .await
                 {
-                    warn!("文件上传失败：{err}");
+                    let _ = ft
+                        .send_bytes(
+                            &*stream,
+                            file_name.clone(),
+                            local_path,
+                            format!("/incoming/{file_name}"),
+                            &data,
+                            None,
+                        )
+                        .await;
+                    let _ = stream.close().await;
                 }
-                let _ = stream.close().await;
             }
         });
         Ok(())
     }
 
     fn open_file_transfer(&self) -> Result<(), String> {
-        Ok(())
+        if let Some(tx) = &self.window_cmd_tx {
+            let _ = tx.send(WindowCommand::FocusConsoleWindow);
+            return Ok(());
+        }
+        Err("当前会话未挂载主控制台窗口".to_owned())
     }
 
     fn open_port_forward(&self) -> Result<(), String> {
-        Ok(())
+        if let Some(tx) = &self.window_cmd_tx {
+            let _ = tx.send(WindowCommand::FocusConsoleWindow);
+            return Ok(());
+        }
+        Err("当前会话未挂载主控制台窗口".to_owned())
+    }
+
+    fn open_remote_terminal(&self) -> Result<(), String> {
+        Err("当前桌面版暂未内置交互式终端窗口，可使用 Plane 3 TCP 端口映射连接远端 SSH".to_owned())
     }
 
     fn reconnect(&self) -> Result<(), String> {
@@ -292,6 +341,31 @@ impl SessionCommandBridge for DesktopSessionBridge {
             let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(4));
             if let Err(err) = session.disconnect_and_stop(&reason, deadline).await {
                 warn!("主控端优雅断开失败：{err}");
+            }
+        });
+        Ok(())
+    }
+
+    /// 顺序执行“先发送锁屏指令并等待写完，再执行优雅断开”，彻底消除先关流导致锁屏丢失的竞态。
+    fn disconnect_with_auto_lock(&self, lock_before_disconnect: bool) -> Result<(), String> {
+        let session = Arc::clone(&self.session);
+        self.session.runtime.spawn(async move {
+            if lock_before_disconnect && let Some(transport) = session.active_transport() {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    transport
+                        .send_control(&ControlMessage::PowerAction(RemotePowerAction::LockScreen)),
+                )
+                .await;
+            }
+            let reason = if lock_before_disconnect {
+                "用户断开会话并自动锁屏"
+            } else {
+                "用户主动退出远控"
+            };
+            let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(4));
+            if let Err(err) = session.disconnect_and_stop(reason, deadline).await {
+                warn!("主控端自动锁屏并断开失败：{err}");
             }
         });
         Ok(())

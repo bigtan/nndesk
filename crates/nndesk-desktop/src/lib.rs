@@ -4,13 +4,20 @@
 //! @author kongweiguang
 
 pub mod acceptance_capturer;
+pub mod account_sync;
+pub mod desktop_prefs;
 pub mod host_bulk;
+pub mod host_control;
 pub mod host_pumps;
 pub mod host_service;
+pub mod port_forward_runtime;
 pub mod runtime;
+pub mod server_client;
 pub mod session_bridge;
 pub mod shared_peer;
+pub mod transfer_manager;
 pub mod ui_bridge;
+pub mod viewer_pumps;
 pub mod viewer_session;
 pub mod windowing;
 

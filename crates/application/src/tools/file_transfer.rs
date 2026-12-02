@@ -2,7 +2,13 @@
 //!
 //! @author kongweiguang
 
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use chrono::Utc;
 use nndesk_domain::{
@@ -12,6 +18,15 @@ use nndesk_domain::{
 use nndesk_protocol::{BulkFrame, FileTransferFrame, bulk::compute_blake3};
 
 use crate::{error::AppError, ports::transport::BulkStream};
+
+/// 可中断文件分块上传的参数集合，避免长参数列表造成的调用歧义。
+pub struct SendBytesOptions {
+    pub file_name: String,
+    pub local_path: String,
+    pub remote_path: String,
+    pub chunk_size: Option<u32>,
+    pub cancel_flag: Arc<AtomicBool>,
+}
 
 /// 文件传输编排服务：管理任务列表、分块发送、接收重组与双向 BLAKE3 完整性校验闭环。
 #[derive(Default)]
@@ -47,15 +62,39 @@ impl FileTransferService {
         data: &[u8],
         chunk_size: Option<u32>,
     ) -> Result<TransferTask, AppError> {
-        let chunk_size = chunk_size.unwrap_or(DEFAULT_TRANSFER_CHUNK_SIZE);
+        self.send_bytes_with_cancel(
+            stream,
+            SendBytesOptions {
+                file_name,
+                local_path,
+                remote_path,
+                chunk_size,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+            },
+            data,
+            None,
+        )
+        .await
+    }
+
+    /// 支持协同取消令牌与预注册回调的可中断分块发送：每块发送前检查 `cancel_flag`，
+    /// 被用户取消时向对端发送 `FileTransferFrame::Cancel` 并将任务状态落为 `Cancelled`。
+    pub async fn send_bytes_with_cancel(
+        &self,
+        stream: &dyn BulkStream,
+        options: SendBytesOptions,
+        data: &[u8],
+        on_started: Option<Box<dyn FnOnce(TransferId) + Send>>,
+    ) -> Result<TransferTask, AppError> {
+        let chunk_size = options.chunk_size.unwrap_or(DEFAULT_TRANSFER_CHUNK_SIZE);
         let blake3_hash = compute_blake3(data);
         let now = Utc::now();
         let mut task = TransferTask::new(
             TransferTaskSpec {
                 direction: TransferDirection::Upload,
-                file_name: file_name.clone(),
-                local_path,
-                remote_path: remote_path.clone(),
+                file_name: options.file_name,
+                local_path: options.local_path,
+                remote_path: options.remote_path,
                 total_bytes: data.len() as u64,
                 chunk_size,
                 expected_blake3: Some(blake3_hash),
@@ -63,14 +102,42 @@ impl FileTransferService {
             now,
         )?;
         self.store_task(task.clone());
+        if let Some(cb) = on_started {
+            cb(task.id);
+        }
 
-        let result = self.run_send_loop(stream, &mut task, data).await;
+        let result = self
+            .run_send_loop(stream, &mut task, data, &options.cancel_flag)
+            .await;
 
         if let Err(err) = result {
-            self.fail_and_persist(&mut task, err.to_string());
+            if matches!(err, AppError::Cancelled(_)) {
+                let _ = task.transition_to(TransferState::Cancelled, Utc::now());
+                self.store_task(task.clone());
+            } else {
+                self.fail_and_persist(&mut task, err.to_string());
+            }
             return Err(err);
         }
         Ok(task)
+    }
+
+    /// 外部将指定非终态任务标记为已取消，确保抽屉与任务表立即可见取消态。
+    pub fn mark_cancelled(&self, id: TransferId) -> Result<TransferTask, AppError> {
+        let mut guard = self.tasks.lock().expect("transfer tasks mutex poisoned");
+        let task = guard
+            .get_mut(&id)
+            .ok_or_else(|| AppError::NotFound(format!("未找到文件传输任务 {id}")))?;
+        if matches!(
+            task.state,
+            TransferState::Completed | TransferState::Cancelled | TransferState::Failed
+        ) {
+            return Err(AppError::InvalidState(
+                "传输任务已处于终态，无法取消".to_owned(),
+            ));
+        }
+        task.transition_to(TransferState::Cancelled, Utc::now())?;
+        Ok(task.clone())
     }
 
     /// 接收端处理单条文件传输流：先验偏移与长度边界再写入缓冲区，独立重算 BLAKE3 并回发最终 `Ack`/`Reject`。
@@ -132,12 +199,13 @@ impl FileTransferService {
         }
     }
 
-    /// 执行发送端握手、分块传输与等待接收端校验回执的内部闭环。
+    /// 执行发送端握手、分块传输与等待接收端校验回执的内部闭环（支持分块间隙检测取消）。
     async fn run_send_loop(
         &self,
         stream: &dyn BulkStream,
         task: &mut TransferTask,
         data: &[u8],
+        cancel_flag: &AtomicBool,
     ) -> Result<(), AppError> {
         let task_id = task.id;
         let blake3_hash = task
@@ -180,6 +248,16 @@ impl FileTransferService {
         let mut offset = resume_offset as usize;
         let step = task.chunk_size as usize;
         while offset < data.len() {
+            if cancel_flag.load(Ordering::Acquire) {
+                let reason = "用户取消了文件传输".to_owned();
+                let _ = stream
+                    .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Cancel {
+                        transfer_id: task_id,
+                        reason: reason.clone(),
+                    }))
+                    .await;
+                return Err(AppError::Cancelled(reason));
+            }
             let end = (offset + step).min(data.len());
             stream
                 .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Chunk {

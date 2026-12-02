@@ -17,12 +17,12 @@ pub use error::AppError;
 pub use executor::{ApplicationTaskExecutor, ShutdownDeadline, TaskHandle, TokioTaskExecutor};
 pub use host::{
     DefaultHostAuthVerifier, HostAuthVerifier, HostSessionConfig, HostSessionOrchestrator,
-    HostSessionRecord,
+    HostSessionRecord, negotiate_stream_parameters,
 };
 pub use nndesk_protocol::{
     AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload, CodecCapabilities,
     ControlMessage, CursorShapeUpdate, DisplayDescriptor, IdrReason, KeyState, ModifierFlags,
     MouseButton, NormalizedCoord, ReliableInputEvent, RemotePowerAction, StreamNegotiation,
 };
-pub use tools::{FileTransferService, PortForwardService};
+pub use tools::{FileTransferService, PortForwardService, SendBytesOptions};
 pub use viewer::{ViewerConnectRequest, ViewerSessionOrchestrator, ViewerSessionSnapshot};

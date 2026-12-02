@@ -6,7 +6,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -20,6 +20,7 @@ use nndesk_application::{
     },
 };
 use nndesk_domain::{SessionId, VideoCodecKind};
+use nndesk_infrastructure::SystemControlAdapter;
 use nndesk_media::{
     CaptureFactory, EncoderFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
     InputInjectorFactory,
@@ -30,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
+    host_bulk::DownloadDirResolver,
     host_pumps::{RunningHostSession, spawn_session_pumps},
     shared_peer::{SharedPeerTransport, format_media_start_failure},
 };
@@ -50,8 +52,11 @@ pub struct HostRuntimeDeps {
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub file_transfer: Arc<FileTransferService>,
     pub clipboard: Option<Arc<dyn ClipboardPort>>,
+    pub system_control: SystemControlAdapter,
     pub displays: Vec<DisplayInfo>,
     pub download_dir: PathBuf,
+    pub download_dir_resolver: DownloadDirResolver,
+    pub allow_file_transfer: Arc<AtomicBool>,
     pub prefer_hardware_encoder: bool,
     pub prefer_vram_zero_copy: bool,
     pub enable_audio_capture: bool,
@@ -60,7 +65,7 @@ pub struct HostRuntimeDeps {
 }
 
 impl HostRuntimeDeps {
-    /// 构造默认生产环境被控端依赖（Windows 优先 VRAM 零拷贝采集+硬件 MFT 编码 + SendInput 注入）。
+    /// 构造默认生产环境被控端依赖（Windows 优先原生 NVENC/MF VRAM 零拷贝 + SendInput + 真实 Win32 系统控制）。
     pub fn production(
         endpoint: Arc<IrohTransportEndpoint>,
         orchestrator: Arc<HostSessionOrchestrator>,
@@ -69,13 +74,17 @@ impl HostRuntimeDeps {
         displays: Vec<DisplayInfo>,
         download_dir: PathBuf,
     ) -> Self {
+        let dir_for_resolver = download_dir.clone();
         Self {
             endpoint,
             orchestrator,
             file_transfer,
             clipboard,
+            system_control: SystemControlAdapter::system(),
             displays,
             download_dir,
+            download_dir_resolver: Arc::new(move || dir_for_resolver.clone()),
+            allow_file_transfer: Arc::new(AtomicBool::new(true)),
             prefer_hardware_encoder: true,
             prefer_vram_zero_copy: cfg!(windows),
             enable_audio_capture: true,

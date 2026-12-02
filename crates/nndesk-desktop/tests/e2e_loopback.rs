@@ -6,7 +6,7 @@
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -31,7 +31,9 @@ use nndesk_desktop::{
     viewer_session::{LiveViewerSession, ViewerSessionInit},
 };
 use nndesk_domain::{AccessMode, AccessPolicy, SessionPhase, StreamProfile};
-use nndesk_infrastructure::{DataDirLayout, ThemePreference};
+use nndesk_infrastructure::{
+    DataDirLayout, InfraError, SystemControlAdapter, SystemControlBackend, ThemePreference,
+};
 use nndesk_media::probe_local_codecs;
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint};
 use nndesk_ui::SessionCommandBridge;
@@ -159,6 +161,39 @@ impl InputInjector for RecordingInputInjector {
     }
 }
 
+/// E2E 环回测试专用零副作用系统控制后端。
+struct NoopSystemControl;
+
+impl SystemControlBackend for NoopSystemControl {
+    fn lock_screen(&self) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    fn sign_out(&self) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    fn send_ctrl_alt_del(&self) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    fn restart(&self) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    fn shutdown(&self) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    fn set_remote_input_locked(&self, _locked: bool) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    fn set_privacy_screen(&self, _enabled: bool) -> Result<(), InfraError> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn real_iroh_and_codec_e2e_loopback_full_pipeline() {
     let temp = TempDir::new().expect("temp dir");
@@ -214,11 +249,13 @@ async fn real_iroh_and_codec_e2e_loopback_full_pipeline() {
     let observed_for_builder = Arc::clone(&observed_input);
     let host_ft = Arc::new(FileTransferService::new());
 
+    let dl_for_resolver = download_dir.clone();
     let host_deps = HostRuntimeDeps {
         endpoint: Arc::clone(&host_ep),
         orchestrator: Arc::clone(&host_orch),
         file_transfer: Arc::clone(&host_ft),
         clipboard: None,
+        system_control: SystemControlAdapter::with_backend(Arc::new(NoopSystemControl)),
         displays: vec![DisplayInfo {
             id: 0,
             name: "E2E Display 1".to_owned(),
@@ -232,6 +269,8 @@ async fn real_iroh_and_codec_e2e_loopback_full_pipeline() {
             scale_percent: 100,
         }],
         download_dir: download_dir.clone(),
+        download_dir_resolver: Arc::new(move || dl_for_resolver.clone()),
+        allow_file_transfer: Arc::new(AtomicBool::new(true)),
         prefer_hardware_encoder: true,
         prefer_vram_zero_copy: false,
         enable_audio_capture: false,

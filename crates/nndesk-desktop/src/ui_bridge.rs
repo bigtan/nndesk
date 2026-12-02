@@ -1,28 +1,33 @@
 //! 主控制台 UI 桥接实现（`DesktopUiBridge`）：将 `nndesk-ui::UiAppBridge` 全部动作对接至
-//! `DesktopRuntime` 装配的真实设备簿、设置存储、Iroh 节点、mDNS、剪贴板、WoL 与文件传输服务。
+//! `DesktopRuntime` 装配的真实设备簿、设置存储、账号同步、Iroh 节点、mDNS、剪贴板、WoL、
+//! 文件传输追踪与 Plane 3 TCP 端口映射运行时（零空转按钮、零假成功态）。
 //!
 //! @author kongweiguang
 
-use std::{path::Path, sync::Arc};
+use std::{sync::Arc, time::Duration};
 
 use nndesk_application::{
-    BulkChannelKind, ControlMessage, RemotePowerAction,
+    ControlMessage, RemotePowerAction, ShutdownDeadline,
     ports::{
-        storage::{AppSettings, DeviceRepository, SettingsStore},
+        storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore},
         system::{ClipboardPayload, ClipboardPort},
         transport::{DiscoveredLanPeer, LanDiscovery, RelayPolicy, TransportEndpoint},
     },
 };
-use nndesk_domain::{
-    AccessMode, Device, DeviceId, QuickLaunchPreset, TransferId, TransportPathKind,
-};
+use nndesk_domain::{AccessMode, Device, DeviceId, QuickLaunchPreset, TransferId};
 use nndesk_transport::validate_relay_policy;
-use nndesk_ui::{LocalNodeStatus, SessionLaunchRequest, TransferProgressItem, UiAppBridge};
+use nndesk_ui::{
+    AccountSessionSnapshot, LocalNodeStatus, ServerProbeResult, SessionLaunchRequest,
+    TransferProgressItem, UiAppBridge, UiExtraPreferences,
+};
 use tracing::warn;
 
-use crate::{runtime::DesktopRuntime, shared_peer::current_device_os};
+use crate::{
+    runtime::{DesktopRuntime, WindowCommand},
+    shared_peer::current_device_os,
+};
 
-/// 注入 `MainConsoleView` 的生产级 `UiAppBridge` 实现，全量对接真实存储、传输与会话管线。
+/// 注入 `MainConsoleView` 的生产级 `UiAppBridge` 实现，全量对接真实存储、传输、账号与窗口管理。
 pub struct DesktopUiBridge {
     runtime: Arc<DesktopRuntime>,
 }
@@ -112,16 +117,7 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn transfers(&self) -> Vec<TransferProgressItem> {
-        self.runtime
-            .file_transfer
-            .list_tasks()
-            .into_iter()
-            .map(|task| TransferProgressItem {
-                task,
-                throughput_bytes_per_sec: 0,
-                path_kind: TransportPathKind::DirectLan,
-            })
-            .collect()
+        self.runtime.transfer_manager.list_progress_items()
     }
 
     fn settings(&self) -> AppSettings {
@@ -133,7 +129,6 @@ impl UiAppBridge for DesktopUiBridge {
         draft: AppSettings,
         expected_revision: u64,
     ) -> Result<AppSettings, String> {
-        // 先行校验中继策略、访问策略与默认画质档位，确保非法配置在写盘前即被原子拦截。
         validate_relay_policy(&draft.relay_policy).map_err(|err| err.to_string())?;
         draft
             .access_policy
@@ -154,7 +149,6 @@ impl UiAppBridge for DesktopUiBridge {
             )
             .map_err(|err| err.to_string())?;
 
-        // 将已提交的新配置实时投影到运行中的 Iroh 中继策略、宿主访问策略与 mDNS 广播。
         self.runtime
             .runtime_handle
             .block_on(
@@ -164,9 +158,11 @@ impl UiAppBridge for DesktopUiBridge {
             )
             .map_err(|err| err.to_string())?;
         self.runtime
-            .host_orchestrator
-            .update_access_policy(saved.access_policy.clone())
-            .map_err(|err| err.to_string())?;
+            .account_sync
+            .update_base_policy_and_name(saved.access_policy.clone(), saved.device_name.clone())?;
+        if let Err(err) = self.runtime.prefs.apply_auto_start(saved.launch_on_startup) {
+            warn!("同步开机自动启动注册表失败：{err}");
+        }
         if let Some(mdns) = &self.runtime.lan_discovery {
             let mdns_res = if saved.enable_lan_discovery {
                 self.runtime
@@ -182,6 +178,8 @@ impl UiAppBridge for DesktopUiBridge {
             }
         }
         self.runtime.update_cached_settings(saved.clone());
+        self.runtime
+            .notify_theme_changed(saved.theme, saved.reduce_motion);
         Ok(saved)
     }
 
@@ -200,10 +198,17 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn rename_device(&self, device_id: DeviceId, new_name: String) -> Result<Device, String> {
-        self.runtime
+        let updated = self
+            .runtime
             .runtime_handle
             .block_on(self.runtime.directory.rename_device(device_id, new_name))
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        self.runtime.account_sync.sync_device_patch_best_effort(
+            updated.endpoint_id.as_str().to_owned(),
+            Some(updated.name.clone()),
+            None,
+        );
+        Ok(updated)
     }
 
     fn toggle_favorite(&self, device_id: DeviceId) -> Result<Device, String> {
@@ -213,22 +218,36 @@ impl UiAppBridge for DesktopUiBridge {
             .block_on(self.runtime.device_repo.get_device(device_id))
             .map_err(|err| err.to_string())?
             .ok_or_else(|| "未找到目标设备".to_owned())?;
-        self.runtime
+        let updated = self
+            .runtime
             .runtime_handle
             .block_on(
                 self.runtime
                     .directory
                     .set_favorite(device_id, !current.favorite),
             )
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        self.runtime.account_sync.sync_device_patch_best_effort(
+            updated.endpoint_id.as_str().to_owned(),
+            None,
+            Some(updated.favorite),
+        );
+        Ok(updated)
     }
 
     fn remove_device(&self, device_id: DeviceId) -> Result<(), String> {
+        let target_ep = self.device_endpoint_str(device_id);
         self.runtime
             .runtime_handle
             .block_on(self.runtime.directory.delete_device(device_id))
             .map(|_| ())
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        if !target_ep.is_empty() {
+            self.runtime
+                .account_sync
+                .sync_device_delete_best_effort(target_ep);
+        }
+        Ok(())
     }
 
     fn upsert_preset(
@@ -262,7 +281,6 @@ impl UiAppBridge for DesktopUiBridge {
         let transport = session
             .active_transport()
             .ok_or_else(|| "当前会话尚未连接".to_owned())?;
-        // 通过后台 Tokio 任务异步下发，严禁在 GPUI 主线程同步阻塞网络发送。
         self.runtime.runtime_handle.spawn(async move {
             if let Err(err) = transport
                 .send_control(&ControlMessage::PowerAction(action))
@@ -275,14 +293,48 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn open_terminal(&self, _device_id: DeviceId) -> Result<(), String> {
-        Err("远端终端窗口将在后续里程碑中接入，当前版本已提供 Plane 3 协议帧支持".to_owned())
+        Err(
+            "当前桌面版未内置交互式终端窗口，可使用「端口映射」通过 Plane 3 转发 SSH 22 端口"
+                .to_owned(),
+        )
     }
 
-    fn open_port_forward(&self, _device_id: DeviceId) -> Result<(), String> {
-        let count = self.runtime.port_forward.list_rules().len();
-        Err(format!(
-            "当前已配置 {count} 条端口映射规则；请先进入设备会话后再打开转发隧道"
-        ))
+    fn open_port_forward(&self, device_id: DeviceId) -> Result<(), String> {
+        let target_ep = self.device_endpoint_str(device_id);
+        let session = self
+            .runtime
+            .find_viewer_session_by_endpoint(&target_ep)
+            .ok_or_else(|| "请先建立该设备的远程桌面会话再激活 Plane 3 TCP 端口映射".to_owned())?;
+        let transport = session
+            .active_transport()
+            .ok_or_else(|| "当前会话尚未连接".to_owned())?;
+        let rules: Vec<_> = self
+            .runtime
+            .port_forward
+            .list_rules()
+            .into_iter()
+            .filter(|rule| rule.enabled)
+            .collect();
+        if rules.is_empty() {
+            return Err("当前暂无已启用的端口映射规则，请先添加映射规则后再激活隧道".to_owned());
+        }
+        let mut started = 0usize;
+        for rule in rules {
+            self.runtime
+                .runtime_handle
+                .block_on(
+                    self.runtime
+                        .port_forward_runtime
+                        .start_tcp_forward(rule, Arc::clone(&transport)),
+                )
+                .map_err(|err| err.to_string())?;
+            started += 1;
+        }
+        if started > 0 {
+            Ok(())
+        } else {
+            Err("未能启动任何端口映射监听".to_owned())
+        }
     }
 
     fn start_file_upload(
@@ -291,7 +343,7 @@ impl UiAppBridge for DesktopUiBridge {
         local_paths: Vec<String>,
     ) -> Result<Vec<TransferProgressItem>, String> {
         if local_paths.is_empty() {
-            return Err("请拖拽本地文件到远程桌面画布或传入明确文件路径发起上传".to_owned());
+            return Err("请先选择或拖拽待上传的本地文件".to_owned());
         }
         let target_ep = self.device_endpoint_str(device_id);
         let session = self
@@ -301,43 +353,231 @@ impl UiAppBridge for DesktopUiBridge {
         let transport = session
             .active_transport()
             .ok_or_else(|| "当前会话尚未连接".to_owned())?;
-        let ft = Arc::clone(&self.runtime.file_transfer);
-        self.runtime.runtime_handle.spawn(async move {
-            for local_path in local_paths {
-                let Ok(data) = tokio::fs::read(&local_path).await else {
-                    continue;
-                };
-                let file_name = Path::new(&local_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("upload.bin")
-                    .to_owned();
-                if let Ok(stream) = transport
-                    .open_bulk_stream(BulkChannelKind::FileTransfer)
-                    .await
-                {
-                    let _ = ft
-                        .send_bytes(
-                            &*stream,
-                            file_name.clone(),
-                            local_path,
-                            format!("/incoming/{file_name}"),
-                            &data,
-                            None,
-                        )
-                        .await;
-                    let _ = stream.close().await;
-                }
-            }
-        });
+        self.runtime.transfer_manager.spawn_uploads(
+            &self.runtime.runtime_handle,
+            transport,
+            Some(device_id),
+            target_ep,
+            local_paths,
+        );
         Ok(self.transfers())
     }
 
-    fn cancel_transfer(&self, _transfer_id: TransferId) -> Result<(), String> {
-        Err("当前无正在运行的可取消传输流".to_owned())
+    fn cancel_transfer(&self, transfer_id: TransferId) -> Result<(), String> {
+        self.runtime.transfer_manager.cancel_transfer(transfer_id)
     }
 
-    fn retry_transfer(&self, _transfer_id: TransferId) -> Result<TransferProgressItem, String> {
-        Err("请重新选择本地文件发起传输".to_owned())
+    fn retry_transfer(&self, transfer_id: TransferId) -> Result<TransferProgressItem, String> {
+        let (device_id, endpoint_id, local_path) =
+            self.runtime.transfer_manager.retry_target(transfer_id)?;
+        let session = self
+            .runtime
+            .find_viewer_session_by_endpoint(&endpoint_id)
+            .ok_or_else(|| "原目标设备当前未连接，请先重连会话后再重试传输".to_owned())?;
+        let transport = session
+            .active_transport()
+            .ok_or_else(|| "当前会话尚未建立活跃传输连接".to_owned())?;
+        self.runtime.transfer_manager.spawn_uploads(
+            &self.runtime.runtime_handle,
+            transport,
+            device_id,
+            endpoint_id,
+            vec![local_path],
+        );
+        self.transfers()
+            .into_iter()
+            .last()
+            .ok_or_else(|| "已重新提交上传任务".to_owned())
+    }
+
+    fn active_session_count(&self, device_id: &DeviceId) -> usize {
+        let target_ep = self.device_endpoint_str(*device_id);
+        self.runtime
+            .active_sessions_for_device(*device_id, &target_ep)
+            .len()
+    }
+
+    fn focus_device_session(&self, device_id: &DeviceId) -> Result<(), String> {
+        let target_ep = self.device_endpoint_str(*device_id);
+        let session = self
+            .runtime
+            .active_sessions_for_device(*device_id, &target_ep)
+            .into_iter()
+            .last()
+            .ok_or_else(|| "当前未找到该设备的活跃远控窗口".to_owned())?;
+        let _ = self
+            .runtime
+            .window_command_sender()
+            .send(WindowCommand::FocusSessionWindow {
+                session_id: session.session_id(),
+            });
+        Ok(())
+    }
+
+    fn disconnect_device_sessions(&self, device_id: &DeviceId) -> Result<(), String> {
+        let target_ep = self.device_endpoint_str(*device_id);
+        let sessions = self
+            .runtime
+            .active_sessions_for_device(*device_id, &target_ep);
+        if sessions.is_empty() {
+            return Err("当前无活跃远控会话可断开".to_owned());
+        }
+        let tx = self.runtime.window_command_sender();
+        for session in sessions {
+            let sid = session.session_id();
+            self.runtime.remove_viewer_session(sid);
+            let _ = tx.send(WindowCommand::CloseSessionWindow { session_id: sid });
+            self.runtime.runtime_handle.spawn(async move {
+                let _ = session
+                    .disconnect_and_stop(
+                        "用户从主控制台断开全部远控会话",
+                        ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+                    )
+                    .await;
+            });
+        }
+        Ok(())
+    }
+
+    fn recent_assist_targets(&self) -> Vec<String> {
+        self.runtime.prefs.recent_assist_targets()
+    }
+
+    fn save_recent_assist_targets(&self, targets: Vec<String>) -> Result<(), String> {
+        self.runtime.prefs.save_recent_assist_targets(targets)
+    }
+
+    fn account_snapshot(&self) -> AccountSessionSnapshot {
+        self.runtime.account_sync.snapshot()
+    }
+
+    fn login_account(
+        &self,
+        server_url: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<AccountSessionSnapshot, String> {
+        let sync = Arc::clone(&self.runtime.account_sync);
+        let url = server_url.to_owned();
+        let user = username.to_owned();
+        let pass = password.to_owned();
+        self.runtime
+            .runtime_handle
+            .block_on(
+                self.runtime
+                    .runtime_handle
+                    .spawn(async move { sync.login(&url, &user, &pass).await }),
+            )
+            .map_err(|err| format!("执行账号登录任务异常：{err}"))?
+    }
+
+    fn register_account(
+        &self,
+        server_url: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<AccountSessionSnapshot, String> {
+        let sync = Arc::clone(&self.runtime.account_sync);
+        let url = server_url.to_owned();
+        let user = username.to_owned();
+        let pass = password.to_owned();
+        self.runtime
+            .runtime_handle
+            .block_on(
+                self.runtime
+                    .runtime_handle
+                    .spawn(async move { sync.register(&url, &user, &pass).await }),
+            )
+            .map_err(|err| format!("执行账号注册任务异常：{err}"))?
+    }
+
+    fn logout_account(&self) -> Result<(), String> {
+        let sync = Arc::clone(&self.runtime.account_sync);
+        self.runtime
+            .runtime_handle
+            .block_on(
+                self.runtime
+                    .runtime_handle
+                    .spawn(async move { sync.logout().await }),
+            )
+            .map_err(|err| format!("执行退出登录任务异常：{err}"))?
+    }
+
+    fn sync_account_devices(&self) -> Result<usize, String> {
+        let sync = Arc::clone(&self.runtime.account_sync);
+        self.runtime
+            .runtime_handle
+            .block_on(
+                self.runtime
+                    .runtime_handle
+                    .spawn(async move { sync.sync_devices().await }),
+            )
+            .map_err(|err| format!("执行设备同步任务异常：{err}"))?
+    }
+
+    fn test_server_connection(&self, server_url: &str) -> Result<ServerProbeResult, String> {
+        let sync = Arc::clone(&self.runtime.account_sync);
+        let url = server_url.to_owned();
+        self.runtime
+            .runtime_handle
+            .block_on(
+                self.runtime
+                    .runtime_handle
+                    .spawn(async move { sync.test_server_connection(&url).await }),
+            )
+            .map_err(|err| format!("执行服务器连通性探测任务异常：{err}"))?
+    }
+
+    fn ui_preferences(&self) -> UiExtraPreferences {
+        self.runtime.prefs.ui_preferences()
+    }
+
+    fn save_ui_preferences(&self, prefs: UiExtraPreferences) -> Result<(), String> {
+        self.runtime.prefs.save_ui_preferences(prefs.clone())?;
+        self.runtime
+            .set_allow_file_transfer(prefs.allow_assist_file_transfer);
+        self.runtime
+            .account_sync
+            .set_allow_same_account_control(prefs.allow_same_account_control)?;
+        Ok(())
+    }
+
+    fn set_unattended_password(&self, password: &str) -> Result<(), String> {
+        let trimmed = password.trim();
+        if trimmed.is_empty() {
+            self.runtime
+                .runtime_handle
+                .block_on(async {
+                    self.runtime.password_store.clear_password().await?;
+                    self.runtime
+                        .vault
+                        .delete_secret(crate::runtime::UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
+                        .await
+                })
+                .map_err(|err| err.to_string())?;
+            self.runtime.host_orchestrator.set_unattended_secret(None);
+            return Ok(());
+        }
+        if trimmed.chars().count() < 6 {
+            return Err("无人值守访问密码长度至少需要 6 位".to_owned());
+        }
+        let secret = zeroize::Zeroizing::new(trimmed.as_bytes().to_vec());
+        self.runtime
+            .runtime_handle
+            .block_on(async {
+                self.runtime.password_store.set_password(trimmed).await?;
+                self.runtime
+                    .vault
+                    .store_secret(
+                        crate::runtime::UNATTENDED_CHALLENGE_SECRET_VAULT_KEY,
+                        secret.as_slice(),
+                    )
+                    .await
+            })
+            .map_err(|err| err.to_string())?;
+        self.runtime
+            .host_orchestrator
+            .set_unattended_secret(Some(secret.to_vec()));
+        Ok(())
     }
 }

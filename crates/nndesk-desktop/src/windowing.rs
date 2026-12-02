@@ -1,26 +1,31 @@
 //! GPUI 原生窗口编排层：负责主控制台无框窗口（980×640）、独立远程桌面会话窗口、
-//! 16ms 视频帧槽驱动、500ms 遥测同步与显式隔离验收模式（`NNDESK_ACCEPTANCE_MODE`）。
+//! 窗口句柄注册表（聚焦前置、按设备批量断开、多窗实时主题广播）、16ms 帧槽驱动与隔离验收模式。
 //!
 //! @author kongweiguang
 
-use std::{sync::Arc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use chrono::Utc;
 use gpui_kit::{
-    App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions,
-    component::TitleBar, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, TitlebarOptions, WeakEntity, WindowBounds,
+    WindowOptions, component::TitleBar, px, size,
 };
 use nndesk_application::{
     DefaultHostAuthVerifier, FileTransferService, HostSessionConfig, HostSessionOrchestrator,
     ShutdownDeadline, ports::storage::ThemePreference,
 };
-use nndesk_domain::{AccessMode, AccessPolicy, Device, DeviceOs, EndpointIdentity, StreamProfile};
+use nndesk_domain::{
+    AccessMode, AccessPolicy, Device, DeviceOs, EndpointIdentity, SessionId, StreamProfile,
+};
 use nndesk_infrastructure::CONFIG_ROOT_ENV_VAR;
 use nndesk_media::{CaptureFactory, FrameBufferPool};
 use nndesk_transport::{
     EndpointConfig, IrohTransportEndpoint, TransportEndpoint, build_share_ticket,
 };
-use nndesk_ui::{MainConsoleView, RemoteSessionView, SessionLaunchRequest, application_title};
+use nndesk_ui::{
+    MainConsoleView, RemoteSessionView, SessionLaunchRequest, application_title,
+    theme::apply_theme_preference,
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -44,6 +49,13 @@ const SESSION_MIN_HEIGHT: f32 = 500.0;
 /// 显式隔离验收环境变量名（仅当同时设置 `NNDESK_CONFIG_ROOT` 时生效，绝不侵入正常启动）。
 const ACCEPTANCE_MODE_ENV_VAR: &str = "NNDESK_ACCEPTANCE_MODE";
 
+/// GPUI 主线程窗口句柄注册表：支持聚焦主窗/会话窗、按设备批量关闭窗口与多窗主题广播。
+#[derive(Default)]
+struct WindowRegistry {
+    console: Option<(AnyWindowHandle, WeakEntity<MainConsoleView>)>,
+    sessions: HashMap<SessionId, (AnyWindowHandle, WeakEntity<RemoteSessionView>)>,
+}
+
 /// 仅用于 `NNDESK_ACCEPTANCE_MODE=session-loopback` 隔离验收的独立本机被控对端句柄（避开 Iroh 禁止自连限制）。
 struct AcceptanceLoopbackHost {
     endpoint: Arc<IrohTransportEndpoint>,
@@ -60,8 +72,6 @@ impl AcceptanceLoopbackHost {
         let displays = desktop_runtime.displays.clone();
         let download_dir = desktop_runtime.layout.root().join("acceptance-downloads");
         rt.block_on(rt.spawn(async move {
-            // 优先探测真实 DXGI 桌面采集；若当前处于非交互自动化验收桌面（0x80070005），自动切换为
-            // 1280×720 拟真桌面动态帧源，仍 100% 走真实硬件编码 → 双 Iroh QUIC → 硬解渲染闭环。
             let dxgi_probe_err = tokio::task::spawn_blocking(|| {
                 let pool = FrameBufferPool::new(1, 16 * 1024 * 1024);
                 CaptureFactory::create(Some(0), pool)
@@ -152,7 +162,7 @@ impl AcceptanceLoopbackHost {
     }
 }
 
-/// 启动原生 GPUI 事件循环，打开主控制台窗口并持续响应独立远程桌面会话窗口打开指令。
+/// 启动原生 GPUI 事件循环，打开主控制台窗口并持续响应独立远程桌面会话窗口打开、聚焦、关闭与主题同步指令。
 pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
     let acceptance_mode = resolve_isolated_acceptance_mode();
     if let Some(mode) = acceptance_mode.as_deref() {
@@ -171,6 +181,7 @@ pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
     let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     application.run(move |cx| {
         gpui_kit::init(cx);
+        let registry = Rc::new(RefCell::new(WindowRegistry::default()));
         let bridge = desktop_runtime.ui_bridge();
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -186,9 +197,8 @@ pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
             ..TitleBar::window_options()
         };
 
-        let console_entity = match gpui_kit::open_window(window_options, cx, |window, cx| {
+        match gpui_kit::open_window(window_options, cx, move |window, cx| {
             let entity = cx.new(|cx| MainConsoleView::new(bridge, window, cx));
-            // 定期静默刷新设备簿、mDNS 与传输状态（严格无抖动，不插入临时占位）。
             let weak_console = entity.downgrade();
             cx.spawn(async move |app| {
                 loop {
@@ -206,37 +216,35 @@ pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
             .detach();
             entity
         }) {
-            Ok(handle) => handle,
+            Ok((any_handle, entity)) => {
+                registry.borrow_mut().console = Some((any_handle, entity.downgrade()));
+            }
             Err(err) => {
-                warn!("打开 NNDesk 主控制台窗口失败：{err}");
+                warn!("打开 nnDesk 主控制台窗口失败：{err}");
                 cx.quit();
                 return;
             }
-        };
-        let _ = console_entity;
+        }
 
-        // 轮询后台组合根发出的窗口命令（例如用户点击“进入桌面 →”后拉起独立远程会话原生窗口）。
+        // 轮询后台组合根发出的窗口命令（打开/聚焦/关闭会话窗、聚焦主窗、全窗主题同步）。
         if let Some(cmd_rx) = desktop_runtime.take_window_command_receiver() {
             let rt_for_windows = Arc::clone(&desktop_runtime);
+            let reg_for_loop = Rc::clone(&registry);
             cx.spawn(async move |app| {
                 loop {
                     app.background_executor()
                         .timer(Duration::from_millis(30))
                         .await;
                     while let Ok(cmd) = cmd_rx.try_recv() {
-                        match cmd {
-                            WindowCommand::OpenSessionWindow { session } => {
-                                let rt = Arc::clone(&rt_for_windows);
-                                app.update(|cx| open_remote_session_window(rt, session, cx));
-                            }
-                        }
+                        let rt = Arc::clone(&rt_for_windows);
+                        let reg = Rc::clone(&reg_for_loop);
+                        app.update(|cx| handle_window_command(cmd, rt, &reg, cx));
                     }
                 }
             })
             .detach();
         }
 
-        // 若处于显式隔离的 `session-loopback` 验收模式，首帧后向独立回环对端发起一次真实远程桌面会话窗。
         if let Some((share_ticket, pin)) = loopback_launch {
             let rt_for_loopback = Arc::clone(&desktop_runtime);
             let req = SessionLaunchRequest {
@@ -258,15 +266,101 @@ pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
     }
 }
 
-/// 为指定 `LiveViewerSession` 打开独立原生远程桌面会话窗口，并挂载 16ms 视频帧泵与 500ms 快照同步。
+/// 在 GPUI 主线程执行单个 `WindowCommand`，维护多窗聚焦、关闭与主题实时同步。
+fn handle_window_command(
+    cmd: WindowCommand,
+    desktop_runtime: Arc<DesktopRuntime>,
+    registry: &Rc<RefCell<WindowRegistry>>,
+    cx: &mut App,
+) {
+    match cmd {
+        WindowCommand::OpenSessionWindow { session } => {
+            open_remote_session_window(desktop_runtime, session, registry, cx);
+        }
+        WindowCommand::FocusSessionWindow { session_id } => {
+            let entry = registry.borrow().sessions.get(&session_id).cloned();
+            if let Some((handle, _)) = entry {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.activate_window();
+                });
+            }
+        }
+        WindowCommand::CloseSessionWindow { session_id } => {
+            let entry = registry.borrow_mut().sessions.remove(&session_id);
+            if let Some((handle, _)) = entry {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+        }
+        WindowCommand::FocusConsoleWindow => {
+            let entry = registry.borrow().console.clone();
+            if let Some((handle, weak_console)) = entry {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _ = weak_console.update(cx, |view, cx| view.refresh_snapshots(cx));
+                });
+            }
+        }
+        WindowCommand::RefreshAllThemes {
+            preference,
+            reduce_motion,
+        } => {
+            refresh_all_window_themes(registry, preference, reduce_motion, cx);
+        }
+    }
+}
+
+/// 将设置页提交的新主题偏好广播到主控制台与全部已打开的远程桌面会话窗口。
+fn refresh_all_window_themes(
+    registry: &Rc<RefCell<WindowRegistry>>,
+    preference: ThemePreference,
+    reduce_motion: bool,
+    cx: &mut App,
+) {
+    let sessions: Vec<(SessionId, AnyWindowHandle, WeakEntity<RemoteSessionView>)> = registry
+        .borrow()
+        .sessions
+        .iter()
+        .map(|(sid, (handle, weak))| (*sid, *handle, weak.clone()))
+        .collect();
+    let mut dead_ids = Vec::new();
+    for (sid, handle, weak) in sessions {
+        let updated = handle.update(cx, |_, window, cx| {
+            let appearance = window.appearance();
+            let _ = weak.update(cx, |_, cx| {
+                apply_theme_preference(preference, reduce_motion, appearance, cx);
+                cx.notify();
+            });
+            window.refresh();
+        });
+        if updated.is_err() {
+            dead_ids.push(sid);
+        }
+    }
+    if !dead_ids.is_empty() {
+        let mut guard = registry.borrow_mut();
+        for sid in dead_ids {
+            guard.sessions.remove(&sid);
+        }
+    }
+}
+
+/// 为指定 `LiveViewerSession` 打开独立原生远程桌面会话窗口，并挂载 16ms 视频帧泵与 240ms 快照同步。
 fn open_remote_session_window(
     desktop_runtime: Arc<DesktopRuntime>,
     session: Arc<LiveViewerSession>,
+    registry: &Rc<RefCell<WindowRegistry>>,
     cx: &mut App,
 ) {
+    let session_id = session.session_id();
     let initial_snapshot = session.snapshot();
-    let title = format!("{} · NNDesk 远程桌面", session.device_name);
-    let bridge = DesktopSessionBridge::new(Arc::clone(&session));
+    let title = format!("{} · nnDesk 远程桌面", session.device_name);
+    let bridge = DesktopSessionBridge::with_desktop_hooks(
+        Arc::clone(&session),
+        desktop_runtime.window_command_sender(),
+        Arc::clone(&desktop_runtime.transfer_manager),
+    );
     let device_name = session.device_name.clone();
 
     let window_options = WindowOptions {
@@ -285,7 +379,9 @@ fn open_remote_session_window(
 
     let rt_for_pump = Arc::clone(&desktop_runtime);
     let session_for_err = Arc::clone(&session);
-    if let Err(err) = gpui_kit::open_window(window_options, cx, |window, cx| {
+    let reg_for_cleanup = Rc::clone(registry);
+
+    match gpui_kit::open_window(window_options, cx, move |window, cx| {
         let entity =
             cx.new(|cx| RemoteSessionView::new(device_name, initial_snapshot, bridge, window, cx));
 
@@ -317,7 +413,7 @@ fn open_remote_session_window(
                     })
                     .is_ok();
                 if !alive {
-                    // 窗口已关闭，立即从组合根摘除并有界断开，绝不遗留僵尸引用、解码线程或 QUIC 流。
+                    reg_for_cleanup.borrow_mut().sessions.remove(&session_id);
                     let session_cleanup = Arc::clone(&session_for_pump);
                     let rt_cleanup = Arc::clone(&rt_for_pump);
                     rt_cleanup.remove_viewer_session(session_cleanup.session_id());
@@ -326,9 +422,7 @@ fn open_remote_session_window(
                         let _ = session_cleanup
                             .disconnect_and_stop(
                                 "session window closed",
-                                nndesk_application::ShutdownDeadline::from_timeout(
-                                    Duration::from_secs(3),
-                                ),
+                                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
                             )
                             .await;
                         rt_cleanup.remove_viewer_session(session_cleanup.session_id());
@@ -341,17 +435,25 @@ fn open_remote_session_window(
 
         entity
     }) {
-        warn!("打开独立远程桌面会话窗口失败：{err}");
-        desktop_runtime.remove_viewer_session(session_for_err.session_id());
-        let rt_handle = session_for_err.runtime.clone();
-        rt_handle.spawn(async move {
-            let _ = session_for_err
-                .disconnect_and_stop(
-                    "session window open failed",
-                    nndesk_application::ShutdownDeadline::from_timeout(Duration::from_secs(3)),
-                )
-                .await;
-        });
+        Ok((any_handle, entity)) => {
+            registry
+                .borrow_mut()
+                .sessions
+                .insert(session_id, (any_handle, entity.downgrade()));
+        }
+        Err(err) => {
+            warn!("打开独立远程桌面会话窗口失败：{err}");
+            desktop_runtime.remove_viewer_session(session_for_err.session_id());
+            let rt_handle = session_for_err.runtime.clone();
+            rt_handle.spawn(async move {
+                let _ = session_for_err
+                    .disconnect_and_stop(
+                        "session window open failed",
+                        ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+                    )
+                    .await;
+            });
+        }
     }
 }
 
@@ -385,7 +487,6 @@ fn prepare_acceptance_fixture(desktop_runtime: &Arc<DesktopRuntime>, mode: &str)
             .save_settings(updated, current.revision);
     }
 
-    // 若隔离设备簿为空，注入本机在线演示设备条目以便主控制台直接呈现完整设备详情与 5 格动作条。
     if desktop_runtime.ui_bridge().devices().is_empty() {
         let now = Utc::now();
         let local_ep = desktop_runtime.endpoint.local_endpoint_id();
