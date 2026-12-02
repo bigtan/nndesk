@@ -1,0 +1,542 @@
+//! Windows 原生 Media Foundation 硬件低延迟视频解码器（H.264 / HEVC）：
+//! 支持同步与异步硬件 MFT、D3D11/CPU 双路径读取（含 `IMF2DBuffer` / `IMFDXGIBuffer` staging 回读）、
+//! `MF_E_TRANSFORM_STREAM_CHANGE` 动态分辨率与步长协商，以及 SIMD NV12 → BGRA8 转换。
+//!
+//! @author kongweiguang
+
+use std::{
+    mem::ManuallyDrop,
+    ptr,
+    time::{Duration, Instant},
+};
+
+use nndesk_application::{
+    AppError,
+    ports::media::{DecodedFrame, EncodedFrame, PixelFormat, VideoDecoder},
+};
+use nndesk_domain::VideoCodecKind;
+use tracing::{debug, warn};
+use windows::{
+    Win32::Media::MediaFoundation::{
+        CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFDXGIBuffer,
+        IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE,
+        MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+        MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MFCreateMediaType,
+        MFMediaType_Video, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFVideoArea,
+        MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    },
+    core::Interface,
+};
+
+use crate::{
+    codec::{
+        probe::CodecBackendKind,
+        win_mf_common::{
+            ActivatedMftGuard, AsyncMftEvents, MfRuntimeGuard, allocate_output_sample,
+            codec_to_mf_subtype, create_memory_sample, find_hardware_mfts, get_attr_struct,
+            get_attr_u32, get_attr_u64, pack_u64, query_output_stream_requirements,
+            unlock_and_query_async, unpack_u64,
+        },
+        win_mf_d3d::{
+            MfD3d11Context, StagingTextureCache, codec_api_set_bool, copy_dxgi_nv12_to_scratch,
+            copy_nv12_planes_strided, try_attach_d3d11_manager,
+        },
+    },
+    color::{ColorSpace, Nv12Layout, nv12_planes_to_bgra_into},
+};
+
+/// 单帧异步解码事件等待上限（毫秒），杜绝驱动异常导致永久阻塞。
+const ASYNC_DECODE_EVENT_TIMEOUT_MS: u64 = 200;
+
+/// 解码输出视频几何与步长参数。
+#[derive(Clone, Copy, Debug)]
+struct OutputFormatInfo {
+    coded_height: u32,
+    display_width: u32,
+    display_height: u32,
+    stride: u32,
+}
+
+/// Windows Media Foundation 硬件视频解码器（H.264 / HEVC）。
+/// 字段声明顺序严格保证先释放事件生成器/MFT/激活对象/staging/D3D11，最后再调用 `MFShutdown`。
+pub struct MfHardwareDecoder {
+    events: AsyncMftEvents,
+    transform: IMFTransform,
+    activate: IMFActivate,
+    staging: StagingTextureCache,
+    d3d11: Option<MfD3d11Context>,
+    codec: VideoCodecKind,
+    backend: CodecBackendKind,
+    friendly_name: String,
+    provides_output_samples: bool,
+    output_sample_size: u32,
+    output_format: OutputFormatInfo,
+    nv12_scratch: Vec<u8>,
+    _runtime: MfRuntimeGuard,
+}
+
+// SAFETY: `MfHardwareDecoder` 仅在单一专用解码 OS 线程中独占使用，且 COM/D3D11 已启用多线程保护。
+unsafe impl Send for MfHardwareDecoder {}
+
+impl MfHardwareDecoder {
+    /// 激活并初始化本机优先级最高的硬件 MFT 解码器（NVDEC / AMF / QSV / D3D11VA 等）。
+    pub fn new(codec: VideoCodecKind) -> Result<Self, AppError> {
+        let _probe_rt = MfRuntimeGuard::acquire()?;
+        let candidates = find_hardware_mfts(codec, false)?;
+        if candidates.is_empty() {
+            return Err(AppError::Media(format!(
+                "本机未检测到支持 {codec:?} 的 Media Foundation 硬件解码器"
+            )));
+        }
+
+        let mut last_error = String::new();
+        for cand in candidates {
+            match Self::activate_candidate(
+                cand.activate,
+                codec,
+                cand.descriptor.backend,
+                cand.descriptor.friendly_name,
+            ) {
+                Ok(decoder) => return Ok(decoder),
+                Err(err) => {
+                    warn!("尝试激活硬件解码器候选失败：{err}");
+                    last_error = err.to_string();
+                }
+            }
+        }
+        Err(AppError::Media(format!(
+            "所有 {codec:?} 硬件解码器候选均初始化失败：{last_error}"
+        )))
+    }
+
+    /// 返回当前解码器硬件后端标识。
+    pub fn backend(&self) -> CodecBackendKind {
+        self.backend
+    }
+
+    /// 返回当前解码器 MFT 友好名称。
+    pub fn friendly_name(&self) -> &str {
+        &self.friendly_name
+    }
+
+    /// 激活单个候选解码器并配置输入流类型、NV12 输出类型与低延迟标记（失败自动释放硬件会话）。
+    fn activate_candidate(
+        activate: IMFActivate,
+        codec: VideoCodecKind,
+        backend: CodecBackendKind,
+        friendly_name: String,
+    ) -> Result<Self, AppError> {
+        let runtime = MfRuntimeGuard::acquire()?;
+        // SAFETY: 激活硬件解码 MFT，并立即由 `ActivatedMftGuard` 保护防泄漏。
+        let transform: IMFTransform = unsafe {
+            activate.ActivateObject().map_err(|err| {
+                AppError::Media(format!("ActivateObject({friendly_name}) 失败：{err}"))
+            })?
+        };
+        let guard = ActivatedMftGuard::new(activate);
+
+        let is_async = unlock_and_query_async(&transform)?;
+        let d3d11 = try_attach_d3d11_manager(&transform, backend);
+        if let Ok(api) = transform.cast::<ICodecAPI>() {
+            let _ = codec_api_set_bool(&api, &CODECAPI_AVLowLatencyMode, true);
+        }
+
+        configure_decoder_input_type(&transform, codec)?;
+        let output_format = select_nv12_output_type(&transform)?;
+        let (provides_output_samples, output_sample_size) =
+            query_output_stream_requirements(&transform)?;
+        let events = AsyncMftEvents::new(&transform, is_async)?;
+
+        // SAFETY: 启动解码流。
+        unsafe {
+            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        }
+
+        debug!(
+            ?codec,
+            ?backend,
+            name = %friendly_name,
+            is_async,
+            d3d11 = d3d11.is_some(),
+            "MF 硬件解码器启动完成"
+        );
+
+        Ok(Self {
+            events,
+            transform,
+            activate: guard.into_inner(),
+            staging: StagingTextureCache::new(),
+            d3d11,
+            codec,
+            backend,
+            friendly_name,
+            provides_output_samples,
+            output_sample_size,
+            output_format,
+            nv12_scratch: Vec::new(),
+            _runtime: runtime,
+        })
+    }
+
+    /// 送入一帧压缩访问单元；异步 MFT 按有界超时等待 `METransformNeedInput`，永不无限阻塞。
+    fn feed_packet(&mut self, packet: &EncodedFrame) -> Result<(), AppError> {
+        let timestamp_100ns = (packet.header.capture_timestamp_us as i64).saturating_mul(10);
+        let sample = create_memory_sample(&packet.payload, timestamp_100ns, 166_667)?;
+
+        if self.events.is_async() {
+            self.events.drain_nonblocking()?;
+            let deadline = Instant::now() + Duration::from_millis(ASYNC_DECODE_EVENT_TIMEOUT_MS);
+            while self.events.need_input == 0 {
+                if !self.events.wait_for_event_until(deadline)? {
+                    break;
+                }
+            }
+            if self.events.need_input > 0 {
+                self.events.need_input -= 1;
+            }
+        }
+
+        // SAFETY: 将编码包样本递交至解码器输入流 0。
+        let res = unsafe { self.transform.ProcessInput(0, &sample, 0) };
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) if err.code() == MF_E_NOTACCEPTING => {
+                let _ = self.poll_decoded_sample()?;
+                unsafe { self.transform.ProcessInput(0, &sample, 0) }
+                    .map_err(|e| AppError::Media(format!("MF 解码器 ProcessInput 失败：{e}")))
+            }
+            Err(err) => Err(AppError::Media(format!(
+                "MF 解码器 ProcessInput 失败：{err}"
+            ))),
+        }
+    }
+
+    /// 拉取一个已解码样本，自动处理 `MF_E_TRANSFORM_STREAM_CHANGE` 输出重协商，异步事件等待严格有界。
+    fn poll_decoded_sample(&mut self) -> Result<Option<IMFSample>, AppError> {
+        if self.events.is_async() {
+            self.events.drain_nonblocking()?;
+            let deadline = Instant::now() + Duration::from_millis(ASYNC_DECODE_EVENT_TIMEOUT_MS);
+            while self.events.have_output == 0 && self.events.need_input == 0 {
+                if !self.events.wait_for_event_until(deadline)? {
+                    break;
+                }
+            }
+            if self.events.have_output == 0 {
+                return Ok(None);
+            }
+            self.events.have_output -= 1;
+        }
+
+        for _ in 0..4 {
+            let preallocated = if self.provides_output_samples {
+                None
+            } else {
+                Some(allocate_output_sample(
+                    self.output_sample_size.max(1920 * 1080 * 3 / 2),
+                )?)
+            };
+            let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(preallocated),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+            // SAFETY: 立即接管 `ManuallyDrop` 字段释放 COM 引用。
+            let res = unsafe { self.transform.ProcessOutput(0, &mut buffers, &mut status) };
+            let sample = unsafe { ManuallyDrop::take(&mut buffers[0].pSample) };
+            let _events = unsafe { ManuallyDrop::take(&mut buffers[0].pEvents) };
+
+            match res {
+                Ok(()) => return Ok(sample),
+                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+                Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    debug!("MF 硬件解码器触发 STREAM_CHANGE，重新选择 NV12 输出格式");
+                    self.output_format = select_nv12_output_type(&self.transform)?;
+                    let (provides, size) = query_output_stream_requirements(&self.transform)?;
+                    self.provides_output_samples = provides;
+                    self.output_sample_size = size;
+                }
+                Err(err) => {
+                    return Err(AppError::Media(format!(
+                        "MF 硬件解码器 ProcessOutput 失败：{err}"
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// 将解码得到的 `IMFSample`（支持 D3D11 `IMFDXGIBuffer` / `IMF2DBuffer` / 线性缓冲）
+    /// 统一提取为紧凑 NV12 并通过 SIMD 转为 BGRA8 `DecodedFrame`。
+    fn sample_to_bgra_frame(
+        &mut self,
+        sample: &IMFSample,
+        packet: &EncodedFrame,
+        started: Instant,
+    ) -> Result<DecodedFrame, AppError> {
+        let fmt = self.output_format;
+        let width = fmt.display_width & !1;
+        let height = fmt.display_height & !1;
+        let coded_h = fmt.coded_height.max(height);
+        if width == 0 || height == 0 {
+            return Err(AppError::Media(
+                "硬件解码器尚未提供有效输出分辨率".to_owned(),
+            ));
+        }
+
+        // SAFETY: 读取样本首个缓冲。
+        let buffer: IMFMediaBuffer = unsafe {
+            sample
+                .GetBufferByIndex(0)
+                .map_err(|err| AppError::Media(format!("获取解码输出缓冲失败：{err}")))?
+        };
+
+        let (y_stride, uv_stride) =
+            self.extract_nv12_from_buffer(&buffer, width, height, coded_h)?;
+        let nv12_layout = Nv12Layout::with_strides(width, height, y_stride, uv_stride)?;
+        let y_plane = &self.nv12_scratch[..nv12_layout.y_len];
+        let uv_plane = &self.nv12_scratch[nv12_layout.y_len..nv12_layout.total_len];
+
+        let bgra_stride = width * 4;
+        let mut bgra = Vec::with_capacity((bgra_stride as usize) * (height as usize));
+        nv12_planes_to_bgra_into(
+            y_plane,
+            uv_plane,
+            nv12_layout,
+            ColorSpace::Bt709Limited,
+            bgra_stride,
+            &mut bgra,
+        )?;
+
+        Ok(DecodedFrame {
+            frame_seq: packet.header.frame_seq,
+            capture_timestamp_us: packet.header.capture_timestamp_us,
+            decode_time_us: started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32,
+            width,
+            height,
+            stride: bgra_stride,
+            pixel_format: PixelFormat::Bgra8,
+            data: bgra,
+        })
+    }
+
+    /// 将解码器输出缓冲规范化复制到 `nv12_scratch`。
+    fn extract_nv12_from_buffer(
+        &mut self,
+        buffer: &IMFMediaBuffer,
+        width: u32,
+        height: u32,
+        coded_h: u32,
+    ) -> Result<(u32, u32), AppError> {
+        if let Ok(dxgi_buf) = buffer.cast::<IMFDXGIBuffer>()
+            && let Some(d3d) = self.d3d11.as_ref()
+            && let Ok(strides) = copy_dxgi_nv12_to_scratch(
+                d3d,
+                &mut self.staging,
+                &dxgi_buf,
+                width,
+                height,
+                &mut self.nv12_scratch,
+            )
+        {
+            return Ok(strides);
+        }
+
+        if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
+            let mut scan0 = ptr::null_mut();
+            let mut pitch = 0i32;
+            // SAFETY: 配对 `Lock2D` / `Unlock2D`；严格拒绝负 pitch（bottom-up 表面）避免高地址越界 UB。
+            if unsafe { buf2d.Lock2D(&mut scan0, &mut pitch) }.is_ok() {
+                let res = if !scan0.is_null() && pitch > 0 && (pitch as u32) >= width {
+                    // SAFETY: 已验证 `pitch > 0 && pitch >= width`，正向步进拷贝完全在 2D 表面界内。
+                    unsafe {
+                        copy_nv12_planes_strided(
+                            scan0,
+                            pitch as usize,
+                            coded_h as usize,
+                            width as usize,
+                            height as usize,
+                            &mut self.nv12_scratch,
+                        );
+                    }
+                    Ok((width, width))
+                } else {
+                    Err(AppError::Media(format!(
+                        "IMF2DBuffer::Lock2D 返回不可直接正向读取的步长（null={}, pitch={pitch}, width={width}）",
+                        scan0.is_null()
+                    )))
+                };
+                let _ = unsafe { buf2d.Unlock2D() };
+                if res.is_ok() {
+                    return res;
+                }
+            }
+        }
+
+        let mut raw_ptr = ptr::null_mut();
+        let mut cur_len = 0u32;
+        // SAFETY: 锁定并验证长度边界后再拷贝，随后立即解锁。
+        unsafe {
+            buffer
+                .Lock(&mut raw_ptr, None, Some(&mut cur_len))
+                .map_err(|err| AppError::Media(format!("IMFMediaBuffer::Lock 失败：{err}")))?;
+        }
+        let stride = self.output_format.stride.max(width) as usize;
+        let needed = stride * (coded_h as usize) + stride * (height as usize / 2);
+        let result = if !raw_ptr.is_null() && (cur_len as usize) >= needed {
+            // SAFETY: 已校验 `raw_ptr` 非空且 `cur_len >= needed`。
+            unsafe {
+                copy_nv12_planes_strided(
+                    raw_ptr,
+                    stride,
+                    coded_h as usize,
+                    width as usize,
+                    height as usize,
+                    &mut self.nv12_scratch,
+                );
+            }
+            Ok((width, width))
+        } else {
+            Err(AppError::Media(format!(
+                "线性 NV12 输出长度不足：actual={cur_len}, needed={needed}"
+            )))
+        };
+        let _ = unsafe { buffer.Unlock() };
+        result
+    }
+}
+
+impl VideoDecoder for MfHardwareDecoder {
+    fn kind(&self) -> VideoCodecKind {
+        self.codec
+    }
+
+    fn is_hardware(&self) -> bool {
+        true
+    }
+
+    fn decode(&mut self, packet: &EncodedFrame) -> Result<Option<DecodedFrame>, AppError> {
+        if packet.payload.is_empty() {
+            return Ok(None);
+        }
+        let started = Instant::now();
+        self.feed_packet(packet)?;
+        let Some(sample) = self.poll_decoded_sample()? else {
+            return Ok(None);
+        };
+        let frame = self.sample_to_bgra_frame(&sample, packet, started)?;
+        Ok(Some(frame))
+    }
+
+    fn flush(&mut self) {
+        // SAFETY: 向硬件解码器发送冲刷命令清空参考帧缓存。
+        unsafe {
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        }
+        self.events.need_input = 0;
+        self.events.have_output = 0;
+    }
+}
+
+impl Drop for MfHardwareDecoder {
+    fn drop(&mut self) {
+        // SAFETY: 退出前冲刷并关闭激活对象以立即释放解码器硬件实例。
+        unsafe {
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.activate.ShutdownObject();
+        }
+    }
+}
+
+/// 配置硬件解码器输入压缩媒体类型（H.264 / HEVC）。
+fn configure_decoder_input_type(
+    transform: &IMFTransform,
+    codec: VideoCodecKind,
+) -> Result<(), AppError> {
+    let subtype = codec_to_mf_subtype(codec)?;
+    // SAFETY: 构造输入媒体类型并绑定到流 0。
+    unsafe {
+        let in_type: IMFMediaType = MFCreateMediaType()
+            .map_err(|err| AppError::Media(format!("MFCreateMediaType(dec_in) 失败：{err}")))?;
+        in_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|err| AppError::Media(format!("设置解码输入主类型失败：{err}")))?;
+        in_type
+            .SetGUID(&MF_MT_SUBTYPE, &subtype)
+            .map_err(|err| AppError::Media(format!("设置解码输入子类型失败：{err}")))?;
+        // Windows 11 HEVCVideoExtension 校验输出类型时要求输入已携带初始分辨率占位，
+        // 首帧 SPS/VPS 抵达后会通过 MF_E_TRANSFORM_STREAM_CHANGE 自动更新为真实尺寸。
+        let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(1920, 1080));
+        let _ = in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(60, 1));
+        let _ = in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
+        let _ = in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+        transform
+            .SetInputType(0, &in_type, 0)
+            .map_err(|err| AppError::Media(format!("硬件解码器 SetInputType 失败：{err}")))?;
+    }
+    Ok(())
+}
+
+/// 从解码器可用输出类型列表中选择 `MFVideoFormat_NV12`，并解析实际编码尺寸、可见裁剪区与行步长。
+fn select_nv12_output_type(transform: &IMFTransform) -> Result<OutputFormatInfo, AppError> {
+    // SAFETY: 遍历 MFT 输出类型直至命中 NV12。
+    unsafe {
+        let mut idx = 0u32;
+        loop {
+            let Ok(candidate) = transform.GetOutputAvailableType(0, idx) else {
+                break;
+            };
+            if candidate
+                .GetGUID(&MF_MT_SUBTYPE)
+                .is_ok_and(|g| g == MFVideoFormat_NV12)
+            {
+                transform.SetOutputType(0, &candidate, 0).map_err(|err| {
+                    AppError::Media(format!("硬件解码器 SetOutputType(NV12) 失败：{err}"))
+                })?;
+                let active = transform.GetOutputCurrentType(0).unwrap_or(candidate);
+                let active_attrs = active.cast().map_err(|err| {
+                    AppError::Media(format!("转换输出媒体类型 IMFAttributes 失败：{err}"))
+                })?;
+                let (coded_width, coded_height) =
+                    get_attr_u64(&active_attrs, &MF_MT_FRAME_SIZE).map_or((0, 0), unpack_u64);
+                let (display_width, display_height) =
+                    get_attr_struct::<MFVideoArea>(&active_attrs, &MF_MT_MINIMUM_DISPLAY_APERTURE)
+                        .map_or((coded_width, coded_height), |area| {
+                            (
+                                (area.Area.cx.max(0) as u32).min(coded_width.max(1)),
+                                (area.Area.cy.max(0) as u32).min(coded_height.max(1)),
+                            )
+                        });
+                let stride = get_attr_u32(&active_attrs, &MF_MT_DEFAULT_STRIDE)
+                    .map(|raw| (raw as i32).unsigned_abs())
+                    .filter(|&s| s >= coded_width)
+                    .unwrap_or(coded_width);
+                return Ok(OutputFormatInfo {
+                    coded_height,
+                    display_width: if display_width == 0 {
+                        coded_width
+                    } else {
+                        display_width
+                    },
+                    display_height: if display_height == 0 {
+                        coded_height
+                    } else {
+                        display_height
+                    },
+                    stride,
+                });
+            }
+            idx += 1;
+        }
+    }
+    Err(AppError::Media(
+        "硬件解码器未提供兼容的 NV12 输出媒体类型".to_owned(),
+    ))
+}

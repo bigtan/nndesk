@@ -1,15 +1,50 @@
-//! NNDesk 媒体采集、编解码、音频与输入注入 crate（Wave 1 由 media-eng 填充实现）。
+//! NNDesk 生产级超低延迟音视频采集、SIMD 色彩转换、硬件/软件编解码、音频与键鼠输入引擎。
 //!
 //! @author kongweiguang
 
+pub mod audio;
+pub mod capture;
+pub mod codec;
+pub mod color;
+pub mod frame_pool;
+pub mod input;
+pub mod pipeline;
+
+pub use audio::{
+    DEFAULT_AUDIO_FRAME_MS, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, build_pcm_audio_frame,
+    capture::CpalAudioCapturer, decode_pcm16_le_to_f32, encode_f32_to_pcm16_le,
+    player::CpalAudioPlayer, resample_and_remix_f32, samples_per_frame,
+};
+pub use capture::{CaptureBackendKind, CaptureFactory};
+pub use codec::{
+    CodecBackendKind, CodecDescriptor, CodecProbeReport, DecoderFactory, EncoderFactory,
+    build_capabilities_from_descriptors, probe_local_codecs,
+};
+pub use color::{
+    ColorSpace, I420Layout, Nv12Layout, Yuv444Layout, bgra_to_i420_into, bgra_to_nv12_into,
+    bgra_to_yuv444_into, i420_planes_to_bgra_into, i420_to_bgra_into, i420_to_nv12_into,
+    nv12_planes_to_bgra_into, nv12_to_bgra_into, nv12_to_i420_into, yuv444_to_bgra_into,
+};
+pub use frame_pool::{
+    AtomicLatestFrameSlot, FrameBufferPool, FramePoolStats, FrameSurface, GpuSurfaceBackend,
+    LatestSlotStats, PooledBuffer,
+};
+pub use input::{
+    CursorStateTracker, DesktopRect, HardwareScancode, InputInjectorFactory, VirtualDesktopBounds,
+    decode_hardware_scancode, hid_usage_to_ps2_scancode, map_normalized_to_virtual_desktop,
+};
 pub use nndesk_application::ports::media::{
     AudioCapturer, AudioFrame, AudioPlayer, CaptureOutcome, CapturedFrame, CursorInfo,
     DecodedFrame, DirtyRect, DisplayInfo, EncodedFrame, EncodedPacketMeta, EncoderConfig,
     InputInjector, PixelFormat, ScreenCapturer, VideoDecoder, VideoEncoder, VirtualDisplayHandle,
     VirtualDisplayPort, VirtualDisplaySpec,
 };
+pub use pipeline::{
+    HostMediaConfig, HostMediaRunner, HostMediaStats, HostPipelineCommand, ViewerMediaRunner,
+    ViewerMediaStats,
+};
 
-/// 返回媒体层默认的推荐配置（办公真彩或均衡模式），便于组合根初始化探针。
+/// 返回媒体层默认的推荐串流配置（均衡 60fps HEVC/H.264 模式），便于组合根初始化探针。
 pub fn default_stream_profile() -> nndesk_domain::StreamProfile {
     nndesk_domain::StreamProfile::balanced()
 }

@@ -1,0 +1,201 @@
+//! SIMD 色彩空间双向转换精度与非紧凑步长校验测试（BGRA ↔ NV12 / I420 / YUV444，BT.709 有限/全范围）。
+//!
+//! @author kongweiguang
+
+use nndesk_media::{
+    ColorSpace, I420Layout, Nv12Layout, Yuv444Layout, bgra_to_i420_into, bgra_to_nv12_into,
+    bgra_to_yuv444_into, i420_to_bgra_into, i420_to_nv12_into, nv12_to_bgra_into,
+    nv12_to_i420_into, yuv444_to_bgra_into,
+};
+
+/// 构造包含红/绿/蓝/白/黑/中灰六色块的 BGRA8 测试图（支持自定义大于宽度的行步长验证 stride 处理）。
+fn make_color_bars_bgra(width: u32, height: u32, stride: u32) -> Vec<u8> {
+    let palette: [[u8; 4]; 6] = [
+        [20, 20, 235, 255],   // 亮红 (B, G, R, A)
+        [25, 220, 30, 255],   // 亮绿
+        [235, 40, 20, 255],   // 亮蓝
+        [240, 240, 240, 255], // 白
+        [16, 16, 16, 255],    // 黑
+        [128, 128, 128, 255], // 中灰
+    ];
+    let mut buf = vec![0x5Au8; (stride as usize) * (height as usize)];
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let block = (x * palette.len()) / (width as usize);
+            let px = palette[block.min(palette.len() - 1)];
+            let off = y * (stride as usize) + x * 4;
+            buf[off..off + 4].copy_from_slice(&px);
+        }
+    }
+    buf
+}
+
+/// 统计两幅 BGRA 图像在有效像素区域内的通道最大绝对误差与平均绝对误差（忽略边缘 2px 色度抽样过渡）。
+fn measure_bgra_error(
+    src: &[u8],
+    src_stride: u32,
+    dst: &[u8],
+    dst_stride: u32,
+    width: u32,
+    height: u32,
+    interior_only: bool,
+) -> (u8, f64) {
+    let mut max_err = 0u8;
+    let mut sum_err = 0u64;
+    let mut count = 0u64;
+    let block_w = (width as usize) / 6;
+
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            if interior_only {
+                let in_block_x = x % block_w.max(1);
+                if in_block_x < 2 || in_block_x + 2 >= block_w {
+                    continue;
+                }
+            }
+            let s_off = y * (src_stride as usize) + x * 4;
+            let d_off = y * (dst_stride as usize) + x * 4;
+            for ch in 0..3 {
+                let diff = src[s_off + ch].abs_diff(dst[d_off + ch]);
+                max_err = max_err.max(diff);
+                sum_err += u64::from(diff);
+                count += 1;
+            }
+        }
+    }
+    let mean = if count == 0 {
+        0.0
+    } else {
+        (sum_err as f64) / (count as f64)
+    };
+    (max_err, mean)
+}
+
+/// 验证 BGRA ↔ NV12 在 BT.709 Limited 与 Full 两种范围及带行尾填充 stride 下的色彩还原精度。
+#[test]
+fn bgra_nv12_roundtrip_preserves_bt709_colors_and_strides() {
+    let width = 192u32;
+    let height = 96u32;
+    let src_stride = width * 4 + 32; // 故意加入 32 字节行尾填充校验 stride 正确性
+    let dst_stride = width * 4 + 16;
+    let src = make_color_bars_bgra(width, height, src_stride);
+
+    for color_space in [ColorSpace::Bt709Limited, ColorSpace::Bt709Full] {
+        let layout = Nv12Layout::with_strides(width, height, width + 16, width + 16)
+            .expect("valid padded NV12 layout");
+        let mut nv12 = Vec::new();
+        bgra_to_nv12_into(&src, src_stride, layout, color_space, &mut nv12)
+            .expect("BGRA -> NV12 must succeed");
+        assert_eq!(nv12.len(), layout.total_len);
+
+        let mut restored = Vec::new();
+        nv12_to_bgra_into(&nv12, layout, color_space, dst_stride, &mut restored)
+            .expect("NV12 -> BGRA must succeed");
+
+        let (max_err, mean_err) =
+            measure_bgra_error(&src, src_stride, &restored, dst_stride, width, height, true);
+        assert!(
+            max_err <= 8 && mean_err <= 2.5,
+            "{color_space:?} NV12 往返误差过大：max={max_err}, mean={mean_err:.2}"
+        );
+    }
+}
+
+/// 验证 BGRA ↔ I420 及 NV12 ↔ I420 无损重排的双向转换精度。
+#[test]
+fn bgra_i420_and_nv12_interop_roundtrip_accuracy() {
+    let width = 160u32;
+    let height = 80u32;
+    let stride = width * 4;
+    let src = make_color_bars_bgra(width, height, stride);
+
+    let i420_layout = I420Layout::packed(width, height).expect("valid I420 layout");
+    let nv12_layout = Nv12Layout::packed(width, height).expect("valid NV12 layout");
+
+    let mut i420 = Vec::new();
+    bgra_to_i420_into(
+        &src,
+        stride,
+        i420_layout,
+        ColorSpace::Bt709Limited,
+        &mut i420,
+    )
+    .expect("BGRA -> I420 must succeed");
+
+    let mut nv12 = Vec::new();
+    i420_to_nv12_into(&i420, i420_layout, nv12_layout, &mut nv12)
+        .expect("I420 -> NV12 must succeed");
+
+    let mut i420_back = Vec::new();
+    nv12_to_i420_into(&nv12, nv12_layout, i420_layout, &mut i420_back)
+        .expect("NV12 -> I420 must succeed");
+    assert_eq!(i420, i420_back, "I420 <-> NV12 平面重排必须按字节无损");
+
+    let mut restored = Vec::new();
+    i420_to_bgra_into(
+        &i420_back,
+        i420_layout,
+        ColorSpace::Bt709Limited,
+        stride,
+        &mut restored,
+    )
+    .expect("I420 -> BGRA must succeed");
+
+    let (max_err, mean_err) =
+        measure_bgra_error(&src, stride, &restored, stride, width, height, true);
+    assert!(
+        max_err <= 8 && mean_err <= 2.5,
+        "I420 往返误差过大：max={max_err}, mean={mean_err:.2}"
+    );
+}
+
+/// 验证 BGRA ↔ YUV444 全色度转换在像素级锐利红蓝边缘（无 2px 跳过）依然保持极低误差。
+#[test]
+fn bgra_yuv444_roundtrip_preserves_sharp_text_edges() {
+    let width = 128u32;
+    let height = 64u32;
+    let stride = width * 4;
+    let mut src = vec![0u8; (stride as usize) * (height as usize)];
+    // 构造 1px 交替红蓝细条纹模拟高对比度代码文本，4:4:4 必须保持锐利不发糊。
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let off = y * (stride as usize) + x * 4;
+            if x % 2 == 0 {
+                src[off..off + 4].copy_from_slice(&[20, 20, 235, 255]);
+            } else {
+                src[off..off + 4].copy_from_slice(&[235, 30, 20, 255]);
+            }
+        }
+    }
+
+    let layout = Yuv444Layout::packed(width, height).expect("valid YUV444 layout");
+    let mut yuv444 = Vec::new();
+    bgra_to_yuv444_into(&src, stride, layout, ColorSpace::Bt709Full, &mut yuv444)
+        .expect("BGRA -> YUV444 must succeed");
+
+    let mut restored = Vec::new();
+    yuv444_to_bgra_into(
+        &yuv444,
+        layout,
+        ColorSpace::Bt709Full,
+        stride,
+        &mut restored,
+    )
+    .expect("YUV444 -> BGRA must succeed");
+
+    let (max_err, mean_err) =
+        measure_bgra_error(&src, stride, &restored, stride, width, height, false);
+    assert!(
+        max_err <= 6 && mean_err <= 2.0,
+        "YUV444 全色度边缘往返误差过大：max={max_err}, mean={mean_err:.2}"
+    );
+}
+
+/// 验证非法奇数 4:2:0 尺寸与过小步长均被显式拒绝，避免底层 SIMD 越界或静默花屏。
+#[test]
+fn color_layouts_reject_invalid_dimensions_and_strides() {
+    assert!(Nv12Layout::packed(127, 64).is_err());
+    assert!(I420Layout::packed(128, 63).is_err());
+    assert!(Nv12Layout::with_strides(128, 64, 64, 128).is_err());
+    assert!(Yuv444Layout::packed(0, 64).is_err());
+}
