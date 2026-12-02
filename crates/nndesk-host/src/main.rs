@@ -1,11 +1,34 @@
-//! NNDesk 无头被控端与系统服务组合根入口（Wave 4 接入 Windows Service Session 0 代理）。
+//! NNDesk 无头被控端与 Windows Session 0 系统服务可执行入口。
 //!
 //! @author kongweiguang
 
-/// 启动无头被控端组合根最小骨架，验证各层契约与依赖边界装配正常。
-fn main() {
-    let alpn = nndesk_transport::protocol_alpn();
-    let profile = nndesk_media::default_stream_profile();
-    let settings = nndesk_infrastructure::default_app_settings();
-    let _ = (alpn, profile.target_fps, settings.revision);
+use std::process::ExitCode;
+
+use tracing::error;
+use tracing_subscriber::EnvFilter;
+
+/// 初始化结构化日志、解析命令行模式并执行无头宿主或 Windows 服务生命周期。
+fn main() -> ExitCode {
+    init_tracing();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let options = match nndesk_host::parse_cli_args(args) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("参数解析失败：{err}\n\n{}", nndesk_host::format_usage());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(err) = nndesk_host::execute_cli(options) {
+        error!("nndesk-host 退出：{err}");
+        eprintln!("nndesk-host 启动或运行失败：{err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// 初始化默认 `info` 级别（支持 `RUST_LOG` 覆写）的结构化日志订阅器。
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }

@@ -1,0 +1,483 @@
+//! 无头被控端完整运行组合根（`HeadlessHostRuntime`）：
+//! 完整装配 `IrohTransportEndpoint`、`HostSessionOrchestrator`、`HostMediaRunner`、
+//! `SqliteDeviceRepository`、`TomlSettingsStore`、`EncryptedSecretVault`、`NodeIdentityStore`、
+//! `UnattendedPasswordStore`、`SystemClipboardPort` 与 `SystemVirtualDisplayPort`，
+//! 并在停止或异常退出时严格按 `ShutdownDeadline` 回收并强制调用 `virtual_display.restore_all()`。
+//!
+//! @author kongweiguang
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use chrono::Utc;
+use nndesk_application::{
+    AppError, DefaultHostAuthVerifier, FileTransferService, HostSessionConfig,
+    HostSessionOrchestrator, ShutdownDeadline,
+    ports::{
+        media::{DisplayInfo, VirtualDisplayPort},
+        storage::{AppSettings, SecretVault, SettingsStore},
+        system::ClipboardPort,
+        transport::{LanDiscovery, TransportEndpoint},
+    },
+};
+use nndesk_domain::{EndpointIdentity, SessionId};
+use nndesk_infrastructure::{
+    DataDirLayout, EncryptedSecretVault, MasterKeyProvider, NodeIdentityStore,
+    SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort, TomlSettingsStore,
+    UnattendedPasswordStore,
+};
+use nndesk_media::{CaptureFactory, InputInjectorFactory, probe_local_codecs};
+use nndesk_transport::{
+    EndpointConfig, IrohPeerTransport, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
+};
+use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::{
+    session_pumps::{
+        CapturerFactoryFn, InjectorFactoryFn, RunningHostSession, SessionPumpDeps,
+        spawn_session_pumps,
+    },
+    shared_peer::{
+        SharedPeerTransport, current_device_os, display_infos_to_descriptors, generate_pin_entropy,
+    },
+};
+
+const DEFAULT_PIN_TTL_SECS: u64 = 1800;
+const SESSION_RECLAIM_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 无头被控端运行装配选项，允许测试注入隔离主密钥、模拟虚拟屏与无副作用采集/输入后端。
+#[derive(Clone)]
+pub struct HeadlessHostConfig {
+    pub layout: DataDirLayout,
+    pub loopback_only: bool,
+    pub prefer_hardware_encoder: bool,
+    pub enable_audio_capture: bool,
+    pub displays_override: Option<Vec<DisplayInfo>>,
+    pub master_key_provider: Option<Arc<dyn MasterKeyProvider>>,
+    pub virtual_display: Option<Arc<dyn VirtualDisplayPort>>,
+    pub clipboard: Option<Arc<dyn ClipboardPort>>,
+    pub capturer_factory: Option<CapturerFactoryFn>,
+    pub injector_factory: Option<InjectorFactoryFn>,
+}
+
+impl HeadlessHostConfig {
+    /// 构造标准生产环境无头被控端装配选项。
+    pub fn production(layout: DataDirLayout, loopback_only: bool) -> Self {
+        Self {
+            layout,
+            loopback_only,
+            prefer_hardware_encoder: true,
+            enable_audio_capture: true,
+            displays_override: None,
+            master_key_provider: None,
+            virtual_display: None,
+            clipboard: None,
+            capturer_factory: None,
+            injector_factory: None,
+        }
+    }
+}
+
+/// 生产级无头被控端运行实例，支持并发多会话入站管理、热轮换 PIN 与有界停机全量恢复物理屏。
+pub struct HeadlessHostRuntime {
+    layout: DataDirLayout,
+    device_repo: Arc<SqliteDeviceRepository>,
+    settings_store: Arc<TomlSettingsStore>,
+    vault: Arc<EncryptedSecretVault>,
+    identity_store: NodeIdentityStore,
+    password_store: UnattendedPasswordStore,
+    virtual_display: Arc<dyn VirtualDisplayPort>,
+    endpoint: Arc<IrohTransportEndpoint>,
+    lan_discovery: Option<Arc<MdnsLanDiscovery>>,
+    orchestrator: Arc<HostSessionOrchestrator>,
+    pump_deps: SessionPumpDeps,
+    initial_pin: String,
+    cancel: CancellationToken,
+    accept_task: AsyncMutex<Option<JoinHandle<()>>>,
+    active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
+    shutdown_completed: AtomicBool,
+}
+
+impl HeadlessHostRuntime {
+    /// 完整初始化并启动无头被控端服务（持久化设备簿、加密身份、Iroh 传输端点、mDNS、编排器与入站监听）。
+    pub async fn start(
+        runtime: &tokio::runtime::Handle,
+        config: HeadlessHostConfig,
+    ) -> Result<Arc<Self>, AppError> {
+        let device_repo = Arc::new(SqliteDeviceRepository::open(
+            config.layout.devices_db_path(),
+        )?);
+        let settings_store = Arc::new(TomlSettingsStore::from_layout(&config.layout));
+        let settings: AppSettings = settings_store.load().await?;
+
+        let vault = match config.master_key_provider {
+            Some(provider) => Arc::new(EncryptedSecretVault::new(
+                config.layout.vault_path(),
+                provider,
+            )),
+            None => Arc::new(EncryptedSecretVault::with_keyring_and_fallback(
+                &config.layout,
+            )),
+        };
+        let vault_port: Arc<dyn SecretVault> = vault.clone();
+        let identity_store = NodeIdentityStore::new(Arc::clone(&vault_port));
+        let password_store = UnattendedPasswordStore::new(Arc::clone(&vault_port));
+        let seed = identity_store.load_or_create_seed().await?;
+
+        let virtual_display: Arc<dyn VirtualDisplayPort> = config
+            .virtual_display
+            .unwrap_or_else(|| Arc::new(SystemVirtualDisplayPort::new()));
+        let clipboard: Option<Arc<dyn ClipboardPort>> = Some(
+            config
+                .clipboard
+                .unwrap_or_else(|| Arc::new(SystemClipboardPort::system())),
+        );
+
+        let codec_report = probe_local_codecs();
+        let displays: Vec<DisplayInfo> = match config.displays_override {
+            Some(overridden) => overridden,
+            None => CaptureFactory::enumerate_displays().unwrap_or_default(),
+        };
+        let display_descriptors = display_infos_to_descriptors(&displays);
+
+        let ep_config = if config.loopback_only {
+            EndpointConfig::loopback().with_secret_key(*seed)
+        } else {
+            EndpointConfig::default()
+                .with_secret_key(*seed)
+                .with_relay_policy(settings.relay_policy.clone())
+                .with_mdns(false)
+                .with_online_timeout(Duration::from_secs(3))
+        };
+        let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
+
+        let lan_discovery = if !config.loopback_only {
+            match endpoint.current_endpoint() {
+                Ok(raw_ep) => match MdnsLanDiscovery::attach_to_endpoint(
+                    raw_ep,
+                    LanDiscoveryConfig::default(),
+                )
+                .await
+                {
+                    Ok(mdns) => {
+                        let mdns = Arc::new(mdns);
+                        if settings.enable_lan_discovery {
+                            let _ = mdns
+                                .start_advertising(&settings.device_name, current_device_os())
+                                .await;
+                        }
+                        Some(mdns)
+                    }
+                    Err(err) => {
+                        warn!("无头被控端 mDNS 发现初始化失败，已降级继续运行：{err}");
+                        None
+                    }
+                },
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let host_config = HostSessionConfig {
+            host_name: settings.device_name.clone(),
+            host_os: current_device_os(),
+            capabilities: codec_report.host_capabilities(),
+            displays: display_descriptors,
+            default_profile: settings.default_profile.clone(),
+        };
+        let orchestrator = Arc::new(HostSessionOrchestrator::new(
+            settings.access_policy.clone(),
+            host_config,
+            Arc::new(DefaultHostAuthVerifier),
+            Some(Arc::clone(&virtual_display)),
+        )?);
+        let initial_pin = orchestrator
+            .rotate_temporary_pin(
+                generate_pin_entropy()?,
+                Utc::now(),
+                DEFAULT_PIN_TTL_SECS,
+                false,
+            )?
+            .code()
+            .to_owned();
+
+        let file_transfer = Arc::new(FileTransferService::new());
+        let capturer_factory: CapturerFactoryFn = config.capturer_factory.unwrap_or_else(|| {
+            Arc::new(|display_id, pool| {
+                CaptureFactory::create(Some(display_id), pool).map(|(_, cap)| cap)
+            })
+        });
+        let injector_factory: InjectorFactoryFn = config
+            .injector_factory
+            .unwrap_or_else(|| Arc::new(InputInjectorFactory::create));
+
+        let pump_deps = SessionPumpDeps {
+            orchestrator: Arc::clone(&orchestrator),
+            file_transfer,
+            clipboard,
+            displays,
+            download_dir: config.layout.root().join("downloads"),
+            prefer_hardware_encoder: config.prefer_hardware_encoder,
+            enable_audio_capture: config.enable_audio_capture,
+            capturer_factory,
+            injector_factory,
+        };
+
+        let host = Arc::new(Self {
+            layout: config.layout,
+            device_repo,
+            settings_store,
+            vault,
+            identity_store,
+            password_store,
+            virtual_display,
+            endpoint,
+            lan_discovery,
+            orchestrator,
+            pump_deps,
+            initial_pin,
+            cancel: CancellationToken::new(),
+            accept_task: AsyncMutex::new(None),
+            active_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            shutdown_completed: AtomicBool::new(false),
+        });
+
+        let host_for_loop = Arc::clone(&host);
+        let accept_handle = runtime.spawn(async move {
+            host_for_loop.run_accept_loop().await;
+        });
+        *host.accept_task.lock().await = Some(accept_handle);
+
+        info!(
+            endpoint_id = %host.local_endpoint_id().short_label(),
+            root = %host.layout.root().display(),
+            "NNDesk 无头被控端主机已就绪并开始监听入站连接"
+        );
+        Ok(host)
+    }
+
+    /// 返回本机持久化 Ed25519 对应的 `EndpointIdentity`。
+    pub fn local_endpoint_id(&self) -> EndpointIdentity {
+        self.endpoint.local_endpoint_id()
+    }
+
+    /// 返回当前数据根目录布局。
+    pub fn layout(&self) -> &DataDirLayout {
+        &self.layout
+    }
+
+    /// 返回启动时签发的临时协助 PIN。
+    pub fn initial_pin(&self) -> &str {
+        &self.initial_pin
+    }
+
+    /// 返回底层 Iroh 传输端点句柄（供测试解析直连地址与观测状态）。
+    pub fn endpoint(&self) -> &Arc<IrohTransportEndpoint> {
+        &self.endpoint
+    }
+
+    /// 返回设备簿 SQLite 仓储句柄。
+    pub fn device_repo(&self) -> &Arc<SqliteDeviceRepository> {
+        &self.device_repo
+    }
+
+    /// 返回设置存储句柄。
+    pub fn settings_store(&self) -> &Arc<TomlSettingsStore> {
+        &self.settings_store
+    }
+
+    /// 返回加密保险库句柄。
+    pub fn vault(&self) -> &Arc<EncryptedSecretVault> {
+        &self.vault
+    }
+
+    /// 返回节点身份管理器引用。
+    pub fn identity_store(&self) -> &NodeIdentityStore {
+        &self.identity_store
+    }
+
+    /// 返回无人值守密码管理器引用。
+    pub fn password_store(&self) -> &UnattendedPasswordStore {
+        &self.password_store
+    }
+
+    /// 返回虚拟显示器端口句柄。
+    pub fn virtual_display(&self) -> &Arc<dyn VirtualDisplayPort> {
+        &self.virtual_display
+    }
+
+    /// 返回被控端会话编排器句柄。
+    pub fn orchestrator(&self) -> &Arc<HostSessionOrchestrator> {
+        &self.orchestrator
+    }
+
+    /// 返回当前正在推流的活跃入站会话数。
+    pub async fn active_session_count(&self) -> usize {
+        self.active_sessions.lock().await.len()
+    }
+
+    /// 持续监听入站 `nndesk/1` 连接，并在独立任务内完成握手与四平面推流。
+    async fn run_accept_loop(self: Arc<Self>) {
+        loop {
+            let peer = tokio::select! {
+                _ = self.cancel.cancelled() => break,
+                accepted = self.endpoint.accept_peer() => match accepted {
+                    Ok(peer) => Arc::new(peer),
+                    Err(err) => {
+                        if self.cancel.is_cancelled() || self.endpoint.is_closed() {
+                            break;
+                        }
+                        warn!("无头被控端接受入站连接失败：{err}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                }
+            };
+
+            let host = Arc::clone(&self);
+            tokio::spawn(async move {
+                host.handle_accepted_peer(peer).await;
+            });
+        }
+    }
+
+    /// 处理单条入站连接的鉴权握手，成功后拉起四平面任务泵并在退出时自动回收。
+    async fn handle_accepted_peer(self: Arc<Self>, peer: Arc<IrohPeerTransport>) {
+        self.reap_stale_sessions().await;
+        let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(10));
+        let shared = Box::new(SharedPeerTransport::new(Arc::clone(&peer)));
+        let record = match self
+            .orchestrator
+            .handle_incoming_peer(shared, Utc::now(), deadline)
+            .await
+        {
+            Ok(record) => record,
+            Err(err) => {
+                debug!("无头被控端入站握手或鉴权未通过：{err}");
+                return;
+            }
+        };
+
+        self.reap_stale_sessions().await;
+        match spawn_session_pumps(&self.pump_deps, &self.cancel, record.clone(), peer).await {
+            Ok(running) => {
+                let sid = running.session_id();
+                let session_cancel = running.cancel_token();
+                let previous = {
+                    let mut guard = self.active_sessions.lock().await;
+                    guard.insert(sid, running)
+                };
+                if let Some(old) = previous {
+                    old.shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
+                        .await;
+                }
+                let host_reap = Arc::clone(&self);
+                tokio::spawn(async move {
+                    session_cancel.cancelled().await;
+                    host_reap.reclaim_session(sid).await;
+                });
+            }
+            Err(err) => {
+                warn!(session_id = %record.session_id, "启动无头被控端会话媒体管线失败：{err}");
+                let _ = self
+                    .orchestrator
+                    .disconnect_session(
+                        record.session_id,
+                        "media pipeline start failed",
+                        ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    /// 摘除并有界回收单个已退出入站会话的媒体与后台任务资源。
+    async fn reclaim_session(&self, session_id: SessionId) {
+        let removed = {
+            let mut guard = self.active_sessions.lock().await;
+            guard.remove(&session_id)
+        };
+        if let Some(session) = removed {
+            session
+                .shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
+                .await;
+        }
+    }
+
+    /// 清理已不在编排器活跃表或已取消的会话条目。
+    async fn reap_stale_sessions(&self) {
+        let live_ids: HashSet<SessionId> = self
+            .orchestrator
+            .active_sessions()
+            .into_iter()
+            .map(|rec| rec.session_id)
+            .collect();
+        let stale: Vec<RunningHostSession> = {
+            let mut guard = self.active_sessions.lock().await;
+            let stale_ids: Vec<SessionId> = guard
+                .iter()
+                .filter(|(sid, sess)| !live_ids.contains(sid) || sess.is_cancelled())
+                .map(|(sid, _)| *sid)
+                .collect();
+            stale_ids
+                .into_iter()
+                .filter_map(|sid| guard.remove(&sid))
+                .collect()
+        };
+        for session in stale {
+            session
+                .shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
+                .await;
+        }
+    }
+
+    /// 按统一绝对截止时间关闭所有会话、mDNS、Iroh 端点，并无条件强制执行 `virtual_display.restore_all()`。
+    pub async fn shutdown(&self, deadline: ShutdownDeadline) -> Result<(), AppError> {
+        self.cancel.cancel();
+        if let Some(handle) = self.accept_task.lock().await.take() {
+            handle.abort();
+            let remaining = deadline.remaining();
+            if !remaining.is_zero() {
+                let _ = tokio::time::timeout(remaining, handle).await;
+            }
+        }
+
+        let sessions: Vec<RunningHostSession> = {
+            let mut guard = self.active_sessions.lock().await;
+            guard.drain().map(|(_, sess)| sess).collect()
+        };
+        for session in sessions {
+            session.shutdown(deadline).await;
+        }
+
+        let orch_res = self.orchestrator.shutdown_all(deadline).await;
+        if let Some(mdns) = &self.lan_discovery {
+            let _ = mdns.stop_advertising().await;
+        }
+        let ep_res = self.endpoint.shutdown(deadline.as_instant()).await;
+
+        // 兜底强制还原所有虚拟显示器拓扑，即便前面网络关闭超时也绝不遗留黑屏。
+        let vdisp_res = self.virtual_display.restore_all();
+        self.shutdown_completed.store(true, Ordering::SeqCst);
+
+        orch_res.and(ep_res).and(vdisp_res)
+    }
+}
+
+impl Drop for HeadlessHostRuntime {
+    /// 异常提前释放或 panic 展开时兜底执行 `virtual_display.restore_all()`，防止物理主屏留黑。
+    fn drop(&mut self) {
+        if !self.shutdown_completed.load(Ordering::SeqCst) {
+            let _ = self.virtual_display.restore_all();
+        }
+    }
+}

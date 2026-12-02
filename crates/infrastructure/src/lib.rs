@@ -1,5 +1,5 @@
 //! NNDesk 基础设施适配 crate：SQLite 设备簿、乐观并发 TOML 设置、加密 Vault 与节点身份、
-//! 双向防回环剪贴板、Wake-on-LAN 魔术包以及虚拟显示器安全探测骨架。
+//! 双向防回环剪贴板、Wake-on-LAN 魔术包、虚拟显示器拓扑安全管理与 Windows 服务/Session 0 适配。
 //!
 //! @author kongweiguang
 
@@ -17,11 +17,21 @@ pub use nndesk_application::ports::{
 };
 pub use paths::{CONFIG_ROOT_ENV_VAR, DEV_DATA_DIR_NAME, DataDirLayout, RELEASE_DATA_DIR_NAME};
 pub use platform::{
-    ArboardClipboardBackend, ClipboardBackend, DisplayAdapterInfo, MAGIC_PACKET_LEN,
-    MemoryClipboardBackend, SystemClipboardPort, SystemVirtualDisplayPort, UdpWakeOnLanPort,
+    ArboardClipboardBackend, ClipboardBackend, DesktopKind, DisplayAdapterInfo,
+    DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot, MAGIC_PACKET_LEN,
+    ManagedWorkerProcess, MemoryClipboardBackend, NNDESK_SERVICE_DISPLAY_NAME, NNDESK_SERVICE_NAME,
+    OsProbeOnlyDisplayBackend, ServiceDispatchHooks, SessionSnapshot, SessionSupervisorBackend,
+    SpawnedWorkerHandle, SystemClipboardPort, SystemVirtualDisplayPort, UdpWakeOnLanPort,
+    VIRTUAL_DISPLAY_STATE_FILENAME, VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION,
     VirtualDisplayDriverBackend, VirtualDisplayDriverKind, VirtualDisplayProbeReport,
-    build_magic_packet, canonical_clipboard_digest, classify_virtual_driver, decode_png_to_rgba,
-    encode_rgba_to_png, probe_from_adapters,
+    WINDOWS_DEFAULT_DESKTOP, WINDOWS_WINLOGON_DESKTOP, WindowsDisplayBackend, WindowsServiceConfig,
+    WindowsSessionSupervisorBackend, active_console_session_id, build_magic_packet,
+    build_worker_command_line, canonical_clipboard_digest, classify_virtual_driver,
+    compute_primary_switch_shifts, decode_png_to_rgba, detect_input_desktop, encode_rgba_to_png,
+    install_windows_service, is_session_locked, probe_from_adapters, query_host_session_snapshot,
+    quote_windows_command_arg, run_windows_service_dispatcher, select_best_display_mode,
+    should_use_system_token_for_desktop, spawn_worker_in_session, uninstall_windows_service,
+    validate_service_name, virtual_display_state_path,
 };
 pub use security::{
     Argon2Params, EncryptedSecretVault, HybridMasterKeyProvider, LocalSealedKeyFileProvider,

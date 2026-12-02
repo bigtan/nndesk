@@ -1,20 +1,43 @@
-//! 虚拟显示器（超级屏）基础探测与安全管理骨架实现。
+//! 虚拟显示器（超级屏）拓扑安全管理器：驱动识别、物理拓扑快照保存、按需激活/分辨率匹配与跨进程幂等回滚。
 //!
 //! 设计原则：
-//! - Windows 平台使用 `EnumDisplayDevicesW` 真实枚举本机显示适配器并识别常见虚拟显示器驱动；
-//! - 未安装受支持驱动或未接入 M4 驱动控制后端时，绝不返回假成功，而是给出清晰、可操作的安装与排查提示；
-//! - 预留 `VirtualDisplayDriverBackend` 扩展点与句柄登记表，为 M4 超级屏深度集成及异常退出拓扑还原打好地基。
+//! - 首次激活虚拟显示器前强制采集并保存物理显示器拓扑快照（主屏、坐标、分辨率与刷新率）；
+//! - 识别常见虚拟显示器驱动（GameViewer / Parsec / IddSample / MttVDD / SudoMaker / Oray / NNDesk）；
+//! - 未安装受支持驱动或无法激活时返回清晰可操作引导报错，绝不返回假成功；
+//! - 配置 `state_path` 时原子持久化活跃句柄与基线快照，保证子 Worker 崩溃跳过 `Drop` 后，
+//!   父 Session 0 监管器或重启实例调用 `restore_all()` 仍可精确卸载虚拟屏并恢复物理主屏。
 //!
 //! @author kongweiguang
 
-use std::sync::{Arc, Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use nndesk_application::{
     AppError,
     ports::media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
 };
+use serde::{Deserialize, Serialize};
 
-use crate::error::InfraError;
+pub use crate::platform::virtual_display_state::{
+    VIRTUAL_DISPLAY_STATE_FILENAME, VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION, classify_virtual_driver,
+    compute_primary_switch_shifts, probe_from_adapters, select_best_display_mode,
+    virtual_display_state_path,
+};
+use crate::{
+    error::InfraError,
+    platform::{
+        virtual_display_state::{
+            load_persisted_state, remove_persisted_state, save_persisted_state,
+        },
+        virtual_display_win::{
+            activate_windows_virtual_adapter, capture_host_topology_snapshot,
+            detach_windows_virtual_adapter, enumerate_host_display_adapters,
+            restore_host_topology_snapshot,
+        },
+    },
+};
 
 const MIN_VIRTUAL_WIDTH: u32 = 640;
 const MAX_VIRTUAL_WIDTH: u32 = 7680;
@@ -24,14 +47,18 @@ const MIN_VIRTUAL_REFRESH_HZ: u16 = 30;
 const MAX_VIRTUAL_REFRESH_HZ: u16 = 240;
 
 /// 识别到的常见虚拟显示器驱动家族分类。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum VirtualDisplayDriverKind {
-    /// NNDesk 未来 M4 自研或内置适配的 IddCx 虚拟显示器驱动。
+    /// NNDesk 内置或适配的 IddCx 虚拟显示器驱动。
     NndeskIdd,
+    /// 网易 UU 远程 / GameViewer 虚拟显示器驱动。
+    GameViewerVdd,
     /// 开源 Virtual Display Driver / IddSampleDriver / MikeTheTech MttVDD / SudoMaker 系列。
     IddSampleOrMttVdd,
     /// Parsec Virtual Display Adapter。
     ParsecVdd,
+    /// 贝锐向日葵 Oray / ToDesk 虚拟显示器驱动。
+    OrayVdd,
     /// Spacedesk / Amyuni 等第三方通用虚拟显示器驱动。
     ThirdPartyVirtualDisplay,
 }
@@ -41,8 +68,10 @@ impl VirtualDisplayDriverKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::NndeskIdd => "NNDesk Virtual Display (IddCx)",
-            Self::IddSampleOrMttVdd => "Virtual Display Driver (IddCx/MttVDD)",
+            Self::GameViewerVdd => "GameViewer / UU Remote Virtual Display",
+            Self::IddSampleOrMttVdd => "Virtual Display Driver (IddCx/MttVDD/SudoMaker)",
             Self::ParsecVdd => "Parsec Virtual Display Adapter",
+            Self::OrayVdd => "Oray / ToDesk Virtual Display",
             Self::ThirdPartyVirtualDisplay => "第三方虚拟显示器驱动",
         }
     }
@@ -60,6 +89,58 @@ pub struct DisplayAdapterInfo {
     pub detected_virtual_driver: Option<VirtualDisplayDriverKind>,
 }
 
+/// 单个显示器在拓扑快照中的完整几何与模式记录。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DisplayTopologyEntry {
+    pub device_name: String,
+    pub device_string: String,
+    pub device_id: String,
+    pub active: bool,
+    pub primary: bool,
+    pub position_x: i32,
+    pub position_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u16,
+    pub bits_per_pel: u32,
+    pub detected_virtual_driver: Option<VirtualDisplayDriverKind>,
+}
+
+/// 激活虚拟显示器前采集的完整物理显示拓扑基线快照。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DisplayTopologySnapshot {
+    pub entries: Vec<DisplayTopologyEntry>,
+}
+
+impl DisplayTopologySnapshot {
+    /// 计算现有活跃显示器的最右边界 X 坐标，用于在非主屏扩展模式下将新虚拟屏无重叠地摆放在右侧。
+    pub fn right_most_active_edge(&self) -> i32 {
+        self.entries
+            .iter()
+            .filter(|entry| entry.active && entry.width > 0)
+            .map(|entry| entry.position_x.saturating_add(entry.width as i32))
+            .max()
+            .unwrap_or(1920)
+    }
+
+    /// 返回快照中活跃的物理主屏设备名（若存在）。
+    pub fn primary_physical_device(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.active && entry.primary && entry.detected_virtual_driver.is_none())
+            .map(|entry| entry.device_name.as_str())
+    }
+}
+
+/// 虚拟显示器支持的候选显示模式（分辨率、刷新率与色深）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DisplayModeCandidate {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u16,
+    pub bits_per_pel: u32,
+}
+
 /// 本机显示适配器与虚拟显示器驱动探测结果摘要。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VirtualDisplayProbeReport {
@@ -74,10 +155,42 @@ impl VirtualDisplayProbeReport {
     }
 }
 
-/// M4 超级屏驱动控制扩展点：未来接入具体 IddCx IOCTL / 管道控制后端时实现此 Trait。
+/// 超级屏驱动控制与拓扑快照后端抽象，便于生产接入 Windows GDI/IddCx、测试注入零副作用模拟后端。
 pub trait VirtualDisplayDriverBackend: Send + Sync {
     /// 枚举当前主机显示适配器列表。
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError>;
+
+    /// 采集当前主机显示拓扑基线快照（默认从枚举结果降级构造空几何快照）。
+    fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, InfraError> {
+        let adapters = self.enumerate_adapters()?;
+        Ok(DisplayTopologySnapshot {
+            entries: adapters
+                .into_iter()
+                .map(|adapter| DisplayTopologyEntry {
+                    device_name: adapter.device_name,
+                    device_string: adapter.device_string,
+                    device_id: adapter.device_id,
+                    active: adapter.active,
+                    primary: adapter.primary,
+                    position_x: 0,
+                    position_y: 0,
+                    width: 0,
+                    height: 0,
+                    refresh_hz: 0,
+                    bits_per_pel: 0,
+                    detected_virtual_driver: adapter.detected_virtual_driver,
+                })
+                .collect(),
+        })
+    }
+
+    /// 恢复此前保存的物理显示拓扑快照，默认实现按无额外拓扑状态幂等成功。
+    fn restore_topology_snapshot(
+        &self,
+        _snapshot: &DisplayTopologySnapshot,
+    ) -> Result<(), InfraError> {
+        Ok(())
+    }
 
     /// 调用真实虚拟显示驱动创建或激活指定规格的虚拟显示器。
     fn create_virtual_display(
@@ -85,64 +198,96 @@ pub trait VirtualDisplayDriverBackend: Send + Sync {
         spec: VirtualDisplaySpec,
     ) -> Result<VirtualDisplayHandle, InfraError>;
 
-    /// 通过驱动移除指定虚拟显示器并还原原物理主屏拓扑。
+    /// 通过驱动卸载或分离指定虚拟显示器。
     fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError>;
 }
 
-/// 基于当前宿主操作系统的默认只读探测后端：真实枚举适配器，驱动控制调用明确返回可操作错误（绝不假成功）。
+/// 基于 Windows GDI 显示配置 API 的生产级虚拟显示器后端。
 #[derive(Clone, Debug, Default)]
-pub struct OsProbeOnlyDisplayBackend;
+pub struct WindowsDisplayBackend;
 
-impl VirtualDisplayDriverBackend for OsProbeOnlyDisplayBackend {
+impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
         enumerate_host_display_adapters()
+    }
+
+    fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, InfraError> {
+        capture_host_topology_snapshot()
+    }
+
+    fn restore_topology_snapshot(
+        &self,
+        snapshot: &DisplayTopologySnapshot,
+    ) -> Result<(), InfraError> {
+        restore_host_topology_snapshot(snapshot)
     }
 
     fn create_virtual_display(
         &self,
         spec: VirtualDisplaySpec,
     ) -> Result<VirtualDisplayHandle, InfraError> {
-        let report = probe_from_adapters(&self.enumerate_adapters()?);
-        if report.has_virtual_driver() {
-            let names = report
-                .virtual_drivers
-                .iter()
-                .map(|kind| kind.display_name())
-                .collect::<Vec<_>>()
-                .join("、");
+        let adapters = self.enumerate_adapters()?;
+        let Some((idx, adapter)) = adapters
+            .iter()
+            .enumerate()
+            .find(|(_, item)| item.detected_virtual_driver.is_some() && !item.mirroring_driver)
+        else {
             return Err(InfraError::VirtualDisplay {
                 reason: format!(
-                    "已探测到虚拟显示器驱动（{names}），但当前版本尚未启用 M4 驱动控制通道，无法自动创建 {}x{}@{}Hz 超级屏；请手动启用虚拟显示器或升级至 M4 超级屏版本",
-                    spec.width, spec.height, spec.refresh_hz
+                    "未检测到已安装的虚拟显示器驱动（请求 {}x{}@{}Hz，共扫描 {} 个显示适配器）；请安装受支持的 Windows IddCx 虚拟显示器驱动（如 SudoMaker Virtual-Display-Driver、Parsec VDD、GameViewer 或 Oray 虚拟屏）并重启后重试",
+                    spec.width,
+                    spec.height,
+                    spec.refresh_hz,
+                    adapters.len()
                 ),
             });
-        }
-        Err(InfraError::VirtualDisplay {
-            reason: format!(
-                "未检测到受支持的虚拟显示器驱动（请求 {}x{}@{}Hz，共扫描 {} 个显示适配器）；请安装 Windows IddCx Virtual Display Driver（如 Virtual-Display-Driver / Parsec VDD）并重启后重试",
-                spec.width,
-                spec.height,
-                spec.refresh_hz,
-                report.adapters.len()
-            ),
+        };
+
+        let snapshot = self.capture_topology_snapshot()?;
+        activate_windows_virtual_adapter(
+            adapter,
+            &snapshot,
+            spec.width,
+            spec.height,
+            spec.refresh_hz,
+            spec.make_primary,
+        )?;
+        let display_id = u16::try_from(idx.saturating_add(1)).unwrap_or(1);
+        Ok(VirtualDisplayHandle {
+            display_id,
+            token: adapter.device_name.clone(),
         })
     }
 
     fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
-        Err(InfraError::VirtualDisplay {
-            reason: format!(
-                "当前仅运行在探测模式，无法卸载外部虚拟显示器句柄（display_id={}）",
-                handle.display_id
-            ),
-        })
+        if handle.token.trim().is_empty() {
+            return Err(InfraError::VirtualDisplay {
+                reason: format!(
+                    "虚拟显示器句柄（display_id={}）缺少设备名令牌，无法安全分离",
+                    handle.display_id
+                ),
+            });
+        }
+        detach_windows_virtual_adapter(&handle.token)
     }
 }
 
-/// 实现 `VirtualDisplayPort` 的安全管理适配器，维护活动虚拟屏句柄表并保障紧急还原语义。
+/// 兼容旧名称的宿主显示探测只读后端别名，保留导出避免破坏已有引用。
+pub type OsProbeOnlyDisplayBackend = WindowsDisplayBackend;
+
+/// 内部状态：同时守护活跃虚拟屏句柄表与首次激活前保存的物理拓扑基线快照。
+#[derive(Default)]
+struct VirtualDisplayState {
+    active_handles: Vec<VirtualDisplayHandle>,
+    baseline_snapshot: Option<DisplayTopologySnapshot>,
+}
+
+/// 实现 `VirtualDisplayPort` 的超级屏拓扑安全管理器，支持可选跨进程持久化恢复文件。
 #[derive(Clone)]
 pub struct SystemVirtualDisplayPort {
     backend: Arc<dyn VirtualDisplayDriverBackend>,
-    active_handles: Arc<Mutex<Vec<VirtualDisplayHandle>>>,
+    state: Arc<Mutex<VirtualDisplayState>>,
+    state_path: Option<PathBuf>,
 }
 
 impl Default for SystemVirtualDisplayPort {
@@ -152,63 +297,146 @@ impl Default for SystemVirtualDisplayPort {
 }
 
 impl SystemVirtualDisplayPort {
-    /// 构造默认宿主探测与安全管理骨架实例。
+    /// 构造默认宿主虚拟显示器与物理拓扑管理器（仅进程内状态）。
     pub fn new() -> Self {
-        Self::with_backend(Arc::new(OsProbeOnlyDisplayBackend))
+        Self::with_backend(Arc::new(WindowsDisplayBackend))
     }
 
-    /// 注入自定义驱动后端（用于 M4 真实 IddCx 驱动接入或确定性集成测试）。
+    /// 构造启用跨进程恢复状态落盘的宿主虚拟显示器管理器（供 `--run-service` 与 `--worker` 共享）。
+    pub fn with_state_file(state_path: PathBuf) -> Self {
+        Self::with_backend_and_state_file(Arc::new(WindowsDisplayBackend), state_path)
+    }
+
+    /// 注入自定义驱动后端（用于 M4/M5 驱动接入或零副作用自动化集成测试）。
     pub fn with_backend(backend: Arc<dyn VirtualDisplayDriverBackend>) -> Self {
         Self {
             backend,
-            active_handles: Arc::new(Mutex::new(Vec::new())),
+            state: Arc::new(Mutex::new(VirtualDisplayState::default())),
+            state_path: None,
         }
     }
 
-    /// 执行一次主机显示适配器与虚拟显示器驱动探测，返回结构化诊断报告。
+    /// 注入自定义驱动后端并启用跨进程持久化状态文件（用于跨进程崩溃恢复集成测试）。
+    pub fn with_backend_and_state_file(
+        backend: Arc<dyn VirtualDisplayDriverBackend>,
+        state_path: PathBuf,
+    ) -> Self {
+        Self {
+            backend,
+            state: Arc::new(Mutex::new(VirtualDisplayState::default())),
+            state_path: Some(state_path),
+        }
+    }
+
+    /// 执行一次只读主机显示适配器与虚拟显示器驱动探测，返回结构化诊断报告。
     pub fn probe(&self) -> Result<VirtualDisplayProbeReport, AppError> {
         let adapters = self.backend.enumerate_adapters()?;
         Ok(probe_from_adapters(&adapters))
     }
 
-    /// 返回当前由本实例托管的活跃虚拟显示器句柄快照。
-    pub fn active_handles(&self) -> Result<Vec<VirtualDisplayHandle>, AppError> {
-        let guard = self.lock_handles()?;
-        Ok(guard.clone())
+    /// 执行一次只读物理拓扑快照采集，绝不修改宿主机任何显示配置。
+    pub fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, AppError> {
+        Ok(self.backend.capture_topology_snapshot()?)
     }
 
-    /// 获取活动句柄表互斥锁。
-    fn lock_handles(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, Vec<VirtualDisplayHandle>>, InfraError> {
-        self.active_handles
-            .lock()
-            .map_err(|_| InfraError::VirtualDisplay {
-                reason: "虚拟显示器状态锁已中毒".to_owned(),
-            })
+    /// 返回当前由本实例托管的活跃虚拟显示器句柄快照。
+    pub fn active_handles(&self) -> Result<Vec<VirtualDisplayHandle>, AppError> {
+        let guard = self.lock_state()?;
+        Ok(guard.active_handles.clone())
+    }
+
+    /// 返回当前已保存的物理拓扑基线快照（若尚未激活虚拟屏则为 `None`）。
+    pub fn saved_baseline_snapshot(&self) -> Result<Option<DisplayTopologySnapshot>, AppError> {
+        let guard = self.lock_state()?;
+        Ok(guard.baseline_snapshot.clone())
+    }
+
+    /// 获取内部状态锁。
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, VirtualDisplayState>, InfraError> {
+        self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+            reason: "虚拟显示器拓扑状态锁已中毒".to_owned(),
+        })
+    }
+
+    /// 将磁盘上可能存在的跨进程恢复状态并入当前内存态，确保不丢失此前保存的物理基线与活跃句柄。
+    fn merge_persisted_state_into_memory(&self) -> Result<(), InfraError> {
+        let Some(ref path) = self.state_path else {
+            return Ok(());
+        };
+        let Some(disk_state) = load_persisted_state(path)? else {
+            return Ok(());
+        };
+        let mut guard = self.lock_state()?;
+        if guard.baseline_snapshot.is_none() {
+            guard.baseline_snapshot = disk_state.baseline_snapshot;
+        }
+        for handle in disk_state.active_handles {
+            if !guard.active_handles.iter().any(|item| item == &handle) {
+                guard.active_handles.push(handle);
+            }
+        }
+        Ok(())
+    }
+
+    /// 将最新内存状态原子同步到跨进程状态文件（若状态全空则自动清理状态文件）。
+    fn sync_persisted_state(&self) -> Result<(), InfraError> {
+        let Some(ref path) = self.state_path else {
+            return Ok(());
+        };
+        let (handles, baseline) = {
+            let guard = self.lock_state()?;
+            (
+                guard.active_handles.clone(),
+                guard.baseline_snapshot.clone(),
+            )
+        };
+        save_persisted_state(path, &handles, baseline.as_ref())
     }
 }
 
 impl VirtualDisplayPort for SystemVirtualDisplayPort {
-    /// 校验分辨率与刷新率规格并委托底层驱动创建；未安装驱动时明确返回错误，绝不假成功。
+    /// 校验规格、首次激活前保存物理拓扑快照并原子落盘，委托底层驱动激活虚拟显示器。
     fn create_or_activate(
         &self,
         spec: VirtualDisplaySpec,
     ) -> Result<VirtualDisplayHandle, AppError> {
         validate_virtual_display_spec(spec)?;
+
+        // 若磁盘已有上一轮未清理的原始物理基线，先合并保留，避免用已切换后的脏拓扑覆盖原始物理基线。
+        self.merge_persisted_state_into_memory()?;
+
+        let need_baseline = {
+            let guard = self.lock_state()?;
+            guard.baseline_snapshot.is_none()
+        };
+        let fresh_baseline = if need_baseline {
+            Some(self.backend.capture_topology_snapshot()?)
+        } else {
+            None
+        };
+
         let handle = self.backend.create_virtual_display(spec)?;
-        let mut guard = self.lock_handles()?;
-        if !guard.iter().any(|item| item == &handle) {
-            guard.push(handle.clone());
+
+        {
+            let mut guard = self.lock_state()?;
+            if guard.baseline_snapshot.is_none() {
+                guard.baseline_snapshot = fresh_baseline;
+            }
+            if !guard.active_handles.iter().any(|item| item == &handle) {
+                guard.active_handles.push(handle.clone());
+            }
         }
+        self.sync_persisted_state()?;
         Ok(handle)
     }
 
-    /// 精确还原指定虚拟显示器句柄；拒绝未登记句柄以避免误操作用户原有物理显示器。
+    /// 精确还原指定虚拟显示器句柄；当最后一个虚拟屏移除时自动按基线快照恢复原物理主屏拓扑并清理落盘文件。
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+        self.merge_persisted_state_into_memory()?;
+
         let tracked = {
-            let guard = self.lock_handles()?;
-            guard.iter().any(|item| item == handle)
+            let guard = self.lock_state()?;
+            guard.active_handles.iter().any(|item| item == handle)
         };
         if !tracked {
             return Err(AppError::NotFound(format!(
@@ -216,93 +444,94 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
                 handle.display_id
             )));
         }
+
         self.backend.destroy_virtual_display(handle)?;
-        let mut guard = self.lock_handles()?;
-        guard.retain(|item| item != handle);
+
+        let maybe_baseline = {
+            let mut guard = self.lock_state()?;
+            guard.active_handles.retain(|item| item != handle);
+            if guard.active_handles.is_empty() {
+                guard.baseline_snapshot.clone()
+            } else {
+                None
+            }
+        };
+
+        if let Some(baseline) = maybe_baseline {
+            self.backend.restore_topology_snapshot(&baseline)?;
+            let mut guard = self.lock_state()?;
+            if guard.active_handles.is_empty() {
+                guard.baseline_snapshot = None;
+            }
+        }
+        self.sync_persisted_state()?;
         Ok(())
     }
 
-    /// 紧急全量还原所有由 NNDesk 创建的虚拟显示器；无活跃句柄时幂等成功，部分失败时仍继续尝试其余句柄。
+    /// 紧急全量还原所有由 NNDesk 创建的虚拟显示器并恢复物理基线快照；优先合并磁盘状态以支持跨进程看门狗。
     fn restore_all(&self) -> Result<(), AppError> {
-        let snapshot = {
-            let guard = self.lock_handles()?;
-            guard.clone()
-        };
-        if snapshot.is_empty() {
-            return Ok(());
+        let mut failures = Vec::new();
+        if let Err(err) = self.merge_persisted_state_into_memory() {
+            failures.push(format!("load_persisted_state: {err}"));
         }
 
-        let mut failures = Vec::new();
+        let (handles, baseline) = {
+            let guard = self.lock_state()?;
+            (
+                guard.active_handles.clone(),
+                guard.baseline_snapshot.clone(),
+            )
+        };
+        if handles.is_empty() && baseline.is_none() {
+            if let Some(ref path) = self.state_path
+                && let Err(err) = remove_persisted_state(path)
+            {
+                failures.push(format!("remove_persisted_state: {err}"));
+            }
+            return if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(AppError::from(InfraError::VirtualDisplay {
+                    reason: format!("虚拟显示器恢复状态异常：{}", failures.join("；")),
+                }))
+            };
+        }
+
         let mut restored = Vec::new();
-        for handle in snapshot {
+        for handle in handles {
             match self.backend.destroy_virtual_display(&handle) {
                 Ok(()) => restored.push(handle),
                 Err(err) => failures.push(format!("display_id={}: {err}", handle.display_id)),
             }
         }
-        {
-            let mut guard = self.lock_handles()?;
-            guard.retain(|item| !restored.contains(item));
+
+        // 即使个别虚拟屏句柄卸载报错，仍强制尝试按基线快照恢复物理主屏，杜绝物理屏黑屏。
+        let mut baseline_restored = false;
+        if let Some(ref snapshot) = baseline {
+            match self.backend.restore_topology_snapshot(snapshot) {
+                Ok(()) => baseline_restored = true,
+                Err(err) => failures.push(format!("topology_restore: {err}")),
+            }
         }
+
+        {
+            let mut guard = self.lock_state()?;
+            guard.active_handles.retain(|item| !restored.contains(item));
+            if guard.active_handles.is_empty() && (baseline.is_none() || baseline_restored) {
+                guard.baseline_snapshot = None;
+            }
+        }
+        if let Err(err) = self.sync_persisted_state() {
+            failures.push(format!("sync_persisted_state: {err}"));
+        }
+
         if failures.is_empty() {
             Ok(())
         } else {
             Err(AppError::from(InfraError::VirtualDisplay {
-                reason: format!("部分虚拟显示器未能还原：{}", failures.join("；")),
+                reason: format!("部分虚拟显示器未能完全还原：{}", failures.join("；")),
             }))
         }
-    }
-}
-
-/// 按显示适配器描述与设备 ID 匹配已知虚拟显示器驱动特征。
-pub fn classify_virtual_driver(
-    device_string: &str,
-    device_id: &str,
-) -> Option<VirtualDisplayDriverKind> {
-    let combined = format!(
-        "{} {}",
-        device_string.to_ascii_lowercase(),
-        device_id.to_ascii_lowercase()
-    );
-    if combined.contains("nndesk") && (combined.contains("virtual") || combined.contains("idd")) {
-        return Some(VirtualDisplayDriverKind::NndeskIdd);
-    }
-    if combined.contains("parsec virtual display") || combined.contains("parsecvda") {
-        return Some(VirtualDisplayDriverKind::ParsecVdd);
-    }
-    if combined.contains("iddsampledriver")
-        || combined.contains("mttvdd")
-        || combined.contains("sudomaker")
-        || combined.contains("virtual display driver")
-        || combined.contains("indirect display")
-    {
-        return Some(VirtualDisplayDriverKind::IddSampleOrMttVdd);
-    }
-    if combined.contains("spacedesk")
-        || combined.contains("amyuni")
-        || combined.contains("virtual display")
-    {
-        return Some(VirtualDisplayDriverKind::ThirdPartyVirtualDisplay);
-    }
-    None
-}
-
-/// 从已枚举适配器切片聚合探测报告并去重识别到的虚拟驱动种类。
-pub fn probe_from_adapters(adapters: &[DisplayAdapterInfo]) -> VirtualDisplayProbeReport {
-    let mut virtual_drivers = Vec::new();
-    for adapter in adapters {
-        let detected = adapter
-            .detected_virtual_driver
-            .or_else(|| classify_virtual_driver(&adapter.device_string, &adapter.device_id));
-        if let Some(kind) = detected
-            && !virtual_drivers.contains(&kind)
-        {
-            virtual_drivers.push(kind);
-        }
-    }
-    VirtualDisplayProbeReport {
-        adapters: adapters.to_vec(),
-        virtual_drivers,
     }
 }
 
@@ -329,63 +558,4 @@ fn validate_virtual_display_spec(spec: VirtualDisplaySpec) -> Result<(), InfraEr
         ));
     }
     Ok(())
-}
-
-/// 在 Windows 上通过 `EnumDisplayDevicesW` 枚举全部显示适配器；非 Windows 返回空集合并由上层提示。
-#[cfg(windows)]
-fn enumerate_host_display_adapters() -> Result<Vec<DisplayAdapterInfo>, InfraError> {
-    use std::mem::size_of;
-
-    use windows::Win32::Graphics::Gdi::{
-        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICE_PRIMARY_DEVICE,
-        DISPLAY_DEVICEW, EnumDisplayDevicesW,
-    };
-
-    const MAX_ADAPTERS: u32 = 128;
-    let mut adapters = Vec::new();
-    for dev_num in 0..MAX_ADAPTERS {
-        let mut device = DISPLAY_DEVICEW {
-            cb: size_of::<DISPLAY_DEVICEW>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `device` 已清零并正确设置结构体大小 `cb`，`lpdevice` 传入 `None` 表示按索引枚举本机显示适配器。
-        let ok = unsafe { EnumDisplayDevicesW(None, dev_num, &mut device, 0) };
-        if !ok.as_bool() {
-            break;
-        }
-        let device_name = utf16_null_terminated(&device.DeviceName);
-        let device_string = utf16_null_terminated(&device.DeviceString);
-        let device_id = utf16_null_terminated(&device.DeviceID);
-        let flags = device.StateFlags.0;
-        let active = (flags & DISPLAY_DEVICE_ACTIVE.0) != 0;
-        let primary = (flags & DISPLAY_DEVICE_PRIMARY_DEVICE.0) != 0;
-        let mirroring_driver = (flags & DISPLAY_DEVICE_MIRRORING_DRIVER.0) != 0;
-        let detected_virtual_driver = classify_virtual_driver(&device_string, &device_id);
-        adapters.push(DisplayAdapterInfo {
-            device_name,
-            device_string,
-            device_id,
-            active,
-            primary,
-            mirroring_driver,
-            detected_virtual_driver,
-        });
-    }
-    Ok(adapters)
-}
-
-/// 非 Windows 平台当前无本地 IddCx 虚拟显示枚举实现，安全返回空适配器列表。
-#[cfg(not(windows))]
-fn enumerate_host_display_adapters() -> Result<Vec<DisplayAdapterInfo>, InfraError> {
-    Ok(Vec::new())
-}
-
-/// 将 Win32 定长 UTF-16 缓冲截取至首个 NUL 终止符并解码为 Rust `String`。
-#[cfg(windows)]
-fn utf16_null_terminated(buffer: &[u16]) -> String {
-    let end = buffer
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(buffer.len());
-    String::from_utf16_lossy(&buffer[..end])
 }

@@ -1,0 +1,617 @@
+//! Windows Session 0 交互式会话监控、UAC/锁屏安全桌面探测与 `CreateProcessAsUserW` Worker 派生。
+//!
+//! 关键安全机制：
+//! - 通过 `WTSGetActiveConsoleSessionId` 跟踪活跃控制台会话 ID；
+//! - 结合 `WTSQuerySessionInformationW(WTSSessionInfoEx)` 锁屏态与 `OpenInputDesktop`/`GetUserObjectInformationW`
+//!   识别 `"Winlogon"` 安全桌面（UAC 提权框、锁屏界面、Ctrl+Alt+Del）；
+//! - 优先调用 `WTSQueryUserToken`，锁屏无登录用户时安全回退为复制当前 SYSTEM 令牌并绑定目标 `TokenSessionId`，
+//!   再通过 `CreateProcessAsUserW` 显式配置 `winsta0\\default` 拉起交互式 Worker 进程。
+//!
+//! @author kongweiguang
+
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use crate::error::InfraError;
+
+/// Windows 交互式默认桌面名称（用于 `STARTUPINFOW::lpDesktop`）。
+pub const WINDOWS_DEFAULT_DESKTOP: &str = "winsta0\\default";
+
+/// Windows 安全桌面名称（UAC / 锁屏 / Winlogon）。
+pub const WINDOWS_WINLOGON_DESKTOP: &str = "winsta0\\winlogon";
+
+/// 当前输入桌面类型分类。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DesktopKind {
+    /// 常规用户交互式桌面（`Default`）。
+    InteractiveDefault,
+    /// 安全桌面（`Winlogon`：锁屏界面、UAC 提权弹窗、Ctrl+Alt+Del）。
+    SecureWinlogon,
+    /// 屏幕保护桌面（`Screen-saver`）。
+    ScreenSaver,
+    /// 无活跃控制台会话或已断开。
+    Disconnected,
+    /// 未识别或跨会话无法直接查询桌面名称时的兜底分类。
+    Unknown(String),
+}
+
+impl DesktopKind {
+    /// 判断当前桌面是否处于需要提权/安全桌面感知的受保护状态。
+    pub fn is_secure(&self) -> bool {
+        matches!(self, Self::SecureWinlogon)
+    }
+
+    /// 根据 Win32 `GetUserObjectInformationW(UOI_NAME)` 返回的原始桌面名做标准化分类。
+    pub fn from_desktop_name(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("default") {
+            Self::InteractiveDefault
+        } else if trimmed.eq_ignore_ascii_case("winlogon") {
+            Self::SecureWinlogon
+        } else if trimmed.eq_ignore_ascii_case("screen-saver") {
+            Self::ScreenSaver
+        } else if trimmed.is_empty() {
+            Self::Disconnected
+        } else {
+            Self::Unknown(trimmed.to_owned())
+        }
+    }
+}
+
+/// 单次轮询采集到的控制台会话与桌面状态快照。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionSnapshot {
+    pub active_console_session_id: Option<u32>,
+    pub desktop: DesktopKind,
+    pub session_locked: bool,
+}
+
+/// 受 Session 0 监管器托管的子 Worker 进程句柄抽象，便于测试注入模拟进程而不拉起真实子进程。
+pub trait ManagedWorkerProcess: Send {
+    /// 返回子进程 PID。
+    fn pid(&self) -> u32;
+
+    /// 返回该 Worker 绑定的目标 Windows 会话 ID。
+    fn session_id(&self) -> u32;
+
+    /// 返回该 Worker 启动时配置的桌面目标（典型为 `winsta0\\default`）。
+    fn desktop(&self) -> &str;
+
+    /// 查询子进程是否仍在运行。
+    fn is_alive(&self) -> bool;
+
+    /// 在有界时间内优雅或强制终止该子进程并回收句柄。
+    fn terminate(&mut self, deadline: Duration) -> Result<(), InfraError>;
+}
+
+/// Session 0 监管器平台后端抽象：生产使用真实 Win32 WTS/Token/CreateProcessAsUserW，测试可注入确定性 Mock。
+pub trait SessionSupervisorBackend: Send + Sync {
+    /// 采集当前活跃控制台会话与安全桌面状态快照。
+    fn query_session(&self) -> SessionSnapshot;
+
+    /// 在指定 `session_id` 与目标桌面上派生一个新的交互式 `--worker` 进程。
+    fn spawn_worker(
+        &self,
+        session_id: u32,
+        desktop: &str,
+    ) -> Result<Box<dyn ManagedWorkerProcess>, InfraError>;
+}
+
+/// 基于真实 Win32 WTS 与 `CreateProcessAsUserW` 的生产级 Session 0 监管后端。
+#[derive(Clone, Debug)]
+pub struct WindowsSessionSupervisorBackend {
+    worker_exe: PathBuf,
+    base_worker_args: Vec<String>,
+}
+
+impl WindowsSessionSupervisorBackend {
+    /// 构造指定 Worker 可执行文件与基础参数的真实 Windows Session 0 后端。
+    pub fn new(worker_exe: impl Into<PathBuf>, base_worker_args: Vec<String>) -> Self {
+        Self {
+            worker_exe: worker_exe.into(),
+            base_worker_args,
+        }
+    }
+
+    /// 针对指定会话和桌面拼装完整的 `--worker` 参数列表。
+    pub fn build_worker_args(&self, session_id: u32, desktop: &str) -> Vec<String> {
+        let mut args = vec![
+            "--worker".to_owned(),
+            "--session-id".to_owned(),
+            session_id.to_string(),
+            "--desktop".to_owned(),
+            desktop.to_owned(),
+        ];
+        args.extend(self.base_worker_args.iter().cloned());
+        args
+    }
+}
+
+impl SessionSupervisorBackend for WindowsSessionSupervisorBackend {
+    fn query_session(&self) -> SessionSnapshot {
+        query_host_session_snapshot()
+    }
+
+    fn spawn_worker(
+        &self,
+        session_id: u32,
+        desktop: &str,
+    ) -> Result<Box<dyn ManagedWorkerProcess>, InfraError> {
+        let args = self.build_worker_args(session_id, desktop);
+        let handle = spawn_worker_in_session(session_id, &self.worker_exe, &args, desktop)?;
+        Ok(Box::new(handle))
+    }
+}
+
+/// 采集当前宿主控制台会话 ID、锁屏标记与输入桌面类型（完全只读，绝不改动会话状态）。
+pub fn query_host_session_snapshot() -> SessionSnapshot {
+    let active_console_session_id = active_console_session_id();
+    let Some(session_id) = active_console_session_id else {
+        return SessionSnapshot {
+            active_console_session_id: None,
+            desktop: DesktopKind::Disconnected,
+            session_locked: false,
+        };
+    };
+    let session_locked = is_session_locked(session_id);
+    let detected = detect_input_desktop();
+    let desktop = if session_locked && !matches!(detected, DesktopKind::SecureWinlogon) {
+        DesktopKind::SecureWinlogon
+    } else {
+        detected
+    };
+    SessionSnapshot {
+        active_console_session_id: Some(session_id),
+        desktop,
+        session_locked,
+    }
+}
+
+/// 查询 Windows 当前活跃物理控制台会话 ID；无活跃会话时返回 `None`。
+#[cfg(windows)]
+pub fn active_console_session_id() -> Option<u32> {
+    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+
+    // SAFETY: `WTSGetActiveConsoleSessionId` 无参数、线程安全且无内存所有权转移。
+    let id = unsafe { WTSGetActiveConsoleSessionId() };
+    (id != u32::MAX).then_some(id)
+}
+
+/// 非 Windows 平台默认返回单一活跃控制台会话 `Some(0)`。
+#[cfg(not(windows))]
+pub fn active_console_session_id() -> Option<u32> {
+    Some(0)
+}
+
+/// 查询指定 Windows 会话当前是否处于锁屏状态（`WTS_SESSIONSTATE_LOCK`）。
+#[cfg(windows)]
+pub fn is_session_locked(session_id: u32) -> bool {
+    use windows::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
+        WTSQuerySessionInformationW, WTSSessionInfoEx,
+    };
+    use windows::core::PWSTR;
+
+    let mut buffer = PWSTR::null();
+    let mut bytes_returned = 0u32;
+    // SAFETY: 传入有效输出指针并在成功后保证调用 `WTSFreeMemory` 释放由 WTS 分配的缓冲区。
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session_id,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut bytes_returned,
+        )
+    };
+    if ok.is_err() || buffer.is_null() {
+        return false;
+    }
+    let locked =
+        if usize::try_from(bytes_returned).unwrap_or(0) >= std::mem::size_of::<WTSINFOEXW>() {
+            // SAFETY: `bytes_returned` 已验证不小于 `WTSINFOEXW` 大小且 `buffer` 非空。
+            let info = unsafe { &*(buffer.0 as *const WTSINFOEXW) };
+            if info.Level == 1 {
+                // SAFETY: `Level == 1` 时 `Data.WTSInfoExLevel1` 联合体分支有效。
+                let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
+                flags == WTS_SESSIONSTATE_LOCK as i32
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+    // SAFETY: `buffer` 由 `WTSQuerySessionInformationW` 分配且仅释放一次。
+    unsafe { WTSFreeMemory(buffer.0.cast()) };
+    locked
+}
+
+/// 非 Windows 平台无法查询 Windows WTS 锁屏态，返回 `false`。
+#[cfg(not(windows))]
+pub fn is_session_locked(_session_id: u32) -> bool {
+    false
+}
+
+/// 探测当前活动输入桌面类型（如 `"Default"`、`"Winlogon"` UAC/锁屏安全桌面）。
+#[cfg(windows)]
+pub fn detect_input_desktop() -> DesktopKind {
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    const UOI_NAME: i32 = 2;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
+        fn GetUserObjectInformationW(
+            h_obj: isize,
+            n_index: i32,
+            pv_info: *mut core::ffi::c_void,
+            n_length: u32,
+            lpn_length_needed: *mut u32,
+        ) -> i32;
+        fn CloseDesktop(h_desktop: isize) -> i32;
+    }
+
+    // SAFETY: 仅请求只读 `DESKTOP_READOBJECTS` 打开当前输入桌面句柄，退出前立即关闭。
+    let hdesk = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    if hdesk == 0 {
+        return DesktopKind::Unknown("inaccessible-from-current-session".to_owned());
+    }
+
+    let mut name_buf = [0u16; 128];
+    let mut needed = 0u32;
+    let byte_len = u32::try_from(std::mem::size_of_val(&name_buf)).unwrap_or(256);
+    // SAFETY: `name_buf` 栈上有效，`byte_len` 为其字节容量。
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            hdesk,
+            UOI_NAME,
+            name_buf.as_mut_ptr().cast(),
+            byte_len,
+            &mut needed,
+        )
+    };
+    // SAFETY: `hdesk` 非空且仅关闭一次。
+    unsafe {
+        let _ = CloseDesktop(hdesk);
+    }
+
+    if ok == 0 {
+        return DesktopKind::Unknown("query-failed".to_owned());
+    }
+    let end = name_buf
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(name_buf.len());
+    let name = String::from_utf16_lossy(&name_buf[..end]);
+    DesktopKind::from_desktop_name(&name)
+}
+
+/// 非 Windows 平台默认视作常规交互式桌面。
+#[cfg(not(windows))]
+pub fn detect_input_desktop() -> DesktopKind {
+    DesktopKind::InteractiveDefault
+}
+
+/// 跨会话派生的真实 Windows 子进程句柄，退出作用域时自动 `CloseHandle` 绝不泄漏内核句柄。
+pub struct SpawnedWorkerHandle {
+    pid: u32,
+    session_id: u32,
+    desktop: String,
+    #[cfg(windows)]
+    process_handle: OwnedWinHandle,
+}
+
+impl ManagedWorkerProcess for SpawnedWorkerHandle {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn session_id(&self) -> u32 {
+        self.session_id
+    }
+
+    fn desktop(&self) -> &str {
+        &self.desktop
+    }
+
+    #[cfg(windows)]
+    fn is_alive(&self) -> bool {
+        use windows::Win32::{Foundation::STILL_ACTIVE, System::Threading::GetExitCodeProcess};
+
+        let mut exit_code = 0u32;
+        // SAFETY: `process_handle` 由 `CreateProcessAsUserW` 返回且尚未关闭。
+        let ok = unsafe { GetExitCodeProcess(self.process_handle.0, &mut exit_code) };
+        ok.is_ok() && exit_code == STILL_ACTIVE.0 as u32
+    }
+
+    #[cfg(not(windows))]
+    fn is_alive(&self) -> bool {
+        false
+    }
+
+    #[cfg(windows)]
+    fn terminate(&mut self, deadline: Duration) -> Result<(), InfraError> {
+        use windows::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::Threading::{TerminateProcess, WaitForSingleObject},
+        };
+
+        if !self.is_alive() {
+            return Ok(());
+        }
+        // SAFETY: 终止本服务派生的子 Worker 进程。
+        unsafe { TerminateProcess(self.process_handle.0, 0) }.map_err(|err| {
+            InfraError::InvalidInput {
+                field: "worker_process",
+                reason: format!("终止 Worker 进程（pid={}）失败：{err}", self.pid),
+            }
+        })?;
+        let wait_ms = u32::try_from(deadline.as_millis())
+            .unwrap_or(5_000)
+            .min(10_000);
+        // SAFETY: 在有界时间内等待内核进程对象进入已信号态。
+        let wait = unsafe { WaitForSingleObject(self.process_handle.0, wait_ms) };
+        if wait != WAIT_OBJECT_0 {
+            tracing::warn!(pid = self.pid, "等待 Worker 进程退出超时");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn terminate(&mut self, _deadline: Duration) -> Result<(), InfraError> {
+        Ok(())
+    }
+}
+
+/// 判断给定目标桌面是否为 Windows 安全桌面（`winsta0\\winlogon`），需直接使用 SYSTEM 服务令牌跳过普通用户令牌。
+pub fn should_use_system_token_for_desktop(desktop: &str) -> bool {
+    desktop
+        .trim()
+        .eq_ignore_ascii_case(WINDOWS_WINLOGON_DESKTOP)
+}
+
+/// 在 Windows Session 0 服务上下文中使用 `WTSQueryUserToken`（普通桌面）或 SYSTEM 服务令牌（`winsta0\\winlogon` 安全桌面/锁屏回退）
+/// 配合 `DuplicateTokenEx` + `CreateProcessAsUserW` 拉起目标会话与桌面的交互式 Worker 进程。
+#[cfg(windows)]
+pub fn spawn_worker_in_session(
+    session_id: u32,
+    exe_path: &Path,
+    args: &[String],
+    desktop: &str,
+) -> Result<SpawnedWorkerHandle, InfraError> {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Security::{
+            DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TOKEN_ALL_ACCESS,
+            TokenPrimary, TokenSessionId,
+        },
+        System::{
+            RemoteDesktop::WTSQueryUserToken,
+            Threading::{
+                CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken,
+                PROCESS_INFORMATION, STARTUPINFOW,
+            },
+        },
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    let cmd_line = build_worker_command_line(exe_path, args)?;
+    let target_desktop = if desktop.trim().is_empty() {
+        WINDOWS_DEFAULT_DESKTOP
+    } else {
+        desktop.trim()
+    };
+    let force_system_token = should_use_system_token_for_desktop(target_desktop);
+
+    // 1. 当目标为 `winsta0\winlogon`（UAC/锁屏安全桌面）时必须跳过普通用户令牌直接使用 SYSTEM 服务令牌；
+    //    普通桌面则优先取目标会话用户令牌，锁屏无登录用户时再安全回退至 SYSTEM 令牌。
+    let (base_token, used_system_token) = if force_system_token {
+        let mut proc_token = HANDLE::default();
+        // SAFETY: 获取当前 SYSTEM 服务进程令牌并交由 RAII 守卫释放。
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut proc_token) }
+            .map_err(|err| InfraError::InvalidInput {
+                field: "session_token",
+                reason: format!("获取安全桌面所需服务令牌失败：{err}"),
+            })?;
+        (OwnedWinHandle(proc_token), true)
+    } else {
+        let mut raw_token = HANDLE::default();
+        // SAFETY: 传出句柄由 `OwnedWinHandle` 接管释放。
+        let got_user_token = unsafe { WTSQueryUserToken(session_id, &mut raw_token) };
+        if got_user_token.is_ok() && !raw_token.is_invalid() {
+            (OwnedWinHandle(raw_token), false)
+        } else {
+            let mut proc_token = HANDLE::default();
+            // SAFETY: 获取当前服务进程令牌并交由 RAII 守卫释放。
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut proc_token) }
+                .map_err(|err| InfraError::InvalidInput {
+                    field: "session_token",
+                    reason: format!("获取会话 {session_id} 令牌失败：{err}"),
+                })?;
+            (OwnedWinHandle(proc_token), true)
+        }
+    };
+
+    let mut primary_raw = HANDLE::default();
+    // SAFETY: 复制为主令牌以便传入 `CreateProcessAsUserW`，交由 RAII 守卫管理。
+    unsafe {
+        DuplicateTokenEx(
+            base_token.0,
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityIdentification,
+            TokenPrimary,
+            &mut primary_raw,
+        )
+    }
+    .map_err(|err| InfraError::InvalidInput {
+        field: "primary_token",
+        reason: format!("复制主令牌失败：{err}"),
+    })?;
+    let primary_token = OwnedWinHandle(primary_raw);
+
+    // 使用 SYSTEM 令牌时必须强制绑定目标会话 ID；若失败绝不静默退回 Session 0 派生。
+    if used_system_token {
+        let sid = session_id;
+        // SAFETY: `sid` 为 4 字节 `u32`，与 `TokenSessionId` 要求的 `DWORD` 布局一致。
+        unsafe {
+            SetTokenInformation(
+                primary_token.0,
+                TokenSessionId,
+                (&sid as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .map_err(|err| InfraError::InvalidInput {
+            field: "token_session_id",
+            reason: format!("将服务令牌绑定至目标会话 {session_id} 失败：{err}"),
+        })?;
+    }
+
+    let mut desktop_wide = to_wide_null(target_desktop);
+    let mut cmd_wide = to_wide_null(&cmd_line);
+    let startup_info = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(desktop_wide.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut proc_info = PROCESS_INFORMATION::default();
+
+    // SAFETY: `desktop_wide` 与 `cmd_wide` 为可变 NUL 结尾 UTF-16 缓冲并在调用期间保持存活。
+    unsafe {
+        CreateProcessAsUserW(
+            Some(primary_token.0),
+            PCWSTR::null(),
+            Some(PWSTR(cmd_wide.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &startup_info,
+            &mut proc_info,
+        )
+    }
+    .map_err(|err| InfraError::InvalidInput {
+        field: "create_process_as_user",
+        reason: format!("在会话 {session_id}（{target_desktop}）派生 Worker 进程失败：{err}"),
+    })?;
+
+    // 主线程句柄无需保留，立即通过 RAII 守卫关闭；仅保留进程句柄用于存活性检查与优雅终止。
+    let _thread_guard = OwnedWinHandle(proc_info.hThread);
+    Ok(SpawnedWorkerHandle {
+        pid: proc_info.dwProcessId,
+        session_id,
+        desktop: target_desktop.to_owned(),
+        process_handle: OwnedWinHandle(proc_info.hProcess),
+    })
+}
+
+/// 非 Windows 平台对 Windows Session 0 跨会话派生返回明确未支持提示。
+#[cfg(not(windows))]
+pub fn spawn_worker_in_session(
+    _session_id: u32,
+    exe_path: &Path,
+    args: &[String],
+    _desktop: &str,
+) -> Result<SpawnedWorkerHandle, InfraError> {
+    let _ = build_worker_command_line(exe_path, args)?;
+    Err(InfraError::invalid_input(
+        "platform",
+        "当前平台非 Windows，不支持 Session 0 CreateProcessAsUserW 派生",
+    ))
+}
+
+/// 按 Win32 `CommandLineToArgvW` 标准规则引用单个命令行参数（成倍转义 `"` 前及结尾闭合 `"` 前的连续 `\`）。
+pub fn quote_windows_command_arg(arg: &str, force_quote: bool) -> Result<String, InfraError> {
+    if arg.contains('\0') {
+        return Err(InfraError::invalid_input(
+            "command_arg",
+            "Windows 命令行参数不能包含 NUL 字节",
+        ));
+    }
+    let needs_quotes = force_quote
+        || arg.is_empty()
+        || arg
+            .chars()
+            .any(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '"'));
+    if !needs_quotes {
+        return Ok(arg.to_owned());
+    }
+
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                // `"` 前的每个反斜杠都须翻倍，再额外追加 1 个反斜杠转义双引号本身。
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(other);
+                backslashes = 0;
+            }
+        }
+    }
+    // 闭合引号前的连续反斜杠必须翻倍，避免 `\"` 被解析成字面量引号破坏 argv 边界。
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    Ok(out)
+}
+
+/// 构造遵循 `CommandLineToArgvW` 规则的 Worker 启动命令行，拒绝含 NUL 字节或空路径。
+pub fn build_worker_command_line(exe_path: &Path, args: &[String]) -> Result<String, InfraError> {
+    let exe = exe_path.to_str().ok_or_else(|| {
+        InfraError::invalid_input("exe_path", "Worker 可执行文件路径包含非 UTF-8 字符")
+    })?;
+    if exe.trim().is_empty() {
+        return Err(InfraError::invalid_input(
+            "exe_path",
+            "Worker 可执行文件路径不能为空",
+        ));
+    }
+    let mut cmd = quote_windows_command_arg(exe, true)?;
+    for arg in args {
+        cmd.push(' ');
+        cmd.push_str(&quote_windows_command_arg(arg, false)?);
+    }
+    Ok(cmd)
+}
+
+#[cfg(windows)]
+struct OwnedWinHandle(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+// SAFETY: Win32 内核进程/令牌句柄可跨线程传递并安全关闭，所有权唯一。
+unsafe impl Send for OwnedWinHandle {}
+
+#[cfg(windows)]
+impl Drop for OwnedWinHandle {
+    /// 离开作用域时关闭 Win32 内核句柄，防止句柄泄漏。
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: 句柄有效且由本守卫独占释放一次。
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+/// 将 Rust 字符串编码为以 NUL 结尾的 UTF-16 宽字符缓冲区。
+#[cfg(windows)]
+fn to_wide_null(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
