@@ -75,25 +75,66 @@ impl CodecProbeReport {
         self.decoders.iter().any(|entry| entry.is_hardware)
     }
 
-    /// 返回作为被控端（编码侧）对外声明的协议能力清单，如实反映本机已探测到的真实编码能力（含原生 NVENC 4:4:4 / 10-bit）。
+    /// 返回作为被控端（编码侧）对外声明的协议能力清单，如实反映本机已探测到的真实编码能力（含原生 NVENC 4:4:4 / 10-bit 与系统音频采集就绪度）。
     pub fn host_capabilities(&self) -> CodecCapabilities {
         let mut caps = build_role_capabilities(&self.encoders);
+        caps.supports_opus_audio = crate::audio::has_audio_capture_endpoint();
         #[cfg(windows)]
-        if self
-            .encoders
-            .iter()
-            .any(|entry| entry.backend == CodecBackendKind::NvencNative)
-            && let Some(nv_caps) = crate::codec::win_nvenc_native::probe_native_nvenc_capabilities()
         {
-            caps.supports_yuv444 = nv_caps.h264_yuv444 || nv_caps.hevc_yuv444;
-            caps.supports_hdr10 = nv_caps.hevc_10bit;
+            if self
+                .encoders
+                .iter()
+                .any(|entry| entry.backend == CodecBackendKind::NvencNative)
+                && let Some(nv_caps) =
+                    crate::codec::win_nvenc_native::probe_native_nvenc_capabilities()
+            {
+                caps.supports_yuv444 |= nv_caps.h264_yuv444 || nv_caps.hevc_yuv444;
+                caps.supports_hdr10 |= nv_caps.hevc_10bit;
+            }
+            if self
+                .encoders
+                .iter()
+                .any(|entry| entry.is_hardware && entry.codec == VideoCodecKind::Hevc)
+            {
+                let mf_hevc = crate::codec::win_mf_tuning::probe_hardware_encoder_format_support(
+                    VideoCodecKind::Hevc,
+                );
+                caps.supports_hdr10 |= mf_hevc.supports_p010;
+                caps.supports_yuv444 |= mf_hevc.supports_ayuv;
+            }
         }
         caps
     }
 
-    /// 返回作为主控端（解码侧）对外声明的协议能力清单，仅包含本机真实可解码的格式。
+    /// 返回作为主控端（解码侧）对外声明的协议能力清单，仅包含本机真实可解码的视频格式（含 10-bit P010 / 4:4:4 AYUV 实测探测）与音频播放就绪度。
     pub fn viewer_capabilities(&self) -> CodecCapabilities {
-        build_role_capabilities(&self.decoders)
+        let mut caps = build_role_capabilities(&self.decoders);
+        caps.supports_opus_audio = crate::audio::has_audio_playback_endpoint();
+        #[cfg(windows)]
+        {
+            if self
+                .decoders
+                .iter()
+                .any(|entry| entry.is_hardware && entry.codec == VideoCodecKind::Hevc)
+            {
+                let hevc_dec = crate::codec::win_mf_tuning::probe_hardware_decoder_format_support(
+                    VideoCodecKind::Hevc,
+                );
+                caps.supports_hdr10 |= hevc_dec.supports_p010;
+                caps.supports_yuv444 |= hevc_dec.supports_ayuv;
+            }
+            if self
+                .decoders
+                .iter()
+                .any(|entry| entry.is_hardware && entry.codec == VideoCodecKind::H264)
+            {
+                let h264_dec = crate::codec::win_mf_tuning::probe_hardware_decoder_format_support(
+                    VideoCodecKind::H264,
+                );
+                caps.supports_yuv444 |= h264_dec.supports_ayuv;
+            }
+        }
+        caps
     }
 }
 
@@ -157,11 +198,18 @@ pub fn probe_local_codecs() -> CodecProbeReport {
     });
 
     let capabilities = build_capabilities_from_descriptors(&encoders, &decoders);
-    CodecProbeReport {
+    let mut report = CodecProbeReport {
         encoders,
         decoders,
         capabilities,
-    }
+    };
+    let host_caps = report.host_capabilities();
+    let viewer_caps = report.viewer_capabilities();
+    report.capabilities.supports_hdr10 = host_caps.supports_hdr10 && viewer_caps.supports_hdr10;
+    report.capabilities.supports_yuv444 = host_caps.supports_yuv444 && viewer_caps.supports_yuv444;
+    report.capabilities.supports_opus_audio =
+        host_caps.supports_opus_audio && viewer_caps.supports_opus_audio;
+    report
 }
 
 /// 根据 MFT 友好名称识别硬件厂商并分配优先级后端类型。

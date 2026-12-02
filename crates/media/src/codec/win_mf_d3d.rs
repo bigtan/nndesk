@@ -17,7 +17,10 @@ use windows::{
                 ID3D11Texture2D,
             },
             Dxgi::{
-                Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_UNKNOWN},
+                Common::{
+                    DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
+                    DXGI_FORMAT_UNKNOWN,
+                },
                 CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
                 IDXGIAdapter1, IDXGIFactory1,
             },
@@ -272,16 +275,24 @@ impl Default for StagingTextureCache {
     }
 }
 
-/// 将 D3D11VA 解码输出的 NV12 `ID3D11Texture2D` 子资源拷贝至缓存 staging 纹理并回读至 `dst_nv12`，
+/// 硬件解码器回读到暂存缓冲后的像素布局元数据（同时支持 NV12、10-bit P010 与 4:4:4 AYUV）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DecodedSurfaceLayout {
+    Nv12 { stride_bytes: u32 },
+    P010 { stride_bytes: u32 },
+    Ayuv { stride_bytes: u32 },
+}
+
+/// 将 D3D11VA 解码输出的 `NV12` / `P010` / `AYUV` `ID3D11Texture2D` 子资源拷贝至缓存 staging 纹理并回读至 `dst_bytes`，
 /// 严格校验像素格式、表面尺寸、映射指针与行步长。
-pub fn copy_dxgi_nv12_to_scratch(
+pub fn copy_dxgi_surface_to_scratch(
     d3d: &MfD3d11Context,
     cache: &mut StagingTextureCache,
     dxgi_buf: &IMFDXGIBuffer,
     width: u32,
     height: u32,
-    dst_nv12: &mut Vec<u8>,
-) -> Result<(u32, u32), AppError> {
+    dst_bytes: &mut Vec<u8>,
+) -> Result<DecodedSurfaceLayout, AppError> {
     let mut raw_tex: *mut c_void = ptr::null_mut();
     // SAFETY: 按 `ID3D11Texture2D::IID` 查询底层纹理并构造所有权句柄。
     let (src_tex, subresource) = unsafe {
@@ -296,18 +307,50 @@ pub fn copy_dxgi_nv12_to_scratch(
     let mut src_desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: `src_tex` 为有效 COM 纹理。
     unsafe { src_tex.GetDesc(&mut src_desc) };
-    if src_desc.Format != DXGI_FORMAT_NV12 {
+    if width == 0 || height == 0 || src_desc.Width < width || src_desc.Height < height {
         return Err(AppError::Media(format!(
-            "D3D11VA 解码输出格式 {:?} 非预期 DXGI_FORMAT_NV12",
-            src_desc.Format
-        )));
-    }
-    if src_desc.Width < width || src_desc.Height < height {
-        return Err(AppError::Media(format!(
-            "D3D11VA 解码纹理尺寸 ({}x{}) 小于目标输出 ({width}x{height})",
+            "D3D11VA 解码纹理尺寸 ({}x{}) 不兼容目标输出 ({width}x{height})",
             src_desc.Width, src_desc.Height
         )));
     }
+    let (row_bytes, is_semiplanar, layout_kind) = match src_desc.Format {
+        DXGI_FORMAT_NV12 => (
+            width as usize,
+            true,
+            DecodedSurfaceLayout::Nv12 {
+                stride_bytes: width,
+            },
+        ),
+        DXGI_FORMAT_P010 => {
+            let stride = width
+                .checked_mul(2)
+                .ok_or_else(|| AppError::Media("P010 行字节宽度溢出".to_owned()))?;
+            (
+                stride as usize,
+                true,
+                DecodedSurfaceLayout::P010 {
+                    stride_bytes: stride,
+                },
+            )
+        }
+        DXGI_FORMAT_AYUV => {
+            let stride = width
+                .checked_mul(4)
+                .ok_or_else(|| AppError::Media("AYUV 行字节宽度溢出".to_owned()))?;
+            (
+                stride as usize,
+                false,
+                DecodedSurfaceLayout::Ayuv {
+                    stride_bytes: stride,
+                },
+            )
+        }
+        other => {
+            return Err(AppError::Media(format!(
+                "D3D11VA 解码输出格式 {other:?} 非受支持的 NV12 / P010 / AYUV"
+            )));
+        }
+    };
 
     if cache.texture.is_none()
         || cache.width != src_desc.Width
@@ -353,60 +396,95 @@ pub fn copy_dxgi_nv12_to_scratch(
             .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             .map_err(|err| AppError::Media(format!("映射解码 staging 纹理失败：{err}")))?;
         let row_pitch = mapped.RowPitch as usize;
-        if mapped.pData.is_null() || row_pitch < width as usize {
+        if mapped.pData.is_null() || row_pitch < row_bytes {
             d3d.context.Unmap(&dst_res, 0);
             return Err(AppError::Media(format!(
-                "D3D11VA 解码 staging 映射无效：null={}, row_pitch={row_pitch}, width={width}",
+                "D3D11VA 解码 staging 映射无效：null={}, row_pitch={row_pitch}, min={row_bytes}",
                 mapped.pData.is_null()
             )));
         }
-        copy_nv12_planes_strided(
-            mapped.pData.cast::<u8>(),
-            row_pitch,
-            src_desc.Height as usize,
-            width as usize,
-            height as usize,
-            dst_nv12,
-        );
+        if is_semiplanar {
+            copy_semiplanar_strided(
+                mapped.pData.cast::<u8>(),
+                row_pitch,
+                src_desc.Height as usize,
+                row_bytes,
+                height as usize,
+                dst_bytes,
+            );
+        } else {
+            copy_packed_rows_strided(
+                mapped.pData.cast::<u8>(),
+                row_pitch,
+                row_bytes,
+                height as usize,
+                dst_bytes,
+            );
+        }
         d3d.context.Unmap(&dst_res, 0);
     }
-    Ok((width, width))
+    Ok(layout_kind)
 }
 
-/// 将带行步长与编码对齐高度（如 1088 对齐 1080）的源 NV12 平面紧凑拷贝至目标切片，
+/// 将带行步长与编码对齐高度（如 1088 对齐 1080）的半平面 NV12 / P010 紧凑拷贝至目标切片，
 /// 彻底消除右侧与底部绿边发虚。
 ///
 /// # Safety
 /// 调用方必须确保 `src_base` 非空且可读内存覆盖至少 `src_stride * (src_coded_height + height / 2)` 字节。
-pub(crate) unsafe fn copy_nv12_planes_strided(
+pub(crate) unsafe fn copy_semiplanar_strided(
     src_base: *const u8,
     src_stride: usize,
     src_coded_height: usize,
-    width: usize,
+    row_bytes: usize,
     height: usize,
-    dst_nv12: &mut Vec<u8>,
+    dst_bytes: &mut Vec<u8>,
 ) {
-    let y_len = width * height;
+    let y_len = row_bytes * height;
     let uv_rows = height / 2;
-    let total = y_len + width * uv_rows;
-    dst_nv12.resize(total, 0);
-    let (dst_y, dst_uv) = dst_nv12.split_at_mut(y_len);
+    let total = y_len + row_bytes * uv_rows;
+    dst_bytes.resize(total, 0);
+    let (dst_y, dst_uv) = dst_bytes.split_at_mut(y_len);
 
     // SAFETY: 调用方已校验 `src_base` 非空且底层平面覆盖 `src_stride * (src_coded_height + uv_rows)`。
     unsafe {
         for row in 0..height {
             ptr::copy_nonoverlapping(
                 src_base.add(row * src_stride),
-                dst_y.as_mut_ptr().add(row * width),
-                width,
+                dst_y.as_mut_ptr().add(row * row_bytes),
+                row_bytes,
             );
         }
         let uv_base = src_base.add(src_coded_height * src_stride);
         for row in 0..uv_rows {
             ptr::copy_nonoverlapping(
                 uv_base.add(row * src_stride),
-                dst_uv.as_mut_ptr().add(row * width),
-                width,
+                dst_uv.as_mut_ptr().add(row * row_bytes),
+                row_bytes,
+            );
+        }
+    }
+}
+
+/// 将单平面打包像素（如 `AYUV`）按有效行宽紧凑拷贝至目标切片。
+///
+/// # Safety
+/// 调用方必须确保 `src_base` 非空且可读内存覆盖至少 `(height - 1) * src_stride + row_bytes` 字节。
+pub(crate) unsafe fn copy_packed_rows_strided(
+    src_base: *const u8,
+    src_stride: usize,
+    row_bytes: usize,
+    height: usize,
+    dst_bytes: &mut Vec<u8>,
+) {
+    let total = row_bytes * height;
+    dst_bytes.resize(total, 0);
+    // SAFETY: 调用方已校验 `src_base` 非空及有效步长与边界。
+    unsafe {
+        for row in 0..height {
+            ptr::copy_nonoverlapping(
+                src_base.add(row * src_stride),
+                dst_bytes.as_mut_ptr().add(row * row_bytes),
+                row_bytes,
             );
         }
     }

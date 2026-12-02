@@ -58,6 +58,33 @@ fn codec_probe_discovers_capabilities_and_ranks_hardware_first() {
     }
 
     // 在本机 Windows 硬件环境下打印探测到的完整硬件编解码清单供 CI/人工核验。
+    let host_caps = report.host_capabilities();
+    let viewer_caps = report.viewer_capabilities();
+    assert_eq!(
+        host_caps.supports_opus_audio,
+        nndesk_media::audio::has_audio_capture_endpoint(),
+        "host_capabilities().supports_opus_audio 必须与本机音频采集端点实测状态一致"
+    );
+    assert_eq!(
+        viewer_caps.supports_opus_audio,
+        nndesk_media::audio::has_audio_playback_endpoint(),
+        "viewer_capabilities().supports_opus_audio 必须与本机音频播放端点实测状态一致"
+    );
+    assert_eq!(
+        report.capabilities.supports_opus_audio,
+        host_caps.supports_opus_audio && viewer_caps.supports_opus_audio,
+        "双向 capabilities.supports_opus_audio 必须为 host 与 viewer 音频就绪度的精确交集"
+    );
+    assert_eq!(
+        report.capabilities.supports_hdr10,
+        host_caps.supports_hdr10 && viewer_caps.supports_hdr10,
+        "双向 capabilities.supports_hdr10 必须为 host 与 viewer 的精确交集"
+    );
+    assert_eq!(
+        report.capabilities.supports_yuv444,
+        host_caps.supports_yuv444 && viewer_caps.supports_yuv444,
+        "双向 capabilities.supports_yuv444 必须为 host 与 viewer 的精确交集"
+    );
     println!("=== CodecProbeReport ===");
     println!("Encoders: {:?}", report.encoders);
     println!("Decoders: {:?}", report.decoders);
@@ -122,6 +149,11 @@ fn capabilities_advertise_hevc_only_when_both_encode_and_decode_exist() {
             .viewer_capabilities()
             .supported_codecs
             .contains(&VideoCodecKind::Hevc)
+    );
+    assert!(
+        !enc_only_report.viewer_capabilities().supports_hdr10
+            && !enc_only_report.viewer_capabilities().supports_yuv444,
+        "仅有 OpenH264 软解时 viewer_capabilities 不得虚报 HDR10 或 4:4:4"
     );
 
     // 2. 仅解码器支持 HEVC，无 HEVC 编码器

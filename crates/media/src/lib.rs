@@ -47,9 +47,10 @@ pub use codec::{
     },
 };
 pub use color::{
-    ColorSpace, I420Layout, Nv12Layout, Yuv444Layout, bgra_to_i420_into, bgra_to_nv12_into,
-    bgra_to_yuv444_into, i420_planes_to_bgra_into, i420_to_bgra_into, i420_to_nv12_into,
-    nv12_planes_to_bgra_into, nv12_to_bgra_into, nv12_to_i420_into, yuv444_to_bgra_into,
+    AyuvLayout, ColorSpace, I420Layout, Nv12Layout, P010Layout, Yuv444Layout, ayuv_to_bgra_into,
+    bgra_to_i420_into, bgra_to_nv12_into, bgra_to_yuv444_into, i420_planes_to_bgra_into,
+    i420_to_bgra_into, i420_to_nv12_into, nv12_planes_to_bgra_into, nv12_to_bgra_into,
+    nv12_to_i420_into, p010_to_bgra_into, yuv444_to_bgra_into,
 };
 pub use frame_pool::{
     AtomicLatestFrameSlot, FrameBufferPool, FramePoolStats, FrameSurface, GpuSurfaceBackend,

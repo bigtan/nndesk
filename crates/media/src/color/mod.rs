@@ -3,6 +3,7 @@
 //!
 //! @author kongweiguang
 
+pub mod high_fidelity;
 pub mod layout;
 
 use nndesk_application::AppError;
@@ -12,6 +13,7 @@ use yuvutils_rs::{
     yuv420_to_bgra, yuv444_to_bgra,
 };
 
+pub use high_fidelity::{AyuvLayout, P010Layout, ayuv_to_bgra_into, p010_to_bgra_into};
 pub use layout::{ColorSpace, I420Layout, Nv12Layout, Yuv444Layout};
 use layout::{validate_bgra_slice, validate_bgra_stride};
 

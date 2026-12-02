@@ -6,7 +6,7 @@
 //!
 //! @author kongweiguang
 
-use std::mem::size_of;
+use std::{mem::size_of, sync::OnceLock};
 
 use nndesk_application::{
     AppError,
@@ -26,9 +26,10 @@ use windows::{
             CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncH264CABACEnable,
             CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
             CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFTransform, MF_MT_MPEG2_PROFILE,
-            MFT_INPUT_TYPES_Attributes, MFT_REGISTER_TYPE_INFO, MFVideoFormat_AYUV,
-            MFVideoFormat_NV12, MFVideoFormat_P010, eAVEncCommonRateControlMode_CBR,
-            eAVEncCommonRateControlMode_LowDelayVBR, eAVEncH265VProfile_Main_420_10,
+            MFT_INPUT_TYPES_Attributes, MFT_OUTPUT_TYPES_Attributes, MFT_REGISTER_TYPE_INFO,
+            MFVideoFormat_AYUV, MFVideoFormat_NV12, MFVideoFormat_P010,
+            eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_LowDelayVBR,
+            eAVEncH265VProfile_Main_420_10,
         },
     },
     core::GUID,
@@ -83,17 +84,52 @@ pub struct HardwareFormatSupport {
     pub supports_ayuv: bool,
 }
 
-/// 汇总探测指定视频标准下本机全部硬件编码器 MFT 注册声明的 P010 / AYUV 输入能力（不激活硬件会话）。
+/// 汇总探测指定视频标准下本机全部硬件编码器 MFT 注册声明的 P010 / AYUV 输入能力（不激活硬件会话，结果进程内缓存）。
 pub fn probe_hardware_encoder_format_support(codec: VideoCodecKind) -> HardwareFormatSupport {
+    static H264_CACHE: OnceLock<HardwareFormatSupport> = OnceLock::new();
+    static HEVC_CACHE: OnceLock<HardwareFormatSupport> = OnceLock::new();
+    match codec {
+        VideoCodecKind::H264 => {
+            *H264_CACHE.get_or_init(|| probe_mft_formats_for_codec(codec, true))
+        }
+        VideoCodecKind::Hevc => {
+            *HEVC_CACHE.get_or_init(|| probe_mft_formats_for_codec(codec, true))
+        }
+        _ => HardwareFormatSupport::default(),
+    }
+}
+
+/// 汇总探测指定视频标准下本机全部硬件解码器 MFT 注册声明的 P010 / AYUV 输出能力（不激活硬件会话，结果进程内缓存）。
+pub fn probe_hardware_decoder_format_support(codec: VideoCodecKind) -> HardwareFormatSupport {
+    static H264_CACHE: OnceLock<HardwareFormatSupport> = OnceLock::new();
+    static HEVC_CACHE: OnceLock<HardwareFormatSupport> = OnceLock::new();
+    match codec {
+        VideoCodecKind::H264 => {
+            *H264_CACHE.get_or_init(|| probe_mft_formats_for_codec(codec, false))
+        }
+        VideoCodecKind::Hevc => {
+            *HEVC_CACHE.get_or_init(|| probe_mft_formats_for_codec(codec, false))
+        }
+        _ => HardwareFormatSupport::default(),
+    }
+}
+
+/// 枚举指定方向（编码器读 `MFT_INPUT_TYPES_Attributes`，解码器读 `MFT_OUTPUT_TYPES_Attributes`）的 P010 / AYUV 声明。
+fn probe_mft_formats_for_codec(codec: VideoCodecKind, is_encoder: bool) -> HardwareFormatSupport {
     let Ok(_rt) = MfRuntimeGuard::acquire() else {
         return HardwareFormatSupport::default();
     };
-    let Ok(candidates) = find_hardware_mfts(codec, true) else {
+    let Ok(candidates) = find_hardware_mfts(codec, is_encoder) else {
         return HardwareFormatSupport::default();
+    };
+    let attr_key = if is_encoder {
+        &MFT_INPUT_TYPES_Attributes
+    } else {
+        &MFT_OUTPUT_TYPES_Attributes
     };
     let mut agg = HardwareFormatSupport::default();
     for cand in &candidates {
-        let one = probe_mft_input_format_support(&cand.activate);
+        let one = probe_mft_format_support_attr(&cand.activate, attr_key);
         agg.supports_p010 |= one.supports_p010;
         agg.supports_ayuv |= one.supports_ayuv;
     }
@@ -102,9 +138,14 @@ pub fn probe_hardware_encoder_format_support(codec: VideoCodecKind) -> HardwareF
 
 /// 在不激活 MFT 实例的前提下读取 `MFT_INPUT_TYPES_Attributes`，快速检测是否声明支持 P010 / AYUV。
 pub fn probe_mft_input_format_support(activate: &IMFActivate) -> HardwareFormatSupport {
+    probe_mft_format_support_attr(activate, &MFT_INPUT_TYPES_Attributes)
+}
+
+/// 在不激活 MFT 实例的前提下读取指定注册类型数组属性，检测是否包含 P010 / AYUV 子类型。
+fn probe_mft_format_support_attr(activate: &IMFActivate, attr_key: &GUID) -> HardwareFormatSupport {
     // SAFETY: 只读查询 `IMFActivate` 注册属性中的 `MFT_REGISTER_TYPE_INFO` 数组。
     unsafe {
-        let Ok(byte_len) = activate.GetBlobSize(&MFT_INPUT_TYPES_Attributes) else {
+        let Ok(byte_len) = activate.GetBlobSize(attr_key) else {
             return HardwareFormatSupport::default();
         };
         let entry_size = size_of::<MFT_REGISTER_TYPE_INFO>();
@@ -114,7 +155,7 @@ pub fn probe_mft_input_format_support(activate: &IMFActivate) -> HardwareFormatS
         let mut blob = vec![0u8; byte_len as usize];
         let mut written = 0u32;
         if activate
-            .GetBlob(&MFT_INPUT_TYPES_Attributes, &mut blob, Some(&mut written))
+            .GetBlob(attr_key, &mut blob, Some(&mut written))
             .is_err()
         {
             return HardwareFormatSupport::default();

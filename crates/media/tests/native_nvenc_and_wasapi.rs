@@ -60,14 +60,16 @@ mod win_wave5_tests {
     use super::*;
 
     use nndesk_application::ports::media::{
-        AudioCapturer, AudioPlayer, CapturedFrame, EncoderConfig, PixelFormat, VideoEncoder,
+        AudioCapturer, AudioPlayer, CapturedFrame, EncodedFrame, EncoderConfig, PixelFormat,
+        VideoEncoder,
     };
     use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
     use nndesk_media::{
-        CpalAudioCapturer, CpalAudioPlayer, D3d11Yuv444ShaderConverter, NvencNativeEncoder,
-        WasapiDefaultDeviceWatcher, is_native_nvenc_dll_available,
+        CpalAudioCapturer, CpalAudioPlayer, D3d11Yuv444ShaderConverter, DecoderFactory,
+        NvencNativeEncoder, WasapiDefaultDeviceWatcher, is_native_nvenc_dll_available,
         is_wasapi_device_invalidated_error, probe_local_codecs, probe_native_nvenc_capabilities,
     };
+    use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
     use windows::{
         Win32::{
             Graphics::{
@@ -366,17 +368,19 @@ mod win_wave5_tests {
         );
         assert!(caps.hevc_10bit, "RTX 5080 应支持 HEVC 10-bit HDR 编码");
 
-        // 回归校验：probe_local_codecs().host_capabilities() 必须如实对外宣告 4:4:4 与 10-bit 编码能力，
-        // 同时 viewer_capabilities() 与双向 capabilities 不虚报。
+        // 回归校验：probe_local_codecs() 角色能力必须如实反映本机编码与解码能力。
         let report = probe_local_codecs();
         let host_caps = report.host_capabilities();
+        let viewer_caps = report.viewer_capabilities();
+        println!("[CAPS] host={host_caps:?}");
+        println!("[CAPS] viewer={viewer_caps:?}");
         assert!(
             host_caps.supports_yuv444 && host_caps.supports_hdr10,
             "RTX 5080 被控端能力声明应如实开启 supports_yuv444 & supports_hdr10，实际 {host_caps:?}"
         );
         assert!(
-            !report.viewer_capabilities().supports_yuv444
-                && !report.viewer_capabilities().supports_hdr10
+            viewer_caps.supports_hdr10,
+            "本机 Windows HEVCVideoExtension 支持 P010 输出，viewer_capabilities().supports_hdr10 应为 true"
         );
 
         let width = 1920u32;
@@ -498,6 +502,197 @@ mod win_wave5_tests {
         println!(
             "[PERF] 1080p Native NVENC VRAM Zero-Copy (120 frames): H264-444 P50={h264_p50}us P95={h264_p95}us | HEVC-444 P50={hevc_444_p50}us P95={hevc_444_p95}us | HEVC-10bit P50={hevc_10_p50}us P95={hevc_10_p95}us"
         );
+    }
+
+    /// 构造左纯蓝 / 右纯红高对比度 BGRA8 测试图（用于端到端 10-bit P010 与 4:4:4 解码色彩真实验证）。
+    fn make_left_blue_right_red_bgra(width: u32, height: u32) -> Vec<u8> {
+        let w = width as usize;
+        let h = height as usize;
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                if x < w / 2 {
+                    bgra[off..off + 4].copy_from_slice(&[235, 30, 20, 255]); // 纯蓝
+                } else {
+                    bgra[off..off + 4].copy_from_slice(&[20, 25, 235, 255]); // 纯红
+                }
+            }
+        }
+        bgra
+    }
+
+    /// 真机端到端回归测试：Native NVENC HEVC 10-bit (`P010`) 编码 → `MfHardwareDecoder` (`P010 → BGRA8`) 解码，
+    /// 验证左蓝右红真实像素精度，并实测 HEVC/H.264 4:4:4 硬件解码可用性，防止虚报解码能力。
+    #[test]
+    fn native_nvenc_hevc_10bit_p010_to_mf_decoder_bgra_loopback() {
+        let width = 1280u32;
+        let height = 720u32;
+        let bgra = make_left_blue_right_red_bgra(width, height);
+
+        let cfg = EncoderConfig {
+            width,
+            height,
+            target_fps: 60,
+            bitrate_kbps: 18_000,
+            chroma: ChromaSubsampling::Yuv420,
+            color_depth: ColorDepth::Bit10,
+            intra_refresh: false,
+        };
+        let mut encoder = NvencNativeEncoder::new(VideoCodecKind::Hevc, cfg)
+            .expect("初始化原生 NVENC HEVC 10-bit 编码器成功");
+        assert_eq!(encoder.negotiated_format().dxgi_format, DXGI_FORMAT_P010);
+        assert!(encoder.negotiated_format().is_hdr10());
+
+        let (_dec_backend, mut decoder) = DecoderFactory::create(VideoCodecKind::Hevc, true)
+            .expect("创建 Windows MF HEVC 硬件解码器成功");
+        assert!(decoder.is_hardware());
+
+        let gpu_tex = create_bgra_gpu_texture(encoder.d3d11_device(), width, height, &bgra);
+        let mut bitstream = Vec::with_capacity(256 * 1024);
+        let mut decoded_frame = None;
+        for seq in 0..16u64 {
+            if seq == 0 {
+                encoder.request_keyframe();
+            }
+            let meta = encoder
+                .encode_d3d11_texture(&gpu_tex, seq * 16_666, &mut bitstream)
+                .expect("原生 NVENC HEVC 10-bit 编码成功");
+            assert!(meta.is_hdr10 && !bitstream.is_empty());
+
+            let packet = EncodedFrame {
+                header: VideoFrameHeader {
+                    frame_seq: seq,
+                    capture_timestamp_us: seq * 16_666,
+                    codec: WireVideoCodec::from_domain(VideoCodecKind::Hevc) as u8,
+                    flags: if meta.is_keyframe {
+                        FrameFlags::KEY_FRAME | FrameFlags::HDR10
+                    } else {
+                        FrameFlags::HDR10
+                    },
+                    display_id: 0,
+                    payload_len: bitstream.len() as u32,
+                },
+                payload: bitstream.clone(),
+            };
+            if let Some(frame) = decoder
+                .decode(&packet)
+                .expect("MF 硬件解码器解码 HEVC 10-bit P010 不得失败")
+            {
+                decoded_frame = Some(frame);
+                if seq >= 4 {
+                    break;
+                }
+            }
+        }
+
+        let frame = decoded_frame.expect("16 帧 HEVC 10-bit 码流必须产出至少一帧解码画面");
+        assert_eq!(frame.width, width);
+        assert_eq!(frame.height, height);
+        assert_eq!(frame.pixel_format, PixelFormat::Bgra8);
+
+        let mid_y = (height as usize) / 2;
+        let left_x = (width as usize) / 4;
+        let right_x = ((width as usize) * 3) / 4;
+        let left_off = mid_y * (frame.stride as usize) + left_x * 4;
+        let right_off = mid_y * (frame.stride as usize) + right_x * 4;
+        let (lb, lg, lr) = (
+            frame.data[left_off],
+            frame.data[left_off + 1],
+            frame.data[left_off + 2],
+        );
+        let (rb, rg, rr) = (
+            frame.data[right_off],
+            frame.data[right_off + 1],
+            frame.data[right_off + 2],
+        );
+        println!("[10-BIT P010 E2E] left(blue)=({lb},{lg},{lr}) right(red)=({rb},{rg},{rr})");
+        assert!(
+            lb > lr.saturating_add(120) && lb > lg.saturating_add(120),
+            "10-bit P010 解码左半区应为纯蓝，实际 BGR=({lb},{lg},{lr})"
+        );
+        assert!(
+            rr > rb.saturating_add(120) && rr > rg.saturating_add(120),
+            "10-bit P010 解码右半区应为纯红，实际 BGR=({rb},{rg},{rr})"
+        );
+
+        // 同步验证 HEVC 4:4:4 1px 红蓝交替细线真机解码是否保持无色度发糊，以及 H.264 4:4:4 的真实表现
+        println!(
+            "[DEC-FMT] HEVC={:?}, H264={:?}",
+            nndesk_media::codec::win_mf_tuning::probe_hardware_decoder_format_support(
+                VideoCodecKind::Hevc
+            ),
+            nndesk_media::codec::win_mf_tuning::probe_hardware_decoder_format_support(
+                VideoCodecKind::H264
+            )
+        );
+        {
+            let cfg_444 = EncoderConfig {
+                width: 640,
+                height: 360,
+                target_fps: 60,
+                bitrate_kbps: 20_000,
+                chroma: ChromaSubsampling::Yuv444,
+                color_depth: ColorDepth::Bit8,
+                intra_refresh: false,
+            };
+            let mut enc = NvencNativeEncoder::new(VideoCodecKind::Hevc, cfg_444).expect("hevc 444");
+            let (_b, mut dec) =
+                DecoderFactory::create(VideoCodecKind::Hevc, true).expect("hevc dec");
+            let stripes = make_1px_red_blue_stripes_bgra(640, 360);
+            let tex = create_bgra_gpu_texture(enc.d3d11_device(), 640, 360, &stripes);
+            let mut bs = Vec::new();
+            let mut decoded_444 = None;
+            for seq in 0..8u64 {
+                if seq == 0 {
+                    enc.request_keyframe();
+                }
+                let meta = enc
+                    .encode_d3d11_texture(&tex, seq * 16_666, &mut bs)
+                    .expect("4:4:4 encode");
+                let pkt = EncodedFrame {
+                    header: VideoFrameHeader {
+                        frame_seq: seq,
+                        capture_timestamp_us: seq * 16_666,
+                        codec: WireVideoCodec::from_domain(VideoCodecKind::Hevc) as u8,
+                        flags: if meta.is_keyframe {
+                            FrameFlags::KEY_FRAME | FrameFlags::CHROMA_444
+                        } else {
+                            FrameFlags::CHROMA_444
+                        },
+                        display_id: 0,
+                        payload_len: bs.len() as u32,
+                    },
+                    payload: bs.clone(),
+                };
+                if let Some(f) = dec.decode(&pkt).expect("HEVC 4:4:4 decode") {
+                    decoded_444 = Some(f);
+                    if seq >= 2 {
+                        break;
+                    }
+                }
+            }
+            let f = decoded_444.expect("HEVC 4:4:4 必须成功解码出帧");
+            assert_eq!(f.width, 640);
+            assert_eq!(f.height, 360);
+            assert_eq!(f.pixel_format, PixelFormat::Bgra8);
+            let y = 180usize;
+            for x in 100..116usize {
+                let o = y * (f.stride as usize) + x * 4;
+                let (b, g, r) = (f.data[o], f.data[o + 1], f.data[o + 2]);
+                if x % 2 == 0 {
+                    assert!(
+                        r > b.saturating_add(160) && r > g.saturating_add(160),
+                        "HEVC 4:4:4 1px 偶数红线 x={x} 不得色度发糊，实际 BGR=({b},{g},{r})"
+                    );
+                } else {
+                    assert!(
+                        b > r.saturating_add(160) && b > g.saturating_add(160),
+                        "HEVC 4:4:4 1px 奇数蓝线 x={x} 不得色度发糊，实际 BGR=({b},{g},{r})"
+                    );
+                }
+            }
+        }
     }
 
     /// 回归测试：`NvencNativeEncoder::encode` 对非法 BGRA8 `stride` 与截断短缓冲必须返回错误而非越界读。

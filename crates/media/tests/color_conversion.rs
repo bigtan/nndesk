@@ -3,9 +3,10 @@
 //! @author kongweiguang
 
 use nndesk_media::{
-    ColorSpace, I420Layout, Nv12Layout, Yuv444Layout, bgra_to_i420_into, bgra_to_nv12_into,
-    bgra_to_yuv444_into, i420_to_bgra_into, i420_to_nv12_into, nv12_to_bgra_into,
-    nv12_to_i420_into, yuv444_to_bgra_into,
+    AyuvLayout, ColorSpace, I420Layout, Nv12Layout, P010Layout, Yuv444Layout, ayuv_to_bgra_into,
+    bgra_to_i420_into, bgra_to_nv12_into, bgra_to_yuv444_into, i420_to_bgra_into,
+    i420_to_nv12_into, nv12_to_bgra_into, nv12_to_i420_into, p010_to_bgra_into,
+    yuv444_to_bgra_into,
 };
 
 /// 构造包含红/绿/蓝/白/黑/中灰六色块的 BGRA8 测试图（支持自定义大于宽度的行步长验证 stride 处理）。
@@ -198,4 +199,152 @@ fn color_layouts_reject_invalid_dimensions_and_strides() {
     assert!(I420Layout::packed(128, 63).is_err());
     assert!(Nv12Layout::with_strides(128, 64, 64, 128).is_err());
     assert!(Yuv444Layout::packed(0, 64).is_err());
+    assert!(P010Layout::packed(127, 64).is_err());
+    assert!(P010Layout::with_byte_strides(128, 64, 255, 256).is_err());
+    assert!(P010Layout::with_byte_strides(128, 64, 128, 256).is_err());
+    assert!(AyuvLayout::with_stride(128, 64, 256).is_err());
+}
+
+/// 验证 10-bit `P010 → BGRA8`（SIMD）在 BT.709 Limited/Full 及自定义字节步长下的精确还原与短缓冲拒绝。
+#[test]
+fn p010_to_bgra_preserves_bt709_colors_and_rejects_short_buffer() {
+    let width = 192u32;
+    let height = 96u32;
+    let src_stride = width * 4;
+    let src = make_color_bars_bgra(width, height, src_stride);
+
+    for color_space in [ColorSpace::Bt709Limited, ColorSpace::Bt709Full] {
+        let nv12_layout = Nv12Layout::packed(width, height).expect("valid NV12 layout");
+        let mut nv12 = Vec::new();
+        bgra_to_nv12_into(&src, src_stride, nv12_layout, color_space, &mut nv12)
+            .expect("BGRA -> NV12 must succeed");
+
+        // 将紧凑 8-bit NV12 提升为带 16 字节行尾填充的 P010（高位对齐 u16 小端：sample << 8）
+        let p010_stride = width * 2 + 16;
+        let p010_layout = P010Layout::with_byte_strides(width, height, p010_stride, p010_stride)
+            .expect("valid padded P010 layout");
+        let mut p010 = vec![0xA5u8; p010_layout.total_len];
+        let (nv12_y, nv12_uv) = nv12.split_at(nv12_layout.y_len);
+        for row in 0..height as usize {
+            let dst_row = row * (p010_stride as usize);
+            let src_row = row * (width as usize);
+            for col in 0..width as usize {
+                let le = (u16::from(nv12_y[src_row + col]) << 8).to_le_bytes();
+                p010[dst_row + col * 2] = le[0];
+                p010[dst_row + col * 2 + 1] = le[1];
+            }
+        }
+        for row in 0..(height as usize / 2) {
+            let dst_row = p010_layout.y_len + row * (p010_stride as usize);
+            let src_row = row * (width as usize);
+            for col in 0..width as usize {
+                let le = (u16::from(nv12_uv[src_row + col]) << 8).to_le_bytes();
+                p010[dst_row + col * 2] = le[0];
+                p010[dst_row + col * 2 + 1] = le[1];
+            }
+        }
+
+        let mut u16_scratch = Vec::new();
+        let mut restored = Vec::new();
+        let dst_stride = width * 4 + 16;
+        p010_to_bgra_into(
+            &p010,
+            p010_layout,
+            color_space,
+            dst_stride,
+            &mut u16_scratch,
+            &mut restored,
+        )
+        .expect("P010 -> BGRA must succeed");
+
+        let (max_err, mean_err) =
+            measure_bgra_error(&src, src_stride, &restored, dst_stride, width, height, true);
+        assert!(
+            max_err <= 8 && mean_err <= 2.5,
+            "{color_space:?} P010 -> BGRA 误差过大：max={max_err}, mean={mean_err:.2}"
+        );
+
+        // 短缓冲必须显式报错
+        assert!(
+            p010_to_bgra_into(
+                &p010[..p010_layout.total_len - 4],
+                p010_layout,
+                color_space,
+                dst_stride,
+                &mut u16_scratch,
+                &mut restored,
+            )
+            .is_err()
+        );
+    }
+}
+
+/// 验证 4:4:4 `AYUV → BGRA8` 在 BT.709 / BT.601 全部四种色彩空间下的 1px 锐利还原与短缓冲拒绝。
+#[test]
+fn ayuv_to_bgra_preserves_1px_sharp_bt709_colors_and_rejects_short_buffer() {
+    let width = 128u32;
+    let height = 64u32;
+    let src_stride = width * 4;
+    let mut src = vec![0u8; (src_stride as usize) * (height as usize)];
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let off = y * (src_stride as usize) + x * 4;
+            if x % 2 == 0 {
+                src[off..off + 4].copy_from_slice(&[20, 20, 235, 255]);
+            } else {
+                src[off..off + 4].copy_from_slice(&[235, 30, 20, 255]);
+            }
+        }
+    }
+
+    for color_space in [
+        ColorSpace::Bt709Limited,
+        ColorSpace::Bt709Full,
+        ColorSpace::Bt601Limited,
+        ColorSpace::Bt601Full,
+    ] {
+        let yuv_layout = Yuv444Layout::packed(width, height).expect("valid YUV444 layout");
+        let mut yuv444 = Vec::new();
+        bgra_to_yuv444_into(&src, src_stride, yuv_layout, color_space, &mut yuv444)
+            .expect("BGRA -> YUV444 must succeed");
+
+        let plane_len = (width as usize) * (height as usize);
+        let ayuv_stride = width * 4 + 16;
+        let ayuv_layout = AyuvLayout::with_stride(width, height, ayuv_stride).expect("valid AYUV");
+        let mut ayuv = vec![0x5Au8; ayuv_layout.total_len];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let idx = y * (width as usize) + x;
+                let dst = y * (ayuv_stride as usize) + x * 4;
+                ayuv[dst] = yuv444[plane_len * 2 + idx]; // V
+                ayuv[dst + 1] = yuv444[plane_len + idx]; // U
+                ayuv[dst + 2] = yuv444[idx]; // Y
+                ayuv[dst + 3] = 255; // A
+            }
+        }
+
+        let mut restored = Vec::new();
+        let dst_stride = width * 4 + 8;
+        ayuv_to_bgra_into(&ayuv, ayuv_layout, color_space, dst_stride, &mut restored)
+            .expect("AYUV -> BGRA must succeed");
+
+        let (max_err, mean_err) = measure_bgra_error(
+            &src, src_stride, &restored, dst_stride, width, height, false,
+        );
+        assert!(
+            max_err <= 8 && mean_err <= 2.5,
+            "{color_space:?} AYUV -> BGRA 1px 误差过大：max={max_err}, mean={mean_err:.2}"
+        );
+
+        assert!(
+            ayuv_to_bgra_into(
+                &ayuv[..ayuv_layout.total_len - 20],
+                ayuv_layout,
+                color_space,
+                dst_stride,
+                &mut restored,
+            )
+            .is_err()
+        );
+    }
 }

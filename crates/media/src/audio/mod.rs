@@ -15,7 +15,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cpal::traits::HostTrait;
 use nndesk_application::{AppError, ports::media::AudioFrame};
+
+/// 探测本机是否存在可用于系统环回或麦克风采集的音频端点（避免无声卡主机虚报音频能力）。
+pub fn has_audio_capture_endpoint() -> bool {
+    let host = cpal::default_host();
+    host.default_output_device().is_some() || host.default_input_device().is_some()
+}
+
+/// 探测本机是否存在可用于远程声音播放的默认输出音频端点。
+pub fn has_audio_playback_endpoint() -> bool {
+    cpal::default_host().default_output_device().is_some()
+}
 
 /// 音频设备热重绑最小重试退避间隔（防止全部音频输出拔出时忙等占满 CPU）。
 pub const DEFAULT_AUDIO_REBIND_BACKOFF: Duration = Duration::from_millis(250);

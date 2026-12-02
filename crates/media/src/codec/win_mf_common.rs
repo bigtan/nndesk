@@ -6,6 +6,7 @@ use std::{
     cell::RefCell,
     mem::size_of,
     ptr,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -21,7 +22,7 @@ use windows::{
             MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
             MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
             MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-            MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint, MFShutdown, MFStartup,
+            MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint, MFStartup,
             MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
             MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
             MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
@@ -74,30 +75,27 @@ pub fn ensure_thread_com_initialized() -> Result<(), AppError> {
     })
 }
 
-/// Media Foundation 进程级引用计数守卫（配对 `MFStartup`/`MFShutdown`，可安全跨线程析构；
-/// COM 套间由 `ensure_thread_com_initialized` 按线程独立配对管理）。
+/// Media Foundation 进程级单例初始化守卫：
+/// - 每条访问线程均通过 `ensure_thread_com_initialized` 完成 COM 初始化与线程退出配对释放；
+/// - `MFStartup` 在进程生命周期内仅初始化一次且不将平台引用计数降回 0，
+///   规避 Windows 10/11 `MFShutdown(1->0)` 卸载 RTWorkQ/厂商 MFT 工厂后再次 `MFStartup` + `MFTEnumEx`
+///   触发 `0xc0000005`（STATUS_ACCESS_VIOLATION）的已知平台缺陷（与 Chromium / OBS 实践一致）。
 pub struct MfRuntimeGuard {
     _private: (),
 }
 
 impl MfRuntimeGuard {
-    /// 确保当前线程 COM 就绪并递增 Media Foundation 进程引用计数。
+    /// 确保当前线程 COM 就绪且进程级 Media Foundation 平台已完成一次性初始化。
     pub fn acquire() -> Result<Self, AppError> {
         ensure_thread_com_initialized()?;
-        // SAFETY: `MFStartup` 与 `MFShutdown` 为进程级线程安全引用计数 API。
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
-            .map_err(|err| AppError::Media(format!("MFStartup 失败：{err}")))?;
+        static MF_PLATFORM_READY: OnceLock<Result<(), String>> = OnceLock::new();
+        let init = MF_PLATFORM_READY.get_or_init(|| {
+            // SAFETY: 进程级一次性调用 `MFStartup`，确保后续 MFT 枚举与硬编解码器可安全反复启停。
+            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
+                .map_err(|err| format!("MFStartup 失败：{err}"))
+        });
+        init.clone().map_err(AppError::Media)?;
         Ok(Self { _private: () })
-    }
-}
-
-impl Drop for MfRuntimeGuard {
-    fn drop(&mut self) {
-        // SAFETY: 与 `acquire` 中的 `MFStartup` 严格配对；该字段必须位于编解码器结构体最末位，
-        // 确保所有 COM/MF/D3D11 接口全部释放后再递减 MF 平台引用计数。
-        unsafe {
-            let _ = MFShutdown();
-        }
     }
 }
 
