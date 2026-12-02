@@ -236,8 +236,21 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
 
     fn set_host_muted(&self, muted: bool) -> Result<(), String> {
-        self.spawn_control(ControlMessage::MuteHostAudio { muted }, "set_host_muted")?;
-        self.session.host_muted.store(muted, Ordering::Relaxed);
+        let transport = self
+            .session
+            .active_transport()
+            .ok_or_else(|| "当前会话尚未建立连接".to_owned())?;
+        self.session.begin_host_mute_request(muted);
+        let session = Arc::clone(&self.session);
+        self.session.runtime.spawn(async move {
+            if let Err(err) = transport
+                .send_control(&ControlMessage::MuteHostAudio { muted })
+                .await
+            {
+                warn!(action = "set_host_muted", "发送会话控制消息失败：{err}");
+                session.apply_host_mute_ack(false);
+            }
+        });
         Ok(())
     }
 

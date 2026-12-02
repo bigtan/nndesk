@@ -34,6 +34,14 @@ use crate::viewer_pumps::start_viewer_pipelines;
 /// 单会话待消费 `SystemControlAck` 队列上限，避免极端异常场景下内存无限增长。
 const MAX_PENDING_CONTROL_ACKS: usize = 64;
 
+/// 主控端远端静音状态追踪器：记录最近一次经远端权威 `SystemControlAck` 确认的静音态，
+/// 以及有序在途请求队列；当某次静音/取消静音请求被远端拒绝或发送失败时，精确恢复到上次已确认态。
+#[derive(Debug, Default)]
+struct HostMuteTracker {
+    confirmed: bool,
+    pending: VecDeque<bool>,
+}
+
 /// 读取当前生效跨平台 macOS 修饰键映射的回调类型。
 pub type MacKeyMappingReader = Arc<dyn Fn() -> MacKeyMapping + Send + Sync>;
 
@@ -91,6 +99,7 @@ pub struct LiveViewerSession {
     pub(crate) audio_enabled: AtomicBool,
     pub(crate) clipboard_sync: AtomicBool,
     pub(crate) host_muted: AtomicBool,
+    host_mute_tracker: Mutex<HostMuteTracker>,
     pub(crate) mic_passthrough: AtomicBool,
     pub(crate) uac_warning: AtomicBool,
     pub(crate) actual_width: AtomicU32,
@@ -148,6 +157,7 @@ impl LiveViewerSession {
             audio_enabled: AtomicBool::new(audio_enabled),
             clipboard_sync: AtomicBool::new(clipboard_sync),
             host_muted: AtomicBool::new(false),
+            host_mute_tracker: Mutex::new(HostMuteTracker::default()),
             mic_passthrough: AtomicBool::new(false),
             uac_warning: AtomicBool::new(false),
             actual_width: AtomicU32::new(0),
@@ -286,6 +296,43 @@ impl LiveViewerSession {
         self.host_muted.load(Ordering::Relaxed)
     }
 
+    /// 登记一次新的远端静音/取消静音在途请求，并同步乐观更新本地展示态，待权威回执到达后定稿或回滚。
+    pub(crate) fn begin_host_mute_request(&self, muted: bool) {
+        let mut tracker = self
+            .host_mute_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        tracker.pending.push_back(muted);
+        self.host_muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// 应用远端 `MuteHostAudio` 权威回执：接受时推进已确认状态，拒绝时按上次已确认状态回滚（避免取消静音失败被误写为 `false`）。
+    pub fn apply_host_mute_ack(&self, accepted: bool) -> bool {
+        let mut tracker = self
+            .host_mute_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let requested = tracker.pending.pop_front();
+        if accepted {
+            tracker.confirmed =
+                requested.unwrap_or_else(|| self.host_muted.load(Ordering::Relaxed));
+        }
+        let effective = tracker.pending.back().copied().unwrap_or(tracker.confirmed);
+        self.host_muted.store(effective, Ordering::Relaxed);
+        effective
+    }
+
+    /// 建链/重连或断开时重置远端静音状态与在途请求队列，避免跨代次会话残留旧状态。
+    pub(crate) fn reset_host_mute_state(&self) {
+        let mut tracker = self
+            .host_mute_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        tracker.confirmed = false;
+        tracker.pending.clear();
+        self.host_muted.store(false, Ordering::Relaxed);
+    }
+
     /// 返回被控端是否触发 UAC / 安全桌面访问拒绝提示（供会话窗顶部告警条消费）。
     pub fn uac_warning(&self) -> bool {
         self.uac_warning.load(Ordering::Relaxed)
@@ -361,6 +408,7 @@ impl LiveViewerSession {
         deadline: ShutdownDeadline,
     ) -> Result<ViewerSessionSnapshot, AppError> {
         self.clear_remote_failure();
+        self.reset_host_mute_state();
         let snapshot = self
             .connect_or_reconnect_with_fallback(false, "", deadline)
             .await?;
@@ -375,6 +423,7 @@ impl LiveViewerSession {
         deadline: ShutdownDeadline,
     ) -> Result<ViewerSessionSnapshot, AppError> {
         self.clear_remote_failure();
+        self.reset_host_mute_state();
         self.stop_active_pipelines(deadline).await;
         let snapshot = self
             .connect_or_reconnect_with_fallback(true, reason, deadline)

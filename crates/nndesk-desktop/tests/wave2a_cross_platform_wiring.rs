@@ -177,7 +177,10 @@ impl InputInjector for OrderedInputRecorder {
 }
 
 /// 模拟跨平台宿主机电源控制端口（支持静音、显式拒绝隐私黑屏以验证 `SystemControlAck` 真实失败回执）。
-struct MockCrossPlatformPowerPort;
+#[derive(Default)]
+struct MockCrossPlatformPowerPort {
+    fail_mute_audio: AtomicBool,
+}
 
 impl HostPowerControlPort for MockCrossPlatformPowerPort {
     fn capabilities(&self) -> HostPlatformCapabilities {
@@ -210,6 +213,11 @@ impl HostPowerControlPort for MockCrossPlatformPowerPort {
     }
 
     fn set_host_audio_muted(&self, _muted: bool) -> Result<(), AppError> {
+        if self.fail_mute_audio.load(Ordering::Acquire) {
+            return Err(AppError::PermissionDenied(
+                "模拟音频后端拒绝切换静音状态".to_owned(),
+            ));
+        }
         Ok(())
     }
 }
@@ -301,7 +309,7 @@ async fn fifo_reliable_input_pump_preserves_strict_order() {
         orchestrator: Arc::clone(&host_orch),
         file_transfer: Arc::new(FileTransferService::new()),
         clipboard: None,
-        system_control: Arc::new(MockCrossPlatformPowerPort),
+        system_control: Arc::new(MockCrossPlatformPowerPort::default()),
         displays: vec![DisplayInfo {
             id: 0,
             name: "Primary".to_owned(),
@@ -511,7 +519,7 @@ async fn six_digit_unattended_password_and_preferred_display_id_take_effect() {
         orchestrator: Arc::clone(&host_orch),
         file_transfer: Arc::new(FileTransferService::new()),
         clipboard: None,
-        system_control: Arc::new(MockCrossPlatformPowerPort),
+        system_control: Arc::new(MockCrossPlatformPowerPort::default()),
         displays,
         download_dir: dl_dir,
         download_dir_resolver: Arc::new(move || dl_res.clone()),
@@ -633,7 +641,7 @@ async fn streaming_large_file_transfer_and_system_control_ack_roundtrip() {
         )
         .expect("host orch"),
     );
-    let mock_power = Arc::new(MockCrossPlatformPowerPort);
+    let mock_power = Arc::new(MockCrossPlatformPowerPort::default());
     host_orch.set_platform_capabilities(mock_power.capabilities());
     let pin = host_orch
         .rotate_temporary_pin([4, 3, 2, 1, 8, 7, 6, 5], Utc::now(), 300, false)
@@ -648,7 +656,7 @@ async fn streaming_large_file_transfer_and_system_control_ack_roundtrip() {
         orchestrator: Arc::clone(&host_orch),
         file_transfer: Arc::new(FileTransferService::new()),
         clipboard: None,
-        system_control: mock_power,
+        system_control: Arc::clone(&mock_power) as Arc<dyn HostPowerControlPort>,
         displays: vec![DisplayInfo {
             id: 0,
             name: "DP-1".to_owned(),
@@ -736,6 +744,10 @@ async fn streaming_large_file_transfer_and_system_control_ack_roundtrip() {
         .find(|a| a.action == SystemControlKind::MuteHostAudio)
         .expect("mute ack");
     assert!(mute_ack.accepted, "宿主机静音应收到 accepted=true");
+    assert!(
+        viewer.is_host_muted(),
+        "静音请求被接受后本地状态应保持 true"
+    );
     let privacy_ack = received_acks
         .iter()
         .find(|a| a.action == SystemControlKind::PrivacyScreen)
@@ -744,6 +756,72 @@ async fn streaming_large_file_transfer_and_system_control_ack_roundtrip() {
         !privacy_ack.accepted && privacy_ack.detail.is_some(),
         "不支持隐私屏时必须收到 accepted=false 及可读原因，零假成功"
     );
+
+    // 1.1 取消静音被远端拒绝时，必须回滚至上次已确认态 true（严禁硬编码回滚为 false）
+    mock_power.fail_mute_audio.store(true, Ordering::Release);
+    bridge.set_host_muted(false).expect("send unmute");
+    let unmute_reject_ack = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(ack) = bridge
+                .poll_system_control_acks()
+                .into_iter()
+                .find(|a| a.action == SystemControlKind::MuteHostAudio)
+            {
+                break ack;
+            }
+            assert!(Instant::now() < deadline, "未收到取消静音拒绝回执");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert!(!unmute_reject_ack.accepted);
+    assert!(
+        viewer.is_host_muted(),
+        "取消静音被拒时必须恢复为上次已确认静音态 true"
+    );
+
+    // 1.2 取消静音成功后确认态变为 false；随后再次静音被拒时应回滚为 false
+    mock_power.fail_mute_audio.store(false, Ordering::Release);
+    bridge.set_host_muted(false).expect("send unmute ok");
+    let unmute_ok_ack = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(ack) = bridge
+                .poll_system_control_acks()
+                .into_iter()
+                .find(|a| a.action == SystemControlKind::MuteHostAudio)
+            {
+                break ack;
+            }
+            assert!(Instant::now() < deadline, "未收到取消静音成功回执");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert!(unmute_ok_ack.accepted);
+    assert!(!viewer.is_host_muted());
+
+    mock_power.fail_mute_audio.store(true, Ordering::Release);
+    bridge.set_host_muted(true).expect("send mute fail");
+    let mute_reject_ack = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(ack) = bridge
+                .poll_system_control_acks()
+                .into_iter()
+                .find(|a| a.action == SystemControlKind::MuteHostAudio)
+            {
+                break ack;
+            }
+            assert!(Instant::now() < deadline, "未收到静音拒绝回执");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert!(!mute_reject_ack.accepted);
+    assert!(
+        !viewer.is_host_muted(),
+        "静音请求被拒时必须恢复为上次已确认非静音态 false"
+    );
+    mock_power.fail_mute_audio.store(false, Ordering::Release);
 
     // 2. 验证 64 KiB 分块流式上传 (>320 KiB 非对齐大小) 与接收端增量 BLAKE3 落盘
     let src_path = temp.path().join("streaming_payload_320k.bin");
