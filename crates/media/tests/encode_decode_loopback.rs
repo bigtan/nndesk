@@ -19,6 +19,44 @@ use nndesk_media::{
 };
 use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
 
+/// 运行时探测是否存在非软件渲染器的物理 GPU 适配器：
+/// Windows 下通过 DXGI 过滤 `DXGI_ADAPTER_FLAG_SOFTWARE`（如无 GPU CI VM 的 Microsoft Basic Render Driver），
+/// 避免仅注册了软件/虚拟 MFT 时在硬编硬解测试中误报崩溃；非 Windows 平台由 `probe_local_codecs()` 决定。
+#[cfg(windows)]
+fn has_physical_gpu_adapter() -> bool {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
+    };
+
+    // SAFETY: 通过 DXGI 只读枚举当前系统显示适配器并检查硬件标志位。
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return false;
+        };
+        let mut idx = 0u32;
+        loop {
+            let adapter = match factory.EnumAdapters1(idx) {
+                Ok(adapter) => adapter,
+                Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(_) => break,
+            };
+            idx += 1;
+            if let Ok(desc) = adapter.GetDesc1()
+                && (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) == 0
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 非 Windows 平台由 `probe_local_codecs()` 如实反映本机硬件编解码器可用性，无需 DXGI 适配器探测。
+#[cfg(not(windows))]
+fn has_physical_gpu_adapter() -> bool {
+    true
+}
+
 /// 生成带动态位移亮块的 BGRA8 合成测试帧，用于检验真实编解码后色彩与分辨率正确还原。
 fn make_synthetic_frame(width: u32, height: u32, frame_idx: u32) -> CapturedFrame {
     let stride = width * 4;
@@ -169,7 +207,11 @@ fn openh264_software_encode_decode_loopback() {
 #[test]
 fn hardware_h264_encode_decode_loopback_when_available() {
     let report = probe_local_codecs();
-    if !report.has_hardware_encoder() {
+    let has_h264_hw_enc = report
+        .best_encoder(VideoCodecKind::H264)
+        .is_some_and(|d| d.is_hardware);
+    if !has_physical_gpu_adapter() || !has_h264_hw_enc {
+        eprintln!("skip: 当前环境无物理 GPU 或 H.264 硬件编码器，跳过硬件 H.264 编解码环回测试");
         return;
     }
 
@@ -189,7 +231,9 @@ fn hardware_h264_encode_decode_loopback_when_available() {
         EncoderFactory::create(VideoCodecKind::H264, cfg.clone(), true)
             .expect("H.264 encoder creation must succeed");
     if !encoder.is_hardware() {
-        println!("本机 H.264 硬件编码激活未成功，已优雅降级至 {enc_backend:?}");
+        eprintln!(
+            "skip: 本机 H.264 硬件编码激活未成功，已优雅降级至 {enc_backend:?}，跳过硬件环回断言"
+        );
         return;
     }
     let (dec_backend, mut decoder) = DecoderFactory::create(VideoCodecKind::H264, true)
@@ -265,7 +309,10 @@ fn hardware_hevc_encode_decode_loopback_when_available() {
     let has_hevc_dec = report
         .best_decoder(VideoCodecKind::Hevc)
         .is_some_and(|d| d.is_hardware);
-    if !has_hevc_enc || !has_hevc_dec {
+    if !has_physical_gpu_adapter() || !has_hevc_enc || !has_hevc_dec {
+        eprintln!(
+            "skip: 当前环境无物理 GPU 或缺少 HEVC 硬件编解码器（enc={has_hevc_enc}, dec={has_hevc_dec}），跳过硬件 HEVC 编解码环回测试"
+        );
         return;
     }
 
@@ -472,7 +519,16 @@ fn host_and_viewer_media_runners_loopback_and_clean_shutdown() {
 #[test]
 fn hardware_runners_cross_thread_move_and_shutdown_cleanly() {
     let report = probe_local_codecs();
-    if !report.has_hardware_encoder() || !report.has_hardware_decoder() {
+    let has_h264_hw_enc = report
+        .best_encoder(VideoCodecKind::H264)
+        .is_some_and(|d| d.is_hardware);
+    let has_h264_hw_dec = report
+        .best_decoder(VideoCodecKind::H264)
+        .is_some_and(|d| d.is_hardware);
+    if !has_physical_gpu_adapter() || !has_h264_hw_enc || !has_h264_hw_dec {
+        eprintln!(
+            "skip: 当前环境无物理 GPU 或缺少 H.264 硬件编解码器（enc={has_h264_hw_enc}, dec={has_h264_hw_dec}），跳过跨线程硬件媒体管线回归测试"
+        );
         return;
     }
 
@@ -499,6 +555,11 @@ fn hardware_runners_cross_thread_move_and_shutdown_cleanly() {
     let (_, decoder) =
         DecoderFactory::create(VideoCodecKind::H264, true).expect("cross-thread HW H.264 decoder");
     if !encoder.is_hardware() || !decoder.is_hardware() {
+        eprintln!(
+            "skip: 跨线程 H.264 编解码器已回退至软件路径（enc_hw={}, dec_hw={}），跳过硬件管线断言",
+            encoder.is_hardware(),
+            decoder.is_hardware()
+        );
         return;
     }
 

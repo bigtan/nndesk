@@ -153,13 +153,13 @@ mod win_vram_perf {
     use super::*;
 
     use nndesk_media::{
-        D3d11VideoColorConverter, GpuCaptureOutcome, MfHardwareEncoder,
+        CodecBackendKind, D3d11VideoColorConverter, GpuCaptureOutcome, MfHardwareEncoder,
         capture::win_dxgi::DxgiScreenCapturer, probe_hardware_encoder_format_support,
-        texture_belongs_to_device,
+        probe_local_codecs, texture_belongs_to_device,
     };
     use windows::{
         Win32::Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
+            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
             Direct3D11::{
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
@@ -168,35 +168,74 @@ mod win_vram_perf {
                 D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
                 ID3D11Resource, ID3D11Texture2D,
             },
-            Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+            Dxgi::{
+                Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
+                IDXGIFactory1,
+            },
         },
         core::Interface,
     };
 
-    /// 创建独立的硬件 D3D11 设备（用于测试跨设备显存纹理回退路径）。
-    fn create_standalone_d3d11_device() -> (ID3D11Device, ID3D11DeviceContext) {
+    /// 枚举物理 DXGI 硬件适配器并尝试创建支持视频加速的独立 D3D11 设备。
+    /// 无物理 GPU（例如仅含 Microsoft Basic Render Driver 的 CI 虚拟机）时返回 `None`，
+    /// 避免在软件渲染器上误报硬件视频管线失败，同时保证真机仍走严格硬件断言。
+    fn try_create_hardware_d3d11_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-        let mut device = None;
-        let mut context = None;
-        // SAFETY: 标准 Win32 硬件 D3D11 设备创建。
+        // SAFETY: 通过 DXGI 只读枚举物理硬件适配器并创建支持 BGRA 与视频处理的 D3D11 设备。
         unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .expect("创建独立 D3D11 设备成功");
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let mut idx = 0u32;
+            loop {
+                let adapter = match factory.EnumAdapters1(idx) {
+                    Ok(adapter) => adapter,
+                    Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(_) => break,
+                };
+                idx += 1;
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                    continue;
+                }
+                let mut device = None;
+                let mut context = None;
+                if D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .is_ok()
+                    && let (Some(device), Some(context)) = (device, context)
+                {
+                    return Some((device, context));
+                }
+            }
         }
-        (
-            device.expect("返回有效 ID3D11Device"),
-            context.expect("返回有效 ID3D11DeviceContext"),
-        )
+        None
+    }
+
+    /// 探测本机是否存在指定编码标准的 Windows Media Foundation 硬件 MFT 编码器（排除仅原生 NVENC 路径）。
+    fn has_mf_hardware_encoder(codec: VideoCodecKind) -> bool {
+        probe_local_codecs().encoders.iter().any(|entry| {
+            entry.codec == codec
+                && entry.is_hardware
+                && entry.backend != CodecBackendKind::NvencNative
+        })
+    }
+
+    /// 探测本机是否存在指定编码标准的硬件解码器，供 VRAM 硬解环回压测前做无 GPU 环境识别。
+    fn has_hardware_decoder(codec: VideoCodecKind) -> bool {
+        probe_local_codecs()
+            .best_decoder(codec)
+            .is_some_and(|entry| entry.is_hardware)
     }
 
     /// 在指定 D3D11 设备上创建并初始化 BGRA8 显存纹理。
@@ -297,7 +336,12 @@ mod win_vram_perf {
     fn benchmark_300_frames_vram_gpu_vs_simd_conversion() {
         let width = 1920u32;
         let height = 1080u32;
-        let (device, context) = create_standalone_d3d11_device();
+        let Some((device, context)) = try_create_hardware_d3d11_device() else {
+            eprintln!(
+                "skip: 当前环境无物理 DXGI 硬件适配器或不支持 D3D11 视频处理器，跳过 300 帧 VRAM GPU vs SIMD 色彩转换基准测试"
+            );
+            return;
+        };
         let bgra = make_motion_pattern_bgra(width, height, 0);
         let gpu_bgra = create_bgra_gpu_texture(&device, width, height, &bgra);
 
@@ -362,6 +406,16 @@ mod win_vram_perf {
 
     /// 在本机真实 GPU 上执行指定编码标准（H.264 / HEVC）的 300 帧 VRAM 零拷贝编码 → D3D11VA 硬解环回压测。
     fn run_300_frame_vram_loopback(codec: VideoCodecKind) {
+        if try_create_hardware_d3d11_device().is_none()
+            || !has_mf_hardware_encoder(codec)
+            || !has_hardware_decoder(codec)
+        {
+            eprintln!(
+                "skip: 当前环境缺少 {codec:?} Windows MF 硬件编解码器或物理 D3D11 适配器，跳过 300 帧 VRAM 零拷贝环回压测"
+            );
+            return;
+        }
+
         let width = 1920u32;
         let height = 1080u32;
         let cfg = EncoderConfig {
@@ -473,6 +527,17 @@ mod win_vram_perf {
     /// 验证跨设备/异适配器 `ID3D11Texture2D` 传入 `encode_d3d11_texture` 时无缝回退至 SIMD 路径，不黑屏不崩溃。
     #[test]
     fn vram_cross_device_texture_falls_back_cleanly_to_simd() {
+        if !has_mf_hardware_encoder(VideoCodecKind::H264) {
+            eprintln!(
+                "skip: 当前环境缺少 H.264 Windows MF 硬件编码器，跳过跨设备显存纹理回退 SIMD 测试"
+            );
+            return;
+        }
+        let Some((foreign_dev, _foreign_ctx)) = try_create_hardware_d3d11_device() else {
+            eprintln!("skip: 当前环境无物理 DXGI 硬件适配器，跳过跨设备显存纹理回退 SIMD 测试");
+            return;
+        };
+
         let width = 640u32;
         let height = 360u32;
         let cfg = EncoderConfig {
@@ -488,7 +553,6 @@ mod win_vram_perf {
             MfHardwareEncoder::new(VideoCodecKind::H264, cfg).expect("激活 H.264 硬件编码器成功");
         let enc_dev = encoder.d3d11_device().expect("编码器绑定 D3D11 设备");
 
-        let (foreign_dev, _foreign_ctx) = create_standalone_d3d11_device();
         let bgra = make_motion_pattern_bgra(width, height, 3);
         let foreign_tex = create_bgra_gpu_texture(&foreign_dev, width, height, &bgra);
         assert!(
@@ -571,6 +635,16 @@ mod win_vram_perf {
     /// 验证 4:4:4 锐利办公模式与 10-bit HEVC 在真实硬件上的探测、协商及安全降级（元数据如实上报）。
     #[test]
     fn high_fidelity_444_and_10bit_negotiate_or_downgrade_safely() {
+        let has_gpu = try_create_hardware_d3d11_device().is_some();
+        let has_h264_mf = has_mf_hardware_encoder(VideoCodecKind::H264);
+        let has_hevc_mf = has_mf_hardware_encoder(VideoCodecKind::Hevc);
+        if !has_gpu || (!has_h264_mf && !has_hevc_mf) {
+            eprintln!(
+                "skip: 当前环境无物理 D3D11 硬件适配器或 Windows MF 硬件编码器，跳过 4:4:4 / 10-bit 协商降级测试"
+            );
+            return;
+        }
+
         let h264_support = probe_hardware_encoder_format_support(VideoCodecKind::H264);
         let hevc_support = probe_hardware_encoder_format_support(VideoCodecKind::Hevc);
         println!(
@@ -580,20 +654,6 @@ mod win_vram_perf {
         let width = 640u32;
         let height = 360u32;
         let bgra = make_motion_pattern_bgra(width, height, 1);
-
-        // 1. 请求 4:4:4 高码率锐利办公模式（支持则启用 AYUV，不支持则安全降级至 NV12 高锐度调优）。
-        let cfg_444 = EncoderConfig {
-            width,
-            height,
-            target_fps: 60,
-            bitrate_kbps: 25_000,
-            chroma: ChromaSubsampling::Yuv444,
-            color_depth: ColorDepth::Bit8,
-            intra_refresh: false,
-        };
-        let mut enc_444 = MfHardwareEncoder::new(VideoCodecKind::H264, cfg_444)
-            .expect("4:4:4 请求应协商或降级成功");
-        let neg_444 = enc_444.negotiated_format();
         let cpu_frame = nndesk_application::ports::media::CapturedFrame {
             display_id: 0,
             width,
@@ -602,49 +662,82 @@ mod win_vram_perf {
             pixel_format: PixelFormat::Bgra8,
             capture_timestamp_us: 1000,
             dirty_rects: Vec::new(),
-            data: bgra.clone(),
+            data: bgra,
             cursor: None,
         };
-        let mut out_444 = Vec::new();
-        let meta_444 = enc_444
-            .encode(&cpu_frame, &mut out_444)
-            .expect("4:4:4 协商/降级后首帧编码成功");
-        assert_eq!(meta_444.is_chroma_444, neg_444.is_chroma_444());
-        assert!(!out_444.is_empty(), "4:4:4 协商/降级首帧应产出非空码流");
+
+        // 1. 请求 4:4:4 高码率锐利办公模式（支持则启用 AYUV，不支持则安全降级至 NV12 高锐度调优）。
+        if has_h264_mf {
+            let cfg_444 = EncoderConfig {
+                width,
+                height,
+                target_fps: 60,
+                bitrate_kbps: 25_000,
+                chroma: ChromaSubsampling::Yuv444,
+                color_depth: ColorDepth::Bit8,
+                intra_refresh: false,
+            };
+            let mut enc_444 = MfHardwareEncoder::new(VideoCodecKind::H264, cfg_444)
+                .expect("4:4:4 请求应协商或降级成功");
+            let neg_444 = enc_444.negotiated_format();
+            let mut out_444 = Vec::new();
+            let meta_444 = enc_444
+                .encode(&cpu_frame, &mut out_444)
+                .expect("4:4:4 协商/降级后首帧编码成功");
+            assert_eq!(meta_444.is_chroma_444, neg_444.is_chroma_444());
+            assert!(!out_444.is_empty(), "4:4:4 协商/降级首帧应产出非空码流");
+            println!(
+                "[NEGOTIATED] 4:4:4 request -> {neg_444:?} (bytes={})",
+                out_444.len()
+            );
+        } else {
+            eprintln!("skip: 当前环境无 H.264 MF 硬件编码器，跳过 H.264 4:4:4 协商降级验证");
+        }
 
         // 2. 请求 HEVC 10-bit HDR 模式（支持则启用 P010，不支持则安全降级至 8-bit NV12）。
-        let cfg_10bit = EncoderConfig {
-            width,
-            height,
-            target_fps: 60,
-            bitrate_kbps: 20_000,
-            chroma: ChromaSubsampling::Yuv420,
-            color_depth: ColorDepth::Bit10,
-            intra_refresh: false,
-        };
-        let mut enc_10bit = MfHardwareEncoder::new(VideoCodecKind::Hevc, cfg_10bit)
-            .expect("HEVC 10-bit 请求应协商或降级成功");
-        let neg_10bit = enc_10bit.negotiated_format();
-        let mut out_10bit = Vec::new();
-        let meta_10bit = enc_10bit
-            .encode(&cpu_frame, &mut out_10bit)
-            .expect("HEVC 10-bit 协商/降级后首帧编码成功");
-        assert_eq!(meta_10bit.is_hdr10, neg_10bit.is_hdr10());
-        assert!(
-            !out_10bit.is_empty(),
-            "HEVC 10-bit 协商/降级首帧应产出非空码流"
-        );
-
-        println!(
-            "[NEGOTIATED] 4:4:4 request -> {neg_444:?} (bytes={}) | 10-bit HEVC request -> {neg_10bit:?} (bytes={})",
-            out_444.len(),
-            out_10bit.len()
-        );
+        if has_hevc_mf {
+            let cfg_10bit = EncoderConfig {
+                width,
+                height,
+                target_fps: 60,
+                bitrate_kbps: 20_000,
+                chroma: ChromaSubsampling::Yuv420,
+                color_depth: ColorDepth::Bit10,
+                intra_refresh: false,
+            };
+            let mut enc_10bit = MfHardwareEncoder::new(VideoCodecKind::Hevc, cfg_10bit)
+                .expect("HEVC 10-bit 请求应协商或降级成功");
+            let neg_10bit = enc_10bit.negotiated_format();
+            let mut out_10bit = Vec::new();
+            let meta_10bit = enc_10bit
+                .encode(&cpu_frame, &mut out_10bit)
+                .expect("HEVC 10-bit 协商/降级后首帧编码成功");
+            assert_eq!(meta_10bit.is_hdr10, neg_10bit.is_hdr10());
+            assert!(
+                !out_10bit.is_empty(),
+                "HEVC 10-bit 协商/降级首帧应产出非空码流"
+            );
+            println!(
+                "[NEGOTIATED] 10-bit HEVC request -> {neg_10bit:?} (bytes={})",
+                out_10bit.len()
+            );
+        } else {
+            eprintln!("skip: 当前环境无 HEVC MF 硬件编码器，跳过 HEVC 10-bit 协商降级验证");
+        }
     }
 
     /// 验证 `DxgiScreenCapturer::new_with_device` 与 `capture_gpu_frame` 在真实桌面的同设备绑定与零崩溃采集。
     #[test]
     fn dxgi_shared_device_gpu_capture_smoke() {
+        if try_create_hardware_d3d11_device().is_none()
+            || !has_mf_hardware_encoder(VideoCodecKind::H264)
+        {
+            eprintln!(
+                "skip: 当前环境无物理 D3D11 硬件适配器或 H.264 MF 硬件编码器，跳过 DXGI 共享设备 GPU 采集冒烟测试"
+            );
+            return;
+        }
+
         let cfg = EncoderConfig {
             width: 1280,
             height: 720,
