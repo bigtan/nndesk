@@ -37,7 +37,7 @@ impl MainConsoleView {
         cx.notify();
     }
 
-    /// 切换导航目标并收起残留的设备上下文浮层；进入账号或设置前记住原页面便于顶部按钮二次切回。
+    /// 切换导航目标并收起残留的设备上下文浮层与右侧抽屉；进入账号或设置前记住原页面便于顶部按钮二次切回。
     pub(crate) fn select_nav(&mut self, nav: ConsoleNav, cx: &mut Context<Self>) {
         let is_top_panel = matches!(nav, ConsoleNav::Settings | ConsoleNav::Account);
         if !is_top_panel {
@@ -48,6 +48,8 @@ impl MainConsoleView {
         self.active_nav = nav;
         self.device_menu_open = false;
         self.more_actions_open = false;
+        self.file_drawer_open = false;
+        self.port_forward_drawer_open = false;
         cx.notify();
     }
 
