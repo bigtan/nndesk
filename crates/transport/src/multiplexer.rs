@@ -47,6 +47,7 @@ const BULK_OVERLOAD_ERROR_CODE: u32 = 0x1004;
 const BULK_ACCEPT_QUEUE_CAPACITY: usize = 32;
 const BI_STREAM_TAG_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const BULK_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(1);
+const CONTROL_CLOSE_FLUSH_BUDGET: Duration = Duration::from_millis(250);
 const MAX_CLOSE_REASON_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,9 +105,17 @@ impl ControlPlane {
         true
     }
 
-    /// 标记控制平面关闭，确保等待就绪的调用立即退出而非永久阻塞。
-    fn mark_closed(&self) {
-        let _ = self.ready_tx.send(ControlState::Closed);
+    /// 仅当控制流尚未建立（`Pending`）时标记关闭以唤醒等待者；
+    /// 已进入 `Ready` 的控制流保持可读，确保对端 `CONNECTION_CLOSE` 到达后仍能完整排空接收缓冲中的末条消息。
+    fn mark_closed_if_pending(&self) {
+        self.ready_tx.send_if_modified(|state| {
+            if *state == ControlState::Pending {
+                *state = ControlState::Closed;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// 等待控制流就绪；若连接在控制流建立前关闭则返回 `Ok(false)`。
@@ -249,7 +258,7 @@ impl Drop for IrohPeerTransport {
     /// 兜底释放后台任务句柄并取消令牌，防止上层直接丢弃连接对象时泄漏协程。
     fn drop(&mut self) {
         self.shutdown.cancel();
-        self.control.mark_closed();
+        self.control.mark_closed_if_pending();
         self.incoming_video.close();
         self.video_notify.notify_waiters();
         self.preempt_notify.notify_waiters();
@@ -423,19 +432,31 @@ impl PeerTransport for IrohPeerTransport {
     }
 
     /// 在给定绝对截止时间内优雅关闭连接与全部后台协程，杜绝僵尸任务残留。
+    ///
+    /// 先在有界短预算内刷空并等待 Plane 0 控制流 FIN 被对端 QUIC 栈确认，再下发 `CONNECTION_CLOSE`，
+    /// 确保断开前最后一条控制消息（如 `AuthResult` 拒绝原因、`ReleaseAllModifiers`、`SessionClosing`）
+    /// 稳定送达对端而不被 `CONNECTION_CLOSE` 抢跑截断。
     async fn close(&self, reason: &str, deadline: Instant) -> Result<(), AppError> {
         let budget = ShutdownDeadline::at(deadline);
-        self.shutdown.cancel();
-        self.control.mark_closed();
-        self.incoming_video.close();
-        self.video_notify.notify_waiters();
-        self.preempt_notify.notify_waiters();
-
-        if let Ok(mut send_guard) = self.control.send.try_lock()
+        let flush_deadline =
+            ShutdownDeadline::from_timeout(CONTROL_CLOSE_FLUSH_BUDGET).earlier(budget);
+        if !flush_deadline.is_expired()
+            && let Ok(mut send_guard) =
+                tokio::time::timeout(flush_deadline.remaining(), self.control.send.lock()).await
             && let Some(send) = send_guard.as_mut()
         {
             let _ = send.finish();
+            let stopped_budget = flush_deadline.remaining();
+            if !stopped_budget.is_zero() {
+                let _ = tokio::time::timeout(stopped_budget, send.stopped()).await;
+            }
         }
+
+        self.shutdown.cancel();
+        self.control.mark_closed_if_pending();
+        self.incoming_video.close();
+        self.video_notify.notify_waiters();
+        self.preempt_notify.notify_waiters();
 
         let reason_bytes = truncate_utf8_bytes(reason, MAX_CLOSE_REASON_BYTES);
         self.conn.close(VarInt::from_u32(0), reason_bytes);
@@ -550,7 +571,7 @@ async fn run_bi_stream_router(
             }
         }
     }
-    control.mark_closed();
+    control.mark_closed_if_pending();
 }
 
 /// 按 UTF-8 字符边界安全截断连接关闭原因字节切片，确保可装入单个 QUIC 关闭帧。

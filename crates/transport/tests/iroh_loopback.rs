@@ -618,3 +618,165 @@ async fn zero_budget_shutdown_still_closes_underlying_endpoint()
     ep.shutdown(Instant::now() + Duration::from_secs(1)).await?;
     Ok(())
 }
+
+/// 回归测试：`send_control` 紧接 `close()` 后，最后一条控制消息（`AuthResult` 拒绝原因、
+/// `ReleaseAllModifiers`、`SessionClosing`）必须 100% 稳定送达对端而不被 `CONNECTION_CLOSE` 截断。
+#[tokio::test]
+async fn close_flushes_final_control_messages_reliably_before_connection_close()
+-> Result<(), Box<dyn std::error::Error>> {
+    let host_ep = IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?;
+    let viewer_ep = IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?;
+    let host_addr = host_ep.local_peer_address()?;
+
+    for round in 0..20 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (viewer_res, host_res) = tokio::join!(
+            viewer_ep.connect(host_addr.clone(), deadline),
+            host_ep.accept()
+        );
+        let viewer = viewer_res?;
+        let host = host_res?;
+
+        if round % 2 == 0 {
+            let rejected = ControlMessage::AuthResult {
+                accepted: false,
+                reason: Some(format!("凭据错误或临时 PIN 已过期 #{round}")),
+                granted_mode: AccessMode::ViewOnly,
+            };
+            host.send_control(&rejected).await?;
+            host.close("auth failed", Instant::now() + Duration::from_secs(2))
+                .await?;
+
+            // 模拟对端应用层稍晚唤醒读取控制流，验证 FIN flush 后数据仍完整留在对端缓冲。
+            if round % 4 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let received = viewer.recv_control().await?;
+            assert_eq!(
+                received,
+                Some(rejected),
+                "第 {round} 轮 Host 发送 AuthResult 紧接 close() 后被提前截断"
+            );
+            assert_eq!(viewer.recv_control().await?, None);
+            viewer
+                .close("client cleanup", Instant::now() + Duration::from_secs(2))
+                .await?;
+        } else {
+            let release = ControlMessage::InputReliable(ReliableInputEvent::ReleaseAllModifiers);
+            let closing = ControlMessage::SessionClosing {
+                reason: format!("user disconnect #{round}"),
+            };
+            viewer.send_control(&release).await?;
+            viewer.send_control(&closing).await?;
+            viewer
+                .close("user disconnect", Instant::now() + Duration::from_secs(2))
+                .await?;
+
+            assert_eq!(
+                host.recv_control().await?,
+                Some(release),
+                "第 {round} 轮断开前 ReleaseAllModifiers 被截断"
+            );
+            assert_eq!(
+                host.recv_control().await?,
+                Some(closing),
+                "第 {round} 轮断开前 SessionClosing 被截断"
+            );
+            assert_eq!(host.recv_control().await?, None);
+            host.close("host cleanup", Instant::now() + Duration::from_secs(2))
+                .await?;
+        }
+    }
+
+    let shutdown_deadline = Instant::now() + Duration::from_secs(5);
+    viewer_ep.shutdown(shutdown_deadline).await?;
+    host_ep.shutdown(shutdown_deadline).await?;
+    Ok(())
+}
+
+/// 回归测试：真实双 Iroh Endpoint 下 `HostSessionOrchestrator` 拒绝错误 PIN 并立即关闭时，
+/// `ViewerSessionOrchestrator` 必须稳定收到可读中文 `AppError::AuthFailed` 而非裸断连错误。
+#[tokio::test]
+async fn orchestrators_deliver_auth_rejected_reason_over_real_iroh()
+-> Result<(), Box<dyn std::error::Error>> {
+    let host_ep = Arc::new(IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?);
+    let viewer_ep = Arc::new(IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?);
+    let host_addr = host_ep.local_peer_address()?;
+
+    let host_orchestrator = Arc::new(HostSessionOrchestrator::new(
+        AccessPolicy::default(),
+        HostSessionConfig {
+            host_name: "Host-Workstation".to_owned(),
+            host_os: DeviceOs::Windows,
+            capabilities: CodecCapabilities::baseline(),
+            displays: Vec::new(),
+            default_profile: StreamProfile::balanced(),
+        },
+        Arc::new(DefaultHostAuthVerifier),
+        None,
+    )?);
+
+    let now = Utc::now();
+    let _pin = host_orchestrator.rotate_temporary_pin([5u8; 8], now, 300, false)?;
+
+    for attempt in 0..3 {
+        let viewer_orchestrator = ViewerSessionOrchestrator::new(
+            viewer_ep.clone(),
+            host_ep.local_endpoint_id(),
+            None,
+            AccessMode::FullControl,
+            StreamProfile::balanced(),
+        )?;
+        let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(5));
+        let host_ep_for_accept = Arc::clone(&host_ep);
+        let host_orch_for_accept = Arc::clone(&host_orchestrator);
+        let host_task = tokio::spawn(async move {
+            let incoming = host_ep_for_accept.accept().await?;
+            host_orch_for_accept
+                .handle_incoming_peer(incoming, now, deadline)
+                .await
+        });
+
+        let viewer_err = viewer_orchestrator
+            .connect(
+                ViewerConnectRequest {
+                    target: host_addr.clone(),
+                    device_id: None,
+                    access_mode: AccessMode::FullControl,
+                    profile: StreamProfile::balanced(),
+                    auth_method: AuthMethod::TemporaryPin,
+                    credential: b"000000".to_vec(),
+                    capabilities: CodecCapabilities::baseline(),
+                    client_name: "Viewer-Laptop".to_owned(),
+                    client_os: DeviceOs::Windows,
+                },
+                deadline,
+            )
+            .await
+            .err()
+            .ok_or("错误 PIN 不应鉴权成功")?;
+
+        let host_res = host_task.await?;
+        assert!(host_res.is_err());
+        match viewer_err {
+            nndesk_application::AppError::AuthFailed(reason) => {
+                assert!(
+                    reason.contains("凭据错误") || reason.contains("PIN"),
+                    "第 {attempt} 次拒绝应返回可读中文原因，实际：{reason}"
+                );
+            }
+            other => {
+                return Err(format!(
+                    "第 {attempt} 次期望 AppError::AuthFailed，实际收到裸错误：{other:?}"
+                )
+                .into());
+            }
+        }
+    }
+
+    let close_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(5));
+    host_orchestrator.shutdown_all(close_deadline).await?;
+    viewer_ep.shutdown(close_deadline.as_instant()).await?;
+    host_ep.shutdown(close_deadline.as_instant()).await?;
+    Ok(())
+}
