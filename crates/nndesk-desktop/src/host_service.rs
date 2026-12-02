@@ -87,8 +87,9 @@ impl HostRuntimeDeps {
     }
 }
 
-/// 在后台阻塞线程拉起被控端采集与编码运行器：Windows 生产路径优先采用 `HostMediaRunner::spawn_vram_zero_copy`，
-/// 硬件编码器或共享 DXGI 不可用时透明回退至 `capturer_builder` + `EncoderFactory` 标准管线。
+/// 在后台阻塞线程拉起被控端采集与编码运行器：Windows 生产路径按
+/// `Native NVENC VRAM 零拷贝（真 4:4:4 / 10-bit HDR）→ MF Hardware MFT VRAM 零拷贝 → 标准采集/编码工厂（OpenH264）`
+/// 三级顺序透明回退，不阻塞 Tokio 异步线程且不污染调用线程 COM 套间。
 pub(crate) async fn start_host_media_runner(
     deps: &HostRuntimeDeps,
     codec: VideoCodecKind,
@@ -102,6 +103,43 @@ pub(crate) async fn start_host_media_runner(
     tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
         if prefer_vram && prefer_hw {
+            // 1. 优先尝试原生 NVIDIA NVENC DirectX 11 显存零拷贝（支持真 4:4:4 AYUV 与 10-bit HDR P010）。
+            if nndesk_media::is_native_nvenc_dll_available() {
+                match nndesk_media::NvencNativeEncoder::new(codec, enc_cfg.clone()) {
+                    Ok(native_encoder) => {
+                        match HostMediaRunner::spawn_native_nvenc_zero_copy(
+                            native_encoder,
+                            media_config.clone(),
+                            pool.clone(),
+                        ) {
+                            Ok(runner) => {
+                                info!(
+                                    ?codec,
+                                    width = enc_cfg.width,
+                                    height = enc_cfg.height,
+                                    fps = enc_cfg.target_fps,
+                                    chroma = ?enc_cfg.chroma,
+                                    color_depth = ?enc_cfg.color_depth,
+                                    "被控端已启用原生 NVIDIA NVENC 显存零拷贝采集硬编管线"
+                                );
+                                return Ok(runner);
+                            }
+                            Err(err) => {
+                                warn!(
+                                    "原生 NVENC 显存零拷贝管线启动失败，透明回退 MF 硬件 MFT 零拷贝路径：{err}"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            "原生 NVENC 编码器初始化失败，透明回退 MF 硬件 MFT 零拷贝路径：{err}"
+                        );
+                    }
+                }
+            }
+
+            // 2. 透明回退 Media Foundation 硬件 MFT 显存零拷贝管线。
             match nndesk_media::MfHardwareEncoder::new(codec, enc_cfg.clone()) {
                 Ok(hw_encoder) => {
                     match HostMediaRunner::spawn_vram_zero_copy(
@@ -115,13 +153,13 @@ pub(crate) async fn start_host_media_runner(
                                 width = enc_cfg.width,
                                 height = enc_cfg.height,
                                 fps = enc_cfg.target_fps,
-                                "被控端已启用 Windows VRAM 零拷贝采集硬编管线"
+                                "被控端已启用 Windows MF 硬件 MFT 显存零拷贝采集硬编管线"
                             );
                             return Ok(runner);
                         }
                         Err(err) => {
                             warn!(
-                                "Windows VRAM 零拷贝管线启动失败，透明回退标准采集编码路径：{err}"
+                                "MF 硬件 MFT 零拷贝管线启动失败，透明回退标准采集编码路径：{err}"
                             );
                         }
                     }
@@ -132,6 +170,7 @@ pub(crate) async fn start_host_media_runner(
             }
         }
 
+        // 3. 兜底回退标准采集 + 编码工厂路径（含 OpenH264 软件编码与隔离验收合成帧源）。
         let capturer = (capturer_builder)(media_config.initial_display_id, pool.clone())?;
         let (_, encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
         HostMediaRunner::spawn(capturer, encoder, media_config, Some(pool))

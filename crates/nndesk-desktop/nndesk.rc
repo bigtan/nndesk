@@ -1,0 +1,3 @@
+// @author kongweiguang
+// GPUI Windows loads Win32 icon resource ID 1 for both executable shell icon and runtime windows.
+1 ICON "../../resources/icons/nndesk.ico"
