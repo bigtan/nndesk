@@ -107,7 +107,7 @@ pub fn render(
                 .h_full()
                 .gap(px(8.0))
                 .flex_shrink_0()
-                .child(brand_mark(theme, 20.0))
+                .child(brand_mark(20.0))
                 .child(
                     div()
                         .text_size(px(12.5))

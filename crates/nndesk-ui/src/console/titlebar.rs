@@ -56,7 +56,7 @@ pub fn render(
                 .items_center()
                 .gap(px(9.0))
                 .flex_shrink_0()
-                .child(brand_mark(theme, 22.0))
+                .child(brand_mark(22.0))
                 .child(
                     div()
                         .text_size(px(13.5))

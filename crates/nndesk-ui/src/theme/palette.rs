@@ -56,9 +56,6 @@ pub struct ThemePalette {
     pub os_macos: Hsla,
     pub os_linux: Hsla,
     pub os_offline: Hsla,
-    pub brand_start: Hsla,
-    pub brand_end: Hsla,
-    pub brand_border: Hsla,
 }
 
 /// 按明暗模式返回 `design.md` 第 3.1 章定义的精确语义色板。
@@ -130,9 +127,6 @@ fn light_palette() -> ThemePalette {
         os_macos: rgb(0x27272A).into(),
         os_linux: rgb(0xEA580C).into(),
         os_offline: rgb(0x9CA3AF).into(),
-        brand_start: accent,
-        brand_end: rgb(0x0EA5E9).into(),
-        brand_border: white.opacity(0.22),
     }
 }
 
@@ -196,9 +190,6 @@ fn dark_palette() -> ThemePalette {
         os_macos: rgb(0x3F3F46).into(),
         os_linux: rgb(0xEA580C).into(),
         os_offline: rgb(0x6B7280).into(),
-        brand_start: rgb(0x2563EB).into(),
-        brand_end: rgb(0x0EA5E9).into(),
-        brand_border: white.opacity(0.20),
     }
 }
 

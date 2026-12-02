@@ -195,15 +195,33 @@ fn hero_device_spec_summary_shows_readable_os_spec_without_raw_endpoint_hash() {
 }
 
 #[test]
-fn brand_badge_gradient_and_assist_pin_formatting_meet_visual_contracts() {
-    for dark in [false, true] {
-        let tokens = ThemeTokens::from_dark(dark, px(16.0));
-        // 2^n 品牌徽章白字在深蓝起点与青蓝终点上均需具备清晰可读对比度
-        let on_start = contrast_ratio(tokens.primary_foreground, tokens.brand_start);
-        let on_end = contrast_ratio(tokens.primary_foreground, tokens.brand_end);
-        assert!(on_start >= 4.5, "brand_start 白字对比度不足: {on_start:.2}");
-        assert!(on_end >= 2.7, "brand_end 白字对比度不足: {on_end:.2}");
-    }
+fn brand_logo_asset_and_assist_pin_formatting_meet_visual_contracts() {
+    // 2B 陶瓷白·苹果蓝内嵌 PNG 资产必须为合法 256×256 透明底图像，且全局 Arc 缓存指针复用
+    let png_bytes = nndesk_ui::theme::ui_surface::brand_logo_png_bytes();
+    assert!(
+        png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "品牌图标内嵌字节必须以 PNG 魔数开头"
+    );
+    let decoded = image::load_from_memory(png_bytes)
+        .expect("品牌图标 PNG 应可无损解码")
+        .to_rgba8();
+    assert_eq!(decoded.dimensions(), (256, 256));
+    assert_eq!(
+        decoded.get_pixel(0, 0).0[3],
+        0,
+        "品牌图标四角应保持完全透明"
+    );
+    assert_eq!(
+        decoded.get_pixel(255, 255).0[3],
+        0,
+        "品牌图标右下角应保持完全透明"
+    );
+    let img_a = nndesk_ui::theme::ui_surface::brand_logo_image();
+    let img_b = nndesk_ui::theme::ui_surface::brand_logo_image();
+    assert!(
+        std::sync::Arc::ptr_eq(&img_a, &img_b),
+        "brand_logo_image 应复用同一全局 Arc<Image> 缓存实例"
+    );
 
     assert_eq!(
         nndesk_ui::console::quick_assist::format_pin("847291"),

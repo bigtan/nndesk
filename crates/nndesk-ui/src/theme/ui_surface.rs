@@ -2,17 +2,40 @@
 //!
 //! @author kongweiguang
 
+use std::sync::{Arc, OnceLock};
+
 use gpui_kit::{
-    AnyElement, Div, FontWeight, Hsla, Pixels, Role, SharedString, Window, WindowControlArea,
+    AnyElement, Div, FontWeight, Hsla, Image, ImageFormat, ObjectFit, Pixels, Role, SharedString,
+    Window, WindowControlArea,
     assets::IconName,
     component::{Icon, Sizable as _},
-    div, linear_color_stop, linear_gradient,
+    div, img,
     prelude::*,
     px,
 };
 use nndesk_domain::DeviceOs;
 
 use crate::theme::ThemeTokens;
+
+/// 内嵌的 2B 陶瓷白·苹果蓝高分辨率品牌图标（256×256 透明底 PNG，编译期打入二进制，零运行期路径依赖）。
+const BRAND_LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../../resources/icons/nndesk-256.png");
+
+/// 返回内嵌 2B 陶瓷白·苹果蓝品牌图标的原始 PNG 字节，便于单测校验分辨率与透明通道。
+pub fn brand_logo_png_bytes() -> &'static [u8] {
+    BRAND_LOGO_PNG_BYTES
+}
+
+/// 返回全局复用的品牌图标 `Arc<Image>`，确保同一图标只解码并上传一次 GPU 纹理图集。
+pub fn brand_logo_image() -> Arc<Image> {
+    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            BRAND_LOGO_PNG_BYTES.to_vec(),
+        ))
+    })
+    .clone()
+}
 
 /// 构造统一圆角与细边框的内容面板卡片（对应原型 `.panel-card`）。
 pub fn panel_card(theme: ThemeTokens) -> Div {
@@ -58,46 +81,22 @@ pub fn section_header(
         })
 }
 
-/// 渲染 `2ⁿ`（2 的 n 次方）几何品牌徽标：深蓝至青蓝 135° 渐变圆角徽章 + 粗体 `2` 与右上角精致上标 `n`。
+/// 渲染 NNDesk 2B 陶瓷白·苹果蓝品牌图标（内嵌 256×256 透明底 PNG，高 DPI 下边缘平滑锐利）。
 ///
-/// 在主控台 `22px` 与会话顶栏 `20px` 尺寸下均采用像素对齐微偏移，保证极客极简辨识度与边缘锐度。
-pub fn brand_mark(theme: ThemeTokens, size_px: f32) -> Div {
-    let base_font = (size_px * 0.59).max(11.0);
-    let exp_font = (size_px * 0.38).max(8.0);
-    let badge_bg = linear_gradient(
-        135.0,
-        linear_color_stop(theme.brand_start, 0.0),
-        linear_color_stop(theme.brand_end, 1.0),
-    );
+/// 在主控台 `22px` 与会话顶栏 `20px` 尺寸下复用全局缓存 `Arc<Image>`，浅/深标题栏边缘均干净协调。
+pub fn brand_mark(size_px: f32) -> Div {
     div()
-        .relative()
         .w(px(size_px))
         .h(px(size_px))
         .flex_shrink_0()
-        .rounded(theme.radius_ctrl)
-        .border_1()
-        .border_color(theme.brand_border)
-        .bg(badge_bg)
-        .text_color(theme.primary_foreground)
+        .flex()
+        .items_center()
+        .justify_center()
         .child(
-            div()
-                .absolute()
-                .left(px((size_px * 0.16).round()))
-                .top(px((size_px * 0.14).round()))
-                .text_size(px(base_font))
-                .line_height(px(base_font))
-                .font_weight(FontWeight::EXTRA_BOLD)
-                .child("2"),
-        )
-        .child(
-            div()
-                .absolute()
-                .right(px((size_px * 0.15).round()))
-                .top(px((size_px * 0.09).round()))
-                .text_size(px(exp_font))
-                .line_height(px(exp_font))
-                .font_weight(FontWeight::BOLD)
-                .child("n"),
+            img(brand_logo_image())
+                .w(px(size_px))
+                .h(px(size_px))
+                .object_fit(ObjectFit::Contain),
         )
 }
 
