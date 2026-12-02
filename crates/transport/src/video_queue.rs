@@ -16,11 +16,11 @@ pub const DEFAULT_MAX_PENDING_VIDEO_FRAMES: usize = 2;
 /// 默认单帧视频发送超时预算（毫秒），超时触发流 `reset()` 防止陈旧帧阻塞新帧。
 pub const DEFAULT_VIDEO_FRAME_TIMEOUT: Duration = Duration::from_millis(120);
 
-const RELAY_MIN_DELTA_BUDGET: Duration = Duration::from_millis(300);
-const MAX_DELTA_BUDGET: Duration = Duration::from_millis(1_500);
-const RELAY_MIN_KEYFRAME_BUDGET: Duration = Duration::from_millis(2_000);
-const FIRST_FRAME_SLOW_LINK_MIN_BUDGET: Duration = Duration::from_millis(4_000);
-const MAX_KEYFRAME_BUDGET: Duration = Duration::from_millis(6_000);
+const RELAY_MIN_DELTA_BUDGET: Duration = Duration::from_millis(1_000);
+const MAX_DELTA_BUDGET: Duration = Duration::from_millis(2_500);
+const RELAY_MIN_KEYFRAME_BUDGET: Duration = Duration::from_millis(2_500);
+const FIRST_FRAME_SLOW_LINK_MIN_BUDGET: Duration = Duration::from_millis(6_000);
+const MAX_KEYFRAME_BUDGET: Duration = Duration::from_secs(8);
 const SLOW_LINK_RTT_THRESHOLD: Duration = Duration::from_millis(40);
 
 /// Plane 2 视频零积压队列配置。
@@ -236,6 +236,17 @@ impl VideoFrameBacklog {
         self.pending.iter().any(QueuedVideoFrame::is_keyframe)
     }
 
+    /// 判断在字节已写入并发送 `FIN`、等待对端确认（`send.stopped()`）阶段是否应当强行 `reset()` 抢占。
+    ///
+    /// 此阶段绝不能因本地采集推入普通 P 帧而中断在途帧（否则高 RTT 中继下每帧都会在 ACK 到达前被误杀）；
+    /// 仅在已送达首帧且队列中出现更新的 IDR 关键帧时才抢占废止旧帧。
+    pub fn should_preempt_awaiting_ack(&self) -> bool {
+        if !self.has_delivered_first_frame() && self.is_slow_or_relay_link() {
+            return false;
+        }
+        self.pending.iter().any(QueuedVideoFrame::is_keyframe)
+    }
+
     /// 计算单帧允许的最大滞留与传输时长预算（按实时 RTT、路径类型与首帧保护动态伸缩）。
     pub fn frame_budget(&self, frame: &QueuedVideoFrame) -> Duration {
         let base_delta = self.config.frame_timeout;
@@ -273,8 +284,8 @@ impl VideoFrameBacklog {
         } else {
             let rtt_budget = self
                 .current_rtt
-                .saturating_mul(2)
-                .saturating_add(Duration::from_millis(120));
+                .saturating_mul(3)
+                .saturating_add(Duration::from_millis(200));
             let mut budget = base_delta.max(rtt_budget);
             if is_relay_like {
                 budget = budget.max(RELAY_MIN_DELTA_BUDGET);

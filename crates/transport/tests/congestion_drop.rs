@@ -367,3 +367,52 @@ async fn high_latency_relay_protects_first_keyframe_and_completes_slow_write()
     );
     Ok(())
 }
+
+/// 回归测试：进入 `send.stopped()` 等待对端 QUIC ACK 阶段时，普通 P 帧入队绝不误杀在途帧，
+/// 仅在已送达首帧且队列出现更新 IDR 关键帧时才触发抢占。
+#[test]
+fn awaiting_delivery_ack_never_preempts_on_delta_frames() {
+    let mut backlog = VideoFrameBacklog::new(VideoQueueConfig::default());
+    backlog.update_link_state(Duration::from_millis(260), TransportPathKind::Relay);
+    let now = Instant::now();
+
+    // 首帧送达前，即便队列里有新 IDR 等待，也不抢占正在等待 ACK 的首帧。
+    let _ = backlog.push(
+        QueuedVideoFrame {
+            header: make_video_header(1, true, 100 * 1024),
+            payload: Bytes::from_static(&[1; 32]),
+            enqueued_at: now,
+        },
+        now,
+    );
+    assert!(!backlog.should_preempt_awaiting_ack());
+
+    // 模拟首帧已送达并清空旧 IDR 后，仅推入多帧普通 P 帧：等待 ACK 阶段绝不能抢占。
+    let _ = backlog.pop_next(now);
+    backlog.record_sent();
+    for seq in 2..=5 {
+        let _ = backlog.push(
+            QueuedVideoFrame {
+                header: make_video_header(seq, false, 16 * 1024),
+                payload: Bytes::from_static(&[2; 32]),
+                enqueued_at: now,
+            },
+            now,
+        );
+    }
+    assert!(
+        !backlog.should_preempt_awaiting_ack(),
+        "普通 P 帧入队绝不能在 send.stopped() 等待 ACK 期间抢占在途帧"
+    );
+
+    // 推入更新的 IDR 后，允许立即抢占废止旧在途流。
+    let _ = backlog.push(
+        QueuedVideoFrame {
+            header: make_video_header(6, true, 120 * 1024),
+            payload: Bytes::from_static(&[3; 32]),
+            enqueued_at: now,
+        },
+        now,
+    );
+    assert!(backlog.should_preempt_awaiting_ack());
+}

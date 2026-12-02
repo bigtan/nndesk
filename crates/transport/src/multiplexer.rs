@@ -153,7 +153,7 @@ pub struct IrohPeerTransport {
 
 impl IrohPeerTransport {
     /// 主动端（`connect`）初始化四平面复用器：立即建立高优先级 Plane 0 控制流并写入首字节路由标签。
-    pub(crate) async fn from_initiator(
+    pub async fn from_initiator(
         conn: Connection,
         video_config: VideoQueueConfig,
         deadline: ShutdownDeadline,
@@ -182,7 +182,7 @@ impl IrohPeerTransport {
     }
 
     /// 被动端（`accept`）初始化四平面复用器：后台分派器自动识别首条控制流与后续批量子流。
-    pub(crate) fn from_acceptor(
+    pub fn from_acceptor(
         conn: Connection,
         video_config: VideoQueueConfig,
     ) -> Result<Self, AppError> {

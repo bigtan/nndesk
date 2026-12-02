@@ -12,8 +12,11 @@ use std::{
 };
 
 use bytes::Bytes;
-use iroh::endpoint::{Connection, ReadError, ReadExactError, RecvStream, SendStream, VarInt};
+use iroh::endpoint::{
+    Connection, ReadError, ReadExactError, RecvStream, SendStream, StoppedError, VarInt,
+};
 use nndesk_application::ports::transport::IncomingVideoFrame;
+use nndesk_domain::TransportPathKind;
 use nndesk_protocol::{FrameFlags, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader};
 use tokio::{
     sync::{Notify, Semaphore},
@@ -233,6 +236,15 @@ pub(crate) async fn run_video_sender(
             continue;
         }
 
+        // 在中继、建链中、跨网高 RTT（>= 20ms）或发送关键帧时，严格等待对端 QUIC 确认本帧送达（`send.stopped()`）
+        // 再发送下一帧，彻底杜绝将数十条 4K Uni-Stream 塞满 16MiB QUIC 发送窗引发数秒 bufferbloat 并饿死 QNT 打洞信令。
+        let await_delivery = is_keyframe
+            || matches!(
+                link_snap.path_kind,
+                TransportPathKind::Relay | TransportPathKind::Connecting
+            )
+            || link_snap.rtt_ms >= 20;
+
         let ctx = VideoWriteGuard {
             budget: write_budget,
             is_keyframe,
@@ -240,7 +252,16 @@ pub(crate) async fn run_video_sender(
             preempt_notify: &preempt_notify,
             shutdown: &shutdown,
         };
-        let outcome = send_single_video_stream(&mut send, &header_bytes, &frame.payload, ctx).await;
+        let outcome = send_single_video_stream(
+            &mut send,
+            &header_bytes,
+            &frame.payload,
+            frame.enqueued_at,
+            budget,
+            await_delivery,
+            ctx,
+        )
+        .await;
 
         match outcome {
             VideoWriteOutcome::Sent => {
@@ -264,23 +285,97 @@ pub(crate) async fn run_video_sender(
     }
 }
 
-/// 在单帧超时预算与抢占信号约束下，将 24 字节视频头与载荷写入独立 Uni-Stream 并收尾。
+/// 在单帧超时预算与抢占信号约束下，将 24 字节视频头与载荷写入独立 Uni-Stream 并收尾；
+/// 当 `await_delivery == true` 时继续等待对端 QUIC ACK（`send.stopped()`），实现真实网络背压与零缓冲膨胀。
 async fn send_single_video_stream(
     send: &mut SendStream,
     header_bytes: &[u8; VIDEO_FRAME_HEADER_SIZE],
     payload: &Bytes,
+    enqueued_at: Instant,
+    total_budget: Duration,
+    await_delivery: bool,
     guard: VideoWriteGuard<'_>,
 ) -> VideoWriteOutcome {
-    let write_fut = async {
-        send.write_all(header_bytes).await?;
-        send.write_all(payload).await?;
-        let _ = send.finish();
-        Ok::<(), iroh::endpoint::WriteError>(())
+    let backlog = guard.backlog;
+    let preempt_notify = guard.preempt_notify;
+    let shutdown = guard.shutdown;
+
+    let write_outcome = {
+        let write_fut = async {
+            send.write_all(header_bytes).await?;
+            send.write_all(payload).await?;
+            let _ = send.finish();
+            Ok::<(), iroh::endpoint::WriteError>(())
+        };
+        execute_guarded_video_write(write_fut, guard, |err| {
+            matches!(err, iroh::endpoint::WriteError::ConnectionLost(_))
+        })
+        .await
     };
-    execute_guarded_video_write(write_fut, guard, |err| {
-        matches!(err, iroh::endpoint::WriteError::ConnectionLost(_))
-    })
-    .await
+
+    if write_outcome != VideoWriteOutcome::Sent || !await_delivery {
+        return write_outcome;
+    }
+
+    let ack_remaining = total_budget.saturating_sub(enqueued_at.elapsed());
+    if ack_remaining.is_zero() {
+        return VideoWriteOutcome::Reset;
+    }
+
+    await_stream_delivery_ack(send, ack_remaining, backlog, preempt_notify, shutdown).await
+}
+
+/// 等待对端确认接收整条视频 Uni-Stream（`SendStream::stopped()`），受剩余帧预算与新 IDR 抢占保护。
+///
+/// 仅在“已有首帧且队列出现更新的 IDR”或预算耗尽时中止等待，避免普通 P 帧入队误杀正常传输中的帧。
+async fn await_stream_delivery_ack(
+    send: &mut SendStream,
+    remaining_budget: Duration,
+    backlog: &Arc<StdMutex<VideoFrameBacklog>>,
+    preempt_notify: &Arc<Notify>,
+    shutdown: &CancellationToken,
+) -> VideoWriteOutcome {
+    let deadline = tokio::time::sleep(remaining_budget);
+    tokio::pin!(deadline);
+    let stopped_fut = send.stopped();
+    tokio::pin!(stopped_fut);
+
+    loop {
+        let preempted = preempt_notify.notified();
+        tokio::pin!(preempted);
+        preempted.as_mut().enable();
+
+        let should_preempt = backlog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .should_preempt_awaiting_ack();
+        if should_preempt {
+            return VideoWriteOutcome::Reset;
+        }
+
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return VideoWriteOutcome::ConnectionClosed,
+            res = &mut stopped_fut => {
+                return match res {
+                    Ok(None) => VideoWriteOutcome::Sent,
+                    Ok(Some(_stop_code)) => VideoWriteOutcome::Reset,
+                    Err(StoppedError::ConnectionLost(_)) => VideoWriteOutcome::ConnectionClosed,
+                    Err(_) => VideoWriteOutcome::Reset,
+                };
+            }
+            _ = &mut deadline => return VideoWriteOutcome::Reset,
+            _ = preempted => {
+                let preempt_now = backlog
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .should_preempt_awaiting_ack();
+                if preempt_now {
+                    return VideoWriteOutcome::Reset;
+                }
+            }
+        }
+    }
 }
 
 /// 在单帧动态预算、队列抢占信号与取消令牌约束下执行任意异步视频写入 Future。

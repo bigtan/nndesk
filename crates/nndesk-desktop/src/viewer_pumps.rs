@@ -18,7 +18,7 @@ use nndesk_application::{
 };
 use nndesk_domain::{AccessMode, TelemetrySnapshot};
 use nndesk_media::{CpalAudioPlayer, DecoderFactory, FrameBufferPool, ViewerMediaRunner};
-use nndesk_protocol::DatagramPacket;
+use nndesk_protocol::{DatagramPacket, FrameFlags};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -90,6 +90,7 @@ pub(crate) async fn start_viewer_pipelines(
     let c_video = cancel.clone();
     tasks.push(tokio::spawn(async move {
         let mut last_seq: Option<u64> = None;
+        let mut last_idr_req_at: Option<Instant> = None;
         loop {
             let incoming = tokio::select! {
                 _ = c_video.cancelled() => break,
@@ -115,6 +116,7 @@ pub(crate) async fn start_viewer_pipelines(
                     enc_us_video.store(enc_est, Ordering::Relaxed);
                 }
             }
+            let is_keyframe = (incoming.header.flags & FrameFlags::KEY_FRAME) != 0;
             let seq_gap = last_seq.is_some_and(|prev| incoming.header.frame_seq > prev + 1);
             last_seq = Some(incoming.header.frame_seq);
             let submitted = r_video
@@ -127,8 +129,19 @@ pub(crate) async fn start_viewer_pipelines(
                         payload: incoming.payload,
                     })
                 });
-            if !submitted || seq_gap {
-                let _ = orch_video.request_idr(IdrReason::PacketLoss).await;
+            // 收到的帧本身已是 IDR 时天然重置了参考链，无需再因序号跳变索要 IDR；
+            // 同时对 PacketLoss 触发的 IDR 请求施加随 RTT 自适应的 1.5s–4s 冷却期，彻底杜绝慢中继 IDR 死循环风暴。
+            let needs_idr = !submitted || (seq_gap && !is_keyframe);
+            if needs_idr {
+                let rtt_ms = rtt_video.load(Ordering::Relaxed) / 1000;
+                let cooldown = Duration::from_millis((rtt_ms.saturating_mul(3)).clamp(1_500, 4_000));
+                let now = Instant::now();
+                let cooled_down = last_idr_req_at
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= cooldown);
+                if cooled_down {
+                    last_idr_req_at = Some(now);
+                    let _ = orch_video.request_idr(IdrReason::PacketLoss).await;
+                }
             }
         }
     }));
