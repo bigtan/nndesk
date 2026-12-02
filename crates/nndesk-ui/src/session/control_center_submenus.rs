@@ -1,6 +1,7 @@
 //! 控制中心左侧二级级联子菜单面板：去商业化实用分层，覆盖显示器/超级屏、画质、窗口、声音、安全、外设、工具与更多。
 //!
-//! `画质` 分段子菜单拆离至 `control_center_quality.rs`，保持单文件简洁高内聚。
+//! 全部能力敏感选项按 `remote_capabilities` 动态启用/置灰并附可读中文原因；
+//! 快捷键提示按本机平台自适应展示 `⌃⌥` 或 `Ctrl+Alt`；超级屏使用真实本机显示器规格。
 //!
 //! @author kongweiguang
 
@@ -10,13 +11,20 @@ use nndesk_domain::{AccessMode, CursorMode};
 
 use crate::{
     session::{
-        RemoteSessionView, control_center::ControlCenterEntry,
-        control_center_quality::render_quality_submenu, topbar::display_tab_label,
+        RemoteSessionView, ResolutionPreset,
+        capabilities::SessionFeature,
+        control_center::ControlCenterEntry,
+        control_center_quality::render_quality_submenu,
+        input_bridge::{LocalShortcutAction, format_local_shortcut},
+        topbar::display_tab_label,
         video_canvas::ScaleMode,
     },
     theme::{
         ThemeTokens,
-        ui_popup::{popup_divider, popup_surface, submenu_group_title, submenu_option_row},
+        ui_popup::{
+            popup_divider, popup_surface, submenu_group_title, submenu_option_row,
+            submenu_option_row_disabled,
+        },
     },
 };
 
@@ -43,6 +51,10 @@ pub fn render_submenu(
             panel = render_quality_submenu(panel, view, profile, theme, cx);
         }
         ControlCenterEntry::Window => {
+            let hud_label = format!(
+                "性能监控浮窗 ({})",
+                format_local_shortcut(LocalShortcutAction::ToggleTelemetryHud)
+            );
             panel = panel
                 .child(submenu_group_title(theme, "缩放与浮窗"))
                 .child(
@@ -71,22 +83,23 @@ pub fn render_submenu(
                 )
                 .child(popup_divider(theme))
                 .child(
-                    submenu_option_row(
-                        "sub-win-hud",
-                        theme,
-                        "性能监控浮窗 (Ctrl+Alt+H)",
-                        view.hud_visible,
-                        false,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.toggle_telemetry_hud(cx);
-                    })),
+                    submenu_option_row("sub-win-hud", theme, hud_label, view.hud_visible, false)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.toggle_telemetry_hud(cx);
+                        })),
                 );
         }
         ControlCenterEntry::Audio => {
-            panel = panel
-                .child(submenu_group_title(theme, "音频控制"))
-                .child(
+            let audio_cap = view.feature_capability(SessionFeature::SystemAudio);
+            let host_mute_cap = view.feature_capability(SessionFeature::HostMute);
+            let mute_label = if view.control_ack.pending_host_mute.is_some() {
+                "被控端静音（确认中…）"
+            } else {
+                "被控端静音"
+            };
+            panel = panel.child(submenu_group_title(theme, "音频控制"));
+            panel = if audio_cap.enabled {
+                panel.child(
                     submenu_option_row(
                         "sub-audio-opus",
                         theme,
@@ -105,46 +118,107 @@ pub fn render_submenu(
                         view.apply_profile_with_note(next, note, cx);
                     })),
                 )
-                .child(
+            } else {
+                panel.child(submenu_option_row_disabled(
+                    "sub-audio-opus",
+                    theme,
+                    "远端声音",
+                    audio_cap
+                        .disabled_reason
+                        .unwrap_or_else(|| "远端未就绪音频采集".to_owned()),
+                ))
+            };
+            panel = if host_mute_cap.enabled {
+                panel.child(
                     submenu_option_row(
                         "sub-audio-host-mute",
                         theme,
-                        "被控端静音",
-                        view.host_muted,
+                        mute_label,
+                        view.control_ack.host_muted,
                         false,
                     )
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.toggle_host_muted(cx);
                     })),
-                );
+                )
+            } else {
+                panel.child(submenu_option_row_disabled(
+                    "sub-audio-host-mute",
+                    theme,
+                    "被控端静音",
+                    host_mute_cap
+                        .disabled_reason
+                        .unwrap_or_else(|| "远端不支持静音外放".to_owned()),
+                ))
+            };
         }
         ControlCenterEntry::Security => {
-            panel = panel
-                .child(submenu_group_title(theme, "隐私与安全控制"))
-                .child(
+            let privacy_cap = view.feature_capability(SessionFeature::PrivacyScreen);
+            let lock_cap = view.feature_capability(SessionFeature::LockRemoteInput);
+            let cad_cap = view.feature_capability(SessionFeature::CtrlAltDel);
+            let privacy_label = if view.control_ack.pending_privacy_screen.is_some() {
+                "隐私防窥黑屏（确认中…）"
+            } else {
+                "隐私防窥黑屏"
+            };
+            let lock_label = if view.control_ack.pending_remote_input_lock.is_some() {
+                "锁定远端键鼠（确认中…）"
+            } else {
+                "锁定远端键鼠"
+            };
+            let cad_label = format!(
+                "发送 Ctrl+Alt+Del ({})",
+                format_local_shortcut(LocalShortcutAction::SendCtrlAltDel)
+            );
+
+            panel = panel.child(submenu_group_title(theme, "隐私与安全控制"));
+            panel = if privacy_cap.enabled {
+                panel.child(
                     submenu_option_row(
                         "sub-sec-privacy",
                         theme,
-                        "隐私防窥黑屏",
-                        view.privacy_screen_enabled,
+                        privacy_label,
+                        view.control_ack.privacy_screen_enabled,
                         false,
                     )
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.toggle_privacy_screen(cx);
                     })),
                 )
-                .child(
+            } else {
+                panel.child(submenu_option_row_disabled(
+                    "sub-sec-privacy",
+                    theme,
+                    "隐私防窥黑屏",
+                    privacy_cap
+                        .disabled_reason
+                        .unwrap_or_else(|| "远端不支持隐私防窥黑屏".to_owned()),
+                ))
+            };
+            panel = if lock_cap.enabled {
+                panel.child(
                     submenu_option_row(
                         "sub-sec-lock-input",
                         theme,
-                        "锁定远端键鼠",
-                        view.remote_input_locked,
+                        lock_label,
+                        view.control_ack.remote_input_locked,
                         false,
                     )
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.toggle_lock_remote_input(cx);
                     })),
                 )
+            } else {
+                panel.child(submenu_option_row_disabled(
+                    "sub-sec-lock-input",
+                    theme,
+                    "锁定远端键鼠",
+                    lock_cap
+                        .disabled_reason
+                        .unwrap_or_else(|| "远端不支持锁定键鼠".to_owned()),
+                ))
+            };
+            panel = panel
                 .child(
                     submenu_option_row(
                         "sub-sec-autolock",
@@ -158,15 +232,32 @@ pub fn render_submenu(
                         cx.notify();
                     })),
                 )
-                .child(popup_divider(theme))
-                .child(
-                    submenu_option_row("sub-sec-cad", theme, "发送 Ctrl+Alt+Del", false, false)
-                        .on_click(cx.listener(|view, _, _, cx| {
+                .child(popup_divider(theme));
+            panel = if cad_cap.enabled {
+                panel.child(
+                    submenu_option_row("sub-sec-cad", theme, cad_label, false, false).on_click(
+                        cx.listener(|view, _, _, cx| {
                             view.send_ctrl_alt_del(cx);
-                        })),
-                );
+                        }),
+                    ),
+                )
+            } else {
+                panel.child(submenu_option_row_disabled(
+                    "sub-sec-cad",
+                    theme,
+                    "发送 Ctrl+Alt+Del",
+                    cad_cap
+                        .disabled_reason
+                        .unwrap_or_else(|| "远端不支持 Ctrl+Alt+Del".to_owned()),
+                ))
+            };
         }
         ControlCenterEntry::Peripherals => {
+            let clip_cap = view.feature_capability(SessionFeature::Clipboard);
+            let game_label = format!(
+                "游戏相对锁鼠 ({})",
+                format_local_shortcut(LocalShortcutAction::ToggleCursorMode)
+            );
             panel = panel
                 .child(submenu_group_title(theme, "光标与外设"))
                 .child(
@@ -187,7 +278,7 @@ pub fn render_submenu(
                     submenu_option_row(
                         "sub-periph-game",
                         theme,
-                        "游戏相对锁鼠 (Ctrl+Alt+G)",
+                        game_label,
                         profile.cursor_mode == CursorMode::GameRelativeLocked,
                         false,
                     )
@@ -197,8 +288,9 @@ pub fn render_submenu(
                         view.apply_profile(next, cx);
                     })),
                 )
-                .child(popup_divider(theme))
-                .child(
+                .child(popup_divider(theme));
+            panel = if clip_cap.enabled {
+                panel.child(
                     submenu_option_row(
                         "sub-periph-clip",
                         theme,
@@ -212,18 +304,28 @@ pub fn render_submenu(
                         view.apply_profile(next, cx);
                     })),
                 )
-                .child(
-                    submenu_option_row(
-                        "sub-periph-syskeys",
-                        theme,
-                        "捕获系统组合键",
-                        view.capture_system_combos,
-                        false,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.toggle_capture_system_combos(cx);
-                    })),
-                );
+            } else {
+                panel.child(submenu_option_row_disabled(
+                    "sub-periph-clip",
+                    theme,
+                    "双向剪贴板同步",
+                    clip_cap
+                        .disabled_reason
+                        .unwrap_or_else(|| "远端未启用剪贴板同步".to_owned()),
+                ))
+            };
+            panel = panel.child(
+                submenu_option_row(
+                    "sub-periph-syskeys",
+                    theme,
+                    "捕获系统组合键",
+                    view.capture_system_combos,
+                    false,
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.toggle_capture_system_combos(cx);
+                })),
+            );
         }
         ControlCenterEntry::Tools => {
             panel = panel
@@ -234,7 +336,7 @@ pub fn render_submenu(
                             view.close_control_center(cx);
                             match view.bridge.open_file_transfer() {
                                 Ok(()) => view.show_banner_note("已打开文件传输抽屉", cx),
-                                Err(err) => view.show_banner_note(err, cx),
+                                Err(err) => view.show_error_banner(err, cx),
                             }
                         }),
                     ),
@@ -245,7 +347,7 @@ pub fn render_submenu(
                             view.close_control_center(cx);
                             match view.bridge.open_port_forward() {
                                 Ok(()) => view.show_banner_note("已打开端口映射抽屉", cx),
-                                Err(err) => view.show_banner_note(err, cx),
+                                Err(err) => view.show_error_banner(err, cx),
                             }
                         }),
                     ),
@@ -256,7 +358,7 @@ pub fn render_submenu(
                             view.close_control_center(cx);
                             match view.bridge.capture_screenshot() {
                                 Ok(msg) => view.show_banner_note(msg, cx),
-                                Err(err) => view.show_banner_note(err, cx),
+                                Err(err) => view.show_error_banner(err, cx),
                             }
                         }),
                     ),
@@ -267,7 +369,7 @@ pub fn render_submenu(
                             view.close_control_center(cx);
                             match view.bridge.request_idr(IdrReason::ManualRefresh) {
                                 Ok(()) => view.show_banner_note("已发送强制关键帧 (IDR) 请求", cx),
-                                Err(err) => view.show_banner_note(err, cx),
+                                Err(err) => view.show_error_banner(err, cx),
                             }
                         })),
                 );
@@ -289,6 +391,7 @@ pub fn render_submenu(
                             view.close_control_center(cx);
                             view.release_input_guard(cx);
                             view.pending_power_confirm = Some(RemotePowerAction::Restart);
+                            view.sync_local_cursor_visibility();
                             cx.notify();
                         })),
                 )
@@ -298,6 +401,7 @@ pub fn render_submenu(
                             view.close_control_center(cx);
                             view.release_input_guard(cx);
                             view.pending_power_confirm = Some(RemotePowerAction::Shutdown);
+                            view.sync_local_cursor_visibility();
                             cx.notify();
                         })),
                 )
@@ -307,7 +411,7 @@ pub fn render_submenu(
                             view.close_control_center(cx);
                             match view.bridge.export_diagnostics() {
                                 Ok(msg) => view.show_banner_note(msg, cx),
-                                Err(err) => view.show_banner_note(err, cx),
+                                Err(err) => view.show_error_banner(err, cx),
                             }
                         })),
                 );
@@ -320,7 +424,7 @@ pub fn render_submenu(
     panel.into_any_element()
 }
 
-/// 渲染`显示器 / 超级屏`子菜单：包含全部物理显示器切换与虚拟屏分辨率匹配。
+/// 渲染`显示器 / 超级屏`子菜单：包含全部物理显示器切换与真实本机分辨率匹配的虚拟屏（受平台能力门控）。
 fn render_display_submenu(
     mut panel: gpui_kit::Div,
     view: &RemoteSessionView,
@@ -329,6 +433,12 @@ fn render_display_submenu(
 ) -> gpui_kit::Div {
     let active_id = view.snapshot.active_display_id.unwrap_or(0);
     let has_virtual = view.snapshot.displays.iter().any(|d| d.is_virtual);
+    let vd_cap = view.feature_capability(SessionFeature::VirtualDisplay);
+    let local_spec = view.local_display_spec;
+    let match_local_label = format!(
+        "匹配本机 ({}×{}@{}Hz)",
+        local_spec.width, local_spec.height, local_spec.refresh_hz
+    );
 
     if !view.snapshot.displays.is_empty() {
         panel = panel.child(submenu_group_title(theme, "切换显示器"));
@@ -352,57 +462,65 @@ fn render_display_submenu(
         panel = panel.child(popup_divider(theme));
     }
 
-    panel
-        .child(submenu_group_title(theme, "超级屏虚拟显示器"))
-        .child(
-            submenu_option_row(
+    panel = panel.child(submenu_group_title(theme, "超级屏虚拟显示器"));
+    if vd_cap.enabled {
+        panel
+            .child(
+                submenu_option_row("sub-vd-match", theme, match_local_label, has_virtual, false)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.request_virtual_display(local_spec, None, cx);
+                    })),
+            )
+            .child(
+                submenu_option_row("sub-vd-4k", theme, "3840×2160 · 120Hz", false, false).on_click(
+                    cx.listener(|view, _, _, cx| {
+                        view.request_virtual_display(
+                            VirtualDisplaySpec {
+                                width: 3840,
+                                height: 2160,
+                                refresh_hz: 120,
+                                make_primary: true,
+                            },
+                            Some(ResolutionPreset::P2160),
+                            cx,
+                        );
+                    }),
+                ),
+            )
+            .child(
+                submenu_option_row(
+                    "sub-vd-physical",
+                    theme,
+                    "仅使用物理显示器",
+                    !has_virtual,
+                    false,
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.restore_physical_displays(cx);
+                })),
+            )
+    } else {
+        let reason = vd_cap
+            .disabled_reason
+            .unwrap_or_else(|| "远端不支持虚拟超级屏".to_owned());
+        panel
+            .child(submenu_option_row_disabled(
                 "sub-vd-match",
                 theme,
-                "匹配本机分辨率 (2K@144Hz)",
-                has_virtual,
-                false,
-            )
-            .on_click(cx.listener(|view, _, _, cx| {
-                if view.request_virtual_display(
-                    VirtualDisplaySpec {
-                        width: 2560,
-                        height: 1440,
-                        refresh_hz: 144,
-                        make_primary: true,
-                    },
-                    cx,
-                ) {
-                    view.resolution_preset = crate::session::ResolutionPreset::P1440;
-                }
-            })),
-        )
-        .child(
-            submenu_option_row("sub-vd-4k", theme, "3840×2160 · 120Hz", false, false).on_click(
-                cx.listener(|view, _, _, cx| {
-                    if view.request_virtual_display(
-                        VirtualDisplaySpec {
-                            width: 3840,
-                            height: 2160,
-                            refresh_hz: 120,
-                            make_primary: true,
-                        },
-                        cx,
-                    ) {
-                        view.resolution_preset = crate::session::ResolutionPreset::P2160;
-                    }
-                }),
-            ),
-        )
-        .child(
-            submenu_option_row(
+                match_local_label,
+                reason.clone(),
+            ))
+            .child(submenu_option_row_disabled(
+                "sub-vd-4k",
+                theme,
+                "3840×2160 · 120Hz",
+                reason.clone(),
+            ))
+            .child(submenu_option_row_disabled(
                 "sub-vd-physical",
                 theme,
                 "仅使用物理显示器",
-                !has_virtual,
-                false,
-            )
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.restore_physical_displays(cx);
-            })),
-        )
+                reason,
+            ))
+    }
 }

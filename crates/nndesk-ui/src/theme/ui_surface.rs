@@ -285,6 +285,101 @@ pub fn empty_state(
         })
 }
 
+/// macOS 系统原生红绿灯窗口控制区左侧预留宽度（逻辑像素）。
+pub const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 76.0;
+/// 非 macOS 主控台标题栏默认左侧内边距（逻辑像素）。
+pub const CONSOLE_TITLEBAR_LEFT_INSET_PX: f32 = 14.0;
+/// 非 macOS 远程会话顶栏默认左侧内边距（逻辑像素）。
+pub const SESSION_TOPBAR_LEFT_INSET_PX: f32 = 10.0;
+/// 控制中心菜单右缘相对于右侧窗口控制区/窗口边缘的视觉留白（逻辑像素）。
+pub const CONTROL_CENTER_RIGHT_MARGIN_PX: f32 = 10.0;
+
+/// 跨平台标题栏/会话顶栏布局预算：统一描述左侧红绿灯避让、右侧原生三键显隐与右侧宽度占用。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TitlebarLayoutBudget {
+    pub left_inset_px: f32,
+    pub right_edge_padding_px: f32,
+    pub show_right_window_controls: bool,
+    pub right_controls_width_px: f32,
+}
+
+/// 按目标平台与窗口按钮数计算通用标题栏布局预算（纯函数，便于跨平台单测验证）。
+pub fn titlebar_layout_budget(
+    os: DeviceOs,
+    default_left_inset_px: f32,
+    window_control_width_px: f32,
+    control_button_count: usize,
+) -> TitlebarLayoutBudget {
+    if os == DeviceOs::MacOs {
+        TitlebarLayoutBudget {
+            left_inset_px: MACOS_TRAFFIC_LIGHT_INSET_PX,
+            right_edge_padding_px: CONTROL_CENTER_RIGHT_MARGIN_PX,
+            show_right_window_controls: false,
+            right_controls_width_px: 0.0,
+        }
+    } else {
+        TitlebarLayoutBudget {
+            left_inset_px: default_left_inset_px,
+            right_edge_padding_px: 0.0,
+            show_right_window_controls: true,
+            right_controls_width_px: window_control_width_px.max(0.0)
+                * (control_button_count as f32),
+        }
+    }
+}
+
+/// 计算主控台 `40px` 自定义标题栏的平台布局预算。
+pub fn console_titlebar_budget(
+    os: DeviceOs,
+    window_control_width_px: f32,
+    control_button_count: usize,
+) -> TitlebarLayoutBudget {
+    titlebar_layout_budget(
+        os,
+        CONSOLE_TITLEBAR_LEFT_INSET_PX,
+        window_control_width_px,
+        control_button_count,
+    )
+}
+
+/// 计算远程桌面会话 `36px` 超薄顶栏的平台布局预算。
+pub fn session_topbar_budget(
+    os: DeviceOs,
+    window_control_width_px: f32,
+    control_button_count: usize,
+) -> TitlebarLayoutBudget {
+    titlebar_layout_budget(
+        os,
+        SESSION_TOPBAR_LEFT_INSET_PX,
+        window_control_width_px,
+        control_button_count,
+    )
+}
+
+/// 计算控制中心弹出菜单的右锚点偏移（按实际右侧窗口控制区宽度动态计算，杜绝 macOS 菜单右偏）。
+pub fn control_center_right_offset_px(
+    os: DeviceOs,
+    fullscreen: bool,
+    window_control_width_px: f32,
+    control_button_count: usize,
+) -> f32 {
+    if fullscreen {
+        return 16.0;
+    }
+    let budget = session_topbar_budget(os, window_control_width_px, control_button_count);
+    if budget.show_right_window_controls {
+        budget.right_controls_width_px + CONTROL_CENTER_RIGHT_MARGIN_PX
+    } else {
+        budget.right_edge_padding_px
+    }
+}
+
+/// 统计当前窗口实际展示的右侧系统控制按钮数量（最小化/最大化/关闭）。
+pub fn visible_window_control_count(window: &Window) -> usize {
+    let supported = window.window_controls();
+    1 + usize::from(supported.minimize) + usize::from(supported.maximize)
+}
+
 /// 渲染顶栏右侧细竖分隔线。
 pub fn titlebar_separator(theme: ThemeTokens) -> Div {
     div()
@@ -296,64 +391,75 @@ pub fn titlebar_separator(theme: ThemeTokens) -> Div {
 }
 
 /// 渲染原生无框窗口控制按钮组（最小化 / 最大化还原 / 关闭），命中交给平台 `WindowControlArea`。
+///
+/// macOS 平台由系统原生红绿灯承担窗口控制，此处保持空输出杜绝右侧重复三键。
 pub fn native_window_controls(
     id_prefix: &'static str,
     height: Pixels,
     window: &Window,
     theme: ThemeTokens,
 ) -> AnyElement {
-    let supported = window.window_controls();
-    let mut controls = div()
-        .id((id_prefix, 0u32))
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_shrink_0()
-        .h(height);
-
-    if supported.minimize {
-        controls = controls.child(window_control_button(
-            (id_prefix, 1u32),
-            WindowControlArea::Min,
-            IconName::WindowMinimize,
-            "最小化窗口",
-            height,
-            false,
-            theme,
-        ));
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (id_prefix, height, window, theme);
+        return div().into_any_element();
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let supported = window.window_controls();
+        let mut controls = div()
+            .id((id_prefix, 0u32))
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .h(height);
 
-    if supported.maximize {
-        let (icon, label) = if window.is_maximized() {
-            (IconName::WindowRestore, "还原窗口")
-        } else {
-            (IconName::WindowMaximize, "最大化窗口")
-        };
-        controls = controls.child(window_control_button(
-            (id_prefix, 2u32),
-            WindowControlArea::Max,
-            icon,
-            label,
-            height,
-            false,
-            theme,
-        ));
+        if supported.minimize {
+            controls = controls.child(window_control_button(
+                (id_prefix, 1u32),
+                WindowControlArea::Min,
+                IconName::WindowMinimize,
+                "最小化窗口",
+                height,
+                false,
+                theme,
+            ));
+        }
+
+        if supported.maximize {
+            let (icon, label) = if window.is_maximized() {
+                (IconName::WindowRestore, "还原窗口")
+            } else {
+                (IconName::WindowMaximize, "最大化窗口")
+            };
+            controls = controls.child(window_control_button(
+                (id_prefix, 2u32),
+                WindowControlArea::Max,
+                icon,
+                label,
+                height,
+                false,
+                theme,
+            ));
+        }
+
+        controls
+            .child(window_control_button(
+                (id_prefix, 3u32),
+                WindowControlArea::Close,
+                IconName::WindowClose,
+                "关闭窗口",
+                height,
+                true,
+                theme,
+            ))
+            .into_any_element()
     }
-
-    controls
-        .child(window_control_button(
-            (id_prefix, 3u32),
-            WindowControlArea::Close,
-            IconName::WindowClose,
-            "关闭窗口",
-            height,
-            true,
-            theme,
-        ))
-        .into_any_element()
 }
 
 /// 渲染单个系统窗口控制按钮，关闭按钮悬停采用语义窗口关闭红底配高对比白字。
+#[cfg(not(target_os = "macos"))]
 fn window_control_button(
     id: (&'static str, u32),
     area: WindowControlArea,

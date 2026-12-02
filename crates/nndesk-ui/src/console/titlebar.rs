@@ -15,13 +15,18 @@ use gpui_kit::{
 
 use crate::{
     console::{ConsoleNav, MainConsoleView},
+    session::input_bridge::current_local_os,
     theme::{
         ThemeTokens,
-        ui_surface::{brand_mark, native_window_controls, titlebar_separator},
+        ui_surface::{
+            brand_mark, console_titlebar_budget, native_window_controls, titlebar_separator,
+            visible_window_control_count,
+        },
     },
 };
 
-/// 渲染主控制台顶部 `40px` 自定义无框极简标题栏，保证拖动区与可交互按钮互不遮挡。
+/// 渲染主控制台顶部 `40px` 自定义无框极简标题栏，保证拖动区与可交互按钮互不遮挡，
+/// 并在 macOS 上左侧预留 `76px` 红绿灯安全区、右侧隐藏 Windows 三键。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -31,13 +36,19 @@ pub fn render(
     let height = theme.metrics.titlebar_height;
     let account_active = view.active_nav == ConsoleNav::Account;
     let settings_active = view.active_nav == ConsoleNav::Settings;
+    let budget = console_titlebar_budget(
+        current_local_os(),
+        f32::from(theme.metrics.window_control_width),
+        visible_window_control_count(window),
+    );
 
     div()
         .id("console-titlebar")
         .h(height)
         .w_full()
         .flex_shrink_0()
-        .pl(px(14.0))
+        .pl(px(budget.left_inset_px))
+        .pr(px(budget.right_edge_padding_px))
         .bg(theme.background)
         .border_b_1()
         .border_color(theme.border)
@@ -95,13 +106,16 @@ pub fn render(
                         view.toggle_settings_nav(cx);
                     }),
                 ))
-                .child(titlebar_separator(theme))
-                .child(native_window_controls(
-                    "console-win-ctrl",
-                    height,
-                    window,
-                    theme,
-                )),
+                .when(budget.show_right_window_controls, |right| {
+                    right
+                        .child(titlebar_separator(theme))
+                        .child(native_window_controls(
+                            "console-win-ctrl",
+                            height,
+                            window,
+                            theme,
+                        ))
+                }),
         )
         .into_any_element()
 }

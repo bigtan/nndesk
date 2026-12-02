@@ -19,10 +19,13 @@ use nndesk_application::DisplayDescriptor;
 use nndesk_domain::{AccessMode, TransportPathKind};
 
 use crate::{
-    session::RemoteSessionView,
+    session::{RemoteSessionView, input_bridge::current_local_os},
     theme::{
         ThemeTokens,
-        ui_surface::{brand_mark, native_window_controls, soft_tag, titlebar_separator},
+        ui_surface::{
+            brand_mark, native_window_controls, session_topbar_budget, soft_tag,
+            titlebar_separator, visible_window_control_count,
+        },
     },
 };
 
@@ -36,6 +39,11 @@ pub fn render(
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let height = theme.metrics.session_topbar_height;
+    let budget = session_topbar_budget(
+        current_local_os(),
+        f32::from(theme.metrics.window_control_width),
+        visible_window_control_count(window),
+    );
     let displays = effective_display_tabs(&view.snapshot.displays);
     let active_display_id = view.snapshot.active_display_id.unwrap_or(0);
     let elapsed_text = view.formatted_elapsed();
@@ -47,10 +55,12 @@ pub fn render(
         TransportPathKind::Connecting => theme.subtle,
     };
     let audio_enabled = view.snapshot.profile.audio_enabled;
+    let audio_cap =
+        view.feature_capability(crate::session::capabilities::SessionFeature::SystemAudio);
     let cc_open = view.control_center.open;
     let picker_open = view.display_picker_open;
     let security_open = view.security_popover_open;
-    let security_protected = view.privacy_screen_enabled || view.lock_on_disconnect;
+    let security_protected = view.control_ack.privacy_screen_enabled || view.lock_on_disconnect;
     let view_only = view.snapshot.access_mode == AccessMode::ViewOnly;
 
     let mut tabs_row = div().flex().items_end().h_full().gap(px(4.0)).pt(px(5.0));
@@ -169,7 +179,8 @@ pub fn render(
         .h(height)
         .w_full()
         .flex_shrink_0()
-        .pl(px(10.0))
+        .pl(px(budget.left_inset_px))
+        .pr(px(budget.right_edge_padding_px))
         .bg(theme.sidebar)
         .border_b_1()
         .border_color(theme.border)
@@ -280,7 +291,18 @@ pub fn render(
                 .h_full()
                 .flex_shrink_0()
                 .gap(px(4.0))
-                .child(
+                .child({
+                    let audio_supported = audio_cap.enabled;
+                    let audio_tip = SharedString::from(if !audio_supported {
+                        audio_cap
+                            .disabled_reason
+                            .clone()
+                            .unwrap_or_else(|| "被控端暂不支持系统音频采集".to_owned())
+                    } else if audio_enabled {
+                        "远端声音（已开启）".to_owned()
+                    } else {
+                        "远端声音（已静音）".to_owned()
+                    });
                     div()
                         .id("session-audio-toggle")
                         .w(px(30.0))
@@ -289,43 +311,49 @@ pub fn render(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
-                        .text_color(if audio_enabled {
+                        .when(audio_supported, |btn| btn.cursor_pointer())
+                        .when(!audio_supported, |btn| {
+                            btn.opacity(0.45).cursor_not_allowed()
+                        })
+                        .text_color(if audio_supported && audio_enabled {
                             theme.accent
                         } else {
                             theme.muted
                         })
-                        .when(audio_enabled, |btn| btn.bg(theme.accent_soft))
-                        .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
+                        .when(audio_supported && audio_enabled, |btn| {
+                            btn.bg(theme.accent_soft)
+                        })
+                        .when(audio_supported, |btn| {
+                            btn.hover(move |style| {
+                                style.bg(theme.hover).text_color(theme.foreground)
+                            })
+                        })
                         .tooltip(move |window, cx| {
-                            let label = if audio_enabled {
-                                "远端声音（已开启）"
-                            } else {
-                                "远端声音（已静音）"
-                            };
-                            Tooltip::new(label).build(window, cx)
+                            Tooltip::new(audio_tip.clone()).build(window, cx)
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            let mut next = view.snapshot.profile.clone();
-                            next.audio_enabled = !next.audio_enabled;
-                            let note = if next.audio_enabled {
-                                "已开启远端声音"
-                            } else {
-                                "已静音远端声音"
-                            };
-                            view.apply_profile_with_note(next, note, cx);
-                            cx.stop_propagation();
-                        }))
+                        .when(audio_supported, |btn| {
+                            btn.on_click(cx.listener(|view, _, _, cx| {
+                                let mut next = view.snapshot.profile.clone();
+                                next.audio_enabled = !next.audio_enabled;
+                                let note = if next.audio_enabled {
+                                    "已开启远端声音"
+                                } else {
+                                    "已静音远端声音"
+                                };
+                                view.apply_profile_with_note(next, note, cx);
+                                cx.stop_propagation();
+                            }))
+                        })
                         .child(
-                            Icon::new(if audio_enabled {
+                            Icon::new(if audio_supported && audio_enabled {
                                 IconName::Volume2
                             } else {
                                 IconName::VolumeX
                             })
                             .size(px(15.0)),
-                        ),
-                )
+                        )
+                })
                 .child(
                     div()
                         .id("session-control-center-trigger")
@@ -359,13 +387,16 @@ pub fn render(
                         .child(Icon::new(IconName::SlidersHorizontal).size(px(14.0)))
                         .child("控制中心"),
                 )
-                .child(titlebar_separator(theme))
-                .child(native_window_controls(
-                    "session-win-ctrl",
-                    height,
-                    window,
-                    theme,
-                )),
+                .when(budget.show_right_window_controls, |right| {
+                    right
+                        .child(titlebar_separator(theme))
+                        .child(native_window_controls(
+                            "session-win-ctrl",
+                            height,
+                            window,
+                            theme,
+                        ))
+                }),
         )
         .into_any_element()
 }

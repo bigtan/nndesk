@@ -5,9 +5,18 @@
 //!
 //! @author kongweiguang
 
+pub use nndesk_application::{
+    CursorShapeUpdate, HostPlatformCapabilities, MacKeyMapping, MacModifierTarget,
+    SystemControlKind,
+};
 use nndesk_application::{
     IdrReason, ReliableInputEvent, RemotePowerAction,
-    ports::{media::VirtualDisplaySpec, storage::AppSettings, transport::DiscoveredLanPeer},
+    ports::{
+        media::VirtualDisplaySpec,
+        storage::AppSettings,
+        system::{PermissionStatus, PlatformPermissionState},
+        transport::DiscoveredLanPeer,
+    },
 };
 use nndesk_domain::{
     AccessMode, Device, DeviceId, EndpointIdentity, PortMappingRule, QuickLaunchPreset,
@@ -115,31 +124,12 @@ pub enum AssistAuthMode {
     Both,
 }
 
-/// 远控 macOS 时本地修饰键映射目标。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MacModifierTarget {
-    Command,
-    Option,
-    Control,
-}
-
-/// 远控 macOS 修饰键映射配置（Win / Alt / Ctrl 分别映射至 Command / Option / Control）。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MacKeyMapping {
-    pub win_key: MacModifierTarget,
-    pub alt_key: MacModifierTarget,
-    pub ctrl_key: MacModifierTarget,
-}
-
-impl Default for MacKeyMapping {
-    /// 默认将 Win→Command、Alt→Option、Ctrl→Control，贴合 Windows 远控 macOS 直觉。
-    fn default() -> Self {
-        Self {
-            win_key: MacModifierTarget::Command,
-            alt_key: MacModifierTarget::Option,
-            ctrl_key: MacModifierTarget::Control,
-        }
-    }
+/// 远程系统控制操作（隐私黑屏、锁输入、宿主机静音、虚拟屏、电源动作）的被控端真实执行回执。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SystemControlAck {
+    pub action: SystemControlKind,
+    pub accepted: bool,
+    pub detail: Option<String>,
 }
 
 /// 扩展界面偏好配置（常规/安全/键盘/网络中暂未纳入 `AppSettings` 的项，经桥接安全持久同步）。
@@ -388,6 +378,22 @@ pub trait UiAppBridge: Send + Sync {
             nndesk_application::ports::transport::RelayPolicy::Custom(vec![trimmed.to_owned()]);
         self.save_settings(next, expected_revision)
     }
+
+    /// 读取本机操作系统的录屏/输入注入/系统音频权限巡检状态（默认全部就绪以保持组合根向后兼容）。
+    fn platform_permission_state(&self) -> PlatformPermissionState {
+        PlatformPermissionState {
+            screen_capture: PermissionStatus::Granted,
+            input_injection: PermissionStatus::Granted,
+            audio_capture: PermissionStatus::Granted,
+            missing_permissions: Vec::new(),
+            guidance: None,
+        }
+    }
+
+    /// 打开对应权限的操作系统设置面板，引导用户手动授权（默认返回可读提示以保持向后兼容）。
+    fn open_permission_settings(&self, _permission: &str) -> Result<(), String> {
+        Err("当前平台尚未接入系统权限设置跳转，请手动在系统设置中授予权限".to_owned())
+    }
 }
 
 /// 独立远程桌面会话窗口的命令桥接接口，面向 `ViewerSessionOrchestrator` 与媒体管线解耦。
@@ -473,5 +479,23 @@ pub trait SessionCommandBridge: Send + Sync {
         } else {
             "用户主动退出远控"
         })
+    }
+
+    /// 返回本机当前物理主屏规格，供超级屏「匹配本机分辨率」读取真实分辨率与刷新率（默认回退窗口查询）。
+    fn local_display_spec(&self) -> Option<VirtualDisplaySpec> {
+        None
+    }
+
+    /// 读取当前生效的跨平台 macOS 修饰键映射偏好（默认直觉映射以保持组合根向后兼容）。
+    fn mac_key_mapping(&self) -> MacKeyMapping {
+        MacKeyMapping::default()
+    }
+
+    /// 通知桌面宿主在启用自定义 0ms 远端硬件光标叠加时隐藏/恢复本地系统光标，彻底杜绝双光标。
+    fn set_local_cursor_hidden(&self, _hidden: bool) {}
+
+    /// 拉取自上次刷新以来收到的 `ControlMessage::SystemControlAck` 队列（与推送式 `apply_system_control_ack` 互补）。
+    fn poll_system_control_acks(&self) -> Vec<SystemControlAck> {
+        Vec::new()
     }
 }

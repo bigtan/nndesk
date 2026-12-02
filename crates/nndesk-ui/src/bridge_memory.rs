@@ -11,6 +11,7 @@ use nndesk_application::{
     RemotePowerAction,
     ports::{
         storage::AppSettings,
+        system::{PermissionStatus, PlatformPermissionState},
         transport::{DiscoveredLanPeer, RelayPolicy},
     },
 };
@@ -52,6 +53,8 @@ pub(super) struct InMemoryBridgeState {
     pub(super) ui_prefs: UiExtraPreferences,
     pub(super) unattended_password_configured: bool,
     pub(super) fail_next_settings_save: Option<String>,
+    pub(super) permission_state: PlatformPermissionState,
+    pub(super) opened_permission_settings: Vec<String>,
 }
 
 impl InMemoryUiBridge {
@@ -82,8 +85,31 @@ impl InMemoryUiBridge {
                 ui_prefs: UiExtraPreferences::default(),
                 unattended_password_configured: false,
                 fail_next_settings_save: None,
+                permission_state: PlatformPermissionState {
+                    screen_capture: PermissionStatus::Granted,
+                    input_injection: PermissionStatus::Granted,
+                    audio_capture: PermissionStatus::Granted,
+                    missing_permissions: Vec::new(),
+                    guidance: None,
+                },
+                opened_permission_settings: Vec::new(),
             }),
         }
+    }
+
+    /// 注入平台权限巡检快照，供测试验证远程协助页权限引导条的显示与授权后自动消失。
+    pub fn set_permission_state(&self, state: PlatformPermissionState) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.permission_state = state;
+        }
+    }
+
+    /// 返回测试期间通过 `open_permission_settings` 请求打开的系统权限标识列表。
+    pub fn opened_permission_settings(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|guard| guard.opened_permission_settings.clone())
+            .unwrap_or_default()
     }
 
     /// 读取最近一次经桥接复制到剪贴板的文本，供测试断言交互闭环。
@@ -681,5 +707,23 @@ impl UiAppBridge for InMemoryUiBridge {
             .lock()
             .map_err(|_| "内部状态锁不可用".to_owned())?;
         ext::apply_custom_relay(&mut guard, relay_url)
+    }
+
+    /// 返回内存态系统权限巡检状态。
+    fn platform_permission_state(&self) -> PlatformPermissionState {
+        self.state
+            .lock()
+            .map(|guard| guard.permission_state.clone())
+            .unwrap_or_default()
+    }
+
+    /// 记录测试请求打开的权限面板名称，便于断言权限引导按钮闭环。
+    fn open_permission_settings(&self, permission: &str) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        guard.opened_permission_settings.push(permission.to_owned());
+        Ok(())
     }
 }

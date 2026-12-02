@@ -6,12 +6,16 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString, component::switch::Switch, div, prelude::*, px,
+    AnyElement, Context, FontWeight, SharedString,
+    component::{switch::Switch, tooltip::Tooltip},
+    div,
+    prelude::*,
+    px,
 };
 use nndesk_domain::{ChromaSubsampling, ColorDepth, QualityPreset, StreamProfile, VideoCodecKind};
 
 use crate::{
-    session::{RemoteSessionView, ResolutionPreset},
+    session::{RemoteSessionView, ResolutionPreset, capabilities::SessionFeature},
     theme::{
         ThemeTokens,
         ui_popup::{popup_divider, submenu_group_title},
@@ -65,6 +69,16 @@ pub fn render_quality_submenu(
             cx,
         ));
 
+    let vd_cap = view.feature_capability(SessionFeature::VirtualDisplay);
+    let vd_disabled_reason = if vd_cap.enabled {
+        None
+    } else {
+        Some(
+            vd_cap
+                .disabled_reason
+                .unwrap_or_else(|| "远端不支持虚拟超级屏".to_owned()),
+        )
+    };
     let res_row = div()
         .px(px(6.0))
         .pb(px(4.0))
@@ -76,6 +90,7 @@ pub fn render_quality_submenu(
             "自适应",
             ResolutionPreset::Auto,
             view.resolution_preset,
+            None,
             theme,
             cx,
         ))
@@ -84,6 +99,7 @@ pub fn render_quality_submenu(
             "原始",
             ResolutionPreset::Native,
             view.resolution_preset,
+            None,
             theme,
             cx,
         ))
@@ -92,6 +108,7 @@ pub fn render_quality_submenu(
             "1080P",
             ResolutionPreset::P1080,
             view.resolution_preset,
+            vd_disabled_reason.clone(),
             theme,
             cx,
         ))
@@ -100,6 +117,7 @@ pub fn render_quality_submenu(
             "2K",
             ResolutionPreset::P1440,
             view.resolution_preset,
+            vd_disabled_reason.clone(),
             theme,
             cx,
         ))
@@ -108,6 +126,7 @@ pub fn render_quality_submenu(
             "4K",
             ResolutionPreset::P2160,
             view.resolution_preset,
+            vd_disabled_reason,
             theme,
             cx,
         ));
@@ -272,15 +291,37 @@ fn fps_pill(
     )
 }
 
-/// 渲染分辨率分段选择胶囊按钮。
+/// 渲染分辨率分段选择胶囊按钮，虚拟屏档位在远端不支持时自动灰显并附原因提示。
 fn res_pill(
     id: &'static str,
     label: &'static str,
     preset: ResolutionPreset,
     current: ResolutionPreset,
+    disabled_reason: Option<String>,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
+    if let Some(reason) = disabled_reason {
+        let tip = SharedString::from(reason);
+        return div()
+            .id(id)
+            .flex_1()
+            .h(px(26.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .opacity(0.45)
+            .cursor_not_allowed()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.5))
+            .text_color(theme.subtle)
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(label)
+            .into_any_element();
+    }
     compact_pill(
         id,
         label,

@@ -5,11 +5,13 @@
 use std::borrow::BorrowMut;
 
 use gpui_kit::{
-    App, Context, FontWeight, Global, Hsla, Pixels, SharedString, Window, WindowAppearance,
+    App, Context, FontFallbacks, FontWeight, Global, Hsla, Pixels, SharedString, Window,
+    WindowAppearance,
     component::{Theme as KitTheme, ThemeMode as KitThemeMode},
     px,
 };
 use nndesk_application::ports::storage::ThemePreference;
+use nndesk_domain::DeviceOs;
 
 pub mod kit;
 pub mod metrics;
@@ -189,20 +191,54 @@ impl ThemeTokens {
         )
     }
 
+    /// 返回适合指定操作系统的无衬线 UI 字体回退栈（Windows `Segoe UI`、macOS/Linux 系统无衬线 + 通用回退）。
+    pub fn ui_font_fallbacks_for_os(os: DeviceOs) -> &'static [&'static str] {
+        match os {
+            DeviceOs::Windows => &["Segoe UI", "Microsoft YaHei UI", ".SystemUIFont"],
+            DeviceOs::MacOs => &[".SystemUIFont", "PingFang SC", "Helvetica Neue"],
+            DeviceOs::Linux | DeviceOs::Unknown => &[
+                ".SystemUIFont",
+                "Noto Sans CJK SC",
+                "Noto Sans",
+                "DejaVu Sans",
+                "sans-serif",
+            ],
+        }
+    }
+
+    /// 返回适合指定操作系统的等宽字体回退栈（Linux 不再硬编码未预装的单一 `JetBrains Mono`，改用通用等宽回退）。
+    pub fn mono_font_fallbacks_for_os(os: DeviceOs) -> &'static [&'static str] {
+        match os {
+            DeviceOs::Windows => &["Cascadia Code", "Consolas", "monospace"],
+            DeviceOs::MacOs => &["Menlo", "SF Mono", "Monaco", "monospace"],
+            DeviceOs::Linux | DeviceOs::Unknown => &[
+                "monospace",
+                "DejaVu Sans Mono",
+                "Noto Sans Mono",
+                "Liberation Mono",
+            ],
+        }
+    }
+
+    /// 返回适合指定操作系统的首选等宽字体家族名称，确保未装第三方开发字体时依然可靠渲染。
+    pub fn mono_font_family_for_os(os: DeviceOs) -> SharedString {
+        SharedString::from(Self::mono_font_fallbacks_for_os(os)[0])
+    }
+
     /// 返回适合本机等宽数字、票据、快捷键与遥测 HUD 的字体家族名称。
     pub fn mono_font_family() -> SharedString {
-        #[cfg(target_os = "windows")]
-        {
-            SharedString::from("Cascadia Code")
-        }
-        #[cfg(target_os = "macos")]
-        {
-            SharedString::from("SF Mono")
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            SharedString::from("JetBrains Mono")
-        }
+        Self::mono_font_family_for_os(crate::session::input_bridge::current_local_os())
+    }
+
+    /// 构造当前平台的 GPUI `FontFallbacks` 等宽回退链，供需要显式挂载回退栈的等宽容器使用。
+    pub fn mono_font_fallbacks() -> FontFallbacks {
+        let fonts =
+            Self::mono_font_fallbacks_for_os(crate::session::input_bridge::current_local_os())
+                .iter()
+                .skip(1)
+                .map(|name| (*name).to_owned())
+                .collect();
+        FontFallbacks::from_fonts(fonts)
     }
 
     /// Windows 下 Segoe UI 在 500 字重上会被 DirectWrite 偏向粗体，适度映射为标准字重保持清爽。

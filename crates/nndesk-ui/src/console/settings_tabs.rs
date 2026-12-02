@@ -22,27 +22,23 @@ use nndesk_application::ports::transport::RelayPolicy;
 use crate::{
     bridge::{MacKeyMapping, MacModifierTarget},
     console::{MainConsoleView, NoticeKind, actions::relay_policy_matches_url},
+    session::input_bridge::{current_local_os, settings_shortcut_labels_for_os},
     theme::{
         ThemeTokens,
         ui_surface::{mono_meta_badge, panel_card, section_header, status_dot},
     },
 };
 
-/// 渲染「键盘」分页：本地保留功能快捷键速查、`还原默认按键` 与远控 macOS 按键映射。
+/// 渲染「键盘」分页：平台自适应本地保留功能快捷键速查、`还原默认按键` 与跨平台 macOS 按键映射。
 pub(crate) fn render_keyboard_tab(
     view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let mapping = view.ui_prefs.mac_key_mapping;
-    let shortcuts = [
-        ("切换 / 解锁游戏光标", "Ctrl + Alt + G"),
-        ("切换上一个 / 下一个屏幕", "Ctrl + Alt + ← / →"),
-        ("向远端发送 Ctrl+Alt+Del", "Ctrl + Alt + End"),
-        ("显隐性能监控浮窗 (HUD)", "Ctrl + Alt + H"),
-        ("打开 / 关闭控制中心", "Ctrl + Alt + M"),
-        ("切换独占全屏", "Ctrl + Alt + F"),
-    ];
+    let local_os = current_local_os();
+    let shortcuts = settings_shortcut_labels_for_os(local_os);
+    let swap_active = mapping == MacKeyMapping::ctrl_command_swap();
 
     let mut shortcut_card = panel_card(theme).child(
         div()
@@ -91,13 +87,45 @@ pub(crate) fn render_keyboard_tab(
     }
 
     let mac_card = panel_card(theme)
-        .child(section_header(
-            theme,
-            "远控 macOS 按键映射",
-            Some(SharedString::from("从 Windows 控制 macOS 时自动转换修饰键")),
-        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(section_header(
+                    theme,
+                    "跨平台 macOS 按键映射",
+                    Some(SharedString::from(
+                        "Windows / Linux 与 macOS 互控时自动双向转换修饰键",
+                    )),
+                ))
+                .child(choice_button(
+                    "settings-mac-swap-preset",
+                    "智能互换 Ctrl ↔ ⌘",
+                    swap_active,
+                    theme,
+                    cx.listener(move |view, _, _, cx| {
+                        let next = if swap_active {
+                            MacKeyMapping::default()
+                        } else {
+                            MacKeyMapping::ctrl_command_swap()
+                        };
+                        view.commit_ui_prefs_change(|p| p.mac_key_mapping = next, cx);
+                        view.show_notice(
+                            NoticeKind::Info,
+                            if swap_active {
+                                "已恢复直觉映射（Win → ⌘、Ctrl → ⌃）"
+                            } else {
+                                "已启用智能互换（Ctrl ↔ ⌘，保持复制粘贴肌肉记忆）"
+                            },
+                            cx,
+                        );
+                    }),
+                )),
+        )
         .child(mac_modifier_row(
-            "Win 键映射为",
+            "Win / Super 键映射为",
             "settings-mac-win",
             mapping.win_key,
             true,

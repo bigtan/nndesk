@@ -17,9 +17,10 @@ use crate::{
 };
 
 impl MainConsoleView {
-    /// 静默刷新设备、mDNS 发现、最新本机协助票据、账号与文件传输快照，遵循无抖动原则绝不插入临时加载占位。
+    /// 静默刷新设备、mDNS 发现、系统权限状态、最新本机协助票据、账号与文件传输快照，遵循无抖动原则绝不插入临时加载占位。
     pub fn refresh_snapshots(&mut self, cx: &mut Context<Self>) {
         self.node_status = self.bridge.local_node_status();
+        self.permission_state = self.bridge.platform_permission_state();
         self.share_ticket = self.bridge.local_share_ticket();
         self.devices = self.bridge.devices();
         self.lan_peers = self.bridge.discovered_lan_peers();
@@ -47,6 +48,9 @@ impl MainConsoleView {
             self.last_non_settings_nav = self.active_nav;
         }
         self.active_nav = nav;
+        if nav == ConsoleNav::QuickAssist {
+            self.permission_state = self.bridge.platform_permission_state();
+        }
         self.device_menu_open = false;
         self.more_actions_open = false;
         self.file_drawer_open = false;

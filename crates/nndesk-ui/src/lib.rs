@@ -14,24 +14,42 @@ pub mod session;
 pub mod theme;
 
 pub use bridge::{
-    AccountSessionSnapshot, AssistAuthMode, InMemoryUiBridge, LocalNodeStatus, MacKeyMapping,
-    MacModifierTarget, PortForwardRuleView, ServerProbeResult, SessionCommandBridge,
-    SessionLaunchRequest, TransferProgressItem, UiAppBridge, UiExtraPreferences,
+    AccountSessionSnapshot, AssistAuthMode, CursorShapeUpdate, HostPlatformCapabilities,
+    InMemoryUiBridge, LocalNodeStatus, MacKeyMapping, MacModifierTarget, PortForwardRuleView,
+    ServerProbeResult, SessionCommandBridge, SessionLaunchRequest, SystemControlAck,
+    SystemControlKind, TransferProgressItem, UiAppBridge, UiExtraPreferences,
 };
-pub use console::{ConsoleNav, MainConsoleView, settings_view::SettingsTab};
+pub use console::{
+    ConsoleNav, MainConsoleView, quick_assist_local::permission_banner_summary,
+    settings_view::SettingsTab,
+};
 pub use session::{
     RemoteSessionView,
+    capabilities::{
+        AckOutcome, BannerTone, ControlCapabilityDecision, SessionFeature, SystemControlAckTracker,
+        evaluate_feature_capability, resolve_local_display_spec,
+    },
     fullscreen_hud::{FULLSCREEN_INITIAL_REVEAL_DURATION, FullscreenHudState},
     input_bridge::{
         InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, LocalShortcutAction,
-        key_name_to_scancode, map_mouse_button, to_modifier_flags,
+        current_local_os, format_local_shortcut, format_shortcut_for_os, hid_to_wire_scancode,
+        is_modifier_hid, key_name_to_scancode, map_mouse_button, resolve_key_name_to_hid,
+        settings_shortcut_labels_for_os, to_modifier_flags,
     },
-    video_canvas::{ScaleMode, VideoFrameStore, ViewportGeometry},
+    video_canvas::{
+        CursorOverlayStore, ScaleMode, VideoFrameStore, ViewportGeometry,
+        WHEEL_MICRO_STEPS_PER_NOTCH, WHEEL_PIXELS_PER_NOTCH, compute_cursor_overlay_bounds,
+        map_scroll_delta_to_wheel,
+    },
 };
 pub use theme::{
     ActiveThemePreferences, ThemePalette, ThemeTokens, UI_TRANSITION_DURATION, UiMetrics,
     apply_theme_preference, contrast_ratio, contrasting_foreground, is_dark_appearance,
     is_motion_allowed, motion_allowed, resolve_is_dark, resolve_palette,
+    ui_surface::{
+        MACOS_TRAFFIC_LIGHT_INSET_PX, TitlebarLayoutBudget, console_titlebar_budget,
+        control_center_right_offset_px, session_topbar_budget, titlebar_layout_budget,
+    },
 };
 
 /// 返回界面层对齐的默认窗口基础标题，供桌面端组合根校验依赖接线与窗口标题。

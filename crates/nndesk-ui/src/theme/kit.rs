@@ -143,4 +143,14 @@ pub fn apply_kit_palette(theme: &mut KitTheme, tokens: ThemeTokens) {
     if theme.font_family != "Segoe UI" {
         theme.font_family = "Segoe UI".into();
     }
+    #[cfg(not(target_os = "windows"))]
+    if theme.font_family.is_empty() {
+        theme.font_family =
+            ThemeTokens::ui_font_fallbacks_for_os(crate::session::input_bridge::current_local_os())
+                [0]
+            .into();
+    }
+    if theme.mono_font_family.is_empty() || theme.mono_font_family == "JetBrains Mono" {
+        theme.mono_font_family = ThemeTokens::mono_font_family();
+    }
 }

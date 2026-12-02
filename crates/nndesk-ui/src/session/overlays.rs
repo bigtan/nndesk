@@ -126,7 +126,7 @@ pub fn render_power_confirm_overlay(
                 "即将向「{device_name}」下发系统重启指令，远端未保存的工作可能会丢失并暂时断开本次远控。"
             ),
             "确认重启",
-            "已向远端发送重启指令",
+            "已向远端发送重启指令，等待被控端确认…",
         ),
         RemotePowerAction::Shutdown => (
             "确认关闭远端设备",
@@ -134,25 +134,25 @@ pub fn render_power_confirm_overlay(
                 "即将向「{device_name}」下发关机指令，关机后需物理开机或通过局域网唤醒 (WoL) 重新连接。"
             ),
             "确认关机",
-            "已向远端发送关机指令",
+            "已向远端发送关机指令，等待被控端确认…",
         ),
         RemotePowerAction::LockScreen => (
             "确认锁定远端屏幕",
             format!("即将锁定「{device_name}」的操作系统桌面。"),
             "确认锁屏",
-            "已向远端发送锁屏指令",
+            "已向远端发送锁屏指令，等待被控端确认…",
         ),
         RemotePowerAction::SignOut => (
             "确认注销远端会话",
             format!("即将注销「{device_name}」当前操作系统登录会话，未保存的应用数据可能丢失。"),
             "确认注销",
-            "已向远端发送注销指令",
+            "已向远端发送注销指令，等待被控端确认…",
         ),
         RemotePowerAction::SendCtrlAltDel => (
             "确认发送 Ctrl+Alt+Del",
             format!("即将向「{device_name}」发送安全组合键 Ctrl+Alt+Del。"),
             "确认发送",
-            "已发送 Ctrl+Alt+Del 安全组合键",
+            "已发送 Ctrl+Alt+Del 安全组合键，等待被控端确认…",
         ),
     };
 
@@ -228,11 +228,7 @@ pub fn render_power_confirm_overlay(
                                 .small()
                                 .label(confirm_label)
                                 .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.pending_power_confirm = None;
-                                    match view.bridge.send_power_action(action) {
-                                        Ok(()) => view.show_banner_note(sent_msg, cx),
-                                        Err(err) => view.show_banner_note(err, cx),
-                                    }
+                                    view.execute_confirmed_power_action(action, sent_msg, cx);
                                 })),
                         ),
                 ),

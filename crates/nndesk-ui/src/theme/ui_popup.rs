@@ -8,7 +8,7 @@
 use gpui_kit::{
     Div, FontWeight, Pixels, SharedString, Stateful,
     assets::IconName,
-    component::{Icon, Sizable as _},
+    component::{Icon, Sizable as _, tooltip::Tooltip},
     div,
     prelude::*,
     px,
@@ -136,4 +136,36 @@ pub fn submenu_option_row(
                     .child("✓"),
             )
         })
+}
+
+/// 构造按远端平台能力置灰的二级子菜单不可用行，附带清晰可读中文原因 Tooltip，不响应点击。
+pub fn submenu_option_row_disabled(
+    id: impl Into<gpui_kit::ElementId>,
+    theme: ThemeTokens,
+    label: impl Into<SharedString>,
+    reason: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let tip = reason.into();
+    div()
+        .id(id)
+        .h(theme.metrics.cc_sub_item_height)
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .opacity(0.48)
+        .cursor_not_allowed()
+        .text_size(px(12.5))
+        .text_color(theme.subtle)
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child(div().truncate().child(label.into()))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .text_color(theme.subtle)
+                .child("不支持"),
+        )
 }

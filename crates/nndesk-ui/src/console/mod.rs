@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 use nndesk_application::ports::{
     storage::{AppSettings, ThemePreference},
+    system::PlatformPermissionState,
     transport::DiscoveredLanPeer,
 };
 use nndesk_domain::{Device, DeviceId, TransferId};
@@ -38,7 +39,7 @@ mod modals;
 pub mod port_forward_drawer;
 pub mod quick_assist;
 mod quick_assist_lan;
-mod quick_assist_local;
+pub mod quick_assist_local;
 mod settings_tabs;
 pub mod settings_view;
 pub mod sidebar;
@@ -75,6 +76,7 @@ pub struct ConsoleNotice {
 pub struct MainConsoleView {
     pub(crate) bridge: Arc<dyn UiAppBridge>,
     pub(crate) node_status: LocalNodeStatus,
+    pub(crate) permission_state: PlatformPermissionState,
     pub(crate) share_ticket: String,
     pub(crate) temporary_pin: String,
     pub(crate) devices: Vec<Device>,
@@ -137,6 +139,7 @@ impl MainConsoleView {
     /// 创建主控制台视图并应用初始三态外观偏好，监听系统外观变更与输入框事件。
     pub fn new(bridge: Arc<dyn UiAppBridge>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let node_status = bridge.local_node_status();
+        let permission_state = bridge.platform_permission_state();
         let share_ticket = bridge.local_share_ticket();
         let temporary_pin = bridge.local_temporary_pin();
         let devices = bridge.devices();
@@ -304,6 +307,7 @@ impl MainConsoleView {
         Self {
             bridge,
             node_status,
+            permission_state,
             share_ticket,
             temporary_pin,
             devices,

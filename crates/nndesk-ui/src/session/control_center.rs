@@ -5,14 +5,19 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, MouseButton, SharedString, assets::IconName, div, prelude::*, px,
+    AnyElement, Context, MouseButton, SharedString, Window, assets::IconName, div, prelude::*, px,
 };
 
 use crate::{
-    session::{RemoteSessionView, control_center_submenus::render_submenu},
+    session::{
+        RemoteSessionView,
+        control_center_submenus::render_submenu,
+        input_bridge::{LocalShortcutAction, current_local_os, format_local_shortcut},
+    },
     theme::{
         ThemeTokens,
         ui_popup::{menu_item_row, popup_divider, popup_surface},
+        ui_surface::{control_center_right_offset_px, visible_window_control_count},
     },
 };
 
@@ -125,6 +130,7 @@ pub fn submenu_top_offset(entry: ControlCenterEntry, theme: ThemeTokens) -> gpui
 pub fn render(
     view: &RemoteSessionView,
     theme: ThemeTokens,
+    window: &Window,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let top_offset = if view.fullscreen_hud.is_active() {
@@ -132,11 +138,12 @@ pub fn render(
     } else {
         px(40.0)
     };
-    let right_offset = if view.fullscreen_hud.is_active() {
-        px(16.0)
-    } else {
-        theme.metrics.window_control_width * 3.0 + px(10.0)
-    };
+    let right_offset = px(control_center_right_offset_px(
+        current_local_os(),
+        view.fullscreen_hud.is_active(),
+        f32::from(theme.metrics.window_control_width),
+        visible_window_control_count(window),
+    ));
     let active_entry = view.control_center.active_entry();
     let submenu_entry = view.control_center.open_submenu;
 
@@ -192,7 +199,7 @@ fn render_main_entry(
             "cc-item-next-display",
             IconName::Monitor,
             "切换下一个屏幕",
-            Some("Ctrl+Alt+→"),
+            Some(format_local_shortcut(LocalShortcutAction::NextDisplay)),
             false,
         ),
         ControlCenterEntry::Quality => (
@@ -236,7 +243,7 @@ fn render_main_entry(
             "cc-item-fullscreen",
             IconName::Maximize2,
             "全屏",
-            Some("Ctrl+Alt+F"),
+            Some(format_local_shortcut(LocalShortcutAction::ToggleFullscreen)),
             false,
         ),
         ControlCenterEntry::Disconnect => (
