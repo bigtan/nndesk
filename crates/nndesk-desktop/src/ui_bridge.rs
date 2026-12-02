@@ -10,7 +10,7 @@ use nndesk_application::{
     ControlMessage, RemotePowerAction, ShutdownDeadline,
     ports::{
         storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore},
-        system::{ClipboardPayload, ClipboardPort},
+        system::{ClipboardPayload, ClipboardPort, PlatformPermissionState},
         transport::{DiscoveredLanPeer, LanDiscovery, RelayPolicy, TransportEndpoint},
     },
 };
@@ -27,7 +27,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
-    runtime::{DesktopRuntime, WindowCommand},
+    runtime::{DesktopRuntime, WindowCommand, map_ui_assist_auth_mode},
     shared_peer::current_device_os,
 };
 
@@ -244,9 +244,9 @@ impl UiAppBridge for DesktopUiBridge {
         self.runtime
             .account_sync
             .update_base_policy_and_name(saved.access_policy.clone(), saved.device_name.clone())?;
-        if let Err(err) = self.runtime.prefs.apply_auto_start(saved.launch_on_startup) {
-            warn!("同步开机自动启动注册表失败：{err}");
-        }
+        self.runtime
+            .prefs
+            .apply_auto_start(saved.launch_on_startup)?;
         if let Some(mdns) = &self.runtime.lan_discovery {
             let mdns_res = if saved.enable_lan_discovery {
                 self.runtime
@@ -619,6 +619,9 @@ impl UiAppBridge for DesktopUiBridge {
     fn save_ui_preferences(&self, prefs: UiExtraPreferences) -> Result<(), String> {
         self.runtime.prefs.save_ui_preferences(prefs.clone())?;
         self.runtime
+            .host_orchestrator
+            .set_assist_auth_mode(map_ui_assist_auth_mode(prefs.assist_auth_mode));
+        self.runtime
             .set_allow_file_transfer(prefs.allow_assist_file_transfer);
         self.runtime
             .account_sync
@@ -662,6 +665,11 @@ impl UiAppBridge for DesktopUiBridge {
         self.runtime
             .host_orchestrator
             .set_unattended_secret(Some(secret.to_vec()));
+        if !self.runtime.prefs.has_explicit_ui_preferences() {
+            self.runtime
+                .host_orchestrator
+                .set_assist_auth_mode(nndesk_application::AssistAuthMode::Both);
+        }
         Ok(())
     }
 
@@ -728,16 +736,24 @@ impl UiAppBridge for DesktopUiBridge {
                     .port_forward_runtime
                     .start_tcp_forward(rule.clone(), transport),
             ) {
-                Ok(addr) => Ok(PortForwardRuleView {
-                    rule,
-                    active_local_addr: Some(addr.to_string()),
-                }),
+                Ok(addr) => {
+                    self.runtime
+                        .prefs
+                        .upsert_port_forward_rule(Some(device_id), rule.clone())?;
+                    Ok(PortForwardRuleView {
+                        rule,
+                        active_local_addr: Some(addr.to_string()),
+                    })
+                }
                 Err(err) => {
                     self.runtime.port_forward.remove_rule(rule.id);
                     Err(err.to_string())
                 }
             }
         } else {
+            self.runtime
+                .prefs
+                .upsert_port_forward_rule(Some(device_id), rule.clone())?;
             Ok(PortForwardRuleView {
                 rule,
                 active_local_addr: None,
@@ -780,10 +796,15 @@ impl UiAppBridge for DesktopUiBridge {
                     .port_forward_runtime
                     .start_tcp_forward(next_rule.clone(), transport),
             ) {
-                Ok(addr) => Ok(PortForwardRuleView {
-                    rule: next_rule,
-                    active_local_addr: Some(addr.to_string()),
-                }),
+                Ok(addr) => {
+                    self.runtime
+                        .prefs
+                        .upsert_port_forward_rule(Some(device_id), next_rule.clone())?;
+                    Ok(PortForwardRuleView {
+                        rule: next_rule,
+                        active_local_addr: Some(addr.to_string()),
+                    })
+                }
                 Err(err) => {
                     let _ = self.runtime.port_forward.upsert_rule(existing);
                     Err(err.to_string())
@@ -802,6 +823,9 @@ impl UiAppBridge for DesktopUiBridge {
                 .port_forward
                 .upsert_rule(next_rule.clone())
                 .map_err(|err| err.to_string())?;
+            self.runtime
+                .prefs
+                .upsert_port_forward_rule(Some(device_id), next_rule.clone())?;
             Ok(PortForwardRuleView {
                 rule: next_rule,
                 active_local_addr: None,
@@ -815,6 +839,7 @@ impl UiAppBridge for DesktopUiBridge {
             .runtime_handle
             .block_on(self.runtime.port_forward_runtime.stop_tcp_forward(rule_id));
         if self.runtime.port_forward.remove_rule(rule_id) {
+            self.runtime.prefs.remove_port_forward_rule(rule_id)?;
             Ok(())
         } else {
             Err("未找到指定的端口映射规则".to_owned())
@@ -855,5 +880,16 @@ impl UiAppBridge for DesktopUiBridge {
             .map_err(|err| err.to_string())?;
         self.runtime.update_cached_settings(saved.clone());
         Ok(saved)
+    }
+
+    fn platform_permission_state(&self) -> PlatformPermissionState {
+        self.runtime.permission_checker.check_permissions()
+    }
+
+    fn open_permission_settings(&self, permission: &str) -> Result<(), String> {
+        self.runtime
+            .permission_checker
+            .open_permission_settings(permission)
+            .map_err(|err| err.to_string())
     }
 }

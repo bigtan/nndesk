@@ -255,7 +255,9 @@ async fn real_iroh_and_codec_e2e_loopback_full_pipeline() {
         orchestrator: Arc::clone(&host_orch),
         file_transfer: Arc::clone(&host_ft),
         clipboard: None,
-        system_control: SystemControlAdapter::with_backend(Arc::new(NoopSystemControl)),
+        system_control: Arc::new(SystemControlAdapter::with_backend(Arc::new(
+            NoopSystemControl,
+        ))),
         displays: vec![DisplayInfo {
             id: 0,
             name: "E2E Display 1".to_owned(),
@@ -274,6 +276,7 @@ async fn real_iroh_and_codec_e2e_loopback_full_pipeline() {
         prefer_hardware_encoder: true,
         prefer_vram_zero_copy: false,
         enable_audio_capture: false,
+        use_paired_capture_and_input: false,
         capturer_builder: Arc::new(|_, _| {
             Ok(Box::new(AnimatedPatternCapturer::new(
                 TEST_WIDTH,

@@ -164,8 +164,8 @@ async fn host_capture_access_denied_propagates_failed_phase_and_uac_warning() {
         orchestrator: Arc::clone(&host_orch),
         file_transfer: Arc::new(FileTransferService::new()),
         clipboard: None,
-        system_control: nndesk_infrastructure::SystemControlAdapter::with_backend(Arc::new(
-            common::RecordingSystemControl::default(),
+        system_control: Arc::new(nndesk_infrastructure::SystemControlAdapter::with_backend(
+            Arc::new(common::RecordingSystemControl::default()),
         )),
         displays: vec![],
         download_dir: dl_dir,
@@ -174,6 +174,7 @@ async fn host_capture_access_denied_propagates_failed_phase_and_uac_warning() {
         prefer_hardware_encoder: false,
         prefer_vram_zero_copy: false,
         enable_audio_capture: false,
+        use_paired_capture_and_input: false,
         capturer_builder: Arc::new(|_, _| {
             Err(nndesk_application::AppError::Media(
                 "DuplicateOutput 失败：拒绝访问。 (0x80070005)".to_owned(),

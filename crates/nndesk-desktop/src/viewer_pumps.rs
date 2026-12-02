@@ -134,7 +134,8 @@ pub(crate) async fn start_viewer_pipelines(
             let needs_idr = !submitted || (seq_gap && !is_keyframe);
             if needs_idr {
                 let rtt_ms = rtt_video.load(Ordering::Relaxed) / 1000;
-                let cooldown = Duration::from_millis((rtt_ms.saturating_mul(3)).clamp(1_500, 4_000));
+                let cooldown =
+                    Duration::from_millis((rtt_ms.saturating_mul(3)).clamp(1_500, 4_000));
                 let now = Instant::now();
                 let cooled_down = last_idr_req_at
                     .is_none_or(|prev| now.saturating_duration_since(prev) >= cooldown);
@@ -319,8 +320,14 @@ pub(crate) async fn start_viewer_pipelines(
                         .ceil()
                         .max(0.0) as u32;
                     let neg_now = neg_tel.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                    let width = sess_tel.actual_width.load(Ordering::Relaxed).max(neg_now.width);
-                    let height = sess_tel.actual_height.load(Ordering::Relaxed).max(neg_now.height);
+                    let actual_w = sess_tel.actual_width.load(Ordering::Relaxed);
+                    let actual_h = sess_tel.actual_height.load(Ordering::Relaxed);
+                    // 优先展示当前解码帧的真实分辨率，彻底消除 `.max()` 造成的历史高分辨率粘滞。
+                    let (width, height) = if actual_w > 0 && actual_h > 0 {
+                        (actual_w, actual_h)
+                    } else {
+                        (neg_now.width, neg_now.height)
+                    };
                     let snapshot = TelemetrySnapshot {
                         path_kind: peer_stats.path_kind,
                         rtt_ms: measured_rtt,
@@ -392,6 +399,17 @@ fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<()> {
                         let _ = clip.write(&payload).await;
                     }
                 }
+                ControlMessage::HostInfo {
+                    host_os,
+                    capabilities,
+                    ..
+                } => {
+                    let _ = args.session.orchestrator.update_remote_host_info(
+                        args.generation,
+                        host_os,
+                        capabilities,
+                    );
+                }
                 ControlMessage::DisplayTopology(displays) => {
                     let _ = args
                         .session
@@ -399,11 +417,22 @@ fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<()> {
                         .update_displays(args.generation, displays);
                 }
                 ControlMessage::CursorShape(shape) => {
-                    *args
-                        .session
-                        .latest_cursor_shape
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = Some(shape);
+                    args.session.record_cursor_shape(shape);
+                }
+                ControlMessage::SystemControlAck {
+                    action,
+                    accepted,
+                    detail,
+                } => {
+                    if action == nndesk_application::SystemControlKind::MuteHostAudio && !accepted {
+                        args.session.host_muted.store(false, Ordering::Relaxed);
+                    }
+                    args.session
+                        .push_system_control_ack(nndesk_ui::SystemControlAck {
+                            action,
+                            accepted,
+                            detail,
+                        });
                 }
                 ControlMessage::NegotiateStream(next_neg) => {
                     handle_hot_stream_renegotiation(&args, next_neg).await;
@@ -485,6 +514,14 @@ async fn handle_hot_stream_renegotiation(args: &ViewerControlRxArgs, next_neg: S
         next_neg.audio_enabled && args.session.enable_audio_playback,
         Ordering::Relaxed,
     );
+    if next_neg.width > 0 && next_neg.height > 0 {
+        args.session
+            .actual_width
+            .store(next_neg.width, Ordering::Relaxed);
+        args.session
+            .actual_height
+            .store(next_neg.height, Ordering::Relaxed);
+    }
     let _ = args
         .session
         .orchestrator

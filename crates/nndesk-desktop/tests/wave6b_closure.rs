@@ -216,9 +216,9 @@ async fn bidirectional_clipboard_poll_pumps_sync_both_ways_without_echo_loop() {
         orchestrator: Arc::clone(&host_orch),
         file_transfer: Arc::new(FileTransferService::new()),
         clipboard: Some(host_clip),
-        system_control: SystemControlAdapter::with_backend(Arc::new(
+        system_control: Arc::new(SystemControlAdapter::with_backend(Arc::new(
             RecordingSystemControl::default(),
-        )),
+        ))),
         displays: vec![DisplayInfo {
             id: 0,
             name: "Clip Display".to_owned(),
@@ -237,6 +237,7 @@ async fn bidirectional_clipboard_poll_pumps_sync_both_ways_without_echo_loop() {
         prefer_hardware_encoder: false,
         prefer_vram_zero_copy: false,
         enable_audio_capture: false,
+        use_paired_capture_and_input: false,
         capturer_builder: Arc::new(|_, _| Ok(Box::new(PatternCapturer::new()))),
         injector_builder: Arc::new(|_| {
             Ok(Box::new(CountingInjector::new(Arc::new(Mutex::new(0)))))

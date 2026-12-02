@@ -15,27 +15,31 @@ use std::{
 use chrono::Utc;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use nndesk_application::{
-    AppError, ApplicationTaskExecutor, AuthMethod, DefaultHostAuthVerifier, DeviceDirectoryService,
-    FileTransferService, HostSessionConfig, HostSessionOrchestrator, PortForwardService,
-    ShutdownDeadline, TokioTaskExecutor, ViewerConnectRequest,
+    AppError, ApplicationTaskExecutor, AssistAuthMode as AppAssistAuthMode, AuthMethod,
+    DefaultHostAuthVerifier, DeviceDirectoryService, FileTransferService, HostSessionConfig,
+    HostSessionOrchestrator, PortForwardService, ShutdownDeadline, TokioTaskExecutor,
+    ViewerConnectRequest,
     ports::{
-        media::{DisplayInfo, VirtualDisplayPort},
+        media::{DisplayInfo, VirtualDisplayPort, VirtualDisplaySpec},
         storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore, ThemePreference},
-        system::{ClipboardPort, WakeOnLanPort},
+        system::{ClipboardPort, HostPowerControlPort, PlatformPermissionPort, WakeOnLanPort},
         transport::{LanDiscovery, TransportEndpoint},
     },
 };
-use nndesk_domain::{DeviceId, EndpointIdentity, SessionId};
+use nndesk_domain::{DeviceId, EndpointIdentity, PortMappingRule, SessionId};
 use nndesk_infrastructure::{
     DataDirLayout, EncryptedSecretVault, NodeIdentityStore, SqliteDeviceRepository,
     SystemClipboardPort, SystemVirtualDisplayPort, TomlSettingsStore, UdpWakeOnLanPort,
-    UnattendedPasswordStore, virtual_display_state_path,
+    UnattendedPasswordStore, create_host_power_control, create_permission_checker,
+    virtual_display_state_path,
 };
-use nndesk_media::{CaptureFactory, CodecProbeReport, probe_local_codecs};
+use nndesk_media::{
+    CaptureFactory, CodecProbeReport, has_audio_capture_endpoint, probe_local_codecs,
+};
 use nndesk_transport::{
     EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
 };
-use nndesk_ui::{SessionLaunchRequest, UiAppBridge};
+use nndesk_ui::{AssistAuthMode as UiAssistAuthMode, SessionLaunchRequest, UiAppBridge};
 use tracing::{info, warn};
 
 use crate::{
@@ -78,6 +82,81 @@ pub enum WindowCommand {
         preference: ThemePreference,
         reduce_motion: bool,
     },
+    QuitApplication,
+}
+
+/// 将 UI 层远程协助鉴权模式枚举映射为应用层 `HostSessionOrchestrator` 使用的 `AssistAuthMode`。
+pub fn map_ui_assist_auth_mode(mode: UiAssistAuthMode) -> AppAssistAuthMode {
+    match mode {
+        UiAssistAuthMode::PinOnly => AppAssistAuthMode::TempPinOnly,
+        UiAssistAuthMode::UnattendedOnly => AppAssistAuthMode::UnattendedOnly,
+        UiAssistAuthMode::Both => AppAssistAuthMode::Both,
+    }
+}
+
+/// 针对启动连接凭据推导首选与备选鉴权方式：
+/// 6 位纯数字既可能是临时 PIN 也可能是固定无人值守密码，因此首选 `TemporaryPin` 并配置
+/// `UnattendedPassword` 备选回退，不再硬判写死导致 6 位固定密码登录失败。
+pub fn resolve_launch_auth_strategy(
+    credential: Option<&str>,
+) -> (AuthMethod, Option<AuthMethod>, Vec<u8>) {
+    match credential.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(secret) if secret.len() == 6 && secret.bytes().all(|b| b.is_ascii_digit()) => (
+            AuthMethod::TemporaryPin,
+            Some(AuthMethod::UnattendedPassword),
+            secret.as_bytes().to_vec(),
+        ),
+        Some(password) => (
+            AuthMethod::UnattendedPassword,
+            None,
+            password.as_bytes().to_vec(),
+        ),
+        None => (AuthMethod::TrustedPeerKey, None, b"trusted-peer".to_vec()),
+    }
+}
+
+/// 依据服务端 `AuthChallenge.methods` 清单与用户输入凭据智能选择匹配鉴权方式：
+/// - 当服务端仅开放 `UnattendedPassword`（如 `UnattendedOnly` 模式）且用户输入 6 位数字密码时，
+///   直接命中 `UnattendedPassword` 而绝不强行发送 `TemporaryPin`；
+/// - 两者同时开放时优先尝试 `TemporaryPin`，失败后再由会话回退至 `UnattendedPassword`。
+pub fn select_auth_method_for_challenge(
+    credential: Option<&str>,
+    allowed_methods: &[AuthMethod],
+) -> Option<AuthMethod> {
+    match credential.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(secret) if secret.len() == 6 && secret.bytes().all(|b| b.is_ascii_digit()) => {
+            if allowed_methods.contains(&AuthMethod::TemporaryPin) {
+                Some(AuthMethod::TemporaryPin)
+            } else if allowed_methods.contains(&AuthMethod::UnattendedPassword) {
+                Some(AuthMethod::UnattendedPassword)
+            } else {
+                None
+            }
+        }
+        Some(_) => allowed_methods
+            .contains(&AuthMethod::UnattendedPassword)
+            .then_some(AuthMethod::UnattendedPassword),
+        None => allowed_methods
+            .contains(&AuthMethod::TrustedPeerKey)
+            .then_some(AuthMethod::TrustedPeerKey),
+    }
+}
+
+/// 从本机已探测显示器列表中提取主屏物理分辨率与刷新率，供超级屏「匹配本机分辨率」使用。
+pub fn primary_local_display_spec(displays: &[DisplayInfo]) -> Option<VirtualDisplaySpec> {
+    let primary = displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first())?;
+    if primary.width == 0 || primary.height == 0 {
+        return None;
+    }
+    Some(VirtualDisplaySpec {
+        width: primary.width,
+        height: primary.height,
+        refresh_hz: primary.refresh_hz.max(30),
+        make_primary: true,
+    })
 }
 
 /// 桌面端唯一组合根：持有全部六层真实适配实例、共享执行器与活跃主控会话注册表。
@@ -93,6 +172,8 @@ pub struct DesktopRuntime {
     pub identity_store: NodeIdentityStore,
     pub password_store: UnattendedPasswordStore,
     pub prefs: Arc<DesktopPrefsManager>,
+    pub permission_checker: Arc<dyn PlatformPermissionPort>,
+    pub power_control: Arc<dyn HostPowerControlPort>,
     pub clipboard: Arc<SystemClipboardPort>,
     pub wol: Arc<UdpWakeOnLanPort>,
     pub virtual_display: Arc<SystemVirtualDisplayPort>,
@@ -136,6 +217,8 @@ impl DesktopRuntime {
         ));
         let ui_prefs = prefs.ui_preferences();
 
+        let permission_checker = create_permission_checker();
+        let power_control = create_host_power_control();
         let clipboard = Arc::new(SystemClipboardPort::system());
         let wol = Arc::new(UdpWakeOnLanPort::new());
         let virtual_display = Arc::new(SystemVirtualDisplayPort::with_state_file(
@@ -211,6 +294,16 @@ impl DesktopRuntime {
         let file_transfer = Arc::new(FileTransferService::new());
         let transfer_manager = TransferManager::new(Arc::clone(&file_transfer));
         let port_forward = Arc::new(PortForwardService::new());
+        for persisted in prefs.persisted_port_forward_rules() {
+            // 冷启动时尚未建立远端会话，恢复规则定义但将运行态设为未监听，等待用户或会话按需启用。
+            let restored = PortMappingRule {
+                enabled: false,
+                ..persisted.rule
+            };
+            if let Err(err) = port_forward.upsert_rule(restored) {
+                warn!("恢复持久化端口映射规则失败，已跳过：{err}");
+            }
+        }
         let port_forward_runtime = Arc::new(PortForwardRuntime::new());
 
         let host_config = HostSessionConfig {
@@ -227,6 +320,15 @@ impl DesktopRuntime {
             Arc::new(DefaultHostAuthVerifier),
             Some(vdisp_port),
         )?);
+        let mut platform_caps = power_control.capabilities();
+        platform_caps.supports_system_audio = has_audio_capture_endpoint();
+        platform_caps.supports_clipboard = true;
+        if platform_caps.missing_permissions.is_empty() {
+            platform_caps.missing_permissions =
+                permission_checker.check_permissions().missing_permissions;
+        }
+        host_orchestrator.set_platform_capabilities(platform_caps);
+        let mut has_unattended_secret = false;
         if let Ok(Some(raw_secret)) = vault
             .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
             .await
@@ -234,8 +336,18 @@ impl DesktopRuntime {
             let secret = zeroize::Zeroizing::new(raw_secret);
             if !secret.is_empty() {
                 host_orchestrator.set_unattended_secret(Some(secret.to_vec()));
+                has_unattended_secret = true;
             }
         }
+        // 用户显式保存过协助鉴权策略时严格服从；否则若已配置无人值守密码与策略，默认开放 Both。
+        let effective_auth_mode = if prefs.has_explicit_ui_preferences() {
+            map_ui_assist_auth_mode(ui_prefs.assist_auth_mode)
+        } else if settings.access_policy.allow_unattended && has_unattended_secret {
+            AppAssistAuthMode::Both
+        } else {
+            AppAssistAuthMode::TempPinOnly
+        };
+        host_orchestrator.set_assist_auth_mode(effective_auth_mode);
         let initial_pin = host_orchestrator.rotate_temporary_pin(
             generate_pin_entropy()?,
             Utc::now(),
@@ -253,6 +365,7 @@ impl DesktopRuntime {
             displays.clone(),
             prefs.resolve_download_dir(),
         );
+        host_deps.system_control = Arc::clone(&power_control);
         let prefs_for_dir = Arc::clone(&prefs);
         host_deps.download_dir_resolver = Arc::new(move || prefs_for_dir.resolve_download_dir());
         host_deps.allow_file_transfer = Arc::clone(&allow_file_transfer);
@@ -291,6 +404,8 @@ impl DesktopRuntime {
             identity_store,
             password_store,
             prefs,
+            permission_checker,
+            power_control,
             clipboard,
             wol,
             virtual_display,
@@ -469,18 +584,8 @@ impl DesktopRuntime {
             &ticket.address.endpoint_id,
             ticket.device_name,
         );
-        let (auth_method, credential_bytes) = match req
-            .credential
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(secret) if secret.len() == 6 && secret.bytes().all(|b| b.is_ascii_digit()) => {
-                (AuthMethod::TemporaryPin, secret.as_bytes().to_vec())
-            }
-            Some(password) => (AuthMethod::UnattendedPassword, password.as_bytes().to_vec()),
-            None => (AuthMethod::TrustedPeerKey, b"trusted-peer".to_vec()),
-        };
+        let (auth_method, fallback_auth_method, credential_bytes) =
+            resolve_launch_auth_strategy(req.credential.as_deref());
 
         let settings = self.cached_settings();
         let connect_req = ViewerConnectRequest {
@@ -508,6 +613,13 @@ impl DesktopRuntime {
             prefer_hardware_decoder: true,
             enable_audio_playback: true,
         })?;
+        session.set_preferred_display_id(req.preferred_display_id);
+        session.set_fallback_auth_method(fallback_auth_method);
+        session.set_local_display_spec(primary_local_display_spec(&self.displays));
+        let prefs_for_mapping = Arc::clone(&self.prefs);
+        session.set_mac_key_mapping_reader(Arc::new(move || {
+            prefs_for_mapping.ui_preferences().mac_key_mapping
+        }));
 
         {
             let mut guard = self

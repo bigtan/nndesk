@@ -1,25 +1,40 @@
-//! 桌面端扩展偏好、最近协助记录持久化与 Windows 常规系统集成（开机自启注册表 + 防休眠状态）：
-//! - 扩展偏好（`ui_preferences.json`）与最近连接（`recent_assist.json`）采用原子临时文件重命名落盘；
-//! - 开机自启仅在未设置 `NNDESK_CONFIG_ROOT` 的正式环境读写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\nnDesk`，
-//!   绝不污染测试或隔离验收环境的宿主机注册表；
-//! - 防休眠调用 Win32 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` 并在退出时复位 `ES_CONTINUOUS`。
+//! 桌面端扩展偏好、最近协助记录、按设备端口映射规则持久化与跨平台系统集成（开机自启 + 防休眠）：
+//! - 扩展偏好（`ui_preferences.json`）、最近连接（`recent_assist.json`）与端口映射规则（`port_forward_rules.json`）
+//!   均采用同目录原子临时文件重命名落盘；
+//! - 开机自启与防休眠统一委托 `nndesk_infrastructure::{create_auto_start, create_sleep_inhibitor}` 跨平台端口，
+//!   并在失败时向 UI 真实回报错误，杜绝静默吞错或非 Windows 假成功；
+//! - 隔离测试环境（`isolated = true` 或设置 `NNDESK_CONFIG_ROOT`）绝不改写宿主机真实注册表/LaunchAgent/电源状态。
 //!
 //! @author kongweiguang
 
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use nndesk_infrastructure::CONFIG_ROOT_ENV_VAR;
+use nndesk_application::ports::system::{AutoStartPort, SleepInhibitPort};
+use nndesk_domain::{DeviceId, PortMappingRule};
+use nndesk_infrastructure::{CONFIG_ROOT_ENV_VAR, create_auto_start, create_sleep_inhibitor};
 use nndesk_ui::{AssistAuthMode, MacKeyMapping, MacModifierTarget, UiExtraPreferences};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 const UI_PREFS_FILE: &str = "ui_preferences.json";
 const RECENT_ASSIST_FILE: &str = "recent_assist.json";
+const PORT_FORWARD_RULES_FILE: &str = "port_forward_rules.json";
 const MAX_RECENT_ASSIST: usize = 6;
+const SLEEP_INHIBIT_REASON: &str = "nnDesk 远程协助防休眠保护";
+
+/// 按设备 ID 持久化落盘的单条端口映射规则条目（重启后恢复规则清单，监听态按需手动/连接后启用）。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PersistedPortForwardRule {
+    pub device_id: Option<DeviceId>,
+    pub rule: PortMappingRule,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedUiPrefs {
@@ -80,24 +95,45 @@ impl From<PersistedUiPrefs> for UiExtraPreferences {
     }
 }
 
-/// 桌面端扩展偏好、最近协助记录与常规系统集成状态管理器。
+/// 桌面端扩展偏好、最近协助记录、端口映射规则与跨平台系统集成状态管理器。
 pub struct DesktopPrefsManager {
     root_dir: PathBuf,
     skip_os_side_effects: bool,
+    auto_start: Arc<dyn AutoStartPort>,
+    sleep_inhibitor: Arc<dyn SleepInhibitPort>,
+    has_explicit_ui_prefs: AtomicBool,
     prefs: Mutex<UiExtraPreferences>,
     recent_targets: Mutex<Vec<String>>,
+    port_forward_rules: Mutex<Vec<PersistedPortForwardRule>>,
     sleep_prevented: Mutex<bool>,
 }
 
 impl DesktopPrefsManager {
-    /// 从数据根目录加载持久化扩展偏好与最近协助记录，并按偏好应用防休眠状态。
+    /// 从数据根目录加载持久化扩展偏好、最近协助记录与端口映射规则，并按偏好应用防休眠状态。
     pub fn load(root_dir: &Path) -> Self {
         Self::load_with_isolation(root_dir, false)
     }
 
-    /// 按指定隔离标记加载偏好管理器：`isolated = true` 或设置 `NNDESK_CONFIG_ROOT` 时跳过真实注册表与电源 API 写入。
+    /// 按指定隔离标记加载偏好管理器：`isolated = true` 或设置 `NNDESK_CONFIG_ROOT` 时跳过真实系统自启与电源 API 写入。
     pub fn load_with_isolation(root_dir: &Path, isolated: bool) -> Self {
-        let prefs = read_json::<PersistedUiPrefs>(&root_dir.join(UI_PREFS_FILE))
+        Self::load_with_ports(
+            root_dir,
+            isolated,
+            create_auto_start(),
+            create_sleep_inhibitor(),
+        )
+    }
+
+    /// 允许测试注入观测型 `AutoStartPort` 与 `SleepInhibitPort`，以确定性验证错误透传与生命周期释放。
+    pub fn load_with_ports(
+        root_dir: &Path,
+        isolated: bool,
+        auto_start: Arc<dyn AutoStartPort>,
+        sleep_inhibitor: Arc<dyn SleepInhibitPort>,
+    ) -> Self {
+        let loaded_ui_prefs = read_json::<PersistedUiPrefs>(&root_dir.join(UI_PREFS_FILE));
+        let has_explicit_ui_prefs = loaded_ui_prefs.is_some();
+        let prefs = loaded_ui_prefs
             .map(UiExtraPreferences::from)
             .unwrap_or_default();
         let recent = read_json::<Vec<String>>(&root_dir.join(RECENT_ASSIST_FILE))
@@ -105,11 +141,18 @@ impl DesktopPrefsManager {
             .into_iter()
             .take(MAX_RECENT_ASSIST)
             .collect();
+        let persisted_rules =
+            read_json::<Vec<PersistedPortForwardRule>>(&root_dir.join(PORT_FORWARD_RULES_FILE))
+                .unwrap_or_default();
         let mgr = Self {
             root_dir: root_dir.to_path_buf(),
             skip_os_side_effects: isolated || is_isolated_config_root(),
+            auto_start,
+            sleep_inhibitor,
+            has_explicit_ui_prefs: AtomicBool::new(has_explicit_ui_prefs),
             prefs: Mutex::new(prefs.clone()),
             recent_targets: Mutex::new(recent),
+            port_forward_rules: Mutex::new(persisted_rules),
             sleep_prevented: Mutex::new(false),
         };
         if prefs.prevent_sleep
@@ -125,11 +168,17 @@ impl DesktopPrefsManager {
         self.prefs.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// 原子保存扩展界面偏好并立即投影防休眠状态。
+    /// 返回用户是否已显式持久化保存过 `ui_preferences.json`（用于区分显式 `PinOnly` 与首次默认状态）。
+    pub fn has_explicit_ui_preferences(&self) -> bool {
+        self.has_explicit_ui_prefs.load(Ordering::Acquire)
+    }
+
+    /// 原子保存扩展界面偏好并立即投影防休眠状态（底层防休眠调用失败时真实回报错误）。
     pub fn save_ui_preferences(&self, next: UiExtraPreferences) -> Result<(), String> {
+        self.apply_prevent_sleep(next.prevent_sleep)?;
         let persisted = PersistedUiPrefs::from(&next);
         write_json_atomic(&self.root_dir.join(UI_PREFS_FILE), &persisted)?;
-        self.apply_prevent_sleep(next.prevent_sleep)?;
+        self.has_explicit_ui_prefs.store(true, Ordering::Release);
         *self.prefs.lock().unwrap_or_else(|p| p.into_inner()) = next;
         Ok(())
     }
@@ -173,15 +222,66 @@ impl DesktopPrefsManager {
         Ok(())
     }
 
-    /// 将「开机自动启动」开关同步至 Windows `HKCU\...\Run\nnDesk`；隔离环境或测试模式下跳过真实注册表写入。
+    /// 读取持久化保存的端口映射规则清单（按设备 ID 关联，重启后自动恢复）。
+    pub fn persisted_port_forward_rules(&self) -> Vec<PersistedPortForwardRule> {
+        self.port_forward_rules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// 新增或更新指定设备的端口映射规则并立即原子落盘。
+    pub fn upsert_port_forward_rule(
+        &self,
+        device_id: Option<DeviceId>,
+        rule: PortMappingRule,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .port_forward_rules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut next = guard.clone();
+        if let Some(existing) = next.iter_mut().find(|item| item.rule.id == rule.id) {
+            if device_id.is_some() {
+                existing.device_id = device_id;
+            }
+            existing.rule = rule;
+        } else {
+            next.push(PersistedPortForwardRule { device_id, rule });
+        }
+        write_json_atomic(&self.root_dir.join(PORT_FORWARD_RULES_FILE), &next)?;
+        *guard = next;
+        Ok(())
+    }
+
+    /// 从持久化清单中移除指定端口映射规则并立即原子落盘。
+    pub fn remove_port_forward_rule(&self, rule_id: uuid::Uuid) -> Result<(), String> {
+        let mut guard = self
+            .port_forward_rules
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut next = guard.clone();
+        let before = next.len();
+        next.retain(|item| item.rule.id != rule_id);
+        if next.len() != before {
+            write_json_atomic(&self.root_dir.join(PORT_FORWARD_RULES_FILE), &next)?;
+            *guard = next;
+        }
+        Ok(())
+    }
+
+    /// 将「开机自动启动」开关同步至跨平台 `AutoStartPort`（Windows Registry / macOS LaunchAgent / Linux XDG Autostart），
+    /// 隔离测试模式跳过宿主机写入，正式环境失败时如实返回可读错误。
     pub fn apply_auto_start(&self, enabled: bool) -> Result<(), String> {
         if self.skip_os_side_effects || is_isolated_config_root() {
             return Ok(());
         }
-        os_power_and_run::set_windows_auto_start(enabled)
+        self.auto_start
+            .set_enabled(enabled)
+            .map_err(|err| err.to_string())
     }
 
-    /// 调用操作系统电源执行状态接口实时开关防休眠，并在退出时恢复 `ES_CONTINUOUS`。
+    /// 调用跨平台 `SleepInhibitPort` 实时开关防休眠/防息屏，并在退出时自动释放抑制句柄。
     pub fn apply_prevent_sleep(&self, enabled: bool) -> Result<(), String> {
         let mut active = self
             .sleep_prevented
@@ -191,7 +291,9 @@ impl DesktopPrefsManager {
             return Ok(());
         }
         if !(self.skip_os_side_effects || is_isolated_config_root()) {
-            os_power_and_run::set_prevent_sleep(enabled)?;
+            self.sleep_inhibitor
+                .set_inhibited(enabled, SLEEP_INHIBIT_REASON)
+                .map_err(|err| err.to_string())?;
         }
         *active = enabled;
         Ok(())
@@ -209,7 +311,7 @@ impl Drop for DesktopPrefsManager {
     }
 }
 
-/// 检测当前进程是否处于 `NNDESK_CONFIG_ROOT` 隔离环境，隔离时绝不改写宿主机真实注册表。
+/// 检测当前进程是否处于 `NNDESK_CONFIG_ROOT` 隔离环境，隔离时绝不改写宿主机真实自启项或电源状态。
 fn is_isolated_config_root() -> bool {
     std::env::var_os(CONFIG_ROOT_ENV_VAR)
         .map(|val| !val.is_empty())
@@ -250,139 +352,4 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String>
         return Err(format!("替换偏好文件失败：{err}"));
     }
     Ok(())
-}
-
-#[cfg(windows)]
-mod os_power_and_run {
-    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
-    const KEY_SET_VALUE: u32 = 0x0002;
-    const REG_SZ: u32 = 1;
-    const ERROR_SUCCESS: i32 = 0;
-    const ERROR_FILE_NOT_FOUND: i32 = 2;
-    const ES_CONTINUOUS: u32 = 0x8000_0000;
-    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetThreadExecutionState(es_flags: u32) -> u32;
-    }
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn RegOpenKeyExW(
-            h_key: isize,
-            lp_sub_key: *const u16,
-            ul_options: u32,
-            sam_desired: u32,
-            phk_result: *mut isize,
-        ) -> i32;
-        fn RegSetValueExW(
-            h_key: isize,
-            lp_value_name: *const u16,
-            reserved: u32,
-            dw_type: u32,
-            lp_data: *const u8,
-            cb_data: u32,
-        ) -> i32;
-        fn RegDeleteValueW(h_key: isize, lp_value_name: *const u16) -> i32;
-        fn RegCloseKey(h_key: isize) -> i32;
-    }
-
-    /// 通过 `SetThreadExecutionState` 开启或解除系统防休眠状态。
-    pub(super) fn set_prevent_sleep(enabled: bool) -> Result<(), String> {
-        let flags = if enabled {
-            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
-        } else {
-            ES_CONTINUOUS
-        };
-        // SAFETY: `SetThreadExecutionState` 仅接收标准位掩码常量且无指针入参。
-        let prev = unsafe { SetThreadExecutionState(flags) };
-        if prev == 0 {
-            return Err("Win32 SetThreadExecutionState 设置防休眠状态失败".to_owned());
-        }
-        Ok(())
-    }
-
-    /// RAII 注册表句柄守卫，确保无论正常返回还是提前出错均精确调用一次 `RegCloseKey`。
-    struct RegKeyGuard(isize);
-
-    impl Drop for RegKeyGuard {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` 由 `RegOpenKeyExW` 成功返回且仅在此处关闭一次。
-            let _ = unsafe { RegCloseKey(self.0) };
-        }
-    }
-
-    /// 写入或删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\nnDesk` 开机自启键值。
-    pub(super) fn set_windows_auto_start(enabled: bool) -> Result<(), String> {
-        let wide_cmd = if enabled {
-            let exe =
-                std::env::current_exe().map_err(|err| format!("获取当前程序路径失败：{err}"))?;
-            let cmd = format!("\"{}\"", exe.display());
-            Some(to_wide(&cmd))
-        } else {
-            None
-        };
-
-        let sub_key = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-        let value_name = to_wide("nnDesk");
-        let mut raw_hkey: isize = 0;
-        // SAFETY: `sub_key` 为有效 NUL 结尾 UTF-16，`raw_hkey` 成功后立即交由 `RegKeyGuard` 托管释放。
-        let open_rc = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                sub_key.as_ptr(),
-                0,
-                KEY_SET_VALUE,
-                &mut raw_hkey,
-            )
-        };
-        if open_rc != ERROR_SUCCESS {
-            return Err(format!("打开开机自启注册表项失败（错误码 {open_rc}）"));
-        }
-        let hkey = RegKeyGuard(raw_hkey);
-
-        if let Some(wide_cmd) = wide_cmd {
-            let byte_len = (wide_cmd.len() * std::mem::size_of::<u16>()) as u32;
-            // SAFETY: `wide_cmd` 为有效 NUL 结尾 UTF-16 缓冲，长度字节数严格匹配。
-            let rc = unsafe {
-                RegSetValueExW(
-                    hkey.0,
-                    value_name.as_ptr(),
-                    0,
-                    REG_SZ,
-                    wide_cmd.as_ptr().cast::<u8>(),
-                    byte_len,
-                )
-            };
-            if rc == ERROR_SUCCESS {
-                Ok(())
-            } else {
-                Err(format!("写入开机自启注册表值失败（错误码 {rc}）"))
-            }
-        } else {
-            // SAFETY: `hkey.0` 已成功打开，`value_name` 以 NUL 结尾。
-            let rc = unsafe { RegDeleteValueW(hkey.0, value_name.as_ptr()) };
-            if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND {
-                Ok(())
-            } else {
-                Err(format!("移除开机自启注册表值失败（错误码 {rc}）"))
-            }
-        }
-    }
-
-    fn to_wide(value: &str) -> Vec<u16> {
-        value.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-}
-
-#[cfg(not(windows))]
-mod os_power_and_run {
-    pub(super) fn set_prevent_sleep(_enabled: bool) -> Result<(), String> {
-        Ok(())
-    }
-
-    pub(super) fn set_windows_auto_start(_enabled: bool) -> Result<(), String> {
-        Err("当前非 Windows 平台暂不支持自动写入开机启动项".to_owned())
-    }
 }

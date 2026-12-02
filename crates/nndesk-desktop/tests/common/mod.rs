@@ -282,7 +282,7 @@ pub async fn setup_real_host(download_dir: PathBuf, policy: AccessPolicy) -> Rea
         orchestrator: Arc::clone(&host_orch),
         file_transfer: Arc::new(FileTransferService::new()),
         clipboard: None,
-        system_control: SystemControlAdapter::with_backend(Arc::new(recorder)),
+        system_control: Arc::new(SystemControlAdapter::with_backend(Arc::new(recorder))),
         displays: vec![DisplayInfo {
             id: 0,
             name: "Regression Display".to_owned(),
@@ -301,6 +301,7 @@ pub async fn setup_real_host(download_dir: PathBuf, policy: AccessPolicy) -> Rea
         prefer_hardware_encoder: false,
         prefer_vram_zero_copy: false,
         enable_audio_capture: false,
+        use_paired_capture_and_input: false,
         capturer_builder: Arc::new(|_, _| Ok(Box::new(PatternCapturer::new()))),
         injector_builder: Arc::new(move |_| {
             Ok(Box::new(CountingInjector::new(Arc::clone(

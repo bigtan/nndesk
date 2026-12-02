@@ -4,6 +4,7 @@
 //! @author kongweiguang
 
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -13,20 +14,28 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError, CursorShapeUpdate, FileTransferService, ShutdownDeadline, ViewerConnectRequest,
-    ViewerSessionOrchestrator, ViewerSessionSnapshot,
+    AppError, AuthMethod, CursorShapeUpdate, FileTransferService, ShutdownDeadline,
+    ViewerConnectRequest, ViewerSessionOrchestrator, ViewerSessionSnapshot,
     ports::{
-        media::DecodedFrame,
+        media::{DecodedFrame, VirtualDisplaySpec},
         system::ClipboardPort,
         transport::{PeerTransport, TransportEndpoint},
     },
 };
 use nndesk_domain::{DeviceId, SessionGeneration, SessionId, SessionPhase, StreamProfile};
 use nndesk_media::{AtomicLatestFrameSlot, ViewerMediaRunner};
+use nndesk_ui::{MacKeyMapping, SystemControlAck};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::viewer_pumps::start_viewer_pipelines;
+
+/// 单会话待消费 `SystemControlAck` 队列上限，避免极端异常场景下内存无限增长。
+const MAX_PENDING_CONTROL_ACKS: usize = 64;
+
+/// 读取当前生效跨平台 macOS 修饰键映射的回调类型。
+pub type MacKeyMappingReader = Arc<dyn Fn() -> MacKeyMapping + Send + Sync>;
 
 /// 主控端活跃会话内部运行任务与解码线程集合。
 pub(crate) struct ActiveViewerPipelines {
@@ -88,6 +97,12 @@ pub struct LiveViewerSession {
     pub(crate) actual_height: AtomicU32,
     pub(crate) remote_failure: Mutex<Option<(SessionGeneration, String)>>,
     pub(crate) latest_cursor_shape: Mutex<Option<CursorShapeUpdate>>,
+    pending_cursor_shape: Mutex<Option<CursorShapeUpdate>>,
+    system_control_acks: Mutex<VecDeque<SystemControlAck>>,
+    preferred_display_id: Mutex<Option<u16>>,
+    fallback_auth_method: Mutex<Option<AuthMethod>>,
+    local_display_spec: Mutex<Option<VirtualDisplaySpec>>,
+    mac_key_mapping_reader: Mutex<Option<MacKeyMappingReader>>,
     pub(crate) latest_slot: Mutex<Arc<AtomicLatestFrameSlot<DecodedFrame>>>,
     last_rendered_frame: Mutex<Option<DecodedFrame>>,
     active_pipelines: AsyncMutex<Option<ActiveViewerPipelines>>,
@@ -139,10 +154,116 @@ impl LiveViewerSession {
             actual_height: AtomicU32::new(0),
             remote_failure: Mutex::new(None),
             latest_cursor_shape: Mutex::new(None),
+            pending_cursor_shape: Mutex::new(None),
+            system_control_acks: Mutex::new(VecDeque::new()),
+            preferred_display_id: Mutex::new(None),
+            fallback_auth_method: Mutex::new(None),
+            local_display_spec: Mutex::new(None),
+            mac_key_mapping_reader: Mutex::new(None),
             latest_slot: Mutex::new(Arc::new(AtomicLatestFrameSlot::new())),
             last_rendered_frame: Mutex::new(None),
             active_pipelines: AsyncMutex::new(None),
         }))
+    }
+
+    /// 配置建链成功后自动切换的目标远端显示器 ID（对应 `SessionLaunchRequest.preferred_display_id`）。
+    pub fn set_preferred_display_id(&self, display_id: Option<u16>) {
+        *self
+            .preferred_display_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = display_id;
+    }
+
+    /// 配置 6 位纯数字凭据在首选鉴权方式被拒绝时的备选鉴权方式（例如回退 `UnattendedPassword`）。
+    pub fn set_fallback_auth_method(&self, method: Option<AuthMethod>) {
+        *self
+            .fallback_auth_method
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = method;
+    }
+
+    /// 注入本机主屏物理分辨率与刷新率，供超级屏「匹配本机分辨率」真实读取。
+    pub fn set_local_display_spec(&self, spec: Option<VirtualDisplaySpec>) {
+        *self
+            .local_display_spec
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = spec;
+    }
+
+    /// 读取本机主屏物理分辨率与刷新率快照。
+    pub fn local_display_spec(&self) -> Option<VirtualDisplaySpec> {
+        *self
+            .local_display_spec
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// 注入实时读取跨平台 macOS 修饰键映射偏好的回调。
+    pub fn set_mac_key_mapping_reader(&self, reader: MacKeyMappingReader) {
+        *self
+            .mac_key_mapping_reader
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(reader);
+    }
+
+    /// 读取当前生效的跨平台 macOS 修饰键映射偏好。
+    pub fn mac_key_mapping(&self) -> MacKeyMapping {
+        self.mac_key_mapping_reader
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|reader| reader())
+            .unwrap_or_default()
+    }
+
+    /// 记录远端下发的光标形状增量并标记待推送给 GPUI 0ms 硬件光标叠加层。
+    pub fn record_cursor_shape(&self, shape: CursorShapeUpdate) {
+        *self
+            .latest_cursor_shape
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(shape.clone());
+        *self
+            .pending_cursor_shape
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(shape);
+    }
+
+    /// 消费一次尚未推入 GPUI 渲染层的最新光标形状更新（避免每 16ms 重复上传 GPU 纹理）。
+    pub fn take_pending_cursor_shape(&self) -> Option<CursorShapeUpdate> {
+        self.pending_cursor_shape
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    /// 将被控端返回的真实 `SystemControlAck` 写入有界 FIFO 队列，供 UI 桥接轮询更新真实状态。
+    pub fn push_system_control_ack(&self, ack: SystemControlAck) {
+        let mut guard = self
+            .system_control_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.len() >= MAX_PENDING_CONTROL_ACKS {
+            guard.pop_front();
+        }
+        guard.push_back(ack);
+    }
+
+    /// 原子排空自上次轮询以来收到的全部 `SystemControlAck` 回执。
+    pub fn drain_system_control_acks(&self) -> Vec<SystemControlAck> {
+        let mut guard = self
+            .system_control_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.drain(..).collect()
+    }
+
+    /// 检查当前是否存在尚未被 UI 消费的 `SystemControlAck` 回执（供 16ms 窗口泵及时唤醒刷新）。
+    pub fn has_pending_system_control_acks(&self) -> bool {
+        !self
+            .system_control_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
     }
 
     /// 返回当前会话稳定领域主键，供组合根注册表精确索引与摘除。
@@ -153,6 +274,11 @@ impl LiveViewerSession {
     /// 返回关联的设备簿主键（若通过设备簿发起）。
     pub fn device_id(&self) -> Option<DeviceId> {
         self.device_id
+    }
+
+    /// 返回关联的应用层文件传输服务句柄。
+    pub fn file_transfer(&self) -> &Arc<FileTransferService> {
+        &self.file_transfer
     }
 
     /// 返回当前是否已由主控端本地静音远端音频播放。
@@ -229,20 +355,17 @@ impl LiveViewerSession {
             .clone()
     }
 
-    /// 执行真实 Iroh QUIC 建链、鉴权、流协商并立即启动硬件/软件解码线程与四平面后台接收泵。
+    /// 执行真实 Iroh QUIC 建链、鉴权（含 6 位数字无人值守密码自动协商回退）、流协商、目标屏切换并启动解码与接收泵。
     pub async fn connect_and_start(
         self: &Arc<Self>,
         deadline: ShutdownDeadline,
     ) -> Result<ViewerSessionSnapshot, AppError> {
         self.clear_remote_failure();
-        let req = self
-            .request
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let snapshot = self.orchestrator.connect(req, deadline).await?;
+        let snapshot = self
+            .connect_or_reconnect_with_fallback(false, "", deadline)
+            .await?;
         self.start_media_and_rx_loops(&snapshot).await?;
-        Ok(snapshot)
+        Ok(self.apply_preferred_display_if_needed(snapshot).await)
     }
 
     /// 断开旧管线后以新代次重新建链并恢复解码与遥测采样。
@@ -253,14 +376,102 @@ impl LiveViewerSession {
     ) -> Result<ViewerSessionSnapshot, AppError> {
         self.clear_remote_failure();
         self.stop_active_pipelines(deadline).await;
+        let snapshot = self
+            .connect_or_reconnect_with_fallback(true, reason, deadline)
+            .await?;
+        self.start_media_and_rx_loops(&snapshot).await?;
+        Ok(self.apply_preferred_display_if_needed(snapshot).await)
+    }
+
+    /// 执行建链或重连：当 6 位纯数字凭据按 `TemporaryPin` 鉴权被拒且配置了备选方式时，
+    /// 自动回退为 `UnattendedPassword` 重试一次，并在成功后记忆生效方式供后续重连复用。
+    async fn connect_or_reconnect_with_fallback(
+        &self,
+        is_reconnect: bool,
+        reason: &str,
+        deadline: ShutdownDeadline,
+    ) -> Result<ViewerSessionSnapshot, AppError> {
         let req = self
             .request
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let snapshot = self.orchestrator.reconnect(reason, req, deadline).await?;
-        self.start_media_and_rx_loops(&snapshot).await?;
-        Ok(snapshot)
+        let fallback_method = *self
+            .fallback_auth_method
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        let first = if is_reconnect {
+            self.orchestrator
+                .reconnect(reason, req.clone(), deadline)
+                .await
+        } else {
+            self.orchestrator.connect(req.clone(), deadline).await
+        };
+
+        match first {
+            Ok(snapshot) => Ok(snapshot),
+            Err(AppError::AuthFailed(first_err)) => {
+                let Some(alt_method) = fallback_method.filter(|m| *m != req.auth_method) else {
+                    return Err(AppError::AuthFailed(first_err));
+                };
+                if deadline.is_expired() {
+                    return Err(AppError::AuthFailed(first_err));
+                }
+                let mut retry_req = req;
+                retry_req.auth_method = alt_method;
+                match self.orchestrator.connect(retry_req, deadline).await {
+                    Ok(snapshot) => {
+                        self.request
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .auth_method = alt_method;
+                        *self
+                            .fallback_auth_method
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = None;
+                        Ok(snapshot)
+                    }
+                    Err(AppError::AuthFailed(second_err))
+                        if second_err.contains("未启用所选鉴权方式") =>
+                    {
+                        Err(AppError::AuthFailed(first_err))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// 若启动请求指定了 `preferred_display_id` 且与初始协商显示器不同，立即下发切屏指令并刷新快照。
+    async fn apply_preferred_display_if_needed(
+        &self,
+        snapshot: ViewerSessionSnapshot,
+    ) -> ViewerSessionSnapshot {
+        let preferred = *self
+            .preferred_display_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(target_id) = preferred else {
+            return snapshot;
+        };
+        let needs_switch = snapshot.active_display_id != Some(target_id)
+            && (snapshot.displays.is_empty()
+                || snapshot.displays.iter().any(|d| d.id == target_id));
+        if !needs_switch {
+            return snapshot;
+        }
+        match self.orchestrator.switch_display(target_id).await {
+            Ok(()) => self.orchestrator.snapshot(),
+            Err(err) => {
+                warn!(
+                    preferred_display_id = target_id,
+                    "建链后切换预设目标显示器失败：{err}"
+                );
+                snapshot
+            }
+        }
     }
 
     /// 按统一绝对截止时间停止解码线程、收发循环、释放末帧缓冲并优雅关闭底层 Iroh 传输连接。

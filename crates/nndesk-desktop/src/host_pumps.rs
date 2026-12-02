@@ -14,13 +14,16 @@ use std::{
 use nndesk_application::{
     AppError, ControlMessage, HostSessionRecord, ShutdownDeadline,
     ports::{
-        media::{AudioCapturer, EncoderConfig, InputInjector},
+        media::{EncoderConfig, InputInjector},
         transport::PeerTransport,
     },
+    resolve_h264_profile_hint,
 };
 use nndesk_domain::{AccessMode, SessionId};
-use nndesk_infrastructure::SessionSystemControlGuard;
-use nndesk_media::{CpalAudioCapturer, FrameBufferPool, HostMediaConfig, HostMediaRunner};
+use nndesk_media::{
+    AudioCapturerFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
+    has_audio_capture_endpoint,
+};
 use nndesk_protocol::DatagramPacket;
 use nndesk_transport::{
     AbrConfig, AbrController, AbrSample, IrohPeerTransport, initial_bitrate_for_path,
@@ -31,8 +34,11 @@ use tracing::debug;
 
 use crate::{
     host_bulk::{BulkRxConfig, spawn_bulk_rx_task},
-    host_control::{ControlRxContext, spawn_control_rx_task},
-    host_service::{HostRuntimeDeps, start_host_media_runner},
+    host_control::{
+        ControlRxContext, HostPowerSessionGuard, build_clamped_stream_profile,
+        spawn_control_rx_task,
+    },
+    host_service::{HostRuntimeDeps, start_host_media_runner_with_optional_injector},
     shared_peer::now_unix_us,
 };
 
@@ -43,7 +49,7 @@ pub struct RunningHostSession {
     cancel: CancellationToken,
     media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     injector: Arc<Mutex<Box<dyn InputInjector>>>,
-    _system_control_guard: SessionSystemControlGuard,
+    power_guard: HostPowerSessionGuard,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -67,11 +73,19 @@ impl RunningHostSession {
     pub async fn shutdown(self, deadline: ShutdownDeadline) {
         self.cancel.cancel();
         if self.granted_mode == AccessMode::FullControl {
-            let mut inj = self
-                .injector
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _ = inj.release_all_modifiers();
+            {
+                let mut inj = self
+                    .injector
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = inj.release_all_modifiers();
+            }
+            let power_guard = self.power_guard.clone();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::task::spawn_blocking(move || power_guard.restore_safe_defaults()),
+            )
+            .await;
         }
         let runner = self
             .media_runner
@@ -110,13 +124,14 @@ pub async fn spawn_session_pumps(
 ) -> Result<RunningHostSession, AppError> {
     let session_cancel = parent_cancel.child_token();
     let pool = FrameBufferPool::new(4, 16 * 1024 * 1024);
+    let clamped_profile = build_clamped_stream_profile(&record.initial_profile, &record.negotiated);
     let initial_stats = peer.stats();
     let path_initial_kbps = initial_bitrate_for_path(
-        &record.initial_profile,
+        &clamped_profile,
         initial_stats.path_kind,
         initial_stats.rtt_ms,
     );
-    let mut abr_cfg = AbrConfig::from_profile(&record.initial_profile);
+    let mut abr_cfg = AbrConfig::from_profile(&clamped_profile);
     let initial_bitrate_kbps = path_initial_kbps
         .min(record.negotiated.initial_bitrate_kbps)
         .clamp(abr_cfg.min_bitrate_kbps, abr_cfg.max_bitrate_kbps);
@@ -131,6 +146,7 @@ pub async fn spawn_session_pumps(
         color_depth: record.negotiated.color_depth,
         intra_refresh: true,
     };
+    let h264_profile_hint = resolve_h264_profile_hint(&record.peer_capabilities);
     let media_config = HostMediaConfig {
         initial_display_id: record.negotiated.display_id,
         target_fps: record.negotiated.target_fps,
@@ -138,12 +154,14 @@ pub async fn spawn_session_pumps(
         encoded_queue_depth: 4,
         cursor_queue_depth: 16,
     };
-    let runner = start_host_media_runner(
+    let (runner, paired_injector) = start_host_media_runner_with_optional_injector(
         deps,
         record.negotiated.selected_codec,
         enc_cfg.clone(),
+        h264_profile_hint,
         media_config,
         pool,
+        true,
     )
     .await?;
     runner.request_idr();
@@ -151,7 +169,11 @@ pub async fn spawn_session_pumps(
     let cursor_rx_slot = Arc::new(Mutex::new(runner.cursor_receiver().clone()));
     let media_runner = Arc::new(Mutex::new(Some(runner)));
 
-    let injector = Arc::new(Mutex::new((deps.injector_builder)(deps.displays.clone())?));
+    let injector_box = match paired_injector {
+        Some(paired) => paired,
+        None => (deps.injector_builder)(deps.displays.clone())?,
+    };
+    let injector = Arc::new(Mutex::new(injector_box));
     let abr = Arc::new(Mutex::new(AbrController::new(abr_cfg)));
     let active_enc_cfg = Arc::new(Mutex::new(enc_cfg));
     let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
@@ -159,7 +181,7 @@ pub async fn spawn_session_pumps(
         record.negotiated.audio_enabled && deps.enable_audio_capture,
     ));
     let clipboard_sync = Arc::new(AtomicBool::new(record.initial_profile.clipboard_sync));
-    let system_control_guard = deps.system_control.session_guard();
+    let power_guard = HostPowerSessionGuard::new(Arc::clone(&deps.system_control));
     let mut tasks = Vec::new();
 
     // 1. Plane 2 视频帧发送泵（支持热切编码器后无缝切换 `encoded_rx_slot`）。
@@ -236,7 +258,8 @@ pub async fn spawn_session_pumps(
         peer_ctrl: Arc::clone(&peer),
         orchestrator: Arc::clone(&deps.orchestrator),
         clipboard: deps.clipboard.clone(),
-        system_control: deps.system_control.clone(),
+        system_control: Arc::clone(&deps.system_control),
+        power_guard: power_guard.clone(),
         runner_for_ctrl: Arc::clone(&media_runner),
         encoded_rx_slot,
         cursor_rx_slot,
@@ -414,18 +437,22 @@ pub async fn spawn_session_pumps(
         cancel: session_cancel,
         media_runner,
         injector,
-        _system_control_guard: system_control_guard,
+        power_guard,
         tasks,
     })
 }
 
-/// 生成支持会话中热启停的系统音频环回采集与 Plane 1 Datagram 发送任务。
+/// 生成支持会话中热启停的系统音频环回采集与 Plane 1 Datagram 发送任务（通过跨平台工厂路由并杜绝无端点 2s 死循环）。
 fn spawn_audio_tx_task(
     peer_audio: Arc<IrohPeerTransport>,
     audio_enabled: Arc<AtomicBool>,
     session_cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        if !has_audio_capture_endpoint() {
+            debug!("当前平台无可用系统环回音频采集端点，跳过音频发送泵");
+            return;
+        }
         let mut idle_tick = tokio::time::interval(Duration::from_millis(200));
         loop {
             if session_cancel.is_cancelled() {
@@ -438,7 +465,7 @@ fn spawn_audio_tx_task(
                 }
             }
 
-            let Ok(mut capturer) = CpalAudioCapturer::new_system_loopback() else {
+            let Ok(mut capturer) = AudioCapturerFactory::create_system_loopback() else {
                 tokio::select! {
                     _ = session_cancel.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_secs(2)) => continue,

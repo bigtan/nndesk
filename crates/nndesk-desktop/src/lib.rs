@@ -16,6 +16,7 @@ pub mod server_client;
 pub mod session_bridge;
 pub mod shared_peer;
 pub mod transfer_manager;
+pub mod tray;
 pub mod ui_bridge;
 pub mod viewer_pumps;
 pub mod viewer_session;

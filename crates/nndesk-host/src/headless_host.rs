@@ -23,6 +23,7 @@ use nndesk_application::{
     ports::{
         media::{DisplayInfo, VirtualDisplayPort},
         storage::{AppSettings, SecretVault, SettingsStore},
+        system::HostPowerControlPort,
         transport::{LanDiscovery, TransportEndpoint},
     },
 };
@@ -30,9 +31,12 @@ use nndesk_domain::{EndpointIdentity, SessionId};
 use nndesk_infrastructure::{
     DataDirLayout, EncryptedSecretVault, MasterKeyProvider, NodeIdentityStore,
     SqliteDeviceRepository, SystemClipboardPort, SystemControlAdapter, SystemVirtualDisplayPort,
-    TomlSettingsStore, UnattendedPasswordStore,
+    TomlSettingsStore, UnattendedPasswordStore, create_host_power_control,
+    create_permission_checker,
 };
-use nndesk_media::{CaptureFactory, InputInjectorFactory, probe_local_codecs};
+use nndesk_media::{
+    CaptureFactory, InputInjectorFactory, has_audio_capture_endpoint, probe_local_codecs,
+};
 use nndesk_protocol::HostPlatformCapabilities;
 use nndesk_transport::{
     EndpointConfig, IrohPeerTransport, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
@@ -180,7 +184,7 @@ pub struct HeadlessHostRuntime {
     identity_store: NodeIdentityStore,
     password_store: UnattendedPasswordStore,
     virtual_display: Arc<dyn VirtualDisplayPort>,
-    system_control: SystemControlAdapter,
+    system_control: Arc<dyn HostPowerControlPort>,
     endpoint: Arc<IrohTransportEndpoint>,
     lan_discovery: Option<Arc<MdnsLanDiscovery>>,
     orchestrator: Arc<HostSessionOrchestrator>,
@@ -228,9 +232,10 @@ impl HeadlessHostRuntime {
                 .clipboard
                 .unwrap_or_else(|| Arc::new(SystemClipboardPort::system())),
         );
-        let system_control = config
-            .system_control
-            .unwrap_or_else(SystemControlAdapter::system);
+        let system_control: Arc<dyn HostPowerControlPort> = match config.system_control {
+            Some(adapter) => Arc::new(adapter),
+            None => create_host_power_control(),
+        };
 
         let codec_report = probe_local_codecs();
         let displays_override = config.displays_override.clone();
@@ -317,11 +322,17 @@ impl HeadlessHostRuntime {
         orchestrator.set_assist_auth_mode(effective_auth_mode);
 
         let platform_capabilities = config.platform_capabilities_override.unwrap_or_else(|| {
-            detect_host_platform_capabilities(
-                has_virtual_display,
-                config.enable_audio_capture,
-                clipboard.is_some(),
-            )
+            let mut caps = system_control.capabilities();
+            caps.supports_virtual_display = caps.supports_virtual_display && has_virtual_display;
+            caps.supports_system_audio =
+                config.enable_audio_capture && has_audio_capture_endpoint();
+            caps.supports_clipboard = clipboard.is_some();
+            if caps.missing_permissions.is_empty() {
+                caps.missing_permissions = create_permission_checker()
+                    .check_permissions()
+                    .missing_permissions;
+            }
+            caps
         });
         orchestrator.set_platform_capabilities(platform_capabilities.clone());
 
@@ -349,7 +360,7 @@ impl HeadlessHostRuntime {
             orchestrator: Arc::clone(&orchestrator),
             file_transfer,
             clipboard,
-            system_control: system_control.clone(),
+            system_control: Arc::clone(&system_control),
             default_profile: settings.default_profile.clone(),
             displays: displays.clone(),
             displays_override,
@@ -621,24 +632,25 @@ impl HeadlessHostRuntime {
         }
         let ep_res = self.endpoint.shutdown(deadline.as_instant()).await;
 
-        // 兜底强制还原所有虚拟显示器拓扑与宿主机键鼠/隐私屏安全态，即便前面网络关闭超时也绝不遗留黑屏或锁死。
+        // 兜底强制还原所有虚拟显示器拓扑与宿主机键鼠/隐私屏/静音安全态，即便前面网络关闭超时也绝不遗留黑屏或锁死。
         let vdisp_res = self.virtual_display.restore_all();
-        let ctrl_res = self
-            .system_control
-            .restore_safe_defaults()
-            .map_err(AppError::from);
+        let _ = self.system_control.set_input_locked(false);
+        let _ = self.system_control.set_privacy_screen(false);
+        let _ = self.system_control.set_host_audio_muted(false);
         self.shutdown_completed.store(true, Ordering::SeqCst);
 
-        orch_res.and(ep_res).and(vdisp_res).and(ctrl_res)
+        orch_res.and(ep_res).and(vdisp_res)
     }
 }
 
 impl Drop for HeadlessHostRuntime {
-    /// 异常提前释放或 panic 展开时兜底执行 `virtual_display.restore_all()` 与解除系统键鼠锁/隐私屏，防止物理屏留黑或输入锁死。
+    /// 异常提前释放或 panic 展开时兜底执行 `virtual_display.restore_all()` 与解除系统键鼠锁/隐私屏/静音，防止物理屏留黑或输入锁死。
     fn drop(&mut self) {
         if !self.shutdown_completed.load(Ordering::SeqCst) {
             let _ = self.virtual_display.restore_all();
-            let _ = self.system_control.restore_safe_defaults();
+            let _ = self.system_control.set_input_locked(false);
+            let _ = self.system_control.set_privacy_screen(false);
+            let _ = self.system_control.set_host_audio_muted(false);
         }
     }
 }

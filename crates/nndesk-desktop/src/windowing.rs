@@ -3,7 +3,13 @@
 //!
 //! @author kongweiguang
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use chrono::Utc;
 use gpui_kit::{
@@ -34,6 +40,7 @@ use crate::{
     runtime::{DesktopRuntime, WindowCommand},
     session_bridge::DesktopSessionBridge,
     shared_peer::{current_device_os, display_infos_to_descriptors, generate_pin_entropy},
+    tray::{DesktopTray, TrayAction},
     viewer_session::LiveViewerSession,
 };
 
@@ -131,6 +138,7 @@ impl AcceptanceLoopbackHost {
             if use_synthetic_fallback {
                 deps.prefer_vram_zero_copy = false;
                 deps.enable_audio_capture = false;
+                deps.use_paired_capture_and_input = false;
                 deps.capturer_builder =
                     Arc::new(|_, _| Ok(Box::new(AcceptanceDesktopCapturer::new(1280, 720))));
             }
@@ -178,72 +186,82 @@ pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
         .map(|h| (h.share_ticket.clone(), h.pin.clone()));
     let runtime_for_cleanup = desktop_runtime.runtime_handle.clone();
 
+    let enable_tray = acceptance_mode.is_none();
+    let reopen_cmd_tx = desktop_runtime.window_command_sender();
     let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    // 注册 macOS Dock 重开回调：点击 Dock 图标时立即前置或重建主控制台窗口。
+    application.on_reopen(move |_cx| {
+        let _ = reopen_cmd_tx.send(WindowCommand::FocusConsoleWindow);
+    });
     application.run(move |cx| {
         gpui_kit::init(cx);
         let registry = Rc::new(RefCell::new(WindowRegistry::default()));
-        let bridge = desktop_runtime.ui_bridge();
-        let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(CONSOLE_WIDTH), px(CONSOLE_HEIGHT)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(CONSOLE_MIN_WIDTH), px(CONSOLE_MIN_HEIGHT))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(application_title().into()),
-                ..TitleBar::title_bar_options()
-            }),
-            ..TitleBar::window_options()
+        let quitting = Rc::new(Cell::new(false));
+        let tray = if enable_tray {
+            DesktopTray::try_create().map(Rc::new)
+        } else {
+            None
         };
+        let tray_active = tray.is_some();
 
-        match gpui_kit::open_window(window_options, cx, move |window, cx| {
-            let entity = cx.new(|cx| MainConsoleView::new(bridge, window, cx));
-            let weak_console = entity.downgrade();
-            cx.spawn(async move |app| {
-                loop {
-                    app.background_executor()
-                        .timer(Duration::from_millis(1200))
-                        .await;
-                    let alive = weak_console
-                        .update(app, |view, cx| view.refresh_snapshots(cx))
-                        .is_ok();
-                    if !alive {
-                        break;
-                    }
-                }
-            })
-            .detach();
-            entity
-        }) {
-            Ok((any_handle, entity)) => {
-                registry.borrow_mut().console = Some((any_handle, entity.downgrade()));
-            }
-            Err(err) => {
-                warn!("打开 nnDesk 主控制台窗口失败：{err}");
-                cx.quit();
-                return;
-            }
+        if !open_console_window(
+            Arc::clone(&desktop_runtime),
+            &registry,
+            &quitting,
+            tray_active,
+            cx,
+        ) {
+            cx.quit();
+            return;
         }
 
-        // 轮询后台组合根发出的窗口命令（打开/聚焦/关闭会话窗、聚焦主窗、全窗主题同步）。
-        if let Some(cmd_rx) = desktop_runtime.take_window_command_receiver() {
-            let rt_for_windows = Arc::clone(&desktop_runtime);
-            let reg_for_loop = Rc::clone(&registry);
-            cx.spawn(async move |app| {
-                loop {
-                    app.background_executor()
-                        .timer(Duration::from_millis(30))
-                        .await;
-                    while let Ok(cmd) = cmd_rx.try_recv() {
+        // 轮询后台组合根窗口命令与跨平台系统托盘事件（打开/聚焦/关闭会话窗、托盘显示/退出、全窗主题同步）。
+        let cmd_rx = desktop_runtime.take_window_command_receiver();
+        let rt_for_windows = Arc::clone(&desktop_runtime);
+        let reg_for_loop = Rc::clone(&registry);
+        let quit_for_loop = Rc::clone(&quitting);
+        let tray_for_loop = tray.clone();
+        cx.spawn(async move |app| {
+            loop {
+                app.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                if let Some(tray_handle) = &tray_for_loop {
+                    while let Some(action) = tray_handle.poll_action() {
                         let rt = Arc::clone(&rt_for_windows);
                         let reg = Rc::clone(&reg_for_loop);
-                        app.update(|cx| handle_window_command(cmd, rt, &reg, cx));
+                        let quit_flag = Rc::clone(&quit_for_loop);
+                        app.update(|cx| match action {
+                            TrayAction::ShowConsole => {
+                                cx.activate(true);
+                                focus_or_reopen_console_window(
+                                    rt,
+                                    &reg,
+                                    &quit_flag,
+                                    tray_active,
+                                    cx,
+                                );
+                            }
+                            TrayAction::Quit => {
+                                quit_flag.set(true);
+                                cx.quit();
+                            }
+                        });
                     }
                 }
-            })
-            .detach();
-        }
+                if let Some(rx) = &cmd_rx {
+                    while let Ok(cmd) = rx.try_recv() {
+                        let rt = Arc::clone(&rt_for_windows);
+                        let reg = Rc::clone(&reg_for_loop);
+                        let quit_flag = Rc::clone(&quit_for_loop);
+                        app.update(|cx| {
+                            handle_window_command(cmd, rt, &reg, &quit_flag, tray_active, cx)
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
 
         if let Some((share_ticket, pin)) = loopback_launch {
             let rt_for_loopback = Arc::clone(&desktop_runtime);
@@ -266,11 +284,101 @@ pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
     }
 }
 
-/// 在 GPUI 主线程执行单个 `WindowCommand`，维护多窗聚焦、关闭与主题实时同步。
+/// 打开主控制台窗口并绑定关闭拦截（存在系统托盘时默认最小化隐藏至后台以保持被控服务持续运行）。
+fn open_console_window(
+    desktop_runtime: Arc<DesktopRuntime>,
+    registry: &Rc<RefCell<WindowRegistry>>,
+    quitting: &Rc<Cell<bool>>,
+    tray_active: bool,
+    cx: &mut App,
+) -> bool {
+    let bridge = desktop_runtime.ui_bridge();
+    let window_options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(CONSOLE_WIDTH), px(CONSOLE_HEIGHT)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(CONSOLE_MIN_WIDTH), px(CONSOLE_MIN_HEIGHT))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(application_title().into()),
+            ..TitleBar::title_bar_options()
+        }),
+        ..TitleBar::window_options()
+    };
+
+    let quit_flag = Rc::clone(quitting);
+    match gpui_kit::open_window(window_options, cx, move |window, cx| {
+        window.on_window_should_close(cx, move |window, _cx| {
+            if quit_flag.get() || !tray_active {
+                true
+            } else {
+                // 最小化到托盘保持内置被控服务继续在线，仅通过托盘「退出 nnDesk」彻底结束进程。
+                window.minimize_window();
+                false
+            }
+        });
+
+        let entity = cx.new(|cx| MainConsoleView::new(bridge, window, cx));
+        let weak_console = entity.downgrade();
+        cx.spawn(async move |app| {
+            loop {
+                app.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+                let alive = weak_console
+                    .update(app, |view, cx| view.refresh_snapshots(cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+        entity
+    }) {
+        Ok((any_handle, entity)) => {
+            registry.borrow_mut().console = Some((any_handle, entity.downgrade()));
+            true
+        }
+        Err(err) => {
+            warn!("打开 nnDesk 主控制台窗口失败：{err}");
+            false
+        }
+    }
+}
+
+/// 激活并前置已有主控制台窗口；若窗口已销毁（如 macOS 关闭主窗后点击 Dock 图标）则自动重新打开。
+fn focus_or_reopen_console_window(
+    desktop_runtime: Arc<DesktopRuntime>,
+    registry: &Rc<RefCell<WindowRegistry>>,
+    quitting: &Rc<Cell<bool>>,
+    tray_active: bool,
+    cx: &mut App,
+) {
+    let entry = registry.borrow().console.clone();
+    if let Some((handle, weak_console)) = entry {
+        let ok = handle
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                let _ = weak_console.update(cx, |view, cx| view.refresh_snapshots(cx));
+            })
+            .is_ok();
+        if ok {
+            return;
+        }
+        registry.borrow_mut().console = None;
+    }
+    let _ = open_console_window(desktop_runtime, registry, quitting, tray_active, cx);
+}
+
+/// 在 GPUI 主线程执行单个 `WindowCommand`，维护多窗聚焦、关闭、退出与主题实时同步。
 fn handle_window_command(
     cmd: WindowCommand,
     desktop_runtime: Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
+    quitting: &Rc<Cell<bool>>,
+    tray_active: bool,
     cx: &mut App,
 ) {
     match cmd {
@@ -294,15 +402,18 @@ fn handle_window_command(
             }
         }
         WindowCommand::FocusConsoleWindow => {
-            let entry = registry.borrow().console.clone();
-            if let Some((handle, weak_console)) = entry {
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    let _ = weak_console.update(cx, |view, cx| view.refresh_snapshots(cx));
-                });
-            }
+            cx.activate(true);
+            focus_or_reopen_console_window(desktop_runtime, registry, quitting, tray_active, cx);
         }
         WindowCommand::OpenConsoleFileDrawer { device_id } => {
+            cx.activate(true);
+            focus_or_reopen_console_window(
+                Arc::clone(&desktop_runtime),
+                registry,
+                quitting,
+                tray_active,
+                cx,
+            );
             let entry = registry.borrow().console.clone();
             if let Some((handle, weak_console)) = entry {
                 let _ = handle.update(cx, |_, window, cx| {
@@ -314,6 +425,14 @@ fn handle_window_command(
             }
         }
         WindowCommand::OpenConsolePortForwardDrawer { device_id } => {
+            cx.activate(true);
+            focus_or_reopen_console_window(
+                Arc::clone(&desktop_runtime),
+                registry,
+                quitting,
+                tray_active,
+                cx,
+            );
             let entry = registry.borrow().console.clone();
             if let Some((handle, weak_console)) = entry {
                 let _ = handle.update(cx, |_, window, cx| {
@@ -329,6 +448,10 @@ fn handle_window_command(
             reduce_motion,
         } => {
             refresh_all_window_themes(registry, preference, reduce_motion, cx);
+        }
+        WindowCommand::QuitApplication => {
+            quitting.set(true);
+            cx.quit();
         }
     }
 }
@@ -417,8 +540,14 @@ fn open_remote_session_window(
                     .await;
                 tick_count = tick_count.saturating_add(1);
                 let latest_frame = session_for_pump.take_latest_decoded_frame();
+                let pending_cursor = session_for_pump.take_pending_cursor_shape();
+                let has_pending_acks = session_for_pump.has_pending_system_control_acks();
                 let should_sync_snapshot = tick_count.is_multiple_of(15);
-                if latest_frame.is_none() && !should_sync_snapshot {
+                if latest_frame.is_none()
+                    && pending_cursor.is_none()
+                    && !has_pending_acks
+                    && !should_sync_snapshot
+                {
                     continue;
                 }
                 let next_snapshot = should_sync_snapshot.then(|| session_for_pump.snapshot());
@@ -428,9 +557,14 @@ fn open_remote_session_window(
                         if let Some(frame) = latest_frame {
                             view.push_decoded_frame(&frame, cx);
                         }
+                        if let Some(cursor_shape) = pending_cursor {
+                            view.push_cursor_shape(&cursor_shape, cx);
+                        }
                         if let Some(snap) = next_snapshot {
                             view.apply_snapshot(snap, cx);
                             view.set_uac_secure_desktop_warning(uac_warning, cx);
+                        } else if has_pending_acks {
+                            cx.notify();
                         }
                     })
                     .is_ok();

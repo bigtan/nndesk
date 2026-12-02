@@ -22,12 +22,12 @@ use nndesk_application::{
     negotiate_stream_parameters,
     ports::{
         media::{CursorInfo, DisplayInfo, EncodedFrame, EncoderConfig, InputInjector},
-        system::ClipboardPort,
+        system::{ClipboardPort, HostPowerControlPort},
         transport::PeerTransport,
     },
 };
 use nndesk_domain::{AccessMode, SessionId, StreamProfile, VideoCodecKind};
-use nndesk_infrastructure::{SystemClipboardPort, SystemControlAdapter};
+use nndesk_infrastructure::SystemClipboardPort;
 use nndesk_media::{CaptureFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner};
 use nndesk_protocol::SystemControlKind;
 use nndesk_transport::{AbrController, IrohPeerTransport};
@@ -58,7 +58,7 @@ pub(crate) struct ControlRxArgs {
     pub(crate) clipboard_sync_enabled: Arc<AtomicBool>,
     pub(crate) audio_enabled: Arc<AtomicBool>,
     pub(crate) audio_notify: Arc<Notify>,
-    pub(crate) system_control: SystemControlAdapter,
+    pub(crate) system_control: Arc<dyn HostPowerControlPort>,
     pub(crate) media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     pub(crate) runner_bridge_cancel: Arc<Mutex<CancellationToken>>,
     pub(crate) video_tx: mpsc::Sender<EncodedFrame>,
@@ -306,12 +306,11 @@ async fn apply_authorized_control_side_effects(args: &ControlRxArgs, msg: &Contr
         ControlMessage::LockRemoteInput { locked }
             if args.granted_mode == AccessMode::FullControl =>
         {
-            let control = args.system_control.clone();
+            let control = Arc::clone(&args.system_control);
             let locked = *locked;
             let sid = args.session_id;
             let kind = SystemControlKind::LockRemoteInput;
-            match tokio::task::spawn_blocking(move || control.set_remote_input_locked(locked)).await
-            {
+            match tokio::task::spawn_blocking(move || control.set_input_locked(locked)).await {
                 Ok(Ok(())) => send_system_control_ack(&args.peer, kind, true, None).await,
                 Ok(Err(err)) => {
                     warn!(session_id = %sid, locked, "切换远端物理键鼠锁定状态失败：{err}");
@@ -332,7 +331,7 @@ async fn apply_authorized_control_side_effects(args: &ControlRxArgs, msg: &Contr
         ControlMessage::PrivacyScreen { enabled }
             if args.granted_mode == AccessMode::FullControl =>
         {
-            let control = args.system_control.clone();
+            let control = Arc::clone(&args.system_control);
             let enabled = *enabled;
             let sid = args.session_id;
             let kind = SystemControlKind::PrivacyScreen;
@@ -355,12 +354,12 @@ async fn apply_authorized_control_side_effects(args: &ControlRxArgs, msg: &Contr
             }
         }
         ControlMessage::MuteHostAudio { muted } if args.granted_mode == AccessMode::FullControl => {
-            let control = args.system_control.clone();
+            let control = Arc::clone(&args.system_control);
             let muted = *muted;
             let sid = args.session_id;
             let kind = SystemControlKind::MuteHostAudio;
             match tokio::task::spawn_blocking(move || control.set_host_audio_muted(muted)).await {
-                Ok(Ok(_prev)) => send_system_control_ack(&args.peer, kind, true, None).await,
+                Ok(Ok(())) => send_system_control_ack(&args.peer, kind, true, None).await,
                 Ok(Err(err)) => {
                     warn!(session_id = %sid, muted, "切换被控端物理扬声器静音失败：{err}");
                     send_system_control_ack(&args.peer, kind, false, Some(err.to_string())).await;
@@ -595,13 +594,16 @@ async fn sync_virtual_display_topology(
     send_system_control_ack(&args.peer, ack_kind, true, None).await;
 }
 
-/// 在阻塞线程池中有界恢复宿主机安全交互默认态（解除键鼠锁定并关闭隐私黑屏），避免阻塞异步调度器。
-pub(crate) async fn restore_system_control_bounded(control: SystemControlAdapter) {
-    let task = tokio::task::spawn_blocking(move || control.restore_safe_defaults());
+/// 在阻塞线程池中有界恢复宿主机安全交互默认态（解除键鼠锁定、关闭隐私黑屏并恢复外放静音），避免阻塞异步调度器。
+pub(crate) async fn restore_system_control_bounded(control: Arc<dyn HostPowerControlPort>) {
+    let task = tokio::task::spawn_blocking(move || {
+        let _ = control.set_input_locked(false);
+        let _ = control.set_privacy_screen(false);
+        let _ = control.set_host_audio_muted(false);
+    });
     match tokio::time::timeout(CONTROL_CLEANUP_TIMEOUT, task).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(err))) => warn!("会话退出恢复系统安全控制默认态失败：{err}"),
+        Ok(Ok(())) => {}
         Ok(Err(err)) => warn!("会话退出恢复系统安全控制任务异常：{err}"),
-        Err(_) => warn!("会话退出恢复系统安全控制超时（500ms），Drop 守卫将继续兜底"),
+        Err(_) => warn!("会话退出恢复系统安全控制超时（500ms）"),
     }
 }

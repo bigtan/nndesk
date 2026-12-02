@@ -7,7 +7,10 @@
 use std::{
     fs,
     path::Path,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -19,28 +22,37 @@ use nndesk_application::{
     ShutdownDeadline, ports::media::VirtualDisplaySpec,
 };
 use nndesk_domain::StreamProfile;
-use nndesk_ui::SessionCommandBridge;
+use nndesk_ui::{MacKeyMapping, SessionCommandBridge, SystemControlAck};
+use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::{
     runtime::WindowCommand, transfer_manager::TransferManager, viewer_session::LiveViewerSession,
 };
 
-/// 实现 `SessionCommandBridge`，驱动真实 Iroh 控制流、Datagram、文件上传、截屏、诊断导出与窗口联动。
+/// 单会话 FIFO 可靠输入队列深度上限：根治多线程 `tokio::spawn` 乱序卡键并防止极端拥塞下无界积压。
+const RELIABLE_INPUT_QUEUE_CAPACITY: usize = 512;
+
+/// 单会话串行可靠输入泵投递条目（保序派发按键/点击/滚轮与 `ReleaseAllModifiers`）。
+enum ReliableInputQueueItem {
+    Input(ReliableInputEvent),
+    ReleaseAllModifiers,
+}
+
+/// 实现 `SessionCommandBridge`，驱动单会话 FIFO 可靠输入泵、Datagram、文件上传、截屏、诊断导出与窗口联动。
 pub struct DesktopSessionBridge {
     session: Arc<LiveViewerSession>,
     window_cmd_tx: Option<Sender<WindowCommand>>,
     transfer_manager: Option<Arc<TransferManager>>,
+    reliable_input_tx: mpsc::Sender<ReliableInputQueueItem>,
+    pending_release_all: Arc<AtomicBool>,
+    local_cursor_hidden: AtomicBool,
 }
 
 impl DesktopSessionBridge {
     /// 绑定指定 `LiveViewerSession` 创建独立命令桥接句柄（常用于无窗口 E2E 测试）。
     pub fn new(session: Arc<LiveViewerSession>) -> Arc<Self> {
-        Arc::new(Self {
-            session,
-            window_cmd_tx: None,
-            transfer_manager: None,
-        })
+        Self::build(session, None, None)
     }
 
     /// 绑定桌面组合根窗口命令通道与文件传输追踪器，打通会话窗与主控台抽屉/速率联动。
@@ -49,11 +61,54 @@ impl DesktopSessionBridge {
         window_cmd_tx: Sender<WindowCommand>,
         transfer_manager: Arc<TransferManager>,
     ) -> Arc<Self> {
+        Self::build(session, Some(window_cmd_tx), Some(transfer_manager))
+    }
+
+    /// 内部统一构造器：为当前会话拉起唯一有界 FIFO 可靠输入串行泵，100% 杜绝并发乱序卡键。
+    fn build(
+        session: Arc<LiveViewerSession>,
+        window_cmd_tx: Option<Sender<WindowCommand>>,
+        transfer_manager: Option<Arc<TransferManager>>,
+    ) -> Arc<Self> {
+        let (tx, mut rx) = mpsc::channel::<ReliableInputQueueItem>(RELIABLE_INPUT_QUEUE_CAPACITY);
+        let pending_release_all = Arc::new(AtomicBool::new(false));
+        let orch = Arc::clone(&session.orchestrator);
+        let release_flag = Arc::clone(&pending_release_all);
+        session.runtime.spawn(async move {
+            while let Some(item) = rx.recv().await {
+                match item {
+                    ReliableInputQueueItem::Input(event) => {
+                        if let Err(err) = orch.send_reliable_input(event).await {
+                            warn!("串行 FIFO 泵发送可靠输入事件失败：{err}");
+                        }
+                    }
+                    ReliableInputQueueItem::ReleaseAllModifiers => {
+                        release_flag.store(false, Ordering::Release);
+                        let _ = orch.release_all_modifiers().await;
+                    }
+                }
+                if release_flag.swap(false, Ordering::AcqRel) {
+                    let _ = orch.release_all_modifiers().await;
+                }
+            }
+            if release_flag.swap(false, Ordering::AcqRel) {
+                let _ = orch.release_all_modifiers().await;
+            }
+        });
+
         Arc::new(Self {
             session,
-            window_cmd_tx: Some(window_cmd_tx),
-            transfer_manager: Some(transfer_manager),
+            window_cmd_tx,
+            transfer_manager,
+            reliable_input_tx: tx,
+            pending_release_all,
+            local_cursor_hidden: AtomicBool::new(false),
         })
+    }
+
+    /// 返回当前是否已由本会话隐藏本地系统光标（用于单元测试与状态校验）。
+    pub fn is_local_cursor_hidden(&self) -> bool {
+        self.local_cursor_hidden.load(Ordering::Acquire)
     }
 
     /// 异步派发一条不阻塞 GPUI 前台渲染线程的控制指令，并在失败时写入诊断日志。
@@ -71,15 +126,20 @@ impl DesktopSessionBridge {
     }
 }
 
+impl Drop for DesktopSessionBridge {
+    /// 销毁会话桥接时强制恢复本地系统光标可见性，彻底避免窗口异常关闭后系统光标永久隐藏。
+    fn drop(&mut self) {
+        if self.local_cursor_hidden.swap(false, Ordering::AcqRel) {
+            os_cursor::set_system_cursor_visible(true);
+        }
+    }
+}
+
 impl SessionCommandBridge for DesktopSessionBridge {
     fn send_reliable_input(&self, event: ReliableInputEvent) -> Result<(), String> {
-        let orch = Arc::clone(&self.session.orchestrator);
-        self.session.runtime.spawn(async move {
-            if let Err(err) = orch.send_reliable_input(event).await {
-                warn!("发送可靠输入事件失败：{err}");
-            }
-        });
-        Ok(())
+        self.reliable_input_tx
+            .try_send(ReliableInputQueueItem::Input(event))
+            .map_err(|_| "可靠输入发送队列已满或会话已关闭".to_owned())
     }
 
     fn send_mouse_move(&self, display_id: u16, x_norm: u16, y_norm: u16) -> Result<(), String> {
@@ -99,11 +159,18 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
 
     fn release_all_modifiers(&self) -> Result<(), String> {
-        let orch = Arc::clone(&self.session.orchestrator);
-        self.session.runtime.spawn(async move {
-            let _ = orch.release_all_modifiers().await;
-        });
-        Ok(())
+        match self
+            .reliable_input_tx
+            .try_send(ReliableInputQueueItem::ReleaseAllModifiers)
+        {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // 队列满时通过原子标记保障防卡键指令绝不丢失。
+                self.pending_release_all.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("可靠输入发送通道已关闭".to_owned()),
+        }
     }
 
     fn switch_display(&self, display_id: u16) -> Result<(), String> {
@@ -269,12 +336,9 @@ impl SessionCommandBridge for DesktopSessionBridge {
             return Ok(());
         }
 
-        let ft = Arc::clone(&self.session.file_transfer);
         self.session.runtime.spawn(async move {
+            let cancel_flag = Arc::new(AtomicBool::new(false));
             for local_path in paths {
-                let Ok(data) = tokio::fs::read(&local_path).await else {
-                    continue;
-                };
                 let file_name = Path::new(&local_path)
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -284,16 +348,14 @@ impl SessionCommandBridge for DesktopSessionBridge {
                     .open_bulk_stream(BulkChannelKind::FileTransfer)
                     .await
                 {
-                    let _ = ft
-                        .send_bytes(
-                            &*stream,
-                            file_name.clone(),
-                            local_path,
-                            format!("/incoming/{file_name}"),
-                            &data,
-                            None,
-                        )
-                        .await;
+                    let _ = crate::transfer_manager::upload_file_streaming(
+                        &*stream,
+                        Path::new(&local_path),
+                        file_name,
+                        &cancel_flag,
+                        |_| {},
+                    )
+                    .await;
                     let _ = stream.close().await;
                 }
             }
@@ -374,5 +436,79 @@ impl SessionCommandBridge for DesktopSessionBridge {
             }
         });
         Ok(())
+    }
+
+    fn local_display_spec(&self) -> Option<VirtualDisplaySpec> {
+        if let Some(spec) = self.session.local_display_spec() {
+            return Some(spec);
+        }
+        let displays = nndesk_media::CaptureFactory::enumerate_displays().ok()?;
+        let primary = displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first())?;
+        if primary.width == 0 || primary.height == 0 {
+            return None;
+        }
+        Some(VirtualDisplaySpec {
+            width: primary.width,
+            height: primary.height,
+            refresh_hz: primary.refresh_hz.max(30),
+            make_primary: true,
+        })
+    }
+
+    fn mac_key_mapping(&self) -> MacKeyMapping {
+        self.session.mac_key_mapping()
+    }
+
+    fn set_local_cursor_hidden(&self, hidden: bool) {
+        let prev = self.local_cursor_hidden.swap(hidden, Ordering::AcqRel);
+        if prev != hidden {
+            os_cursor::set_system_cursor_visible(!hidden);
+        }
+    }
+
+    fn poll_system_control_acks(&self) -> Vec<SystemControlAck> {
+        self.session.drain_system_control_acks()
+    }
+}
+
+/// 跨平台本地系统光标显隐薄封装（由上层边缘触发保护，杜绝引用计数失衡）。
+mod os_cursor {
+    /// 切换本地系统光标可见性（Windows `ShowCursor` / macOS `CGDisplayHideCursor`/`ShowCursor`）。
+    pub(super) fn set_system_cursor_visible(visible: bool) {
+        #[cfg(windows)]
+        {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn ShowCursor(b_show: i32) -> i32;
+            }
+            // SAFETY: `ShowCursor` 仅接收布尔整型并由 `DesktopSessionBridge` 边缘触发保证成对调用。
+            unsafe {
+                let _ = ShowCursor(i32::from(visible));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            const K_CG_NULL_DIRECT_DISPLAY: u32 = 0;
+            #[link(name = "CoreGraphics", kind = "framework")]
+            unsafe extern "C" {
+                fn CGDisplayHideCursor(display: u32) -> i32;
+                fn CGDisplayShowCursor(display: u32) -> i32;
+            }
+            // SAFETY: `CGDisplayHideCursor`/`CGDisplayShowCursor` 在边缘切换与 Drop 中严格配对。
+            unsafe {
+                if visible {
+                    let _ = CGDisplayShowCursor(K_CG_NULL_DIRECT_DISPLAY);
+                } else {
+                    let _ = CGDisplayHideCursor(K_CG_NULL_DIRECT_DISPLAY);
+                }
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = visible;
+        }
     }
 }

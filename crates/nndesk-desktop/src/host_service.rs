@@ -14,13 +14,13 @@ use chrono::Utc;
 use nndesk_application::{
     AppError, ControlMessage, FileTransferService, HostSessionOrchestrator, ShutdownDeadline,
     ports::{
-        media::{DisplayInfo, EncoderConfig, InputInjector, ScreenCapturer},
-        system::ClipboardPort,
+        media::{DisplayInfo, EncoderConfig, H264ProfileHint, InputInjector, ScreenCapturer},
+        system::{ClipboardPort, HostPowerControlPort},
         transport::PeerTransport,
     },
 };
 use nndesk_domain::{SessionId, VideoCodecKind};
-use nndesk_infrastructure::SystemControlAdapter;
+use nndesk_infrastructure::create_host_power_control;
 use nndesk_media::{
     CaptureFactory, EncoderFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
     InputInjectorFactory,
@@ -52,7 +52,7 @@ pub struct HostRuntimeDeps {
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub file_transfer: Arc<FileTransferService>,
     pub clipboard: Option<Arc<dyn ClipboardPort>>,
-    pub system_control: SystemControlAdapter,
+    pub system_control: Arc<dyn HostPowerControlPort>,
     pub displays: Vec<DisplayInfo>,
     pub download_dir: PathBuf,
     pub download_dir_resolver: DownloadDirResolver,
@@ -60,12 +60,13 @@ pub struct HostRuntimeDeps {
     pub prefer_hardware_encoder: bool,
     pub prefer_vram_zero_copy: bool,
     pub enable_audio_capture: bool,
+    pub use_paired_capture_and_input: bool,
     pub capturer_builder: CapturerBuilder,
     pub injector_builder: InjectorBuilder,
 }
 
 impl HostRuntimeDeps {
-    /// 构造默认生产环境被控端依赖（Windows 优先原生 NVENC/MF VRAM 零拷贝 + SendInput + 真实 Win32 系统控制）。
+    /// 构造默认生产环境被控端依赖（全平台统一工厂：Windows VRAM 零拷贝 / macOS SCK+VT / Linux Wayland Portal 联合会话与 X11）。
     pub fn production(
         endpoint: Arc<IrohTransportEndpoint>,
         orchestrator: Arc<HostSessionOrchestrator>,
@@ -80,7 +81,7 @@ impl HostRuntimeDeps {
             orchestrator,
             file_transfer,
             clipboard,
-            system_control: SystemControlAdapter::system(),
+            system_control: create_host_power_control(),
             displays,
             download_dir,
             download_dir_resolver: Arc::new(move || dir_for_resolver.clone()),
@@ -88,6 +89,7 @@ impl HostRuntimeDeps {
             prefer_hardware_encoder: true,
             prefer_vram_zero_copy: cfg!(windows),
             enable_audio_capture: true,
+            use_paired_capture_and_input: true,
             capturer_builder: Arc::new(|display_id, pool| {
                 CaptureFactory::create(Some(display_id), pool).map(|(_, cap)| cap)
             }),
@@ -96,18 +98,23 @@ impl HostRuntimeDeps {
     }
 }
 
-/// 在后台阻塞线程拉起被控端采集与编码运行器：Windows 生产路径按
-/// `Native NVENC VRAM 零拷贝（真 4:4:4 / 10-bit HDR）→ MF Hardware MFT VRAM 零拷贝 → 标准采集/编码工厂（OpenH264）`
-/// 三级顺序透明回退，不阻塞 Tokio 异步线程且不污染调用线程 COM 套间。
-pub(crate) async fn start_host_media_runner(
+/// 在后台阻塞线程拉起被控端采集与编码运行器（可选同步配对构造 Linux Wayland Portal 联合输入注入器）：
+/// - Windows 生产路径按 `Native NVENC VRAM 零拷贝 → MF Hardware MFT VRAM 零拷贝 → 标准采集/编码工厂` 顺序回退；
+/// - 非 Windows 走跨平台采集/编码工厂，并在 Linux Wayland 生产路径通过 `create_host_capture_and_input` 共享单一 Portal 会话；
+/// - 统一将握手协商出的 `H264ProfileHint` 注入底层编码器，兼容 OpenH264 软解对端。
+pub(crate) async fn start_host_media_runner_with_optional_injector(
     deps: &HostRuntimeDeps,
     codec: VideoCodecKind,
     enc_cfg: EncoderConfig,
+    h264_profile_hint: H264ProfileHint,
     media_config: HostMediaConfig,
     pool: FrameBufferPool,
-) -> Result<HostMediaRunner, AppError> {
+    pair_injector: bool,
+) -> Result<(HostMediaRunner, Option<Box<dyn InputInjector>>), AppError> {
     let prefer_hw = deps.prefer_hardware_encoder;
+    #[cfg(windows)]
     let prefer_vram = deps.prefer_vram_zero_copy;
+    let use_paired = pair_injector && deps.use_paired_capture_and_input;
     let capturer_builder = Arc::clone(&deps.capturer_builder);
     tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
@@ -115,7 +122,9 @@ pub(crate) async fn start_host_media_runner(
             // 1. 优先尝试原生 NVIDIA NVENC DirectX 11 显存零拷贝（支持真 4:4:4 AYUV 与 10-bit HDR P010）。
             if nndesk_media::is_native_nvenc_dll_available() {
                 match nndesk_media::NvencNativeEncoder::new(codec, enc_cfg.clone()) {
-                    Ok(native_encoder) => {
+                    Ok(mut native_encoder) => {
+                        use nndesk_application::ports::media::VideoEncoder;
+                        native_encoder.set_h264_profile_hint(h264_profile_hint);
                         match HostMediaRunner::spawn_native_nvenc_zero_copy(
                             native_encoder,
                             media_config.clone(),
@@ -129,9 +138,10 @@ pub(crate) async fn start_host_media_runner(
                                     fps = enc_cfg.target_fps,
                                     chroma = ?enc_cfg.chroma,
                                     color_depth = ?enc_cfg.color_depth,
+                                    ?h264_profile_hint,
                                     "被控端已启用原生 NVIDIA NVENC 显存零拷贝采集硬编管线"
                                 );
-                                return Ok(runner);
+                                return Ok((runner, None));
                             }
                             Err(err) => {
                                 warn!(
@@ -150,7 +160,9 @@ pub(crate) async fn start_host_media_runner(
 
             // 2. 透明回退 Media Foundation 硬件 MFT 显存零拷贝管线。
             match nndesk_media::MfHardwareEncoder::new(codec, enc_cfg.clone()) {
-                Ok(hw_encoder) => {
+                Ok(mut hw_encoder) => {
+                    use nndesk_application::ports::media::VideoEncoder;
+                    hw_encoder.set_h264_profile_hint(h264_profile_hint);
                     match HostMediaRunner::spawn_vram_zero_copy(
                         hw_encoder,
                         media_config.clone(),
@@ -162,9 +174,10 @@ pub(crate) async fn start_host_media_runner(
                                 width = enc_cfg.width,
                                 height = enc_cfg.height,
                                 fps = enc_cfg.target_fps,
+                                ?h264_profile_hint,
                                 "被控端已启用 Windows MF 硬件 MFT 显存零拷贝采集硬编管线"
                             );
-                            return Ok(runner);
+                            return Ok((runner, None));
                         }
                         Err(err) => {
                             warn!(
@@ -179,13 +192,46 @@ pub(crate) async fn start_host_media_runner(
             }
         }
 
-        // 3. 兜底回退标准采集 + 编码工厂路径（含 OpenH264 软件编码与隔离验收合成帧源）。
-        let capturer = (capturer_builder)(media_config.initial_display_id, pool.clone())?;
-        let (_, encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
-        HostMediaRunner::spawn(capturer, encoder, media_config, Some(pool))
+        // 3. 标准采集 + 编码工厂路径：生产环境下优先配对创建（Linux Wayland 下显式共享同一 Portal 会话）。
+        let (capturer, paired_injector) = if use_paired {
+            let paired = CaptureFactory::create_host_capture_and_input(
+                Some(media_config.initial_display_id),
+                pool.clone(),
+            )?;
+            (paired.capturer, Some(paired.injector))
+        } else {
+            let cap = (capturer_builder)(media_config.initial_display_id, pool.clone())?;
+            (cap, None)
+        };
+        let (_, mut encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
+        encoder.set_h264_profile_hint(h264_profile_hint);
+        let runner = HostMediaRunner::spawn(capturer, encoder, media_config, Some(pool))?;
+        Ok((runner, paired_injector))
     })
     .await
     .map_err(|err| AppError::Internal(format!("后台启动被控端媒体管线任务异常终止：{err}")))?
+}
+
+/// 仅启动采集与编码运行器（用于热切编码标准时不重复重建输入注入器）。
+pub(crate) async fn start_host_media_runner(
+    deps: &HostRuntimeDeps,
+    codec: VideoCodecKind,
+    enc_cfg: EncoderConfig,
+    h264_profile_hint: H264ProfileHint,
+    media_config: HostMediaConfig,
+    pool: FrameBufferPool,
+) -> Result<HostMediaRunner, AppError> {
+    let (runner, _) = start_host_media_runner_with_optional_injector(
+        deps,
+        codec,
+        enc_cfg,
+        h264_profile_hint,
+        media_config,
+        pool,
+        false,
+    )
+    .await?;
+    Ok(runner)
 }
 
 /// 后台运行中的被控端监听与多会话媒体服务。

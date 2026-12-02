@@ -17,17 +17,18 @@ use nndesk_application::{
     HostSessionRecord, ShutdownDeadline, StreamNegotiation,
     ports::{
         media::{
-            AudioCapturer, CursorInfo, DisplayInfo, EncodedFrame, EncoderConfig, InputInjector,
-            ScreenCapturer,
+            CursorInfo, DisplayInfo, EncodedFrame, EncoderConfig, InputInjector, ScreenCapturer,
         },
+        system::HostPowerControlPort,
         transport::PeerTransport,
     },
     resolve_h264_profile_hint,
 };
 use nndesk_domain::{AccessMode, SessionId, StreamProfile, VideoCodecKind};
-use nndesk_infrastructure::{SessionSystemControlGuard, SystemClipboardPort, SystemControlAdapter};
+use nndesk_infrastructure::SystemClipboardPort;
 use nndesk_media::{
-    CpalAudioCapturer, EncoderFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
+    AudioCapturerFactory, EncoderFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
+    has_audio_capture_endpoint,
 };
 use nndesk_protocol::DatagramPacket;
 use nndesk_transport::{
@@ -63,7 +64,7 @@ pub struct SessionPumpDeps {
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub file_transfer: Arc<FileTransferService>,
     pub clipboard: Option<Arc<SystemClipboardPort>>,
-    pub system_control: SystemControlAdapter,
+    pub system_control: Arc<dyn HostPowerControlPort>,
     pub default_profile: StreamProfile,
     pub displays: Vec<DisplayInfo>,
     pub displays_override: Option<Vec<DisplayInfo>>,
@@ -82,8 +83,7 @@ pub struct RunningHostSession {
     cancel: CancellationToken,
     media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     injector: Arc<Mutex<Box<dyn InputInjector>>>,
-    system_control: SystemControlAdapter,
-    _system_control_guard: SessionSystemControlGuard,
+    system_control: Arc<dyn HostPowerControlPort>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -510,8 +510,7 @@ pub async fn spawn_session_pumps(
         cancel: session_cancel,
         media_runner,
         injector,
-        system_control: deps.system_control.clone(),
-        _system_control_guard: deps.system_control.session_guard(),
+        system_control: Arc::clone(&deps.system_control),
         tasks,
     })
 }
@@ -625,6 +624,10 @@ fn spawn_audio_tx_task(
     session_cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        if !has_audio_capture_endpoint() {
+            debug!("当前平台无可用系统环回音频采集端点，跳过无头宿主音频发送泵");
+            return;
+        }
         loop {
             if session_cancel.is_cancelled() {
                 break;
@@ -639,7 +642,7 @@ fn spawn_audio_tx_task(
                 }
             }
 
-            let Ok(mut capturer) = CpalAudioCapturer::new_system_loopback() else {
+            let Ok(mut capturer) = AudioCapturerFactory::create_system_loopback() else {
                 tokio::select! {
                     _ = session_cancel.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
