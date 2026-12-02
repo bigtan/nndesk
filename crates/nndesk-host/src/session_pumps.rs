@@ -39,7 +39,9 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::debug;
+#[cfg(windows)]
+use tracing::{info, warn};
 
 use crate::{
     bulk_handler::spawn_bulk_rx_task,
@@ -190,6 +192,7 @@ pub(crate) async fn start_host_media_runner(
     peer_capabilities: &CodecCapabilities,
 ) -> Result<HostMediaRunner, AppError> {
     let prefer_hw = deps.prefer_hardware_encoder;
+    #[cfg(windows)]
     let prefer_vram = deps.prefer_vram_zero_copy;
     let capturer_factory = Arc::clone(&deps.capturer_factory);
     let h264_hint = resolve_h264_profile_hint(peer_capabilities);
@@ -572,6 +575,7 @@ fn spawn_abr_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
+        let mut last_abr_idr_at: Option<Instant> = None;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -593,7 +597,8 @@ fn spawn_abr_task(
                     let maybe_cfg = {
                         let mut cfg = active_enc_cfg.lock().unwrap_or_else(|p| p.into_inner());
                         let diff = cfg.bitrate_kbps.abs_diff(decision.recommended_bitrate_kbps);
-                        if diff >= 500 || cfg.target_fps != decision.recommended_fps {
+                        let min_diff = (cfg.bitrate_kbps / 12).clamp(250, 1_500);
+                        if diff >= min_diff || cfg.target_fps != decision.recommended_fps {
                             cfg.bitrate_kbps = decision.recommended_bitrate_kbps;
                             cfg.target_fps = decision.recommended_fps;
                             Some(cfg.clone())
@@ -601,13 +606,23 @@ fn spawn_abr_task(
                             None
                         }
                     };
-                    if let Some(new_cfg) = maybe_cfg
+                    let trigger_idr = decision.should_request_idr
+                        && last_abr_idr_at.is_none_or(|prev| {
+                            prev.elapsed() >= Duration::from_millis(1_500)
+                        });
+                    if (maybe_cfg.is_some() || trigger_idr)
                         && let Some(runner) = media_runner
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .as_ref()
                     {
-                        let _ = runner.reconfigure(new_cfg);
+                        if let Some(new_cfg) = maybe_cfg {
+                            let _ = runner.reconfigure(new_cfg);
+                        }
+                        if trigger_idr {
+                            last_abr_idr_at = Some(Instant::now());
+                            runner.request_idr();
+                        }
                     }
                 }
             }

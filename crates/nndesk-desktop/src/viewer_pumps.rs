@@ -130,12 +130,12 @@ pub(crate) async fn start_viewer_pipelines(
                     })
                 });
             // 收到的帧本身已是 IDR 时天然重置了参考链，无需再因序号跳变索要 IDR；
-            // 同时对 PacketLoss 触发的 IDR 请求施加随 RTT 自适应的 1.5s–4s 冷却期，彻底杜绝慢中继 IDR 死循环风暴。
+            // 同时对 PacketLoss 触发的 IDR 请求施加随 RTT 自适应的 500ms–3s 冷却期：
+            // 56ms 低延迟中继偶发丢帧 0.5s 内极速自愈，高 RTT 慢中继仍彻底杜绝 IDR 死循环风暴。
             let needs_idr = !submitted || (seq_gap && !is_keyframe);
             if needs_idr {
                 let rtt_ms = rtt_video.load(Ordering::Relaxed) / 1000;
-                let cooldown =
-                    Duration::from_millis((rtt_ms.saturating_mul(3)).clamp(1_500, 4_000));
+                let cooldown = Duration::from_millis((rtt_ms.saturating_mul(4)).clamp(500, 3_000));
                 let now = Instant::now();
                 let cooled_down = last_idr_req_at
                     .is_none_or(|prev| now.saturating_duration_since(prev) >= cooldown);
@@ -284,6 +284,8 @@ pub(crate) async fn start_viewer_pipelines(
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         let mut last_tick = Instant::now();
         let mut last_decoded_frames = 0u64;
+        let mut last_decode_errors = 0u64;
+        let mut last_dec_err_idr_at: Option<Instant> = None;
         let mut ping_seq = 1u64;
         loop {
             tokio::select! {
@@ -302,14 +304,31 @@ pub(crate) async fn start_viewer_pipelines(
                     let rx_bytes = bytes_tel.swap(0, Ordering::Relaxed);
                     let bitrate_kbps = ((rx_bytes as f64 * 8.0) / (f64::from(dt) * 1000.0)) as u32;
                     let peer_stats = t_tel.stats();
-                    let (decoded_total, decode_ms) = r_tel
+                    let (decoded_total, decode_errors_total, decode_ms) = r_tel
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .as_ref()
-                        .map_or((last_decoded_frames, 0.0), |runner| {
+                        .map_or((last_decoded_frames, last_decode_errors, 0.0), |runner| {
                             let st = runner.stats();
-                            (st.decoded_frames, st.last_decode_time_us as f32 / 1000.0)
+                            (
+                                st.decoded_frames,
+                                st.decode_errors,
+                                st.last_decode_time_us as f32 / 1000.0,
+                            )
                         });
+                    if decode_errors_total > last_decode_errors {
+                        last_decode_errors = decode_errors_total;
+                        let now = Instant::now();
+                        if last_dec_err_idr_at
+                            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(1))
+                        {
+                            last_dec_err_idr_at = Some(now);
+                            let _ = sess_tel
+                                .orchestrator
+                                .request_idr(IdrReason::DecoderReset)
+                                .await;
+                        }
+                    }
                     let delta_frames = decoded_total.saturating_sub(last_decoded_frames);
                     last_decoded_frames = decoded_total;
                     let fps = delta_frames as f32 / dt;
@@ -424,8 +443,8 @@ fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<()> {
                     accepted,
                     detail,
                 } => {
-                    if action == nndesk_application::SystemControlKind::MuteHostAudio && !accepted {
-                        args.session.host_muted.store(false, Ordering::Relaxed);
+                    if action == nndesk_application::SystemControlKind::MuteHostAudio {
+                        args.session.apply_host_mute_ack(accepted);
                     }
                     args.session
                         .push_system_control_ack(nndesk_ui::SystemControlAck {

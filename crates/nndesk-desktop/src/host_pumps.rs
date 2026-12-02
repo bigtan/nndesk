@@ -336,6 +336,7 @@ pub async fn spawn_session_pumps(
     let cancel_abr = session_cancel.clone();
     tasks.push(tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
+        let mut last_abr_idr_at: Option<Instant> = None;
         loop {
             tokio::select! {
                 _ = cancel_abr.cancelled() => break,
@@ -357,7 +358,9 @@ pub async fn spawn_session_pumps(
                     let maybe_new_cfg = {
                         let mut cfg = cfg_abr.lock().unwrap_or_else(|p| p.into_inner());
                         let diff = cfg.bitrate_kbps.abs_diff(decision.recommended_bitrate_kbps);
-                        if diff >= 500 || cfg.target_fps != decision.recommended_fps {
+                        // 按当前码率自适应防抖死区：低码率中继 250kbps 即可平滑收敛，高码率局域网避免高频微调。
+                        let min_diff = (cfg.bitrate_kbps / 12).clamp(250, 1_500);
+                        if diff >= min_diff || cfg.target_fps != decision.recommended_fps {
                             cfg.bitrate_kbps = decision.recommended_bitrate_kbps;
                             cfg.target_fps = decision.recommended_fps;
                             Some(cfg.clone())
@@ -365,13 +368,23 @@ pub async fn spawn_session_pumps(
                             None
                         }
                     };
-                    if let Some(new_cfg) = maybe_new_cfg
+                    let trigger_idr = decision.should_request_idr
+                        && last_abr_idr_at.is_none_or(|prev| {
+                            prev.elapsed() >= Duration::from_millis(1_500)
+                        });
+                    if (maybe_new_cfg.is_some() || trigger_idr)
                         && let Some(runner) = runner_abr
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .as_ref()
                     {
-                        let _ = runner.reconfigure(new_cfg);
+                        if let Some(new_cfg) = maybe_new_cfg {
+                            let _ = runner.reconfigure(new_cfg);
+                        }
+                        if trigger_idr {
+                            last_abr_idr_at = Some(Instant::now());
+                            runner.request_idr();
+                        }
                     }
                 }
             }
