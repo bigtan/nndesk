@@ -419,11 +419,14 @@ impl AsyncMftEvents {
     }
 
     /// 在绝对截止时间 `deadline` 前有界轮询至少一条异步事件（仅使用 `MF_EVENT_FLAG_NO_WAIT`，
-    /// 彻底杜绝驱动异常时 `GetEvent(0)` 永久阻塞死锁）。收到事件返回 `Ok(true)`，超时返回 `Ok(false)`。
+    /// 彻底杜绝驱动异常时 `GetEvent(0)` 永久阻塞死锁）。
+    /// 前 4ms 内采用 `yield_now()` 亚毫秒级响应，避免 Windows 默认 15.6ms 定时器粒度拖慢硬编/硬解延迟；
+    /// 超过 4ms 后退让为 `sleep(1ms)` 避免异常等待空转占满 CPU。收到事件返回 `Ok(true)`，超时返回 `Ok(false)`。
     pub fn wait_for_event_until(&mut self, deadline: Instant) -> Result<bool, AppError> {
         let Some(generator) = &self.generator else {
             return Ok(false);
         };
+        let spin_until = Instant::now() + Duration::from_millis(4);
         loop {
             // SAFETY: 始终采用 `MF_EVENT_FLAG_NO_WAIT` 非阻塞探测，保证严格遵守截止时间。
             match unsafe { generator.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
@@ -441,10 +444,14 @@ impl AsyncMftEvents {
                     if now >= deadline {
                         return Ok(false);
                     }
-                    let sleep_for = deadline
-                        .saturating_duration_since(now)
-                        .min(Duration::from_millis(1));
-                    std::thread::sleep(sleep_for);
+                    if now < spin_until {
+                        std::thread::yield_now();
+                    } else {
+                        let sleep_for = deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(1));
+                        std::thread::sleep(sleep_for);
+                    }
                 }
                 Err(err) => {
                     return Err(AppError::Media(format!("等待异步 MFT 事件失败：{err}")));

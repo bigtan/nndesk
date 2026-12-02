@@ -15,10 +15,23 @@ pub use audio::{
     capture::CpalAudioCapturer, decode_pcm16_le_to_f32, encode_f32_to_pcm16_le,
     player::CpalAudioPlayer, resample_and_remix_f32, samples_per_frame,
 };
+#[cfg(windows)]
+pub use capture::win_dxgi_gpu::{GpuCaptureOutcome, GpuCapturedFrame};
 pub use capture::{CaptureBackendKind, CaptureFactory};
 pub use codec::{
     CodecBackendKind, CodecDescriptor, CodecProbeReport, DecoderFactory, EncoderFactory,
     build_capabilities_from_descriptors, probe_local_codecs,
+};
+#[cfg(windows)]
+pub use codec::{
+    win_d3d11_vp::{
+        D3d11VideoColorConverter, create_dxgi_surface_sample, readback_texture_to_captured_frame,
+        texture_belongs_to_device,
+    },
+    win_mf_enc::MfHardwareEncoder,
+    win_mf_tuning::{
+        HardwareFormatSupport, NegotiatedInputFormat, probe_hardware_encoder_format_support,
+    },
 };
 pub use color::{
     ColorSpace, I420Layout, Nv12Layout, Yuv444Layout, bgra_to_i420_into, bgra_to_nv12_into,

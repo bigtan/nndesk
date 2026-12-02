@@ -8,6 +8,8 @@ pub mod stub;
 pub mod win_dxgi;
 #[cfg(windows)]
 pub mod win_dxgi_enum;
+#[cfg(windows)]
+pub mod win_dxgi_gpu;
 
 use nndesk_application::{
     AppError,

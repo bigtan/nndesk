@@ -71,18 +71,18 @@ pub struct HostMediaStats {
     pub last_encode_time_us: u32,
 }
 
-struct SharedHostCounters {
-    encoded_frames: AtomicU64,
-    keyframes: AtomicU64,
-    unchanged_polls: AtomicU64,
-    access_lost_events: AtomicU64,
-    dropped_encoded_packets: AtomicU64,
-    last_encode_time_us: AtomicU32,
+pub(crate) struct SharedHostCounters {
+    pub(crate) encoded_frames: AtomicU64,
+    pub(crate) keyframes: AtomicU64,
+    pub(crate) unchanged_polls: AtomicU64,
+    pub(crate) access_lost_events: AtomicU64,
+    pub(crate) dropped_encoded_packets: AtomicU64,
+    pub(crate) last_encode_time_us: AtomicU32,
 }
 
 impl SharedHostCounters {
     /// 创建零初始化的原子计数器集合。
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             encoded_frames: AtomicU64::new(0),
             keyframes: AtomicU64::new(0),
@@ -160,6 +160,26 @@ impl HostMediaRunner {
             counters,
             join_handle: Some(join_handle),
         })
+    }
+
+    /// 供平台专属显存零拷贝运行器构造 `HostMediaRunner` 实例。
+    #[cfg(windows)]
+    pub(crate) fn from_worker_parts(
+        cmd_tx: Sender<HostPipelineCommand>,
+        encoded_rx: Receiver<EncodedFrame>,
+        cursor_rx: Receiver<CursorInfo>,
+        stop_flag: Arc<AtomicBool>,
+        counters: Arc<SharedHostCounters>,
+        join_handle: JoinHandle<()>,
+    ) -> Self {
+        Self {
+            cmd_tx,
+            encoded_rx,
+            cursor_rx,
+            stop_flag,
+            counters,
+            join_handle: Some(join_handle),
+        }
     }
 
     /// 返回零阻塞读取编码帧的 `crossbeam-channel` 接收端（可克隆交给异步发送桥接任务）。
@@ -384,7 +404,7 @@ fn drain_host_commands(
 }
 
 /// 根据目标帧率计算期望帧间隔（限制在 1..=240 Hz 合法区间）。
-fn target_frame_interval(target_fps: u16) -> Duration {
+pub(crate) fn target_frame_interval(target_fps: u16) -> Duration {
     let fps = u64::from(target_fps.clamp(1, 240));
     Duration::from_micros(1_000_000 / fps)
 }

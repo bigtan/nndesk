@@ -1,6 +1,7 @@
 //! Windows 原生 Media Foundation 硬件低延迟视频编码器（H.264 / HEVC）：
-//! 支持同步与异步硬件 MFT（NVENC / AMF / QSV）、强制零 B 帧低延迟模式、
-//! 即时强制 IDR、动态调整码率、`MF_E_TRANSFORM_STREAM_CHANGE` 处理及参数集随 IDR 输出。
+//! 支持同步与异步硬件 MFT（NVENC / AMF / QSV）、显存零拷贝 `ID3D11Texture2D` → `ID3D11VideoProcessor`
+//! → `MFCreateDXGISurfaceBuffer` 直通编码与跨设备自动 SIMD 回退、4:4:4 / 10-bit 协商降级、
+//! 零 B 帧低延迟调优、即时强制 IDR、动态改码率及参数集随 IDR 输出。
 //!
 //! @author kongweiguang
 
@@ -11,20 +12,26 @@ use std::{
 
 use nndesk_application::{
     AppError,
-    ports::media::{CapturedFrame, EncodedPacketMeta, EncoderConfig, PixelFormat, VideoEncoder},
+    ports::media::{CapturedFrame, EncodedPacketMeta, EncoderConfig, VideoEncoder},
 };
 use nndesk_domain::VideoCodecKind;
 use tracing::{debug, warn};
 use windows::{
-    Win32::Media::MediaFoundation::{
-        CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
-        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-        CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-        IMFSample, IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-        MF_E_TRANSFORM_STREAM_CHANGE, MFT_MESSAGE_COMMAND_FLUSH,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_OUTPUT_DATA_BUFFER, MFVideoFormat_NV12, eAVEncCommonRateControlMode_CBR,
-        eAVEncCommonRateControlMode_LowDelayVBR,
+    Win32::{
+        Graphics::{
+            Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Texture2D},
+            Dxgi::Common::{
+                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_NV12,
+                DXGI_FORMAT_P010,
+            },
+        },
+        Media::MediaFoundation::{
+            CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+            CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFActivate, IMFSample, IMFTransform,
+            MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+            MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+            MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+        },
     },
     core::Interface,
 };
@@ -33,36 +40,47 @@ use crate::{
     codec::{
         annex_b::ParameterSetCache,
         probe::CodecBackendKind,
+        win_d3d11_vp::{
+            D3d11VideoColorConverter, create_dxgi_surface_sample,
+            readback_texture_to_captured_frame, texture_belongs_to_device,
+        },
         win_mf_common::{
             ActivatedMftGuard, AsyncMftEvents, MfRuntimeGuard, allocate_output_sample,
-            build_video_media_type, codec_to_mf_subtype, create_memory_sample, find_hardware_mfts,
-            query_output_stream_requirements, read_encoded_sample_into_vec, unlock_and_query_async,
+            create_memory_sample, find_hardware_mfts, query_output_stream_requirements,
+            read_encoded_sample_into_vec, unlock_and_query_async,
         },
-        win_mf_d3d::{
-            MfD3d11Context, codec_api_set_bool, codec_api_set_u32, try_attach_d3d11_manager,
+        win_mf_d3d::{MfD3d11Context, codec_api_set_u32, try_attach_d3d11_manager},
+        win_mf_tuning::{
+            NegotiatedInputFormat, apply_low_latency_codec_api, configure_encoder_types,
+            prepare_cpu_input_bytes, renegotiate_encoder_output_type,
         },
     },
-    color::{ColorSpace, I420Layout, Nv12Layout, bgra_to_nv12_into, i420_to_nv12_into},
+    frame_pool::FrameBufferPool,
 };
 
 /// 单帧异步硬件编码输入/输出事件等待超时（毫秒），杜绝驱动异常引起无限阻塞。
 const ASYNC_ENCODE_EVENT_TIMEOUT_MS: u64 = 400;
 
 /// Windows Media Foundation 硬件视频编码器（支持 NVENC / AMF / QSV 的 H.264 与 HEVC）。
-/// 字段声明顺序严格保证析构时先释放事件生成器/编解码器/MFT/D3D11，最后再执行 `MFShutdown`。
+/// 字段声明顺序严格保证析构时先释放事件生成器/VideoProcessor/编解码器/MFT，再释放 D3D11 设备，最后执行 `MFShutdown`。
 pub struct MfHardwareEncoder {
     events: AsyncMftEvents,
+    vp_converter: Option<D3d11VideoColorConverter>,
     codec_api: Option<ICodecAPI>,
     transform: IMFTransform,
     activate: IMFActivate,
-    _d3d11: Option<MfD3d11Context>,
+    d3d11: Option<MfD3d11Context>,
     codec: VideoCodecKind,
     backend: CodecBackendKind,
     friendly_name: String,
     config: EncoderConfig,
+    negotiated: NegotiatedInputFormat,
+    vram_input_disabled: bool,
     provides_output_samples: bool,
     output_sample_size: u32,
     nv12_scratch: Vec<u8>,
+    alt_format_scratch: Vec<u8>,
+    fallback_pool: FrameBufferPool,
     force_next_keyframe: bool,
     frame_index: u64,
     param_cache: ParameterSetCache,
@@ -73,7 +91,7 @@ pub struct MfHardwareEncoder {
 unsafe impl Send for MfHardwareEncoder {}
 
 impl MfHardwareEncoder {
-    /// 按优先顺序尝试激活本机最高分硬件 MFT 编码器并完成超低延迟参数配置。
+    /// 按优先顺序尝试激活本机最高分硬件 MFT 编码器并完成超低延迟与格式协商配置。
     pub fn new(codec: VideoCodecKind, config: EncoderConfig) -> Result<Self, AppError> {
         let _probe_rt = MfRuntimeGuard::acquire()?;
         let candidates = find_hardware_mfts(codec, true)?;
@@ -114,6 +132,141 @@ impl MfHardwareEncoder {
         &self.friendly_name
     }
 
+    /// 返回绑定到当前硬件 MFT 的 `ID3D11Device`，供同设备 DXGI 采集器实现纯 VRAM 零拷贝直通。
+    pub fn d3d11_device(&self) -> Option<&ID3D11Device> {
+        self.d3d11.as_ref().map(|ctx| &ctx.device)
+    }
+
+    /// 判断当前硬件编码器是否处于可接受同设备 VRAM 纹理零拷贝输入的状态。
+    pub fn supports_vram_input(&self) -> bool {
+        self.d3d11.is_some()
+            && !self.vram_input_disabled
+            && matches!(
+                self.negotiated.dxgi_format,
+                DXGI_FORMAT_NV12 | DXGI_FORMAT_P010
+            )
+    }
+
+    /// 返回当前硬件编码器最终协商落地的输入表面格式、色深与色度采样信息。
+    pub fn negotiated_format(&self) -> NegotiatedInputFormat {
+        self.negotiated
+    }
+
+    /// 直接接收 GPU `ID3D11Texture2D`（BGRA8 / NV12 / P010）执行纯 VRAM 零 CPU 拷贝编码；
+    /// 若纹理位于跨适配器/不同设备、驱动不支持 DXGI 样本输入或格式需 CPU 打包，则透明回退至 SIMD 路径，绝不黑屏或报错中断。
+    pub fn encode_d3d11_texture(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        capture_timestamp_us: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<EncodedPacketMeta, AppError> {
+        let started = Instant::now();
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `texture` 为有效 COM 接口引用。
+        unsafe { texture.GetDesc(&mut desc) };
+
+        if desc.Width != self.config.width || desc.Height != self.config.height {
+            let mut next_cfg = self.config.clone();
+            next_cfg.width = desc.Width;
+            next_cfg.height = desc.Height;
+            self.reconfigure(&next_cfg)?;
+        }
+
+        let same_device = self
+            .d3d11
+            .as_ref()
+            .is_some_and(|ctx| texture_belongs_to_device(texture, &ctx.device));
+
+        if self.supports_vram_input() && same_device {
+            match self.try_prepare_vram_surface(texture, &desc) {
+                Ok(Some(vram_tex)) => {
+                    let (timestamp_100ns, duration_100ns) = self.peek_next_sample_timing();
+                    match create_dxgi_surface_sample(&vram_tex, timestamp_100ns, duration_100ns) {
+                        Ok(sample) => {
+                            let had_keyframe_req = self.force_next_keyframe;
+                            self.apply_pending_keyframe_request();
+                            match self.feed_input_sample(&sample) {
+                                Ok(()) => {
+                                    self.frame_index = self.frame_index.saturating_add(1);
+                                    return self.finish_encoded_frame(started, out);
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        "硬件 MFT 拒绝 DXGI 显存输入样本，本会话自动回退至 CPU SIMD 路径：{err}"
+                                    );
+                                    self.force_next_keyframe |= had_keyframe_req;
+                                    self.vram_input_disabled = true;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!("封装 DXGI 显存样本失败，回退至 CPU SIMD 路径：{err}");
+                            self.vram_input_disabled = true;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!("D3D11VideoProcessor 显存色彩转换失败，透明回退至 CPU SIMD 路径：{err}");
+                    self.vp_converter = None;
+                }
+            }
+        }
+
+        let captured = readback_texture_to_captured_frame(
+            texture,
+            0,
+            capture_timestamp_us,
+            &self.fallback_pool,
+        )?;
+        let res = self.encode(&captured, out);
+        self.fallback_pool.recycle(captured.data);
+        res
+    }
+
+    /// 尝试在同设备 VRAM 内准备好与编码器协商格式一致的 GPU 纹理；无需 CPU 回读返回 `Ok(Some(tex))`。
+    fn try_prepare_vram_surface(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        desc: &D3D11_TEXTURE2D_DESC,
+    ) -> Result<Option<ID3D11Texture2D>, AppError> {
+        if desc.Format == self.negotiated.dxgi_format {
+            return Ok(Some(texture.clone()));
+        }
+        let is_bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+            || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        if !is_bgra {
+            return Ok(None);
+        }
+        let target_fmt = self.negotiated.dxgi_format;
+        if target_fmt != DXGI_FORMAT_NV12 && target_fmt != DXGI_FORMAT_P010 {
+            return Ok(None);
+        }
+        let needs_rebuild = match &self.vp_converter {
+            Some(vp) => !vp.matches(desc.Width, desc.Height, target_fmt),
+            None => true,
+        };
+        if needs_rebuild {
+            let d3d = self
+                .d3d11
+                .as_ref()
+                .ok_or_else(|| AppError::Media("缺少编码器 D3D11 上下文".to_owned()))?;
+            self.vp_converter = Some(D3d11VideoColorConverter::new(
+                d3d.device.clone(),
+                &d3d.context,
+                desc.Width,
+                desc.Height,
+                target_fmt,
+            )?);
+        }
+        let vp = self
+            .vp_converter
+            .as_mut()
+            .ok_or_else(|| AppError::Media("VideoProcessor 初始化状态异常".to_owned()))?;
+        let yuv_tex = vp.convert_bgra_to_yuv(texture)?;
+        Ok(Some(yuv_tex))
+    }
+
     /// 激活单个候选 `IMFActivate`，配置低延迟输出/输入媒体类型并启动流式会话（失败自动释放硬件槽位）。
     fn activate_candidate(
         activate: IMFActivate,
@@ -136,11 +289,11 @@ impl MfHardwareEncoder {
         let codec_api = transform.cast::<ICodecAPI>().ok();
 
         if let Some(api) = &codec_api {
-            apply_low_latency_codec_api(api, &config);
+            apply_low_latency_codec_api(api, codec, &config, NegotiatedInputFormat::nv12());
         }
-        configure_encoder_types(&transform, codec, &config)?;
+        let negotiated = configure_encoder_types(&transform, codec, &config)?;
         if let Some(api) = &codec_api {
-            apply_low_latency_codec_api(api, &config);
+            apply_low_latency_codec_api(api, codec, &config, negotiated);
         }
 
         let (provides_output_samples, output_sample_size) =
@@ -159,22 +312,28 @@ impl MfHardwareEncoder {
             name = %friendly_name,
             is_async,
             d3d11 = d3d11.is_some(),
+            negotiated = ?negotiated,
             "MF 硬件编码器启动完成"
         );
 
         Ok(Self {
             events,
+            vp_converter: None,
             codec_api,
             transform,
             activate: guard.into_inner(),
-            _d3d11: d3d11,
+            d3d11,
             codec,
             backend,
             friendly_name,
             config,
+            negotiated,
+            vram_input_disabled: false,
             provides_output_samples,
             output_sample_size,
             nv12_scratch: Vec::new(),
+            alt_format_scratch: Vec::new(),
+            fallback_pool: FrameBufferPool::new(4, 32 * 1024 * 1024),
             force_next_keyframe: true,
             frame_index: 0,
             param_cache: ParameterSetCache::new(),
@@ -182,63 +341,51 @@ impl MfHardwareEncoder {
         })
     }
 
-    /// 将输入帧准备为紧凑 NV12 字节数据（复用内部暂存区，避免每帧分配）。
-    fn prepare_nv12(&mut self, frame: &CapturedFrame) -> Result<Nv12Layout, AppError> {
-        let layout = Nv12Layout::packed(frame.width, frame.height)?;
-        match frame.pixel_format {
-            PixelFormat::Bgra8 => {
-                bgra_to_nv12_into(
-                    &frame.data,
-                    frame.stride,
-                    layout,
-                    ColorSpace::Bt709Limited,
-                    &mut self.nv12_scratch,
-                )?;
-            }
-            PixelFormat::Nv12 => {
-                if frame.stride == frame.width && frame.data.len() >= layout.total_len {
-                    self.nv12_scratch.clear();
-                    self.nv12_scratch
-                        .extend_from_slice(&frame.data[..layout.total_len]);
-                } else {
-                    let src_layout = Nv12Layout::with_strides(
-                        frame.width,
-                        frame.height,
-                        frame.stride,
-                        frame.stride,
-                    )?;
-                    if frame.data.len() < src_layout.total_len {
-                        return Err(AppError::Media("输入 NV12 帧字节长度不足".to_owned()));
-                    }
-                    self.nv12_scratch.resize(layout.total_len, 0);
-                    let w = frame.width as usize;
-                    let h = frame.height as usize;
-                    let (src_y, src_uv) = frame.data.split_at(src_layout.y_len);
-                    let (dst_y, dst_uv) = self.nv12_scratch.split_at_mut(layout.y_len);
-                    for row in 0..h {
-                        let s = row * src_layout.y_stride as usize;
-                        dst_y[row * w..(row + 1) * w].copy_from_slice(&src_y[s..s + w]);
-                    }
-                    for row in 0..(h / 2) {
-                        let s = row * src_layout.uv_stride as usize;
-                        dst_uv[row * w..(row + 1) * w].copy_from_slice(&src_uv[s..s + w]);
-                    }
-                }
-            }
-            PixelFormat::I420 => {
-                let src_layout = I420Layout::packed(frame.width, frame.height)?;
-                i420_to_nv12_into(&frame.data, src_layout, layout, &mut self.nv12_scratch)?;
-            }
-            other => {
-                return Err(AppError::Media(format!(
-                    "MF 硬件编码器暂不支持输入像素格式 {other:?}"
-                )));
-            }
-        }
-        Ok(layout)
+    /// 预览下一帧时间戳与帧时长（100ns 单位），仅在实际成功投喂输入后才递增 `frame_index`。
+    fn peek_next_sample_timing(&self) -> (i64, i64) {
+        let fps = u64::from(self.config.target_fps.max(1));
+        let duration_100ns = (10_000_000 / fps) as i64;
+        let timestamp_100ns = (self.frame_index as i64).saturating_mul(duration_100ns);
+        (timestamp_100ns, duration_100ns)
     }
 
-    /// 推送单个 NV12 `IMFSample` 进入硬件编码器，异步模式下按有界超时等待 `METransformNeedInput`。
+    /// 若挂起强制 IDR 请求，在投喂前通过 `CODECAPI_AVEncVideoForceKeyFrame` 下发并清零标记。
+    fn apply_pending_keyframe_request(&mut self) {
+        if self.force_next_keyframe {
+            if let Some(api) = &self.codec_api {
+                let _ = codec_api_set_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
+            }
+            self.force_next_keyframe = false;
+        }
+    }
+
+    /// 拉取硬件输出比特流、补全 IDR 参数集并封装 `EncodedPacketMeta`。
+    fn finish_encoded_frame(
+        &mut self,
+        started: Instant,
+        out: &mut Vec<u8>,
+    ) -> Result<EncodedPacketMeta, AppError> {
+        let (produced, clean_point) = self.pull_encoded_output(out)?;
+        let summary = if produced {
+            let s = self.param_cache.inspect_and_update(self.codec, out);
+            self.param_cache
+                .ensure_parameter_sets_on_idr(self.codec, s, out);
+            s
+        } else {
+            Default::default()
+        };
+        let is_keyframe = clean_point || summary.has_idr;
+
+        Ok(EncodedPacketMeta {
+            is_keyframe,
+            encode_time_us: started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32,
+            is_hdr10: self.negotiated.is_hdr10(),
+            is_chroma_444: self.negotiated.is_chroma_444(),
+        })
+    }
+
+    /// 推送单个 `IMFSample`（显存 DXGI 样本或系统内存样本）进入硬件编码器；
+    /// 仅在 `ProcessInput` 成功后才消耗异步 `need_input` 令牌，确保显存样本被拒后无缝回退不死锁。
     fn feed_input_sample(&mut self, sample: &IMFSample) -> Result<(), AppError> {
         if self.events.is_async() {
             self.events.drain_nonblocking()?;
@@ -253,12 +400,11 @@ impl MfHardwareEncoder {
                     "异步硬件编码器未在有界时间内发出 METransformNeedInput".to_owned(),
                 ));
             }
-            self.events.need_input -= 1;
         }
 
-        // SAFETY: `sample` 含完整 NV12 数据，提交到输入流 0。
+        // SAFETY: `sample` 含完整帧数据（DXGI 显存表面或内存缓冲），提交到输入流 0。
         let res = unsafe { self.transform.ProcessInput(0, sample, 0) };
-        match res {
+        let accepted = match res {
             Ok(()) => Ok(()),
             Err(err) if err.code() == MF_E_NOTACCEPTING => {
                 let mut discard = Vec::new();
@@ -269,7 +415,11 @@ impl MfHardwareEncoder {
             Err(err) => Err(AppError::Media(format!(
                 "MF 编码器 ProcessInput 失败：{err}"
             ))),
+        };
+        if accepted.is_ok() && self.events.is_async() {
+            self.events.need_input = self.events.need_input.saturating_sub(1);
         }
+        accepted
     }
 
     /// 拉取硬件编码器输出比特流；自动处理 `MF_E_TRANSFORM_STREAM_CHANGE` 与有界异步 `METransformHaveOutput`。
@@ -352,13 +502,20 @@ impl VideoEncoder for MfHardwareEncoder {
     }
 
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
-        let same_geometry = self.config.width == cfg.width
+        let same_pipeline = self.config.width == cfg.width
             && self.config.height == cfg.height
-            && self.config.target_fps == cfg.target_fps;
-        if same_geometry {
+            && self.config.target_fps == cfg.target_fps
+            && self.config.chroma == cfg.chroma
+            && self.config.color_depth == cfg.color_depth;
+        if same_pipeline {
             if let Some(api) = &self.codec_api {
-                let bps = cfg.bitrate_kbps.saturating_mul(1000).max(256_000);
+                let bps = cfg
+                    .bitrate_kbps
+                    .saturating_mul(1000)
+                    .clamp(256_000, 200_000_000);
+                let max_bps = bps.saturating_add(bps / 2).clamp(bps, 240_000_000);
                 let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonMeanBitRate, bps);
+                let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonMaxBitRate, max_bps);
             }
             self.config = cfg.clone();
             return Ok(());
@@ -385,39 +542,20 @@ impl VideoEncoder for MfHardwareEncoder {
             self.reconfigure(&next_cfg)?;
         }
 
-        self.prepare_nv12(frame)?;
-        if self.force_next_keyframe {
-            if let Some(api) = &self.codec_api {
-                let _ = codec_api_set_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
-            }
-            self.force_next_keyframe = false;
-        }
-
-        let fps = u64::from(self.config.target_fps.max(1));
-        let duration_100ns = (10_000_000 / fps) as i64;
-        let timestamp_100ns = (self.frame_index as i64).saturating_mul(duration_100ns);
-        self.frame_index = self.frame_index.saturating_add(1);
-
-        let sample = create_memory_sample(&self.nv12_scratch, timestamp_100ns, duration_100ns)?;
-        self.feed_input_sample(&sample)?;
-        let (produced, clean_point) = self.pull_encoded_output(out)?;
-
-        let summary = if produced {
-            let s = self.param_cache.inspect_and_update(self.codec, out);
-            self.param_cache
-                .ensure_parameter_sets_on_idr(self.codec, s, out);
-            s
-        } else {
-            Default::default()
+        let (timestamp_100ns, duration_100ns) = self.peek_next_sample_timing();
+        let sample = {
+            let bytes = prepare_cpu_input_bytes(
+                frame,
+                self.negotiated,
+                &mut self.nv12_scratch,
+                &mut self.alt_format_scratch,
+            )?;
+            create_memory_sample(bytes, timestamp_100ns, duration_100ns)?
         };
-        let is_keyframe = clean_point || summary.has_idr;
-
-        Ok(EncodedPacketMeta {
-            is_keyframe,
-            encode_time_us: started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32,
-            is_hdr10: false,
-            is_chroma_444: false,
-        })
+        self.apply_pending_keyframe_request();
+        self.feed_input_sample(&sample)?;
+        self.frame_index = self.frame_index.saturating_add(1);
+        self.finish_encoded_frame(started, out)
     }
 }
 
@@ -429,70 +567,4 @@ impl Drop for MfHardwareEncoder {
             let _ = self.activate.ShutdownObject();
         }
     }
-}
-
-/// 应用超低延迟与零 B 帧编码参数（容忍个别驱动不支持的可选键）。
-fn apply_low_latency_codec_api(api: &ICodecAPI, cfg: &EncoderConfig) {
-    let bps = cfg
-        .bitrate_kbps
-        .saturating_mul(1000)
-        .clamp(256_000, 200_000_000);
-    let _ = codec_api_set_bool(api, &CODECAPI_AVLowLatencyMode, true);
-    let _ = codec_api_set_bool(api, &CODECAPI_AVEncCommonLowLatency, true);
-    let _ = codec_api_set_u32(api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-    if codec_api_set_u32(
-        api,
-        &CODECAPI_AVEncCommonRateControlMode,
-        eAVEncCommonRateControlMode_LowDelayVBR.0 as u32,
-    )
-    .is_err()
-    {
-        let _ = codec_api_set_u32(
-            api,
-            &CODECAPI_AVEncCommonRateControlMode,
-            eAVEncCommonRateControlMode_CBR.0 as u32,
-        );
-    }
-    let _ = codec_api_set_u32(api, &CODECAPI_AVEncCommonMeanBitRate, bps);
-}
-
-/// 按 MF 规范顺序先配置编码器输出类型（H.264/HEVC），再配置 NV12 输入类型。
-fn configure_encoder_types(
-    transform: &IMFTransform,
-    codec: VideoCodecKind,
-    cfg: &EncoderConfig,
-) -> Result<(), AppError> {
-    let subtype = codec_to_mf_subtype(codec)?;
-    let fps = u32::from(cfg.target_fps.clamp(1, 240));
-    let bps = cfg
-        .bitrate_kbps
-        .saturating_mul(1000)
-        .clamp(256_000, 200_000_000);
-
-    let out_type = build_video_media_type(&subtype, cfg.width, cfg.height, fps, Some(bps))?;
-    let in_type = build_video_media_type(&MFVideoFormat_NV12, cfg.width, cfg.height, fps, None)?;
-    // SAFETY: 遵循 MF 编码器规范先设输出类型、再设输入 NV12 类型。
-    unsafe {
-        transform
-            .SetOutputType(0, &out_type, 0)
-            .map_err(|err| AppError::Media(format!("硬件编码器 SetOutputType 失败：{err}")))?;
-        transform
-            .SetInputType(0, &in_type, 0)
-            .map_err(|err| AppError::Media(format!("硬件编码器 SetInputType(NV12) 失败：{err}")))?;
-    }
-    Ok(())
-}
-
-/// 在编码器触发 `MF_E_TRANSFORM_STREAM_CHANGE` 后重新采纳首个可用输出媒体类型。
-fn renegotiate_encoder_output_type(transform: &IMFTransform) -> Result<(), AppError> {
-    // SAFETY: 从 MFT 枚举更新后的可用输出类型并设回流 0。
-    unsafe {
-        let next_type = transform.GetOutputAvailableType(0, 0).map_err(|err| {
-            AppError::Media(format!("编码器 STREAM_CHANGE 获取输出类型失败：{err}"))
-        })?;
-        transform.SetOutputType(0, &next_type, 0).map_err(|err| {
-            AppError::Media(format!("编码器 STREAM_CHANGE 设置输出类型失败：{err}"))
-        })?;
-    }
-    Ok(())
 }

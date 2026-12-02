@@ -5,6 +5,8 @@
 
 pub mod host_runner;
 pub mod viewer_runner;
+#[cfg(windows)]
+pub mod win_vram_host;
 
 use std::{
     thread::JoinHandle,

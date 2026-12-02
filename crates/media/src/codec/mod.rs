@@ -6,6 +6,8 @@ pub mod annex_b;
 pub mod probe;
 pub mod sw_openh264;
 #[cfg(windows)]
+pub mod win_d3d11_vp;
+#[cfg(windows)]
 pub mod win_mf_common;
 #[cfg(windows)]
 pub mod win_mf_d3d;
@@ -13,6 +15,8 @@ pub mod win_mf_d3d;
 pub mod win_mf_dec;
 #[cfg(windows)]
 pub mod win_mf_enc;
+#[cfg(windows)]
+pub mod win_mf_tuning;
 
 use nndesk_application::{
     AppError,
