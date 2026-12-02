@@ -189,9 +189,10 @@ fn openh264_software_encode_decode_loopback() {
         "应至少成功解码 4 帧，实际 {decoded_count}"
     );
 
-    // 验证热重配码率与刷新解码器后仍可稳定编码解码。
+    // 验证热重配码率/帧率与刷新解码器后立即触发重建并输出关键帧（纯码率 2s 内受防抖保护）。
     let mut updated = cfg;
     updated.bitrate_kbps = 4_000;
+    updated.target_fps = 30;
     encoder
         .reconfigure(&updated)
         .expect("OpenH264 reconfigure must succeed");

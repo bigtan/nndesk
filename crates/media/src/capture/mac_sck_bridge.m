@@ -1,0 +1,589 @@
+/**
+ * @file crates/media/src/capture/mac_sck_bridge.m
+ * @brief macOS ScreenCaptureKit（SCStream + SCShareableContent）低延迟屏幕采集 C ABI 桥接层。
+ *
+ * 关键设计：
+ * - `minimumFrameInterval = CMTimeMake(9, fps * 10)`（0.9 / fps）规避与 WindowServer 交付时钟拍频丢帧；
+ * - `queueDepth = 8` 配合单槽最新帧覆写（latest-wins），立即释放未消费旧帧防止 WindowServer 停流；
+ * - 不按 `SCFrameStatus` 过滤，任何携带有效 `CVImageBuffer` 的 `CMSampleBuffer` 均为真实画面更新；
+ * - 唤醒或显示器热插拔时对 `SCShareableContent` 执行最多 3 次退避重试；
+ * - 明确区分物理像素分辨率（`CGDisplayModeGetPixelWidth/Height`）与逻辑点坐标（`CGDisplayBounds`）；
+ * - 兼容 ARC 与非 ARC 编译模式（`__has_feature(objc_arc)`）。
+ *
+ * @author kongweiguang
+ */
+
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#if __has_feature(objc_arc)
+#define NNDESK_RETAIN(obj) (obj)
+#define NNDESK_RELEASE(obj) ((void)(obj))
+#define NNDESK_AUTORELEASE_POOL_BEGIN @autoreleasepool {
+#define NNDESK_AUTORELEASE_POOL_END }
+#define NNDESK_BRIDGE_RETAINED(obj) ((__bridge_retained void *)(obj))
+#define NNDESK_BRIDGE_TRANSFER(type, ptr) ((__bridge_transfer type)(ptr))
+#define NNDESK_BRIDGE(type, ptr) ((__bridge type)(ptr))
+#else
+#define NNDESK_RETAIN(obj) [(obj) retain]
+#define NNDESK_RELEASE(obj) [(obj) release]
+#define NNDESK_AUTORELEASE_POOL_BEGIN NSAutoreleasePool *_pool = [[NSAutoreleasePool alloc] init];
+#define NNDESK_AUTORELEASE_POOL_END [_pool drain];
+#define NNDESK_BRIDGE_RETAINED(obj) ((void *)[(obj) retain])
+#define NNDESK_BRIDGE_TRANSFER(type, ptr) ((type)(ptr))
+#define NNDESK_BRIDGE(type, ptr) ((type)(ptr))
+#endif
+
+#define NNDESK_MAX_DISPLAYS 32
+#define NNDESK_DISPLAY_NAME_CAP 128
+#define NNDESK_WAKE_RETRY_MAX 3
+
+typedef struct NNDeskMacDisplayInfo {
+  uint32_t cg_display_id;
+  uint32_t pixel_width;
+  uint32_t pixel_height;
+  int32_t logical_x;
+  int32_t logical_y;
+  uint32_t logical_width;
+  uint32_t logical_height;
+  uint16_t refresh_hz;
+  uint16_t scale_percent;
+  uint8_t is_primary;
+  uint8_t is_virtual;
+  char name[NNDESK_DISPLAY_NAME_CAP];
+} NNDeskMacDisplayInfo;
+
+typedef struct NNDeskSckFrameResult {
+  void *sample_buffer;
+  uint32_t width;
+  uint32_t height;
+  uint32_t pixel_format;
+  uint64_t capture_timestamp_us;
+} NNDeskSckFrameResult;
+
+/// 同步拉取最新 `SCShareableContent`（用于显示器查找与唤醒重刷）。
+static SCShareableContent *nndesk_copy_shareable_content(void) API_AVAILABLE(macos(12.3)) {
+  __block SCShareableContent *captured = nil;
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+  [SCShareableContent
+      getShareableContentExcludingDesktopWindows:NO
+                             onScreenWindowsOnly:YES
+                               completionHandler:^(SCShareableContent *content, NSError *error) {
+                                 if (!error && content) {
+                                   captured = NNDESK_RETAIN(content);
+                                 }
+                                 dispatch_semaphore_signal(sem);
+                               }];
+
+  dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+#if !__has_feature(objc_arc)
+  dispatch_release(sem);
+#endif
+  return captured;
+}
+
+/// 校验回调 `CMSampleBuffer` 是否携带可用像素图像缓冲。
+static BOOL nndesk_is_usable_image_sample_buffer(CMSampleBufferRef sample_buffer) {
+  return sample_buffer != NULL && CMSampleBufferIsValid(sample_buffer) &&
+         CMSampleBufferGetImageBuffer(sample_buffer) != NULL;
+}
+
+/// 从 `NSScreen` 列表查询给定 `CGDirectDisplayID` 的本地化显示器名称。
+static NSString *nndesk_localized_display_name(CGDirectDisplayID display_id) {
+  for (NSScreen *screen in [NSScreen screens]) {
+    NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
+    if (num && num.unsignedIntValue == display_id) {
+      if (@available(macOS 10.15, *)) {
+        if (screen.localizedName.length > 0) {
+          return screen.localizedName;
+        }
+      }
+    }
+  }
+  return [NSString stringWithFormat:@"Display %u", (unsigned int)display_id];
+}
+
+API_AVAILABLE(macos(12.3))
+@interface NNDeskSckCapturer : NSObject <SCStreamDelegate, SCStreamOutput>
+@property(nonatomic, assign) CGDirectDisplayID displayID;
+@property(nonatomic, assign) int32_t frameRate;
+@property(nonatomic, assign) OSType pixelFormat;
+@property(nonatomic, assign) uint32_t pixelWidth;
+@property(nonatomic, assign) uint32_t pixelHeight;
+@property(nonatomic, strong) SCShareableContent *shareableContent;
+@property(nonatomic, strong) SCContentFilter *contentFilter;
+@property(nonatomic, strong) SCStreamConfiguration *streamConfiguration;
+@property(nonatomic, strong) SCStream *stream;
+@property(nonatomic, assign) CMSampleBufferRef latestSampleBuffer;
+@property(nonatomic, assign) BOOL stopping;
+@property(nonatomic, assign) BOOL streamFailed;
+@end
+
+API_AVAILABLE(macos(12.3))
+@implementation NNDeskSckCapturer {
+  dispatch_semaphore_t _frameSignal;
+  dispatch_queue_t _sampleQueue;
+}
+
+/// 初始化指定显示器的物理分辨率、帧率与像素格式，并获取初始可共享内容快照。
+- (instancetype)initWithDisplay:(CGDirectDisplayID)displayID
+                      frameRate:(int32_t)frameRate
+                    pixelFormat:(OSType)pixelFormat {
+  self = [super init];
+  if (!self) {
+    return nil;
+  }
+
+  self.displayID = displayID;
+  self.frameRate = frameRate > 0 ? frameRate : 60;
+  self.pixelFormat = pixelFormat != 0 ? pixelFormat : kCVPixelFormatType_32BGRA;
+  self.latestSampleBuffer = NULL;
+  self.stopping = NO;
+  self.streamFailed = NO;
+
+  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
+  if (mode) {
+    self.pixelWidth = (uint32_t)CGDisplayModeGetPixelWidth(mode);
+    self.pixelHeight = (uint32_t)CGDisplayModeGetPixelHeight(mode);
+    CFRelease(mode);
+  } else {
+    self.pixelWidth = (uint32_t)CGDisplayPixelsWide(displayID);
+    self.pixelHeight = (uint32_t)CGDisplayPixelsHigh(displayID);
+  }
+  if (self.pixelWidth == 0 || self.pixelHeight == 0) {
+    CGRect bounds = CGDisplayBounds(displayID);
+    self.pixelWidth = (uint32_t)MAX(1.0, bounds.size.width);
+    self.pixelHeight = (uint32_t)MAX(1.0, bounds.size.height);
+  }
+
+  _frameSignal = dispatch_semaphore_create(0);
+  dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+      DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+  _sampleQueue = dispatch_queue_create("com.nndesk.sck.sample", attr);
+
+  SCShareableContent *content = nndesk_copy_shareable_content();
+  if (content) {
+    self.shareableContent = content;
+    NNDESK_RELEASE(content);
+  }
+
+  return self;
+}
+
+- (void)dealloc {
+  [self stopCapture];
+#if !__has_feature(objc_arc)
+  if (_frameSignal) {
+    dispatch_release(_frameSignal);
+    _frameSignal = NULL;
+  }
+  if (_sampleQueue) {
+    dispatch_release(_sampleQueue);
+    _sampleQueue = NULL;
+  }
+  self.shareableContent = nil;
+  self.contentFilter = nil;
+  self.streamConfiguration = nil;
+  self.stream = nil;
+  [super dealloc];
+#endif
+}
+
+- (SCDisplay *)findDisplayWithID:(CGDirectDisplayID)displayID {
+  for (SCDisplay *display in self.shareableContent.displays) {
+    if (display.displayID == displayID) {
+      return display;
+    }
+  }
+  return nil;
+}
+
+/// 查找目标显示器；休眠唤醒瞬间 WindowServer 尚未刷新时最多执行 3 次退避重试（0.3s/0.6s/1.0s）。
+- (SCDisplay *)findDisplayWithIDRetrying:(CGDirectDisplayID)displayID {
+  SCDisplay *display = [self findDisplayWithID:displayID];
+  if (display) {
+    return display;
+  }
+
+  static const double kBackoffSeconds[NNDESK_WAKE_RETRY_MAX] = {0.3, 0.6, 1.0};
+  for (int attempt = 0; attempt < NNDESK_WAKE_RETRY_MAX; attempt++) {
+    [NSThread sleepForTimeInterval:kBackoffSeconds[attempt]];
+    SCShareableContent *refreshed = nndesk_copy_shareable_content();
+    if (!refreshed) {
+      continue;
+    }
+    self.shareableContent = refreshed;
+    NNDESK_RELEASE(refreshed);
+
+    display = [self findDisplayWithID:displayID];
+    if (display) {
+      return display;
+    }
+  }
+  return nil;
+}
+
+- (void)clearLatestSampleBufferLocked {
+  if (self.latestSampleBuffer != NULL) {
+    CFRelease(self.latestSampleBuffer);
+    self.latestSampleBuffer = NULL;
+  }
+}
+
+/// 单槽最新帧覆写：立即释放未被消费的旧帧，保持在途 Surface 数量远小于 `queueDepth = 8`。
+- (void)storeSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+  @synchronized(self) {
+    if (self.stopping) {
+      return;
+    }
+    BOOL shouldSignal = (self.latestSampleBuffer == NULL);
+    [self clearLatestSampleBufferLocked];
+    self.latestSampleBuffer = (CMSampleBufferRef)CFRetain(sampleBuffer);
+    if (shouldSignal && _frameSignal) {
+      dispatch_semaphore_signal(_frameSignal);
+    }
+  }
+}
+
+/// 依据当前过滤器和配置启动 `SCStream`，同步等待启动回调完成。
+- (SCStream *)startConfiguredStream {
+  SCStream *stream = [[SCStream alloc] initWithFilter:self.contentFilter
+                                        configuration:self.streamConfiguration
+                                             delegate:self];
+  if (!stream) {
+    return nil;
+  }
+  NSError *outputError = nil;
+  BOOL added = [stream addStreamOutput:self
+                                  type:SCStreamOutputTypeScreen
+                    sampleHandlerQueue:_sampleQueue
+                                 error:&outputError];
+  if (!added || outputError) {
+    NNDESK_RELEASE(stream);
+    return nil;
+  }
+
+  __block NSError *startError = nil;
+  dispatch_semaphore_t started = dispatch_semaphore_create(0);
+  [stream startCaptureWithCompletionHandler:^(NSError *completionError) {
+    if (completionError) {
+      startError = NNDESK_RETAIN(completionError);
+    }
+    dispatch_semaphore_signal(started);
+  }];
+  dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+#if !__has_feature(objc_arc)
+  dispatch_release(started);
+#endif
+
+  if (startError) {
+    NNDESK_RELEASE(startError);
+    NNDESK_RELEASE(stream);
+    return nil;
+  }
+  return stream;
+}
+
+/// 配置防拍频帧间隔、最大 `queueDepth = 8` 与物理分辨率后启动采集，10-bit 失败自动降级 8-bit。
+- (int32_t)startCapture {
+  @synchronized(self) {
+    [self clearLatestSampleBufferLocked];
+    self.stopping = NO;
+    self.streamFailed = NO;
+  }
+
+  SCDisplay *display = [self findDisplayWithIDRetrying:self.displayID];
+  if (!display) {
+    return -1;
+  }
+
+  SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+  SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+  config.width = (size_t)self.pixelWidth;
+  config.height = (size_t)self.pixelHeight;
+  config.pixelFormat = self.pixelFormat;
+  config.showsCursor = YES;
+  if (@available(macOS 14.0, *)) {
+    config.captureResolution = SCCaptureResolutionBest;
+    config.preservesAspectRatio = YES;
+  }
+  // 0.9 / fps 避免与 WindowServer 刷新时钟拍频吞帧。
+  int32_t fps = self.frameRate > 0 ? self.frameRate : 60;
+  config.minimumFrameInterval = CMTimeMake(9, fps * 10);
+  config.queueDepth = 8;
+
+  @synchronized(self) {
+    self.contentFilter = filter;
+    self.streamConfiguration = config;
+  }
+  NNDESK_RELEASE(filter);
+  NNDESK_RELEASE(config);
+
+  SCStream *stream = [self startConfiguredStream];
+  if (!stream && self.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
+    @synchronized(self) {
+      self.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+      self.streamConfiguration.pixelFormat = self.pixelFormat;
+    }
+    stream = [self startConfiguredStream];
+  }
+  if (!stream) {
+    return -2;
+  }
+
+  @synchronized(self) {
+    self.stream = stream;
+  }
+  NNDESK_RELEASE(stream);
+  return 0;
+}
+
+/// 阻塞等待并在超时内原子取走最新捕获的 `CMSampleBuffer`（调用方负责 `CFRelease`）。
+- (int32_t)copyLatestFrameWithTimeoutMs:(uint32_t)timeoutMs
+                              outResult:(NNDeskSckFrameResult *)outResult {
+  CMSampleBufferRef sample = NULL;
+  BOOL failed = NO;
+  BOOL stopping = NO;
+
+  @synchronized(self) {
+    sample = self.latestSampleBuffer;
+    self.latestSampleBuffer = NULL;
+    failed = self.streamFailed;
+    stopping = self.stopping;
+  }
+
+  if (sample == NULL && !failed && !stopping && timeoutMs > 0 && _frameSignal) {
+    dispatch_time_t deadline =
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutMs * (int64_t)NSEC_PER_MSEC);
+    dispatch_semaphore_wait(_frameSignal, deadline);
+
+    @synchronized(self) {
+      sample = self.latestSampleBuffer;
+      self.latestSampleBuffer = NULL;
+      failed = self.streamFailed;
+      stopping = self.stopping;
+    }
+  }
+
+  if (sample != NULL) {
+    CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample);
+    if (!image) {
+      CFRelease(sample);
+      return 0;
+    }
+    outResult->sample_buffer = (void *)sample;
+    outResult->width = (uint32_t)CVPixelBufferGetWidth(image);
+    outResult->height = (uint32_t)CVPixelBufferGetHeight(image);
+    outResult->pixel_format = CVPixelBufferGetPixelFormatType(image);
+    outResult->capture_timestamp_us = (uint64_t)(CFAbsoluteTimeGetCurrent() * 1000000.0);
+    return 1;
+  }
+
+  if (failed) {
+    return -1;
+  }
+  if (stopping) {
+    return -2;
+  }
+  return 0;
+}
+
+- (void)stopCapture {
+  SCStream *stream = nil;
+  @synchronized(self) {
+    self.stopping = YES;
+    stream = NNDESK_RETAIN(self.stream);
+    self.stream = nil;
+    self.contentFilter = nil;
+    self.streamConfiguration = nil;
+    [self clearLatestSampleBufferLocked];
+    if (_frameSignal) {
+      dispatch_semaphore_signal(_frameSignal);
+    }
+  }
+
+  if (stream) {
+    dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+    [stream stopCaptureWithCompletionHandler:^(NSError *stopError) {
+      (void)stopError;
+      dispatch_semaphore_signal(stopped);
+    }];
+    dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+#if !__has_feature(objc_arc)
+    dispatch_release(stopped);
+#endif
+    NNDESK_RELEASE(stream);
+  }
+}
+
+- (void)stream:(SCStream *)stream
+    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+                   ofType:(SCStreamOutputType)type {
+  (void)stream;
+  if (type != SCStreamOutputTypeScreen) {
+    return;
+  }
+  if (!nndesk_is_usable_image_sample_buffer(sampleBuffer)) {
+    return;
+  }
+  [self storeSampleBuffer:sampleBuffer];
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+  (void)stream;
+  (void)error;
+  @synchronized(self) {
+    if (self.stopping) {
+      return;
+    }
+    self.streamFailed = YES;
+    if (_frameSignal) {
+      dispatch_semaphore_signal(_frameSignal);
+    }
+  }
+}
+
+@end
+
+// MARK: - C ABI 导出符号
+
+bool nndesk_sck_is_available(void) {
+  if (@available(macOS 12.3, *)) {
+    return true;
+  }
+  return false;
+}
+
+uint32_t nndesk_sck_enumerate_displays(NNDeskMacDisplayInfo *out_displays, uint32_t max_count) {
+  if (!out_displays || max_count == 0) {
+    return 0;
+  }
+  NNDESK_AUTORELEASE_POOL_BEGIN
+  CGDirectDisplayID ids[NNDESK_MAX_DISPLAYS];
+  uint32_t count = 0;
+  uint32_t limit = max_count < NNDESK_MAX_DISPLAYS ? max_count : NNDESK_MAX_DISPLAYS;
+  if (CGGetActiveDisplayList(limit, ids, &count) != kCGErrorSuccess) {
+    return 0;
+  }
+
+  for (uint32_t i = 0; i < count; i++) {
+    CGDirectDisplayID did = ids[i];
+    NNDeskMacDisplayInfo *info = &out_displays[i];
+    memset(info, 0, sizeof(*info));
+
+    CGRect bounds = CGDisplayBounds(did);
+    info->cg_display_id = did;
+    info->logical_x = (int32_t)llround(bounds.origin.x);
+    info->logical_y = (int32_t)llround(bounds.origin.y);
+    info->logical_width = (uint32_t)MAX(1.0, llround(bounds.size.width));
+    info->logical_height = (uint32_t)MAX(1.0, llround(bounds.size.height));
+    info->is_primary = CGDisplayIsMain(did) ? 1 : 0;
+    info->is_virtual = 0;
+
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+    if (mode) {
+      info->pixel_width = (uint32_t)CGDisplayModeGetPixelWidth(mode);
+      info->pixel_height = (uint32_t)CGDisplayModeGetPixelHeight(mode);
+      double hz = CGDisplayModeGetRefreshRate(mode);
+      info->refresh_hz = hz > 1.0 ? (uint16_t)llround(hz) : 60;
+      CFRelease(mode);
+    } else {
+      info->pixel_width = (uint32_t)CGDisplayPixelsWide(did);
+      info->pixel_height = (uint32_t)CGDisplayPixelsHigh(did);
+      info->refresh_hz = 60;
+    }
+    if (info->pixel_width == 0) {
+      info->pixel_width = info->logical_width;
+    }
+    if (info->pixel_height == 0) {
+      info->pixel_height = info->logical_height;
+    }
+
+    double scale = (double)info->pixel_width * 100.0 / (double)MAX(info->logical_width, 1u);
+    uint16_t scale_pct = (uint16_t)MAX(100.0, llround(scale));
+    info->scale_percent = scale_pct;
+
+    NSString *localized = nndesk_localized_display_name(did);
+    const char *utf8 = localized.UTF8String;
+    if (utf8) {
+      strncpy(info->name, utf8, NNDESK_DISPLAY_NAME_CAP - 1);
+      info->name[NNDESK_DISPLAY_NAME_CAP - 1] = '\0';
+    }
+  }
+  return count;
+  NNDESK_AUTORELEASE_POOL_END
+}
+
+void *nndesk_sck_create(uint32_t cg_display_id, int32_t fps, uint32_t pixel_format_fourcc) {
+  if (@available(macOS 12.3, *)) {
+    NNDESK_AUTORELEASE_POOL_BEGIN
+    NNDeskSckCapturer *capturer = [[NNDeskSckCapturer alloc] initWithDisplay:cg_display_id
+                                                                   frameRate:fps
+                                                                 pixelFormat:pixel_format_fourcc];
+    if (!capturer) {
+      return NULL;
+    }
+    void *handle = NNDESK_BRIDGE_RETAINED(capturer);
+    NNDESK_RELEASE(capturer);
+    return handle;
+    NNDESK_AUTORELEASE_POOL_END
+  }
+  return NULL;
+}
+
+int32_t nndesk_sck_start(void *handle) {
+  if (!handle) {
+    return -1;
+  }
+  if (@available(macOS 12.3, *)) {
+    NNDESK_AUTORELEASE_POOL_BEGIN
+    NNDeskSckCapturer *capturer = NNDESK_BRIDGE(NNDeskSckCapturer *, handle);
+    return [capturer startCapture];
+    NNDESK_AUTORELEASE_POOL_END
+  }
+  return -1;
+}
+
+int32_t nndesk_sck_copy_latest_frame(void *handle,
+                                     uint32_t timeout_ms,
+                                     NNDeskSckFrameResult *out_result) {
+  if (!handle || !out_result) {
+    return -2;
+  }
+  if (@available(macOS 12.3, *)) {
+    NNDESK_AUTORELEASE_POOL_BEGIN
+    NNDeskSckCapturer *capturer = NNDESK_BRIDGE(NNDeskSckCapturer *, handle);
+    return [capturer copyLatestFrameWithTimeoutMs:timeout_ms outResult:out_result];
+    NNDESK_AUTORELEASE_POOL_END
+  }
+  return -2;
+}
+
+void nndesk_sck_release_sample_buffer(void *sample_buffer) {
+  if (sample_buffer) {
+    CFRelease((CMSampleBufferRef)sample_buffer);
+  }
+}
+
+void nndesk_sck_destroy(void *handle) {
+  if (!handle) {
+    return;
+  }
+  if (@available(macOS 12.3, *)) {
+    NNDESK_AUTORELEASE_POOL_BEGIN
+    NNDeskSckCapturer *capturer = NNDESK_BRIDGE_TRANSFER(NNDeskSckCapturer *, handle);
+    [capturer stopCapture];
+    NNDESK_RELEASE(capturer);
+    NNDESK_AUTORELEASE_POOL_END
+  }
+}

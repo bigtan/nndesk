@@ -1,0 +1,411 @@
+//! Linux PulseAudio / PipeWire `.monitor` 系统环回音频探测与低延迟采集器。
+//!
+//! 根治 Linux 下误对 `cpal::default_output_device()` 调用 `build_input_stream` 100% 失败的死循环问题：
+//! - 优先探测 PulseAudio / `pipewire-pulse` 的 `.monitor` 环回源，通过运行时 `dlopen("libpulse-simple.so.0")`
+//!   采集 48kHz 双声道 5ms 帧（零构建期 `libpulse-dev` 依赖）；
+//! - 其次扫描 `cpal` 输入设备中的显式 `.monitor` 源；
+//! - 若系统无可用 `.monitor` 环回源，诚实返回不可用，不误报系统音频能力也不陷入重试死循环。
+//!
+//! @author kongweiguang
+
+use std::{
+    ffi::{CString, c_char, c_int, c_void},
+    process::Command,
+    ptr,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use cpal::traits::{DeviceTrait, HostTrait};
+use crossbeam_channel::{Receiver, TrySendError, bounded};
+use libloading::Library;
+use nndesk_application::{
+    AppError,
+    ports::media::{AudioCapturer, AudioFrame},
+};
+use tracing::{debug, info, warn};
+
+use crate::audio::{
+    DEFAULT_AUDIO_FRAME_MS, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
+    encode_f32_to_pcm16_le, samples_per_frame,
+};
+
+/// 有界音频帧队列上限（8 帧 × 5ms = 40ms），消费者滞后时丢弃旧帧防止音频延迟累积。
+const MAX_QUEUED_LINUX_AUDIO_FRAMES: usize = 8;
+
+/// PulseAudio 录制流方向常量（`PA_STREAM_RECORD`）。
+const PA_STREAM_RECORD: c_int = 2;
+
+/// PulseAudio 小端 32 位浮点采样格式常量（`PA_SAMPLE_FLOAT32LE`）。
+const PA_SAMPLE_FLOAT32LE: c_int = 5;
+
+#[repr(C)]
+struct PaSimple {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct PaSampleSpec {
+    format: c_int,
+    rate: u32,
+    channels: u8,
+}
+
+#[repr(C)]
+struct PaBufferAttr {
+    maxlength: u32,
+    tlength: u32,
+    prebuf: u32,
+    minreq: u32,
+    fragsize: u32,
+}
+
+type PaSimpleNewFn = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    c_int,
+    *const c_char,
+    *const c_char,
+    *const PaSampleSpec,
+    *const c_void,
+    *const PaBufferAttr,
+    *mut c_int,
+) -> *mut PaSimple;
+type PaSimpleReadFn = unsafe extern "C" fn(*mut PaSimple, *mut c_void, usize, *mut c_int) -> c_int;
+type PaSimpleFreeFn = unsafe extern "C" fn(*mut PaSimple);
+
+/// 动态加载的 `libpulse-simple.so.0` 函数表。
+struct PulseSimpleApi {
+    _lib: Library,
+    pa_simple_new: PaSimpleNewFn,
+    pa_simple_read: PaSimpleReadFn,
+    pa_simple_free: PaSimpleFreeFn,
+}
+
+// SAFETY: `PulseSimpleApi` 仅持只读动态库句柄与 C 函数指针。
+unsafe impl Send for PulseSimpleApi {}
+// SAFETY: 同上，各线程独立创建/销毁各自的 `PaSimple` 句柄。
+unsafe impl Sync for PulseSimpleApi {}
+
+static PULSE_SIMPLE_API: OnceLock<Result<PulseSimpleApi, String>> = OnceLock::new();
+
+/// 运行期动态加载 `libpulse-simple.so.0`（同时兼容 PulseAudio 与 PipeWire 的 `pipewire-pulse` 兼容层）。
+fn load_pulse_simple_api() -> Result<&'static PulseSimpleApi, AppError> {
+    let res = PULSE_SIMPLE_API.get_or_init(|| {
+        // SAFETY: 按标准 SONAME 动态解析 PulseAudio Simple 稳定 C ABI 符号。
+        unsafe {
+            let lib = Library::new("libpulse-simple.so.0")
+                .or_else(|_| Library::new("libpulse-simple.so"))
+                .map_err(|err| format!("无法动态加载 libpulse-simple.so.0：{err}"))?;
+
+            let pa_simple_new = *lib
+                .get::<PaSimpleNewFn>(b"pa_simple_new\0")
+                .map_err(|err| format!("缺少符号 pa_simple_new：{err}"))?;
+            let pa_simple_read = *lib
+                .get::<PaSimpleReadFn>(b"pa_simple_read\0")
+                .map_err(|err| format!("缺少符号 pa_simple_read：{err}"))?;
+            let pa_simple_free = *lib
+                .get::<PaSimpleFreeFn>(b"pa_simple_free\0")
+                .map_err(|err| format!("缺少符号 pa_simple_free：{err}"))?;
+
+            Ok(PulseSimpleApi {
+                _lib: lib,
+                pa_simple_new,
+                pa_simple_read,
+                pa_simple_free,
+            })
+        }
+    });
+    res.as_ref().map_err(|msg| AppError::Media(msg.clone()))
+}
+
+/// 探测本机是否存在可用的 PulseAudio / PipeWire `.monitor` 系统环回音频源名称。
+///
+/// 按优先级依次检测：
+/// 1. `pactl get-default-sink` 对应的 `<default_sink>.monitor`（若在 `pactl list short sources` 中存在）；
+/// 2. `pactl list short sources` 中任意 `.monitor` 源；
+/// 3. `cpal` 输入设备列表中显式标注 `monitor` 的输入设备名。
+/// 均不可用时返回 `None`，绝不虚报音频能力。
+pub fn detect_linux_monitor_source() -> Option<String> {
+    if load_pulse_simple_api().is_ok() {
+        let sources = list_pactl_monitor_sources();
+        if !sources.is_empty() {
+            if let Some(default_sink) = query_pactl_default_sink() {
+                let expected = format!("{default_sink}.monitor");
+                if sources.iter().any(|src| src == &expected) {
+                    return Some(expected);
+                }
+            }
+            return sources.into_iter().next();
+        }
+    }
+
+    // 兜底检查 cpal 是否直接暴露了带 monitor 标识的输入设备。
+    let host = cpal::default_host();
+    if let Ok(devices) = host.input_devices() {
+        for dev in devices {
+            if let Ok(desc) = dev.description() {
+                let name = desc.name().to_owned();
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".monitor") || lower.contains("monitor of") {
+                    return Some(name);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// 判断本机 Linux 是否具备真实的 `.monitor` 系统音频环回采集能力。
+pub fn has_linux_monitor_audio_source() -> bool {
+    detect_linux_monitor_source().is_some()
+}
+
+/// 基于 PulseAudio / PipeWire `.monitor` 源的 Linux 系统环回音频采集器。
+pub struct LinuxMonitorAudioCapturer {
+    rx: Receiver<AudioFrame>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    source_name: String,
+    sample_rate: u32,
+    channels: u8,
+}
+
+impl LinuxMonitorAudioCapturer {
+    /// 打开探测到的 `.monitor` 环回源并启动后台 5ms 定长采集线程；无 monitor 源时诚实返回错误。
+    pub fn new_system_loopback() -> Result<Self, AppError> {
+        let source_name = detect_linux_monitor_source().ok_or_else(|| {
+            AppError::Media(
+                "当前 Linux 主机未检测到可用的 PulseAudio/PipeWire `.monitor` 系统环回音频源，已停用系统音频采集"
+                    .to_owned(),
+            )
+        })?;
+        let api = load_pulse_simple_api()?;
+        let pa_handle = open_pulse_monitor_stream(api, &source_name)?;
+
+        let (tx, rx) = bounded::<AudioFrame>(MAX_QUEUED_LINUX_AUDIO_FRAMES);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let seq = Arc::new(AtomicU32::new(1));
+        let frame_samples = samples_per_frame(
+            STREAM_AUDIO_SAMPLE_RATE,
+            STREAM_AUDIO_CHANNELS,
+            DEFAULT_AUDIO_FRAME_MS,
+        );
+        let raw_ptr = pa_handle as usize;
+        let source_for_log = source_name.clone();
+
+        let worker = thread::Builder::new()
+            .name("nndesk-linux-audio".to_owned())
+            .spawn(move || {
+                let handle = raw_ptr as *mut PaSimple;
+                let mut f32_buf = vec![0.0f32; frame_samples];
+                let mut pcm_bytes = Vec::with_capacity(frame_samples * 2);
+                let read_bytes = frame_samples * std::mem::size_of::<f32>();
+
+                while !stop_clone.load(Ordering::Acquire) {
+                    let mut pa_err: c_int = 0;
+                    // SAFETY: `handle` 为本线程独占的有效 `PaSimple` 录制流，`f32_buf` 长度严格匹配 `read_bytes`。
+                    let rc = unsafe {
+                        (api.pa_simple_read)(
+                            handle,
+                            f32_buf.as_mut_ptr().cast::<c_void>(),
+                            read_bytes,
+                            &mut pa_err,
+                        )
+                    };
+                    if rc < 0 {
+                        warn!(
+                            source = source_for_log,
+                            pa_err, "Linux .monitor 音频流读取失败，停止采集线程"
+                        );
+                        break;
+                    }
+
+                    encode_f32_to_pcm16_le(&f32_buf, &mut pcm_bytes);
+                    let frame = AudioFrame {
+                        seq: seq.fetch_add(1, Ordering::Relaxed),
+                        timestamp_us: now_unix_micros(),
+                        sample_rate: STREAM_AUDIO_SAMPLE_RATE,
+                        channels: STREAM_AUDIO_CHANNELS,
+                        frame_ms: DEFAULT_AUDIO_FRAME_MS,
+                        payload: pcm_bytes.clone(),
+                    };
+                    if let Err(TrySendError::Full(_)) = tx.try_send(frame) {
+                        // 消费者滞后时直接丢弃以保持低延迟。
+                    }
+                }
+
+                // SAFETY: 退出线程前释放本线程独占的 `PaSimple` 句柄。
+                unsafe {
+                    (api.pa_simple_free)(handle);
+                }
+                debug!(source = source_for_log, "Linux .monitor 音频采集线程已退出");
+            })
+            .map_err(|err| {
+                // SAFETY: 线程创建失败立即释放 PulseAudio 句柄。
+                unsafe {
+                    (api.pa_simple_free)(pa_handle);
+                }
+                AppError::Media(format!("创建 Linux 音频采集线程失败：{err}"))
+            })?;
+
+        info!(
+            source = source_name,
+            sample_rate = STREAM_AUDIO_SAMPLE_RATE,
+            channels = STREAM_AUDIO_CHANNELS,
+            "Linux PulseAudio/PipeWire .monitor 系统音频环回采集器已启动"
+        );
+
+        Ok(Self {
+            rx,
+            stop,
+            worker: Some(worker),
+            source_name,
+            sample_rate: STREAM_AUDIO_SAMPLE_RATE,
+            channels: STREAM_AUDIO_CHANNELS,
+        })
+    }
+
+    /// 返回当前绑定的 `.monitor` 环回音频源名称。
+    pub fn source_name(&self) -> &str {
+        &self.source_name
+    }
+}
+
+impl AudioCapturer for LinuxMonitorAudioCapturer {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> u8 {
+        self.channels
+    }
+
+    fn capture_next(&mut self, timeout_ms: u32) -> Result<Option<AudioFrame>, AppError> {
+        match self
+            .rx
+            .recv_timeout(Duration::from_millis(u64::from(timeout_ms)))
+        {
+            Ok(frame) => Ok(Some(frame)),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ok(None),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Err(AppError::Media(
+                format!("Linux .monitor 音频源 {} 已断开", self.source_name),
+            )),
+        }
+    }
+}
+
+impl Drop for LinuxMonitorAudioCapturer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// 打开指定 `.monitor` 源的 `pa_simple` 48kHz 立体声低延迟录制流。
+fn open_pulse_monitor_stream(
+    api: &PulseSimpleApi,
+    source_name: &str,
+) -> Result<*mut PaSimple, AppError> {
+    let app_name =
+        CString::new("nndesk").map_err(|err| AppError::Media(format!("应用名非法：{err}")))?;
+    let stream_name = CString::new("nndesk-system-audio")
+        .map_err(|err| AppError::Media(format!("流名非法：{err}")))?;
+    let dev_name =
+        CString::new(source_name).map_err(|err| AppError::Media(format!("音频源名非法：{err}")))?;
+
+    let spec = PaSampleSpec {
+        format: PA_SAMPLE_FLOAT32LE,
+        rate: STREAM_AUDIO_SAMPLE_RATE,
+        channels: STREAM_AUDIO_CHANNELS,
+    };
+    let frag_bytes = (samples_per_frame(
+        STREAM_AUDIO_SAMPLE_RATE,
+        STREAM_AUDIO_CHANNELS,
+        DEFAULT_AUDIO_FRAME_MS,
+    ) * std::mem::size_of::<f32>()) as u32;
+    let attr = PaBufferAttr {
+        maxlength: u32::MAX,
+        tlength: u32::MAX,
+        prebuf: u32::MAX,
+        minreq: u32::MAX,
+        fragsize: frag_bytes,
+    };
+
+    let mut pa_err: c_int = 0;
+    // SAFETY: 所有 C 字符串与结构体指针在 `pa_simple_new` 调用期间均有效。
+    let handle = unsafe {
+        (api.pa_simple_new)(
+            ptr::null(),
+            app_name.as_ptr(),
+            PA_STREAM_RECORD,
+            dev_name.as_ptr(),
+            stream_name.as_ptr(),
+            &spec,
+            ptr::null(),
+            &attr,
+            &mut pa_err,
+        )
+    };
+    if handle.is_null() {
+        return Err(AppError::Media(format!(
+            "pa_simple_new 打开环回源 `{source_name}` 失败（PulseAudio 错误码：{pa_err}）"
+        )));
+    }
+    Ok(handle)
+}
+
+/// 通过 `pactl list short sources` 枚举全部 PulseAudio / PipeWire `.monitor` 音频源。
+fn list_pactl_monitor_sources() -> Vec<String> {
+    let Ok(output) = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let _index = cols.next()?;
+            let name = cols.next()?.trim();
+            if name.ends_with(".monitor") {
+                Some(name.to_owned())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// 通过 `pactl get-default-sink` 查询当前默认输出设备名，用于优先锁定对应 `.monitor` 源。
+fn query_pactl_default_sink() -> Option<String> {
+    let output = Command::new("pactl")
+        .arg("get-default-sink")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sink = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if sink.is_empty() { None } else { Some(sink) }
+}
+
+/// 返回当前 UNIX 微秒时间戳。
+fn now_unix_micros() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
+}

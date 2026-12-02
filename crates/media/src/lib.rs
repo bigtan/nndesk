@@ -17,13 +17,15 @@ pub use audio::win_wasapi_notify::{
 pub use audio::{
     AudioHotRebindTracker, DEFAULT_AUDIO_FRAME_MS, DEFAULT_AUDIO_REBIND_BACKOFF,
     STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, build_pcm_audio_frame,
-    capture::CpalAudioCapturer, decode_pcm16_le_to_f32, encode_f32_to_pcm16_le,
-    is_stream_device_invalidated, player::CpalAudioPlayer, resample_and_remix_f32,
-    samples_per_frame,
+    capture::{AudioCapturerFactory, CpalAudioCapturer},
+    decode_pcm16_le_to_f32, encode_f32_to_pcm16_le, has_audio_capture_endpoint,
+    has_audio_playback_endpoint, is_stream_device_invalidated,
+    player::CpalAudioPlayer,
+    resample_and_remix_f32, samples_per_frame,
 };
 #[cfg(windows)]
 pub use capture::win_dxgi_gpu::{GpuCaptureOutcome, GpuCapturedFrame};
-pub use capture::{CaptureBackendKind, CaptureFactory};
+pub use capture::{CaptureBackendKind, CaptureFactory, HostCaptureAndInput};
 pub use codec::{
     CodecBackendKind, CodecDescriptor, CodecProbeReport, DecoderFactory, EncoderFactory,
     build_capabilities_from_descriptors, probe_local_codecs,

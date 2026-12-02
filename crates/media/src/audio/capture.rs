@@ -32,6 +32,38 @@ use crate::audio::{
 /// 有界音频帧队列上限（8 帧 × 5ms = 40ms），超限时丢弃最老帧防止音画延迟持续漂移。
 const MAX_QUEUED_CAPTURE_FRAMES: usize = 8;
 
+/// 跨平台系统环回音频采集工厂：按操作系统路由至原生系统音频采集后端
+///（Windows WASAPI Loopback / macOS 14.2+ CoreAudio Process Tap / Linux `.monitor` 源）。
+pub struct AudioCapturerFactory;
+
+impl AudioCapturerFactory {
+    /// 创建当前平台的系统环回音频采集器；当平台或系统版本不支持系统音频采集时返回清晰诊断错误。
+    pub fn create_system_loopback() -> Result<Box<dyn AudioCapturer>, AppError> {
+        #[cfg(windows)]
+        {
+            Ok(Box::new(CpalAudioCapturer::new_system_loopback()?))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Box::new(
+                crate::audio::mac_coreaudio_tap::MacCoreAudioTapCapturer::new_system_loopback()?,
+            ))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Box::new(
+                crate::audio::linux_audio::LinuxMonitorAudioCapturer::new_system_loopback()?,
+            ))
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            Err(AppError::Media(
+                "当前平台尚未实现系统环回音频采集器".to_owned(),
+            ))
+        }
+    }
+}
+
 /// 基于 `cpal` 与默认设备热切换监听的低延迟系统音频采集器。
 pub struct CpalAudioCapturer {
     stream: Option<Stream>,

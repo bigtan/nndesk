@@ -2,6 +2,13 @@
 //!
 //! @author kongweiguang
 
+#[cfg(target_os = "linux")]
+pub mod linux_portal;
+#[cfg(target_os = "linux")]
+pub mod linux_uinput;
+#[cfg(target_os = "linux")]
+pub mod linux_xtest;
+pub mod mac_cgevent;
 pub mod stub;
 #[cfg(windows)]
 pub mod win_sendinput;
@@ -208,7 +215,7 @@ impl CursorStateTracker {
     }
 }
 
-/// 输入注入器工厂：按当前平台构造原生 `InputInjector`（Windows `SendInput` / 非 Windows 占位）。
+/// 输入注入器工厂：按当前平台构造原生 `InputInjector`（Windows `SendInput` / macOS `CGEvent` / Linux Wayland Portal 或 uinput / X11 XTest）。
 pub struct InputInjectorFactory;
 
 impl InputInjectorFactory {
@@ -218,12 +225,65 @@ impl InputInjectorFactory {
         {
             Ok(Box::new(win_sendinput::WinSendInputInjector::new(displays)))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Box::new(mac_cgevent::MacCgEventInjector::new(displays)))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use crate::capture::linux_session::{
+                LinuxDisplayBackend, detect_current_linux_display_backend,
+            };
+
+            match detect_current_linux_display_backend().map_err(AppError::Media)? {
+                LinuxDisplayBackend::Wayland => {
+                    if linux_uinput::is_uinput_accessible() {
+                        match linux_uinput::LinuxUinputInjector::new(displays.clone()) {
+                            Ok(injector) => return Ok(Box::new(injector)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Linux /dev/uinput 初始化失败，自动回退 Wayland RemoteDesktop Portal：{err}"
+                                );
+                            }
+                        }
+                    }
+                    let injector =
+                        linux_portal::WaylandPortalInjector::from_active_session(displays)?;
+                    Ok(Box::new(injector))
+                }
+                LinuxDisplayBackend::X11 => {
+                    let injector = linux_xtest::X11XTestInjector::new(displays)?;
+                    Ok(Box::new(injector))
+                }
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             let _ = displays;
             Ok(Box::new(stub::StubInputInjector::new(
                 "当前平台尚未实现原生键鼠输入注入器",
             )))
         }
+    }
+
+    /// 绑定已建立的 Wayland Portal 联合会话构造输入注入器：
+    /// 若当前进程具备 `/dev/uinput` 权限则优先启用零弹窗内核注入，否则复用同一 `RemoteDesktop` 会话句柄。
+    #[cfg(target_os = "linux")]
+    pub fn create_for_wayland_session(
+        session: std::sync::Arc<crate::capture::linux_wayland::WaylandPortalSharedSession>,
+        displays: Vec<DisplayInfo>,
+    ) -> Result<Box<dyn InputInjector>, AppError> {
+        if linux_uinput::is_uinput_accessible() {
+            match linux_uinput::LinuxUinputInjector::new(displays.clone()) {
+                Ok(injector) => return Ok(Box::new(injector)),
+                Err(err) => {
+                    tracing::warn!(
+                        "Linux /dev/uinput 初始化失败，自动复用 Wayland Portal 联合会话：{err}"
+                    );
+                }
+            }
+        }
+        let injector = linux_portal::WaylandPortalInjector::from_shared_session(session, displays)?;
+        Ok(Box::new(injector))
     }
 }

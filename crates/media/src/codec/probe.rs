@@ -10,7 +10,10 @@ use nndesk_protocol::CodecCapabilities;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CodecBackendKind {
     NvencNative,
+    VideoToolbox,
     MfNvenc,
+    LinuxNvencNative,
+    LinuxVaapi,
     MfAmf,
     MfQsv,
     MfGenericHardware,
@@ -23,11 +26,14 @@ impl CodecBackendKind {
         !matches!(self, Self::OpenH264Software)
     }
 
-    /// 返回固定优先级分值（原生 NVENC > MF NVENC > AMD AMF > Intel QSV > 通用硬件 MFT > 软编解）。
+    /// 返回固定优先级分值（原生 NVENC > VideoToolbox > MF/Linux NVENC > Linux VA-API / AMD AMF > Intel QSV > 通用硬件 MFT > 软编解）。
     pub const fn priority_score(self) -> u16 {
         match self {
             Self::NvencNative => 1100,
+            Self::VideoToolbox => 1050,
             Self::MfNvenc => 1000,
+            Self::LinuxNvencNative => 1000,
+            Self::LinuxVaapi => 900,
             Self::MfAmf => 900,
             Self::MfQsv => 850,
             Self::MfGenericHardware => 700,
@@ -103,12 +109,23 @@ impl CodecProbeReport {
                 caps.supports_yuv444 |= mf_hevc.supports_ayuv;
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            if self.encoders.iter().any(|entry| {
+                entry.backend == CodecBackendKind::VideoToolbox
+                    && entry.codec == VideoCodecKind::Hevc
+            }) {
+                caps.supports_hdr10 = true;
+            }
+        }
         caps
     }
 
     /// 返回作为主控端（解码侧）对外声明的协议能力清单，仅包含本机真实可解码的视频格式（含 10-bit P010 / 4:4:4 AYUV 实测探测）与音频播放就绪度。
     pub fn viewer_capabilities(&self) -> CodecCapabilities {
         let mut caps = build_role_capabilities(&self.decoders);
+        caps.prefers_constrained_baseline =
+            best_h264_decoder_requires_constrained_baseline(&self.decoders);
         caps.supports_opus_audio = crate::audio::has_audio_playback_endpoint();
         #[cfg(windows)]
         {
@@ -132,6 +149,15 @@ impl CodecProbeReport {
                     VideoCodecKind::H264,
                 );
                 caps.supports_yuv444 |= h264_dec.supports_ayuv;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if self.decoders.iter().any(|entry| {
+                entry.backend == CodecBackendKind::VideoToolbox
+                    && entry.codec == VideoCodecKind::Hevc
+            }) {
+                caps.supports_hdr10 = true;
             }
         }
         caps
@@ -169,6 +195,56 @@ pub fn probe_local_codecs() -> CodecProbeReport {
             encoders.extend(hw_enc);
             decoders.extend(hw_dec);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let vt = crate::codec::mac_vt_ffi::probe_macos_vt_codecs();
+        let vt_score = CodecBackendKind::VideoToolbox.priority_score();
+        if vt.hevc_encoder {
+            encoders.push(CodecDescriptor {
+                codec: VideoCodecKind::Hevc,
+                backend: CodecBackendKind::VideoToolbox,
+                friendly_name: "Apple VideoToolbox HEVC Hardware Encoder".to_owned(),
+                is_hardware: true,
+                score: vt_score,
+            });
+        }
+        if vt.h264_encoder {
+            encoders.push(CodecDescriptor {
+                codec: VideoCodecKind::H264,
+                backend: CodecBackendKind::VideoToolbox,
+                friendly_name: "Apple VideoToolbox H.264 Hardware Encoder".to_owned(),
+                is_hardware: true,
+                score: vt_score,
+            });
+        }
+        if vt.hevc_decoder {
+            decoders.push(CodecDescriptor {
+                codec: VideoCodecKind::Hevc,
+                backend: CodecBackendKind::VideoToolbox,
+                friendly_name: "Apple VideoToolbox HEVC Hardware Decoder".to_owned(),
+                is_hardware: true,
+                score: vt_score,
+            });
+        }
+        if vt.h264_decoder {
+            decoders.push(CodecDescriptor {
+                codec: VideoCodecKind::H264,
+                backend: CodecBackendKind::VideoToolbox,
+                friendly_name: "Apple VideoToolbox H.264 Hardware Decoder".to_owned(),
+                is_hardware: true,
+                score: vt_score,
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // 运行时 dlopen 探测 NVENC/VA-API 与 /dev/dri 权限并记录诊断；
+        // 当前 Linux 实际编解码路径走 OpenH264 软编解兜底，不虚报未实现的硬件编解码器，
+        // 从而确保 `prefers_constrained_baseline = true` 驱动对端硬编切兼容档位。
+        let _linux_diag = crate::codec::linux_probe::probe_linux_hardware_codecs();
     }
 
     encoders.push(CodecDescriptor {
@@ -250,7 +326,20 @@ pub fn build_capabilities_from_descriptors(
         max_fps: if has_hw { 144 } else { 60 },
         supports_virtual_display: false,
         supports_opus_audio: false,
-        prefers_constrained_baseline: !has_hw,
+        prefers_constrained_baseline: best_h264_decoder_requires_constrained_baseline(decoders),
+    }
+}
+
+/// 判断给定解码器列表中得分最高的 H.264 解码器是否退化为 OpenH264 软件解码（或缺失硬件 H.264 解码）：
+/// 若为软件解码则必须置位 `prefers_constrained_baseline = true`，驱动对端硬编切入兼容档位防止花屏。
+fn best_h264_decoder_requires_constrained_baseline(decoders: &[CodecDescriptor]) -> bool {
+    let best_h264 = decoders
+        .iter()
+        .filter(|entry| entry.codec == VideoCodecKind::H264)
+        .max_by_key(|entry| entry.score);
+    match best_h264 {
+        Some(desc) => desc.backend == CodecBackendKind::OpenH264Software || !desc.is_hardware,
+        None => true,
     }
 }
 

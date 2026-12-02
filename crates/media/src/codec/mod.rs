@@ -3,6 +3,15 @@
 //! @author kongweiguang
 
 pub mod annex_b;
+#[cfg(target_os = "linux")]
+pub mod linux_probe;
+#[cfg(target_os = "macos")]
+pub mod mac_vt_dec;
+#[cfg(target_os = "macos")]
+pub mod mac_vt_enc;
+#[cfg(target_os = "macos")]
+pub mod mac_vt_ffi;
+pub mod mac_vt_policy;
 pub mod probe;
 pub mod sw_openh264;
 #[cfg(windows)]
@@ -31,6 +40,7 @@ use nndesk_application::{
     ports::media::{EncoderConfig, VideoDecoder, VideoEncoder},
 };
 use nndesk_domain::VideoCodecKind;
+#[cfg(any(windows, target_os = "macos"))]
 use tracing::{info, warn};
 
 pub use probe::{
@@ -38,11 +48,11 @@ pub use probe::{
     probe_local_codecs,
 };
 
-/// 视频编码器工厂：硬件优先（NVENC / AMF / QSV）并支持按需透明回退到 OpenH264 软编。
+/// 视频编码器工厂：硬件优先（NVENC / VideoToolbox / AMF / QSV）并支持按需透明回退到 OpenH264 软编。
 pub struct EncoderFactory;
 
 impl EncoderFactory {
-    /// 创建最佳可用编码器；`prefer_hardware` 为 `true` 时先尝试硬件 MFT，失败则对 H.264 优雅回退软编。
+    /// 创建最佳可用编码器；`prefer_hardware` 为 `true` 时优先尝试平台原生硬件编码器，失败则对 H.264 优雅回退软编。
     pub fn create(
         codec: VideoCodecKind,
         config: EncoderConfig,
@@ -86,6 +96,28 @@ impl EncoderFactory {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        if prefer_hardware && matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
+            match mac_vt_enc::MacVtEncoder::new(codec, config.clone()) {
+                Ok(vt) => {
+                    info!(
+                        ?codec,
+                        backend = ?CodecBackendKind::VideoToolbox,
+                        name = vt.friendly_name(),
+                        low_latency = vt.is_low_latency_active(),
+                        "已启用 macOS Apple VideoToolbox 硬件视频编码器"
+                    );
+                    return Ok((CodecBackendKind::VideoToolbox, Box::new(vt)));
+                }
+                Err(err) => {
+                    warn!(
+                        ?codec,
+                        "macOS VideoToolbox 硬件编码器初始化失败，尝试优雅降级：{err}"
+                    );
+                }
+            }
+        }
+
         let _ = prefer_hardware;
         match codec {
             VideoCodecKind::H264 => {
@@ -99,11 +131,11 @@ impl EncoderFactory {
     }
 }
 
-/// 视频解码器工厂：硬件 MFT 优先并支持透明回退到 OpenH264 软解。
+/// 视频解码器工厂：平台原生硬件解码优先并支持透明回退到 OpenH264 软解。
 pub struct DecoderFactory;
 
 impl DecoderFactory {
-    /// 创建最佳可用解码器；`prefer_hardware` 为 `true` 时先尝试硬件 MFT，失败则对 H.264 回退软解。
+    /// 创建最佳可用解码器；`prefer_hardware` 为 `true` 时优先尝试平台原生硬件解码器，失败则对 H.264 回退软解。
     pub fn create(
         codec: VideoCodecKind,
         prefer_hardware: bool,
@@ -123,6 +155,27 @@ impl DecoderFactory {
                 }
                 Err(err) => {
                     warn!(?codec, "硬件解码器初始化失败，尝试优雅降级：{err}");
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if prefer_hardware && matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
+            match mac_vt_dec::MacVtDecoder::new(codec) {
+                Ok(vt) => {
+                    info!(
+                        ?codec,
+                        backend = ?CodecBackendKind::VideoToolbox,
+                        name = vt.friendly_name(),
+                        "已启用 macOS Apple VideoToolbox 硬件视频解码器"
+                    );
+                    return Ok((CodecBackendKind::VideoToolbox, Box::new(vt)));
+                }
+                Err(err) => {
+                    warn!(
+                        ?codec,
+                        "macOS VideoToolbox 硬件解码器初始化失败，尝试优雅降级：{err}"
+                    );
                 }
             }
         }

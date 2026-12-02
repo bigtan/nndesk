@@ -192,4 +192,75 @@ fn capabilities_advertise_hevc_only_when_both_encode_and_decode_exist() {
     assert!(both_caps.supported_codecs.contains(&VideoCodecKind::Hevc));
     assert!(both_caps.supported_codecs.contains(&VideoCodecKind::H264));
     assert_eq!(both_caps.max_width, 3840);
+    assert!(
+        both_caps.prefers_constrained_baseline,
+        "即使存在硬件 HEVC 解码器，只要最强 H.264 解码器仍是 OpenH264，仍必须置位 prefers_constrained_baseline"
+    );
+}
+
+/// 验证跨平台 `CodecBackendKind` 优先级分值单调序与 H.264 软解 `prefers_constrained_baseline` 治本规则。
+#[test]
+fn backend_priority_scores_and_constrained_baseline_rule_are_exact() {
+    assert_eq!(CodecBackendKind::NvencNative.priority_score(), 1100);
+    assert_eq!(CodecBackendKind::VideoToolbox.priority_score(), 1050);
+    assert_eq!(CodecBackendKind::MfNvenc.priority_score(), 1000);
+    assert_eq!(CodecBackendKind::LinuxNvencNative.priority_score(), 1000);
+    assert_eq!(CodecBackendKind::LinuxVaapi.priority_score(), 900);
+    assert_eq!(CodecBackendKind::MfAmf.priority_score(), 900);
+    assert_eq!(CodecBackendKind::MfQsv.priority_score(), 850);
+    assert_eq!(CodecBackendKind::MfGenericHardware.priority_score(), 700);
+    assert_eq!(CodecBackendKind::OpenH264Software.priority_score(), 200);
+
+    assert!(CodecBackendKind::VideoToolbox.is_hardware());
+    assert!(CodecBackendKind::LinuxNvencNative.is_hardware());
+    assert!(CodecBackendKind::LinuxVaapi.is_hardware());
+    assert!(!CodecBackendKind::OpenH264Software.is_hardware());
+
+    let h264_sw_dec = CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::OpenH264Software,
+        friendly_name: "OpenH264 Dec".to_owned(),
+        is_hardware: false,
+        score: CodecBackendKind::OpenH264Software.priority_score(),
+    };
+    let hevc_hw_dec = CodecDescriptor {
+        codec: VideoCodecKind::Hevc,
+        backend: CodecBackendKind::VideoToolbox,
+        friendly_name: "VT HEVC Dec".to_owned(),
+        is_hardware: true,
+        score: CodecBackendKind::VideoToolbox.priority_score(),
+    };
+    let h264_hw_dec = CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::VideoToolbox,
+        friendly_name: "VT H.264 Dec".to_owned(),
+        is_hardware: true,
+        score: CodecBackendKind::VideoToolbox.priority_score(),
+    };
+
+    // 仅存在 HEVC 硬解 + H.264 软解时，viewer_capabilities 必须要求 Constrained Baseline。
+    let sw_h264_report = CodecProbeReport {
+        encoders: vec![],
+        decoders: vec![hevc_hw_dec.clone(), h264_sw_dec.clone()],
+        capabilities: build_capabilities_from_descriptors(&[], &[hevc_hw_dec, h264_sw_dec.clone()]),
+    };
+    assert!(sw_h264_report.capabilities.prefers_constrained_baseline);
+    assert!(
+        sw_h264_report
+            .viewer_capabilities()
+            .prefers_constrained_baseline
+    );
+
+    // 存在 H.264 硬件解码器时（即便输入顺序未预排序），不得置位 Constrained Baseline。
+    let hw_h264_report = CodecProbeReport {
+        encoders: vec![],
+        decoders: vec![h264_sw_dec.clone(), h264_hw_dec.clone()],
+        capabilities: build_capabilities_from_descriptors(&[], &[h264_sw_dec, h264_hw_dec]),
+    };
+    assert!(!hw_h264_report.capabilities.prefers_constrained_baseline);
+    assert!(
+        !hw_h264_report
+            .viewer_capabilities()
+            .prefers_constrained_baseline
+    );
 }

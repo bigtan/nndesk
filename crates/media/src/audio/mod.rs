@@ -3,6 +3,9 @@
 //! @author kongweiguang
 
 pub mod capture;
+#[cfg(target_os = "linux")]
+pub mod linux_audio;
+pub mod mac_coreaudio_tap;
 pub mod player;
 #[cfg(windows)]
 pub mod win_wasapi_notify;
@@ -18,10 +21,26 @@ use std::{
 use cpal::traits::HostTrait;
 use nndesk_application::{AppError, ports::media::AudioFrame};
 
-/// 探测本机是否存在可用于系统环回或麦克风采集的音频端点（避免无声卡主机虚报音频能力）。
+/// 探测本机是否存在真实的系统音频环回采集能力（Windows WASAPI / macOS 14.2+ CoreAudio Process Tap / Linux `.monitor` 源），
+/// 杜绝非 Windows 平台虚报音频能力及采集重连死循环。
 pub fn has_audio_capture_endpoint() -> bool {
-    let host = cpal::default_host();
-    host.default_output_device().is_some() || host.default_input_device().is_some()
+    #[cfg(windows)]
+    {
+        let host = cpal::default_host();
+        host.default_output_device().is_some() || host.default_input_device().is_some()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac_coreaudio_tap::is_coreaudio_tap_available()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_audio::has_linux_monitor_audio_source()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
 }
 
 /// 探测本机是否存在可用于远程声音播放的默认输出音频端点。
