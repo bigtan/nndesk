@@ -387,7 +387,7 @@ fn host_and_viewer_media_runners_loopback_and_clean_shutdown() {
         width,
         height,
         emitted: Arc::new(AtomicU32::new(0)),
-        max_frames: 6,
+        max_frames: 12,
     });
     let cfg = EncoderConfig {
         width,
@@ -419,13 +419,15 @@ fn host_and_viewer_media_runners_loopback_and_clean_shutdown() {
 
     let slot = viewer.latest_frame_slot();
     let mut forwarded = 0usize;
-    let mut received_decoded = 0usize;
+    let mut observed_frames = 0usize;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
 
-    while std::time::Instant::now() < deadline && received_decoded < 4 {
+    while std::time::Instant::now() < deadline
+        && (viewer.stats().decoded_frames < 4 || observed_frames == 0)
+    {
         if let Ok(encoded) = host
             .encoded_receiver()
-            .recv_timeout(Duration::from_millis(20))
+            .recv_timeout(Duration::from_millis(10))
             && viewer.try_submit_encoded(encoded)
         {
             forwarded += 1;
@@ -433,14 +435,26 @@ fn host_and_viewer_media_runners_loopback_and_clean_shutdown() {
         if let Some(decoded) = slot.take_latest() {
             assert_eq!(decoded.width, width);
             assert_eq!(decoded.height, height);
-            received_decoded += 1;
+            assert_left_blue_right_red(
+                &decoded.data,
+                decoded.width,
+                decoded.height,
+                decoded.stride,
+            );
+            observed_frames += 1;
         }
     }
 
+    let viewer_stats = viewer.stats();
     assert!(forwarded >= 4, "应转发至少 4 帧编码包，实际 {forwarded}");
     assert!(
-        received_decoded >= 4,
-        "主控端最新帧槽应产出至少 4 帧，实际 {received_decoded}"
+        viewer_stats.decoded_frames >= 4,
+        "主控端解码线程应至少解码 4 帧，实际 {}",
+        viewer_stats.decoded_frames
+    );
+    assert!(
+        observed_frames >= 1,
+        "主控端最新帧槽应至少交付 1 帧有效画面"
     );
     assert!(host.stats().unchanged_polls > 0 || host.stats().encoded_frames >= 4);
 
@@ -469,7 +483,7 @@ fn hardware_runners_cross_thread_move_and_shutdown_cleanly() {
         width,
         height,
         emitted: Arc::new(AtomicU32::new(0)),
-        max_frames: 6,
+        max_frames: 24,
     });
     let cfg = EncoderConfig {
         width,
@@ -503,24 +517,38 @@ fn hardware_runners_cross_thread_move_and_shutdown_cleanly() {
         ViewerMediaRunner::spawn(decoder, 8, Some(pool)).expect("spawn HW ViewerMediaRunner");
 
     let slot = viewer.latest_frame_slot();
-    let mut decoded_count = 0usize;
+    let mut observed_frames = 0usize;
     let deadline = std::time::Instant::now() + Duration::from_secs(4);
-    while std::time::Instant::now() < deadline && decoded_count < 3 {
+    while std::time::Instant::now() < deadline
+        && (viewer.stats().decoded_frames < 3 || observed_frames == 0)
+    {
         if let Ok(encoded) = host
             .encoded_receiver()
-            .recv_timeout(Duration::from_millis(20))
+            .recv_timeout(Duration::from_millis(10))
         {
             let _ = viewer.try_submit_encoded(encoded);
         }
         if let Some(decoded) = slot.take_latest() {
             assert_eq!(decoded.width, width);
             assert_eq!(decoded.height, height);
-            decoded_count += 1;
+            assert_left_blue_right_red(
+                &decoded.data,
+                decoded.width,
+                decoded.height,
+                decoded.stride,
+            );
+            observed_frames += 1;
         }
     }
+    let viewer_stats = viewer.stats();
     assert!(
-        decoded_count >= 3,
-        "跨线程硬件管线应至少产出 3 帧，实际 {decoded_count}"
+        viewer_stats.decoded_frames >= 3,
+        "跨线程硬件管线应至少解码 3 帧，实际 {}",
+        viewer_stats.decoded_frames
+    );
+    assert!(
+        observed_frames >= 1,
+        "跨线程硬件最新帧槽应至少交付 1 帧有效画面"
     );
 
     let shutdown_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
