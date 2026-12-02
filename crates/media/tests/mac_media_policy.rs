@@ -23,8 +23,9 @@ use nndesk_media::{
         },
         mac_vt_policy::{
             VT_INVALID_SESSION_ERR, VtColorPrimaries, VtColorimetry, VtDecodeRecoveryState,
-            VtTransferFunction, VtYCbCrMatrix, cap_expected_fps, data_rate_limit_bytes_per_sec,
-            select_vt_colorimetry, should_apply_data_rate_limits, should_try_low_latency,
+            VtEncodeSeqGate, VtTransferFunction, VtYCbCrMatrix, cap_expected_fps,
+            data_rate_limit_bytes_per_sec, select_vt_colorimetry, should_apply_data_rate_limits,
+            should_try_low_latency,
         },
     },
     input::mac_cgevent::{
@@ -621,4 +622,36 @@ fn coreaudio_tap_version_gate_and_lockfree_ring_buffer() {
     let expected: Vec<f32> = (500..1400).map(|i| i as f32).collect();
     assert_eq!(out, expected);
     assert_eq!(ring.available_read(), 0);
+}
+
+/// 验证 `VtEncodeSeqGate` 在编码回调 1s 超时后作废在途序号、标记会话需重建并彻底丢弃迟到旧帧回调。
+#[test]
+fn vt_encode_seq_gate_rejects_late_callbacks_after_timeout_and_rebuild() {
+    let mut gate = VtEncodeSeqGate::new();
+    assert!(!gate.needs_session_rebuild());
+    assert!(!gate.accept_callback(0));
+    assert!(!gate.accept_callback(1));
+
+    // 正常第 1 帧提交与回调匹配
+    let seq1 = gate.begin_frame();
+    assert_eq!(seq1, 1);
+    assert!(gate.accept_callback(seq1));
+    // 重复回调同一序号必须被拒绝
+    assert!(!gate.accept_callback(seq1));
+
+    // 第 2 帧发生 1s 超时：立即作废在途期望并置位重建标记
+    let seq2 = gate.begin_frame();
+    assert_eq!(seq2, 2);
+    gate.on_timeout();
+    assert!(gate.needs_session_rebuild());
+    // 迟到的第 2 帧回调必须被静默丢弃
+    assert!(!gate.accept_callback(seq2));
+
+    // 会话重建后开始第 3 帧：序号严格递增，迟到旧帧 2 仍被拒绝，仅第 3 帧回调可唤醒
+    gate.mark_session_rebuilt();
+    assert!(!gate.needs_session_rebuild());
+    let seq3 = gate.begin_frame();
+    assert_eq!(seq3, 3);
+    assert!(!gate.accept_callback(seq2));
+    assert!(gate.accept_callback(seq3));
 }

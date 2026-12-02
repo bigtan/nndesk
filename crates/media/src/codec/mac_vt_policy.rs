@@ -279,3 +279,61 @@ impl VtDecodeRecoveryState {
         self.last_idr_request = None;
     }
 }
+
+/// VideoToolbox 单帧在途编码序号门控与超时重建状态机：
+/// 为每次提交分配单调非零 `encode_seq`，1s 回调超时后立刻清零在途期望并置位重建标记，
+/// 彻底防止迟到旧帧回调污染状态或误唤醒下一帧 `encode()`。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VtEncodeSeqGate {
+    next_seq: usize,
+    in_flight_seq: Option<usize>,
+    needs_session_rebuild: bool,
+}
+
+impl VtEncodeSeqGate {
+    /// 创建初始编码序号门控器。
+    pub const fn new() -> Self {
+        Self {
+            next_seq: 0,
+            in_flight_seq: None,
+            needs_session_rebuild: false,
+        }
+    }
+
+    /// 为新提交的一帧分配单调非零 `encode_seq` 并登记为当前唯一在途期望序号。
+    pub fn begin_frame(&mut self) -> usize {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if self.next_seq == 0 {
+            self.next_seq = 1;
+        }
+        self.in_flight_seq = Some(self.next_seq);
+        self.next_seq
+    }
+
+    /// 校验输出回调携带的 `callback_seq` 是否精确匹配当前在途帧：
+    /// 命中时消费该在途状态并返回 `true`；迟到旧帧或无在途帧时返回 `false` 静默丢弃。
+    pub fn accept_callback(&mut self, callback_seq: usize) -> bool {
+        if callback_seq == 0 || self.in_flight_seq != Some(callback_seq) {
+            return false;
+        }
+        self.in_flight_seq = None;
+        true
+    }
+
+    /// 编码等待超时时调用：作废当前在途期望序号并标记必须重建编码会话。
+    pub fn on_timeout(&mut self) {
+        self.in_flight_seq = None;
+        self.needs_session_rebuild = true;
+    }
+
+    /// 查询会话是否因超时失效而必须在下次编码前重建。
+    pub const fn needs_session_rebuild(&self) -> bool {
+        self.needs_session_rebuild
+    }
+
+    /// 会话重建完成后调用：清空在途期望并复位重建标记，同时保留 `next_seq` 单调递增不回退。
+    pub fn mark_session_rebuilt(&mut self) {
+        self.in_flight_seq = None;
+        self.needs_session_rebuild = false;
+    }
+}

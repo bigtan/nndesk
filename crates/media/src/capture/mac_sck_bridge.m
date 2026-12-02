@@ -13,7 +13,6 @@
  * @author kongweiguang
  */
 
-#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -98,19 +97,12 @@ static BOOL nndesk_is_usable_image_sample_buffer(CMSampleBufferRef sample_buffer
          CMSampleBufferGetImageBuffer(sample_buffer) != NULL;
 }
 
-/// 从 `NSScreen` 列表查询给定 `CGDirectDisplayID` 的本地化显示器名称。
-static NSString *nndesk_localized_display_name(CGDirectDisplayID display_id) {
-  for (NSScreen *screen in [NSScreen screens]) {
-    NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
-    if (num && num.unsignedIntValue == display_id) {
-      if (@available(macOS 10.15, *)) {
-        if (screen.localizedName.length > 0) {
-          return screen.localizedName;
-        }
-      }
-    }
+/// 通过纯线程安全 CoreGraphics API 生成可读显示器名称，完全避免在后台线程或无头 `nndesk-host` 中访问 AppKit `NSScreen`。
+static NSString *nndesk_display_friendly_name(CGDirectDisplayID display_id, uint32_t display_index) {
+  if (CGDisplayIsBuiltin(display_id)) {
+    return @"Built-in Display";
   }
-  return [NSString stringWithFormat:@"Display %u", (unsigned int)display_id];
+  return [NSString stringWithFormat:@"External Display %u", (unsigned int)(display_index + 1)];
 }
 
 API_AVAILABLE(macos(12.3))
@@ -513,7 +505,7 @@ uint32_t nndesk_sck_enumerate_displays(NNDeskMacDisplayInfo *out_displays, uint3
     uint16_t scale_pct = (uint16_t)MAX(100.0, llround(scale));
     info->scale_percent = scale_pct;
 
-    NSString *localized = nndesk_localized_display_name(did);
+    NSString *localized = nndesk_display_friendly_name(did, i);
     const char *utf8 = localized.UTF8String;
     if (utf8) {
       strncpy(info->name, utf8, NNDESK_DISPLAY_NAME_CAP - 1);

@@ -51,7 +51,7 @@ use crate::codec::{
         vt_set_i32_property, vt_set_property,
     },
     mac_vt_policy::{
-        cap_expected_fps, data_rate_limit_bytes_per_sec, select_vt_colorimetry,
+        VtEncodeSeqGate, cap_expected_fps, data_rate_limit_bytes_per_sec, select_vt_colorimetry,
         should_apply_data_rate_limits, should_try_low_latency,
     },
 };
@@ -59,18 +59,21 @@ use crate::codec::{
 /// 单帧编码回调同步等待上限，防止驱动异常导致采集编码线程永久死等。
 const VT_ENCODE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// `VTCompressionSessionRef` RAII 守卫：析构时严格按
-/// `CompleteFrames → Invalidate → CFRelease` 顺序销毁，确保返回后再无异步回调触发。
+/// `VTCompressionSessionRef` RAII 守卫：常规析构严格按 `CompleteFrames → Invalidate → CFRelease`
+/// 顺序销毁；当会话因编码超时挂死被废弃时，跳过可能阻塞的 `CompleteFrames` 直接 `Invalidate → CFRelease`。
 struct VtCompressionSessionGuard {
     raw: VtCompressionSessionRef,
+    skip_complete_on_drop: bool,
 }
 
 impl Drop for VtCompressionSessionGuard {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            // SAFETY: 严格遵循 Apple VideoToolbox 生命周期规范，先排空并使会话失效，再释放引用。
+            // SAFETY: 严格遵循 Apple VideoToolbox 生命周期规范，先使会话失效停回调，再释放引用。
             unsafe {
-                vt_compression_session_complete_frames(self.raw, CM_TIME_INVALID);
+                if !self.skip_complete_on_drop {
+                    vt_compression_session_complete_frames(self.raw, CM_TIME_INVALID);
+                }
                 vt_compression_session_invalidate(self.raw);
                 cf_release(self.raw as CfTypeRef);
             }
@@ -79,8 +82,9 @@ impl Drop for VtCompressionSessionGuard {
     }
 }
 
-/// 编码输出回调与 `encode()` 调用线程之间的同步状态载体（单帧在途，保证严格按提交顺序出包）。
+/// 编码输出回调与 `encode()` 调用线程之间的同步状态载体（单帧在途，经 `seq_gate` 严格按序号匹配防迟到串帧）。
 struct EncodeCallbackInner {
+    seq_gate: VtEncodeSeqGate,
     ready: bool,
     failed: bool,
     error_detail: Option<String>,
@@ -101,6 +105,7 @@ impl EncodeCallbackState {
     fn new() -> Self {
         Self {
             mutex: Mutex::new(EncodeCallbackInner {
+                seq_gate: VtEncodeSeqGate::new(),
                 ready: false,
                 failed: false,
                 error_detail: None,
@@ -205,6 +210,7 @@ impl MacVtEncoder {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
+            guard.seq_gate.mark_session_rebuilt();
             guard.ready = false;
             guard.failed = false;
             guard.error_detail = None;
@@ -300,7 +306,10 @@ impl MacVtEncoder {
                 "VTCompressionSessionCreate 失败（low_latency={low_latency}）：OSStatus={status}"
             )));
         }
-        Ok(VtCompressionSessionGuard { raw: raw_session })
+        Ok(VtCompressionSessionGuard {
+            raw: raw_session,
+            skip_complete_on_drop: false,
+        })
     }
 
     /// 配置实时、零 B 帧、H.264 禁 LTR、ProfileLevel、码率与 VUI 色彩属性。
@@ -482,6 +491,17 @@ impl VideoEncoder for MacVtEncoder {
             resized.width = frame.width;
             resized.height = frame.height;
             self.reconfigure(&resized)?;
+        } else {
+            let needs_rebuild = {
+                let guard = match self.callback_state.mutex.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.seq_gate.needs_session_rebuild()
+            };
+            if needs_rebuild || self.session.is_none() {
+                self.rebuild_session()?;
+            }
         }
 
         let start = Instant::now();
@@ -489,7 +509,7 @@ impl VideoEncoder for MacVtEncoder {
             create_pixel_buffer_from_frame(frame, self.is_hdr10, &mut self.nv12_scratch)?;
 
         let mut force_idr = self.force_next_keyframe;
-        {
+        let encode_seq = {
             let mut guard = match self.callback_state.mutex.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
@@ -502,7 +522,8 @@ impl VideoEncoder for MacVtEncoder {
             guard.error_detail = None;
             guard.idr_out = false;
             guard.annexb.clear();
-        }
+            guard.seq_gate.begin_frame()
+        };
 
         let frame_options = if force_idr {
             let mut dict = CfDictBuilder::new(1)?;
@@ -519,7 +540,8 @@ impl VideoEncoder for MacVtEncoder {
             .ok_or_else(|| AppError::Media("VideoToolbox 编码会话尚未初始化".to_owned()))?
             .raw;
         let fps = i32::from(self.config.target_fps.max(1));
-        // SAFETY: `cm_time_make` 为纯值构造，`pixel_buffer` 与可选 `frame_options` 在调用期间有效。
+        // SAFETY: `cm_time_make` 为纯值构造，`pixel_buffer` 与可选 `frame_options` 在调用期间有效；
+        // `encode_seq as *mut c_void` 仅作不透明整数令牌透传给输出回调，绝不解引用。
         let pts = unsafe { cm_time_make(self.frame_index as i64, fps) };
         self.frame_index = self.frame_index.wrapping_add(1);
 
@@ -532,7 +554,7 @@ impl VideoEncoder for MacVtEncoder {
                 frame_options
                     .as_ref()
                     .map_or(ptr::null(), CfDictBuilder::as_dict),
-                ptr::null_mut(),
+                encode_seq as *mut c_void,
                 ptr::null_mut(),
             )
         };
@@ -540,6 +562,17 @@ impl VideoEncoder for MacVtEncoder {
         drop(pixel_buffer);
 
         if encode_status != 0 {
+            {
+                let mut guard = match self.callback_state.mutex.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.seq_gate.on_timeout();
+            }
+            if let Some(session) = self.session.as_mut() {
+                session.skip_complete_on_drop = true;
+            }
+            self.session = None;
             return Err(AppError::Media(format!(
                 "VTCompressionSessionEncodeFrame 失败：OSStatus={encode_status}"
             )));
@@ -554,8 +587,20 @@ impl VideoEncoder for MacVtEncoder {
                 .cv
                 .wait_timeout_while(guard, VT_ENCODE_TIMEOUT, |st| !st.ready);
         guard = match wait_result {
-            Ok((g, timeout)) => {
+            Ok((mut g, timeout)) => {
                 if timeout.timed_out() && !g.ready {
+                    // 作废当前在途序号并标记重建，随后跳过阻塞式 CompleteFrames 直接 Invalidate 旧会话，
+                    // 彻底杜绝迟到旧帧回调误唤醒下一帧 encode()。
+                    g.seq_gate.on_timeout();
+                    drop(g);
+                    if let Some(session) = self.session.as_mut() {
+                        session.skip_complete_on_drop = true;
+                    }
+                    self.session = None;
+                    warn!(
+                        encode_seq,
+                        "VideoToolbox 编码输出回调超时（>1s），已作废在途序号并销毁失效会话待下次编码重建"
+                    );
                     return Err(AppError::Media(
                         "VideoToolbox 编码输出回调超时（>1s）".to_owned(),
                     ));
@@ -594,10 +639,10 @@ impl VideoEncoder for MacVtEncoder {
     }
 }
 
-/// VideoToolbox C 编码输出回调：提取参数集与（必要时连续化的）AVCC/HVCC 载荷并转为 Annex-B。
+/// VideoToolbox C 编码输出回调：校验单调 `encode_seq` 过滤迟到旧帧，再提取参数集与 AVCC/HVCC 转为 Annex-B。
 unsafe extern "C" fn vt_encode_output_callback(
     output_callback_ref_con: *mut c_void,
-    _source_frame_ref_con: *mut c_void,
+    source_frame_ref_con: *mut c_void,
     status: OsStatus,
     info_flags: u32,
     sample_buffer: CmSampleBufferRef,
@@ -605,12 +650,20 @@ unsafe extern "C" fn vt_encode_output_callback(
     if output_callback_ref_con.is_null() {
         return;
     }
+    let callback_seq = source_frame_ref_con as usize;
     // SAFETY: `output_callback_ref_con` 指向 `MacVtEncoder::callback_state`，生命周期严格长于会话。
     let state = unsafe { &*output_callback_ref_con.cast::<EncodeCallbackState>() };
     let mut guard = match state.mutex.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
+    if !guard.seq_gate.accept_callback(callback_seq) {
+        debug!(
+            callback_seq,
+            "丢弃 VideoToolbox 迟到旧帧或不匹配的编码回调，防止误唤醒下一帧"
+        );
+        return;
+    }
     guard.ready = true;
     guard.failed = true;
     guard.annexb.clear();
