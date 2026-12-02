@@ -83,11 +83,16 @@ fn light_and_dark_palettes_meet_wcag_aa_contrast_targets() {
             "{mode_label}: danger/popup_surface 对比度不足 ({danger_on_popup:.2})"
         );
 
-        // 性能监控 HUD 文本在半透明暗底上清晰可读 (>= 10.0)
+        // 性能监控 HUD 文本在更通透半透明暗底上清晰可读 (>= 10.0 且透明度控制在 0.40..=0.52)
         let hud_ratio = contrast_ratio(tokens.hud_foreground, tokens.hud_surface);
         assert!(
             hud_ratio >= 10.0,
             "{mode_label}: hud_foreground/hud_surface 对比度不足 ({hud_ratio:.2})"
+        );
+        assert!(
+            (0.40..=0.52).contains(&tokens.hud_surface.a),
+            "{mode_label}: hud_surface 透明度应为通透暗色玻璃 ({:.2})",
+            tokens.hud_surface.a
         );
     }
 }
@@ -162,8 +167,8 @@ fn display_tab_label_hides_win32_device_paths_and_submenu_anchors_to_hovered_row
         scale_percent: 100,
     };
 
-    assert_eq!(display_tab_label(&win_display_1), "显示器 1");
-    assert_eq!(display_tab_label(&win_display_2), "显示器 2");
+    assert_eq!(display_tab_label(&win_display_1), "显示屏 1");
+    assert_eq!(display_tab_label(&win_display_2), "显示屏 2");
     assert_eq!(display_tab_label(&virtual_display), "超级屏");
 
     let theme = ThemeTokens::from_dark(true, px(16.0));
@@ -274,4 +279,62 @@ fn brand_logo_asset_and_assist_pin_formatting_meet_visual_contracts() {
         nndesk_ui::console::quick_assist::parse_assist_share_input("中文设备备注测试");
     assert_eq!(cjk_target, "中文设备备注测试");
     assert_eq!(cjk_pin, None);
+
+    assert_eq!(nndesk_ui::application_title(), "nnDesk");
+}
+
+#[test]
+fn in_memory_bridge_tracks_active_sessions_recent_targets_and_account_lifecycle() {
+    use nndesk_application::ports::storage::AppSettings;
+    use nndesk_domain::{AccessMode, StreamProfile};
+    use nndesk_ui::{InMemoryUiBridge, SessionLaunchRequest, UiAppBridge};
+
+    let local_ep = EndpointIdentity::parse("b87e34129900aabbccddfaae").expect("valid endpoint");
+    let peer_ep = EndpointIdentity::parse("c98f45238811bbccddee0011").expect("valid endpoint");
+    let now = Utc::now();
+    let device = Device::new("bwy-bjb", peer_ep.clone(), DeviceOs::Windows, now).expect("device");
+    let device_id = device.id;
+
+    let bridge = InMemoryUiBridge::new(local_ep, vec![device], Vec::new(), AppSettings::default());
+    assert_eq!(bridge.active_session_count(&device_id), 0);
+    assert!(bridge.focus_device_session(&device_id).is_err());
+
+    bridge
+        .open_session(SessionLaunchRequest {
+            device_id: Some(device_id),
+            target_input: peer_ep.as_str().to_owned(),
+            credential: None,
+            access_mode: AccessMode::FullControl,
+            profile: StreamProfile::balanced(),
+            preferred_display_id: None,
+        })
+        .expect("open session");
+    assert_eq!(bridge.active_session_count(&device_id), 1);
+    assert!(bridge.focus_device_session(&device_id).is_ok());
+    assert!(bridge.disconnect_device_sessions(&device_id).is_ok());
+    assert_eq!(bridge.active_session_count(&device_id), 0);
+
+    // 最近连接持久化读写闭环
+    bridge
+        .save_recent_assist_targets(vec!["nnd1:recent-peer-01".to_owned()])
+        .expect("save recent");
+    assert_eq!(
+        bridge.recent_assist_targets(),
+        vec!["nnd1:recent-peer-01".to_owned()]
+    );
+
+    // 账号登录 / 同步 / 退出与服务器连通性探测闭环
+    assert!(!bridge.account_snapshot().signed_in);
+    let probe = bridge
+        .test_server_connection("https://nndesk.example.com")
+        .expect("probe server");
+    assert!(probe.latency_ms > 0);
+    let logged = bridge
+        .login_account("https://nndesk.example.com", "alice", "secret123")
+        .expect("login");
+    assert!(logged.signed_in);
+    assert_eq!(logged.username.as_deref(), Some("alice"));
+    assert_eq!(bridge.sync_account_devices().expect("sync"), 1);
+    bridge.logout_account().expect("logout");
+    assert!(!bridge.account_snapshot().signed_in);
 }

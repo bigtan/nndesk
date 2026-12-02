@@ -1,0 +1,484 @@
+//! 账号与设备同步视图：支持自建 `nndesk-server` 登录/注册、设备立即同步与退出登录，
+//! 未登录时明示“不登录也可纯局域网 / P2P 票据直接使用 nnDesk”，并提供本机节点 ID 快捷复制。
+//!
+//! @author kongweiguang
+
+use gpui_kit::{
+    AnyElement, Context, FontWeight, SharedString,
+    assets::IconName,
+    component::{
+        Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::Input,
+    },
+    div,
+    prelude::*,
+    px,
+};
+
+use crate::{
+    console::{ConsoleNav, MainConsoleView, NoticeKind, settings_view::SettingsTab},
+    theme::{
+        ThemeTokens,
+        ui_surface::{panel_card, soft_tag, status_dot},
+    },
+};
+
+/// 渲染「账号与同步」主内容区，根据当前登录态清晰切换未登录表单与已登录同步卡片。
+pub fn render(
+    view: &MainConsoleView,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let account = &view.account_snapshot;
+    let body = if account.signed_in {
+        render_signed_in_card(view, theme, cx)
+    } else {
+        render_signed_out_card(view, theme, cx)
+    };
+
+    div()
+        .id("console-pane-account")
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px(theme.metrics.main_padding_x)
+        .py(theme.metrics.main_padding_y)
+        .bg(theme.background)
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(theme.text_title)
+                        .font_weight(FontWeight::BOLD)
+                        .child("账号与同步"),
+                )
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .text_color(theme.muted)
+                        .child("登录自建 nnDesk 服务器以跨设备同步设备簿；不登录也可纯局域网 / P2P 票据直接使用。"),
+                ),
+        )
+        .child(body)
+        .child(render_local_node_identity_card(view, theme, cx))
+        .into_any_element()
+}
+
+/// 渲染未登录态卡片：展示当前自建服务器地址、登录/注册切换表单与安静离线说明。
+fn render_signed_out_card(
+    view: &MainConsoleView,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let register_mode = view.account_register_mode;
+    let server_url = effective_server_url(view);
+    let server_label = if server_url.is_empty() {
+        "尚未配置自建服务器地址".to_owned()
+    } else {
+        server_url.clone()
+    };
+    let error_text = view.account_error.clone();
+
+    panel_card(theme)
+        .bg(theme.surface)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .pb(px(10.0))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(theme.text_xs)
+                                .text_color(theme.subtle)
+                                .child("当前自建服务器"),
+                        )
+                        .child(
+                            div()
+                                .font_family(ThemeTokens::mono_font_family())
+                                .text_size(theme.text_sm)
+                                .text_color(if server_url.is_empty() {
+                                    theme.muted
+                                } else {
+                                    theme.foreground
+                                })
+                                .truncate()
+                                .child(server_label),
+                        ),
+                )
+                .child(
+                    Button::new("account-goto-network-server")
+                        .ghost()
+                        .small()
+                        .label("配置服务器 →")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.settings_tab = SettingsTab::Network;
+                            view.select_nav(ConsoleNav::Settings, cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(theme.text_body)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if register_mode {
+                            "注册新账号"
+                        } else {
+                            "登录自建账号"
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&view.account_username_input)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&view.account_password_input)),
+                        ),
+                )
+                .when_some(error_text, |col, err| {
+                    col.child(
+                        div()
+                            .text_size(theme.text_xs)
+                            .text_color(theme.danger)
+                            .child(err),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .pt(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    Button::new("account-submit-auth")
+                                        .primary()
+                                        .small()
+                                        .label(if register_mode {
+                                            "注册并登录"
+                                        } else {
+                                            "登录"
+                                        })
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            submit_account_auth(view, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("account-toggle-mode")
+                                        .ghost()
+                                        .small()
+                                        .label(if register_mode {
+                                            "已有账号？返回登录"
+                                        } else {
+                                            "注册新账号"
+                                        })
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.account_register_mode =
+                                                !view.account_register_mode;
+                                            view.account_error = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.text_xs)
+                                .text_color(theme.subtle)
+                                .child("不登录也可纯局域网 / P2P 票据使用"),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 渲染已登录态卡片：展示账号名、服务器地址、设备同步状态、`立即同步设备` 与危险 `退出登录`。
+fn render_signed_in_card(
+    view: &MainConsoleView,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let account = &view.account_snapshot;
+    let username = account
+        .username
+        .clone()
+        .unwrap_or_else(|| "已登录用户".to_owned());
+    let server = account.server_url.clone();
+    let sync_line = match &account.last_synced_at {
+        Some(ts) => format!("{} · 最近同步 {}", account.sync_summary, ts),
+        None => account.sync_summary.clone(),
+    };
+
+    panel_card(theme)
+        .bg(theme.surface)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w(px(38.0))
+                                .h(px(38.0))
+                                .rounded_full()
+                                .bg(theme.accent_soft)
+                                .text_color(theme.accent)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(IconName::User).size(px(18.0))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(theme.text_heading)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(username),
+                                        )
+                                        .child(soft_tag(theme, "已登录")),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(ThemeTokens::mono_font_family())
+                                        .text_size(theme.text_xs)
+                                        .text_color(theme.muted)
+                                        .truncate()
+                                        .child(server),
+                                ),
+                        ),
+                )
+                .child(
+                    Button::new("account-logout")
+                        .ghost()
+                        .small()
+                        .label("退出登录")
+                        .on_click(cx.listener(
+                            |view, _, _, cx| match view.bridge.logout_account() {
+                                Ok(()) => {
+                                    view.account_snapshot = view.bridge.account_snapshot();
+                                    view.account_error = None;
+                                    view.show_notice(NoticeKind::Info, "已退出自建服务器账号", cx);
+                                }
+                                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                            },
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .pt(px(10.0))
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .text_color(theme.muted)
+                        .child(sync_line),
+                )
+                .child(
+                    Button::new("account-sync-now")
+                        .primary()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label("立即同步设备")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            match view.bridge.sync_account_devices() {
+                                Ok(count) => {
+                                    view.account_snapshot = view.bridge.account_snapshot();
+                                    view.refresh_snapshots(cx);
+                                    view.show_notice(
+                                        NoticeKind::Success,
+                                        format!("设备簿同步完成，共 {count} 台设备"),
+                                        cx,
+                                    );
+                                }
+                                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                            }
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 渲染底部本机 P2P 节点状态与 `EndpointId` 速览卡片，方便离线直连复制身份标识。
+fn render_local_node_identity_card(
+    view: &MainConsoleView,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let endpoint_full = view.node_status.endpoint_id.as_str().to_owned();
+    let endpoint_short = view.node_status.endpoint_id.short_label();
+    let endpoint_copy = endpoint_full.clone();
+
+    panel_card(theme)
+        .bg(if theme.is_dark() {
+            theme.surface
+        } else {
+            theme.surface_subtle
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("本机 P2P 节点标识"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(theme.text_xs)
+                        .text_color(theme.muted)
+                        .child(status_dot(theme, view.node_status.ready))
+                        .child(SharedString::from(view.node_status.path_summary.clone())),
+                ),
+        )
+        .child(
+            div()
+                .h(px(36.0))
+                .px(px(10.0))
+                .rounded(theme.radius_ctrl)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(ThemeTokens::mono_font_family())
+                        .text_size(theme.text_xs)
+                        .text_color(theme.foreground)
+                        .child(endpoint_full),
+                )
+                .child(
+                    Button::new("account-copy-endpoint")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Copy)
+                        .label("复制")
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.copy_text(
+                                &endpoint_copy,
+                                format!("已复制本机 EndpointId：{endpoint_short}"),
+                                cx,
+                            );
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 统一执行账号登录或注册请求并刷新账号快照与设备簿。
+pub(crate) fn submit_account_auth(view: &mut MainConsoleView, cx: &mut Context<MainConsoleView>) {
+    let server_url = effective_server_url(view);
+    let username = view
+        .account_username_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_owned();
+    let password = view.account_password_input.read(cx).value().to_string();
+    let result = if view.account_register_mode {
+        view.bridge
+            .register_account(&server_url, &username, &password)
+    } else {
+        view.bridge.login_account(&server_url, &username, &password)
+    };
+    match result {
+        Ok(snapshot) => {
+            view.account_snapshot = snapshot;
+            view.account_error = None;
+            view.refresh_snapshots(cx);
+            view.show_notice(
+                NoticeKind::Success,
+                if view.account_register_mode {
+                    "账号注册并登录成功"
+                } else {
+                    "已登录自建服务器账号"
+                },
+                cx,
+            );
+        }
+        Err(err) => {
+            view.account_error = Some(err);
+            cx.notify();
+        }
+    }
+}
+
+/// 获取当前生效的自建服务器地址（优先界面偏好，其次账号快照）。
+fn effective_server_url(view: &MainConsoleView) -> String {
+    let from_prefs = view.ui_prefs.server_url.trim();
+    if !from_prefs.is_empty() {
+        from_prefs.to_owned()
+    } else {
+        view.account_snapshot.server_url.trim().to_owned()
+    }
+}

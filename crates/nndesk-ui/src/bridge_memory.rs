@@ -4,7 +4,7 @@
 //!
 //! @author kongweiguang
 
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 
 use chrono::Utc;
 use nndesk_application::{
@@ -20,25 +20,36 @@ use nndesk_domain::{
     TransportPathKind,
 };
 
-use super::{LocalNodeStatus, SessionLaunchRequest, TransferProgressItem, UiAppBridge};
+use super::{
+    AccountSessionSnapshot, LocalNodeStatus, ServerProbeResult, SessionLaunchRequest,
+    TransferProgressItem, UiAppBridge, UiExtraPreferences,
+};
+
+#[path = "bridge_memory_ext.rs"]
+mod ext;
 
 /// 内存态主控制台桥接实现，支持断言剪贴板、会话发起及设置乐观锁错误路径。
 pub struct InMemoryUiBridge {
     state: Mutex<InMemoryBridgeState>,
 }
 
-struct InMemoryBridgeState {
-    node_status: LocalNodeStatus,
-    share_ticket: String,
-    temporary_pin: String,
-    pin_counter: u32,
-    devices: Vec<Device>,
-    lan_peers: Vec<DiscoveredLanPeer>,
-    transfers: Vec<TransferProgressItem>,
-    settings: AppSettings,
-    last_copied: Option<String>,
-    launched_sessions: Vec<SessionLaunchRequest>,
-    fail_next_settings_save: Option<String>,
+pub(super) struct InMemoryBridgeState {
+    pub(super) node_status: LocalNodeStatus,
+    pub(super) share_ticket: String,
+    pub(super) temporary_pin: String,
+    pub(super) pin_counter: u32,
+    pub(super) devices: Vec<Device>,
+    pub(super) lan_peers: Vec<DiscoveredLanPeer>,
+    pub(super) transfers: Vec<TransferProgressItem>,
+    pub(super) settings: AppSettings,
+    pub(super) last_copied: Option<String>,
+    pub(super) launched_sessions: Vec<SessionLaunchRequest>,
+    pub(super) active_sessions: HashMap<DeviceId, usize>,
+    pub(super) recent_assist_targets: Vec<String>,
+    pub(super) account: AccountSessionSnapshot,
+    pub(super) ui_prefs: UiExtraPreferences,
+    pub(super) unattended_password_configured: bool,
+    pub(super) fail_next_settings_save: Option<String>,
 }
 
 impl InMemoryUiBridge {
@@ -62,6 +73,11 @@ impl InMemoryUiBridge {
                 settings,
                 last_copied: None,
                 launched_sessions: Vec::new(),
+                active_sessions: HashMap::new(),
+                recent_assist_targets: Vec::new(),
+                account: AccountSessionSnapshot::default(),
+                ui_prefs: UiExtraPreferences::default(),
+                unattended_password_configured: false,
                 fail_next_settings_save: None,
             }),
         }
@@ -202,7 +218,7 @@ impl UiAppBridge for InMemoryUiBridge {
         Ok(draft)
     }
 
-    /// 记录会话发起请求，确保 UI 发起链路具备可断言回执。
+    /// 记录会话发起请求并累计设备活跃会话计数，确保 UI 发起与连接态具备可断言闭环。
     fn open_session(&self, request: SessionLaunchRequest) -> Result<(), String> {
         if request.target_input.trim().is_empty() && request.device_id.is_none() {
             return Err("请输入对端 EndpointId 或协助票据".to_owned());
@@ -211,6 +227,9 @@ impl UiAppBridge for InMemoryUiBridge {
             .state
             .lock()
             .map_err(|_| "内部状态锁不可用".to_owned())?;
+        if let Some(device_id) = request.device_id {
+            *guard.active_sessions.entry(device_id).or_insert(0) += 1;
+        }
         guard.launched_sessions.push(request);
         Ok(())
     }
@@ -466,5 +485,143 @@ impl UiAppBridge for InMemoryUiBridge {
         };
         guard.transfers.push(item.clone());
         Ok(item)
+    }
+
+    /// 返回指定设备在内存桥接中的活跃会话数。
+    fn active_session_count(&self, device_id: &DeviceId) -> usize {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.active_sessions.get(device_id).copied())
+            .unwrap_or(0)
+    }
+
+    /// 模拟前置聚焦已有远控窗口，存在活跃会话时返回成功。
+    fn focus_device_session(&self, device_id: &DeviceId) -> Result<(), String> {
+        let count = self.active_session_count(device_id);
+        if count == 0 {
+            return Err("当前未找到该设备的活跃远控窗口".to_owned());
+        }
+        Ok(())
+    }
+
+    /// 断开并清零指定设备的内存活跃会话计数。
+    fn disconnect_device_sessions(&self, device_id: &DeviceId) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        if guard.active_sessions.remove(device_id).unwrap_or(0) == 0 {
+            return Err("当前无活跃远控会话可断开".to_owned());
+        }
+        Ok(())
+    }
+
+    /// 读取内存保存的最近远程协助目标列表。
+    fn recent_assist_targets(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|guard| guard.recent_assist_targets.clone())
+            .unwrap_or_default()
+    }
+
+    /// 写入内存最近远程协助目标列表，便于断言持久化调用链。
+    fn save_recent_assist_targets(&self, targets: Vec<String>) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        guard.recent_assist_targets = targets;
+        Ok(())
+    }
+
+    /// 返回内存态账号登录与同步快照。
+    fn account_snapshot(&self) -> AccountSessionSnapshot {
+        self.state
+            .lock()
+            .map(|guard| guard.account.clone())
+            .unwrap_or_default()
+    }
+
+    /// 校验服务器地址、用户名与密码并建立内存态账号会话。
+    fn login_account(
+        &self,
+        server_url: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<AccountSessionSnapshot, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        ext::login_account(&mut guard, server_url, username, password)
+    }
+
+    /// 校验字段并在内存态完成新账号注册登录。
+    fn register_account(
+        &self,
+        server_url: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<AccountSessionSnapshot, String> {
+        if password.len() < 6 {
+            return Err("密码长度至少为 6 位".to_owned());
+        }
+        self.login_account(server_url, username, password)
+    }
+
+    /// 退出内存态账号会话并恢复未登录状态。
+    fn logout_account(&self) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        ext::logout_account(&mut guard);
+        Ok(())
+    }
+
+    /// 模拟立即同步账号下设备并返回已同步设备数。
+    fn sync_account_devices(&self) -> Result<usize, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        ext::sync_account_devices(&mut guard)
+    }
+
+    /// 校验自建服务器地址格式并返回模拟探测延迟。
+    fn test_server_connection(&self, server_url: &str) -> Result<ServerProbeResult, String> {
+        ext::test_server_connection(server_url)
+    }
+
+    /// 读取内存态扩展界面偏好。
+    fn ui_preferences(&self) -> UiExtraPreferences {
+        self.state
+            .lock()
+            .map(|guard| guard.ui_prefs.clone())
+            .unwrap_or_default()
+    }
+
+    /// 保存内存态扩展界面偏好，并同步未登录快照中的服务器地址。
+    fn save_ui_preferences(&self, prefs: UiExtraPreferences) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        ext::save_ui_preferences(&mut guard, prefs);
+        Ok(())
+    }
+
+    /// 校验并记录无人值守固定密码已配置状态（绝不保留明文）。
+    fn set_unattended_password(&self, password: &str) -> Result<(), String> {
+        if password.len() < 6 {
+            return Err("无人值守密码长度至少为 6 位".to_owned());
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        guard.unattended_password_configured = true;
+        Ok(())
     }
 }

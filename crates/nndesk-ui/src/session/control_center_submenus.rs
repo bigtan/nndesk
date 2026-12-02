@@ -296,13 +296,21 @@ pub fn render_submenu(
                 )
                 .child(popup_divider(theme))
                 .child(
-                    submenu_option_row("sub-more-restart", theme, "重启远端设备…", false, false)
+                    submenu_option_row("sub-more-restart", theme, "重启远端设备…", false, true)
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.close_control_center(cx);
-                            match view.bridge.send_power_action(RemotePowerAction::Restart) {
-                                Ok(()) => view.show_banner_note("已发送远端重启请求", cx),
-                                Err(err) => view.show_banner_note(err, cx),
-                            }
+                            view.release_input_guard(cx);
+                            view.pending_power_confirm = Some(RemotePowerAction::Restart);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    submenu_option_row("sub-more-shutdown", theme, "关闭远端设备…", false, true)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.close_control_center(cx);
+                            view.release_input_guard(cx);
+                            view.pending_power_confirm = Some(RemotePowerAction::Shutdown);
+                            cx.notify();
                         })),
                 )
                 .child(

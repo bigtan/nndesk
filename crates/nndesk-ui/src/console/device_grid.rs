@@ -167,17 +167,7 @@ fn render_device_list_row(
     let online = device.status == DeviceStatus::Online;
     let name = device.name.clone();
     let spec = device_spec_summary(device);
-    let route_tag = if is_local {
-        Some("本机")
-    } else if !online {
-        None
-    } else if device.discovery_source == DeviceDiscoverySource::LanMdns
-        || !device.lan_addresses.is_empty()
-    {
-        Some("LAN")
-    } else {
-        Some("P2P")
-    };
+    let route_tag = if is_local { Some("本机") } else { None };
     let stable_id = SharedString::from(format!("device-list-row-{id}"));
 
     div()

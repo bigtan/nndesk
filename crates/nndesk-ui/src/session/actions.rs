@@ -22,6 +22,8 @@ impl RemoteSessionView {
         if self.control_center.open {
             self.close_control_center(cx);
         } else {
+            self.display_picker_open = false;
+            self.security_popover_open = false;
             self.release_input_guard(cx);
             self.control_center.open_menu();
             self.fullscreen_hud.set_menu_open(true);
@@ -245,11 +247,15 @@ impl RemoteSessionView {
         }
     }
 
-    /// 热更新串流画质、编码器、声音或外设策略并反馈真实结果。
+    /// 热更新串流画质、编码器、声音或外设策略并反馈真实结果；切换光标模式时重置相对锁鼠锚点。
     pub(crate) fn apply_profile(&mut self, profile: StreamProfile, cx: &mut Context<Self>) {
+        let cursor_changed = self.snapshot.profile.cursor_mode != profile.cursor_mode;
         match self.bridge.update_profile(profile.clone()) {
             Ok(()) => {
                 self.snapshot.profile = profile;
+                if cursor_changed {
+                    self.input_bridge.reset_relative_anchor();
+                }
                 self.show_banner_note("串流配置已热切换生效", cx);
             }
             Err(err) => self.show_banner_note(err, cx),
@@ -353,20 +359,31 @@ impl RemoteSessionView {
         }
     }
 
-    /// 触发断开会话并在设置了断开自动锁屏时先行发送锁屏指令。
-    pub(crate) fn disconnect_session(&mut self, reason: &str, cx: &mut Context<Self>) {
+    /// 原子触发断开会话并可选执行断开前自动锁屏，消除前端串行发送的并发竞态。
+    pub(crate) fn disconnect_session(&mut self, _reason: &str, cx: &mut Context<Self>) {
         self.release_input_guard(cx);
-        if self.lock_on_disconnect && self.can_control_remote() {
-            let _ = self.bridge.send_power_action(RemotePowerAction::LockScreen);
-        }
-        if let Err(err) = self.bridge.disconnect(reason) {
+        let lock_before_disconnect = self.lock_on_disconnect && self.can_control_remote();
+        if let Err(err) = self
+            .bridge
+            .disconnect_with_auto_lock(lock_before_disconnect)
+        {
             self.show_banner_note(err, cx);
         }
     }
 
-    /// 处理鼠标移动：映射到归一化坐标并按权限门控发送。
+    /// 处理鼠标移动：桌面模式映射绝对归一化坐标，游戏锁鼠模式计算相对位移 `(dx, dy)` 并透传。
     pub(crate) fn handle_mouse_move(&mut self, position: Point<Pixels>, _cx: &mut Context<Self>) {
-        if !self.is_streaming() {
+        if !self.is_streaming() || self.pending_power_confirm.is_some() {
+            return;
+        }
+        if self.snapshot.profile.cursor_mode == CursorMode::GameRelativeLocked {
+            if let Some((dx, dy)) = self.input_bridge.on_relative_mouse_move(
+                f32::from(position.x),
+                f32::from(position.y),
+                self.snapshot.access_mode,
+            ) {
+                let _ = self.bridge.send_mouse_relative(dx, dy);
+            }
             return;
         }
         let Some(coord) = map_window_point(self, position) else {
@@ -408,13 +425,57 @@ impl RemoteSessionView {
         }
     }
 
-    /// 处理键盘按下：控制中心展开时优先服务菜单键盘导航，否则先检本地保留快捷键再透传远端。
+    /// 处理在画布外抬起的鼠标按钮：仅释放曾经在画布内按下的拖拽按钮，绝不截断顶栏等外部 UI 点击事件冒泡。
+    pub(crate) fn handle_mouse_button_out(
+        &mut self,
+        button: MouseButton,
+        position: Point<Pixels>,
+        _cx: &mut Context<Self>,
+    ) {
+        if !self.is_streaming() {
+            return;
+        }
+        let coord = map_window_point(self, position);
+        let display_id = self.snapshot.active_display_id.unwrap_or(0);
+        if let Some(event) = self.input_bridge.on_mouse_button(
+            button,
+            KeyState::Released,
+            display_id,
+            coord,
+            self.snapshot.access_mode,
+        ) {
+            let _ = self.bridge.send_reliable_input(event);
+        }
+    }
+
+    /// 处理键盘按下：危险电源确认弹层或控制中心展开时优先服务本地交互，否则先检保留快捷键再透传远端。
     pub(crate) fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_power_confirm.is_some() {
+            let key = event.keystroke.key.to_ascii_lowercase();
+            if matches!(key.as_str(), "escape" | "esc") {
+                self.pending_power_confirm = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if (self.display_picker_open || self.security_popover_open)
+            && matches!(
+                event.keystroke.key.to_ascii_lowercase().as_str(),
+                "escape" | "esc"
+            )
+        {
+            self.display_picker_open = false;
+            self.security_popover_open = false;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if self.control_center.open && self.handle_control_center_key(event, window, cx) {
             return;
         }

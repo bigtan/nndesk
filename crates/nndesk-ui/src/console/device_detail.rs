@@ -1,6 +1,6 @@
-//! 设备详情页主视图：状态行、`⋮` 上下文菜单、一体化 Hero 卡引用与快速启动预设栅格。
+//! 设备详情页主视图：极简状态行、`⋮` 干净三项设备操作菜单与舒展的一体化 Hero 卡。
 //!
-//! 精确对齐 `design.md` §2.1 与交互原型布局比例，所有色值仅从 `ThemeTokens` 读取。
+//! 去除设备头冗余技术徽标与下方快捷场景卡片，让 Hero 预览卡与 5 格动作条成为主视图舒展克制的绝对主角。
 //!
 //! @author kongweiguang
 
@@ -13,28 +13,20 @@ use gpui_kit::{
     px,
 };
 use nndesk_application::RemotePowerAction;
-use nndesk_domain::{
-    AccessMode, ChromaSubsampling, ColorDepth, Device, DeviceId, DeviceStatus, QuickLaunchPreset,
-    StreamProfile,
-};
-use uuid::Uuid;
+use nndesk_domain::{AccessMode, Device, DeviceId, DeviceStatus, StreamProfile};
 
 use crate::{
-    console::{
-        MainConsoleView, NoticeKind,
-        device_grid::{device_codec_badge, device_path_badge, device_spec_summary},
-        device_hero::render_hero_card,
-    },
+    console::{MainConsoleView, NoticeKind, device_hero::render_hero_card, modals::ConsoleModal},
     theme::{
         ThemeTokens,
         ui_popup::{menu_item_row, popup_divider, popup_surface},
-        ui_surface::{empty_state, mono_meta_badge, section_header, soft_tag, status_pill},
+        ui_surface::{empty_state, status_pill},
     },
 };
 
 pub use crate::console::device_grid::render_device_grid;
 
-/// 渲染单台选中设备的详情主内容区。
+/// 渲染单台选中设备的极简详情主内容区（仅含状态行 + 一体化 Hero 预览卡与 5 格动作条）。
 pub fn render_device_detail(
     view: &MainConsoleView,
     device_id: DeviceId,
@@ -60,9 +52,7 @@ pub fn render_device_detail(
     };
 
     let online = device.status == DeviceStatus::Online;
-    let route_badge = device_path_badge(device);
-    let codec_badge = device_codec_badge(device);
-    let spec_summary = device_spec_summary(device);
+    let active_sessions = view.bridge.active_session_count(&device.id);
     let default_profile = device.default_profile.clone();
 
     div()
@@ -89,8 +79,7 @@ pub fn render_device_detail(
             view,
             device,
             online,
-            route_badge,
-            codec_badge,
+            active_sessions,
             theme,
             cx,
         ))
@@ -98,30 +87,25 @@ pub fn render_device_detail(
             view,
             device,
             online,
-            spec_summary,
+            active_sessions,
             default_profile,
             theme,
             cx,
         ))
-        .child(render_quick_launch_section(device, theme, cx))
         .into_any_element()
 }
 
-/// 渲染设备顶部状态行：状态胶囊 + 设备名 + `⋮` 上下文菜单触发器 + 右侧路径/编解码轻徽标。
+/// 渲染设备顶部极简状态行：在线/离线状态胶囊 + 设备名 + `⋮` 上下文菜单触发器，右侧彻底留白保持呼吸感。
 fn render_device_header(
     view: &MainConsoleView,
     device: &Device,
     online: bool,
-    route_badge: String,
-    codec_badge: String,
+    active_sessions: usize,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let device_id = device.id;
-    let endpoint_str = device.endpoint_id.as_str().to_owned();
-    let endpoint_short = device.endpoint_id.short_label();
-    let favorite = device.favorite;
-    let has_wol = device.wol.is_some();
+    let device_name = device.name.clone();
 
     div()
         .relative()
@@ -146,7 +130,7 @@ fn render_device_header(
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme.foreground)
                         .truncate()
-                        .child(device.name.clone()),
+                        .child(device_name.clone()),
                 )
                 .child(
                     div()
@@ -170,22 +154,11 @@ fn render_device_header(
                         .child(Icon::new(IconName::EllipsisVertical).small()),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .flex_shrink_0()
-                .child(mono_meta_badge(theme, route_badge))
-                .child(mono_meta_badge(theme, codec_badge)),
-        )
         .when(view.device_menu_open, |header| {
             header.child(render_device_context_menu(
                 device_id,
-                endpoint_str,
-                endpoint_short,
-                favorite,
-                has_wol,
+                device_name,
+                active_sessions,
                 theme,
                 cx,
             ))
@@ -193,16 +166,17 @@ fn render_device_header(
         .into_any_element()
 }
 
-/// 渲染设备标题旁 `⋮` 弹出菜单（复制 EndpointId / 收藏 / 局域网唤醒 / 锁屏 / 移除设备）。
+/// 渲染设备标题旁 `⋮` 干净三项弹出菜单：`刷新` / `重命名` / `删除设备`（远控活跃时置灰禁止误删）。
 fn render_device_context_menu(
     device_id: DeviceId,
-    endpoint_str: String,
-    endpoint_short: String,
-    favorite: bool,
-    has_wol: bool,
+    device_name: String,
+    active_sessions: usize,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
+    let delete_disabled = active_sessions > 0;
+    let rename_name = device_name.clone();
+
     div()
         .id("device-context-menu-popover")
         .absolute()
@@ -210,79 +184,145 @@ fn render_device_context_menu(
         .left(px(120.0))
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(
-            popup_surface(theme, px(224.0))
+            popup_surface(theme, px(176.0))
                 .child(
                     menu_item_row(
-                        "dev-menu-copy-id",
+                        "dev-menu-refresh",
                         theme,
-                        IconName::Copy,
-                        "复制 EndpointId",
+                        IconName::RefreshCw,
+                        "刷新",
+                        None,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.device_menu_open = false;
+                        view.refresh_snapshots(cx);
+                        view.show_notice(NoticeKind::Info, "已刷新设备与局域网列表", cx);
+                    })),
+                )
+                .child(
+                    menu_item_row(
+                        "dev-menu-rename",
+                        theme,
+                        IconName::Pencil,
+                        "重命名",
+                        None,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.device_menu_open = false;
+                        view.open_rename_modal(device_id, &rename_name, window, cx);
+                    })),
+                )
+                .child(popup_divider(theme))
+                .child(
+                    menu_item_row(
+                        "dev-menu-remove",
+                        theme,
+                        IconName::Trash,
+                        if delete_disabled {
+                            "删除设备（远控中）"
+                        } else {
+                            "删除设备"
+                        },
+                        None,
+                        false,
+                        !delete_disabled,
+                    )
+                    .when(delete_disabled, |row| row.opacity(0.45))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.device_menu_open = false;
+                        if delete_disabled {
+                            view.show_notice(
+                                NoticeKind::Info,
+                                "该设备正在远控中，请先断开远控后再删除",
+                                cx,
+                            );
+                        } else {
+                            view.active_modal = Some(ConsoleModal::ConfirmDeleteDevice {
+                                device_id,
+                                device_name: device_name.clone(),
+                            });
+                            cx.notify();
+                        }
+                    })),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 渲染 Hero 第 5 格 `⊞ 更多` 实用设备操作菜单；重启/关机危险操作必经二次确认浮层后才执行。
+pub(crate) fn render_more_actions_popover(
+    device_id: DeviceId,
+    device_name: String,
+    default_profile: StreamProfile,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let restart_name = device_name.clone();
+
+    div()
+        .id("hero-more-menu-popover")
+        .absolute()
+        .right(px(8.0))
+        .bottom(px(52.0))
+        .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        .child(
+            popup_surface(theme, px(216.0))
+                .child(
+                    menu_item_row(
+                        "hero-more-files",
+                        theme,
+                        IconName::FolderOpen,
+                        "文件传输",
                         None,
                         false,
                         false,
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.device_menu_open = false;
-                        view.copy_text(
-                            &endpoint_str,
-                            format!("已复制设备 EndpointId：{endpoint_short}"),
+                        view.more_actions_open = false;
+                        view.open_file_drawer(device_id, cx);
+                    })),
+                )
+                .child(
+                    menu_item_row(
+                        "hero-more-viewonly",
+                        theme,
+                        IconName::Eye,
+                        "观看模式",
+                        None,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.more_actions_open = false;
+                        view.launch_device_session(
+                            device_id,
+                            AccessMode::ViewOnly,
+                            default_profile.clone(),
+                            None,
                             cx,
                         );
                     })),
                 )
                 .child(
                     menu_item_row(
-                        "dev-menu-toggle-fav",
+                        "hero-more-terminal",
                         theme,
-                        IconName::Star,
-                        if favorite {
-                            "取消收藏设备"
-                        } else {
-                            "加入收藏设备"
-                        },
+                        IconName::SquareTerminal,
+                        "终端",
                         None,
                         false,
                         false,
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.device_menu_open = false;
-                        match view.bridge.toggle_favorite(device_id) {
-                            Ok(updated) => {
-                                view.refresh_snapshots(cx);
-                                view.show_notice(
-                                    NoticeKind::Success,
-                                    if updated.favorite {
-                                        "已加入收藏设备"
-                                    } else {
-                                        "已取消收藏"
-                                    },
-                                    cx,
-                                );
-                            }
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        }
-                    })),
-                )
-                .child(
-                    menu_item_row(
-                        "dev-menu-wol",
-                        theme,
-                        IconName::Wifi,
-                        if has_wol {
-                            "局域网唤醒 (WoL)"
-                        } else {
-                            "局域网唤醒（未配置 MAC）"
-                        },
-                        None,
-                        false,
-                        false,
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.device_menu_open = false;
-                        match view.bridge.wake_device(device_id) {
+                        view.more_actions_open = false;
+                        match view.bridge.open_terminal(device_id) {
                             Ok(()) => view.show_notice(
                                 NoticeKind::Success,
-                                "已发送 Wake-on-LAN 唤醒魔术包",
+                                "已通过独立 QUIC 批量流打开远端终端",
                                 cx,
                             ),
                             Err(err) => view.show_notice(NoticeKind::Error, err, cx),
@@ -291,23 +331,22 @@ fn render_device_context_menu(
                 )
                 .child(
                     menu_item_row(
-                        "dev-menu-lock",
+                        "hero-more-port",
                         theme,
-                        IconName::Shield,
-                        "锁定远端屏幕",
+                        IconName::Network,
+                        "端口映射",
                         None,
                         false,
                         false,
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.device_menu_open = false;
-                        match view
-                            .bridge
-                            .send_power_action(device_id, RemotePowerAction::LockScreen)
-                        {
-                            Ok(()) => {
-                                view.show_notice(NoticeKind::Info, "已向远端发送锁屏指令", cx)
-                            }
+                        view.more_actions_open = false;
+                        match view.bridge.open_port_forward(device_id) {
+                            Ok(()) => view.show_notice(
+                                NoticeKind::Info,
+                                "端口映射面板已打开：支持 TCP/UDP 经 Iroh 安全转发",
+                                cx,
+                            ),
                             Err(err) => view.show_notice(NoticeKind::Error, err, cx),
                         }
                     })),
@@ -315,205 +354,64 @@ fn render_device_context_menu(
                 .child(popup_divider(theme))
                 .child(
                     menu_item_row(
-                        "dev-menu-remove",
+                        "hero-more-wol",
                         theme,
-                        IconName::X,
-                        "移除此设备",
+                        IconName::Wifi,
+                        "远程开机 (WoL)",
+                        None,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.more_actions_open = false;
+                        match view.bridge.wake_device(device_id) {
+                            Ok(()) => {
+                                view.show_notice(NoticeKind::Success, "已发送局域网唤醒魔术包", cx)
+                            }
+                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                        }
+                    })),
+                )
+                .child(
+                    menu_item_row(
+                        "hero-more-restart",
+                        theme,
+                        IconName::RotateCw,
+                        "重启远端设备…",
                         None,
                         false,
                         true,
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.device_menu_open = false;
-                        match view.bridge.remove_device(device_id) {
-                            Ok(()) => {
-                                view.refresh_snapshots(cx);
-                                view.show_notice(NoticeKind::Info, "已从设备簿移除该设备", cx);
-                            }
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        }
+                        view.more_actions_open = false;
+                        view.active_modal = Some(ConsoleModal::ConfirmPowerAction {
+                            device_id,
+                            device_name: restart_name.clone(),
+                            action: RemotePowerAction::Restart,
+                        });
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    menu_item_row(
+                        "hero-more-shutdown",
+                        theme,
+                        IconName::Power,
+                        "关闭远端设备…",
+                        None,
+                        false,
+                        true,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.more_actions_open = false;
+                        view.active_modal = Some(ConsoleModal::ConfirmPowerAction {
+                            device_id,
+                            device_name: device_name.clone(),
+                            action: RemotePowerAction::Shutdown,
+                        });
+                        cx.notify();
                     })),
                 ),
         )
         .into_any_element()
-}
-
-/// 渲染快速启动预设栅格（绑定真实 `StreamProfile`）与虚线 `+ 添加预设` 槽位。
-fn render_quick_launch_section(
-    device: &Device,
-    theme: ThemeTokens,
-    cx: &mut Context<MainConsoleView>,
-) -> AnyElement {
-    let device_id = device.id;
-    let presets: Vec<QuickLaunchPreset> = if device.presets.is_empty() {
-        default_quick_launch_presets()
-    } else {
-        device.presets.clone()
-    };
-
-    let card_bg = if theme.is_dark() {
-        theme.surface
-    } else {
-        theme.surface_subtle
-    };
-    let card_hover_bg = if theme.is_dark() {
-        theme.hover
-    } else {
-        theme.surface
-    };
-
-    let mut grid = div().flex().flex_wrap().gap(px(12.0));
-    for preset in presets {
-        let preset_clone = preset.clone();
-        let tag = preset_badge(&preset.profile);
-        let stable_id = SharedString::from(format!("quick-preset-{}", preset.id));
-        grid = grid.child(
-            div()
-                .id(stable_id)
-                .flex_1()
-                .min_w(px(180.0))
-                .p(px(14.0))
-                .rounded(theme.radius_panel)
-                .border_1()
-                .border_color(if theme.is_dark() {
-                    theme.border_strong
-                } else {
-                    theme.border
-                })
-                .bg(card_bg)
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .hover(move |style| style.border_color(theme.accent).bg(card_hover_bg))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.launch_preset(device_id, &preset_clone, cx);
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(theme.text_sm)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .truncate()
-                                .child(preset.name),
-                        )
-                        .child(soft_tag(theme, tag)),
-                )
-                .child(
-                    div()
-                        .font_family(ThemeTokens::mono_font_family())
-                        .text_size(px(11.5))
-                        .text_color(theme.muted)
-                        .truncate()
-                        .child(preset.description),
-                ),
-        );
-    }
-
-    let next_index = device.presets.len() + 1;
-    grid = grid.child(
-        div()
-            .id("quick-launch-add-preset")
-            .flex_1()
-            .min_w(px(160.0))
-            .min_h(px(76.0))
-            .rounded(theme.radius_panel)
-            .border_1()
-            .border_dashed()
-            .border_color(theme.border_strong)
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(6.0))
-            .cursor_pointer()
-            .text_size(px(12.5))
-            .text_color(theme.muted)
-            .hover(move |style| {
-                style
-                    .border_color(theme.accent)
-                    .bg(theme.accent_soft)
-                    .text_color(theme.accent)
-            })
-            .on_click(cx.listener(move |view, _, _, cx| {
-                let new_preset = QuickLaunchPreset {
-                    id: Uuid::new_v4(),
-                    name: format!("均衡场景 #{next_index}"),
-                    description: "HEVC 60Hz · 25Mbps · 剪贴板同步".to_owned(),
-                    profile: StreamProfile::balanced(),
-                    preferred_display_id: None,
-                    access_mode: AccessMode::FullControl,
-                };
-                match view.bridge.upsert_preset(device_id, new_preset) {
-                    Ok(_) => {
-                        view.refresh_snapshots(cx);
-                        view.show_notice(NoticeKind::Success, "已新增快速启动预设", cx);
-                    }
-                    Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                }
-            }))
-            .child(
-                div()
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded_full()
-                    .bg(theme.hover)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(Icon::new(IconName::Plus).small()),
-            )
-            .child("添加预设"),
-    );
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(section_header(
-            theme,
-            "快捷场景",
-            Some(SharedString::from("绑定串流参数预设，一键直达")),
-        ))
-        .child(grid)
-        .into_any_element()
-}
-
-/// 生成内置默认串流快捷场景，专注画质与键鼠配置、不做商业化应用启动器。
-fn default_quick_launch_presets() -> Vec<QuickLaunchPreset> {
-    vec![
-        QuickLaunchPreset {
-            id: Uuid::from_u128(1),
-            name: "高刷游戏 144Hz".to_owned(),
-            description: "HEVC · 144Hz · 相对锁鼠".to_owned(),
-            profile: StreamProfile::high_refresh_game(),
-            preferred_display_id: None,
-            access_mode: AccessMode::FullControl,
-        },
-        QuickLaunchPreset {
-            id: Uuid::from_u128(2),
-            name: "真彩办公 4:4:4".to_owned(),
-            description: "HEVC 4:4:4 · 60Hz · 剪贴板同步".to_owned(),
-            profile: StreamProfile::office_true_color(),
-            preferred_display_id: None,
-            access_mode: AccessMode::FullControl,
-        },
-    ]
-}
-
-/// 生成预设卡片右上角紧凑特性标签。
-fn preset_badge(profile: &StreamProfile) -> String {
-    if profile.chroma == ChromaSubsampling::Yuv444 {
-        "4:4:4".to_owned()
-    } else if profile.color_depth == ColorDepth::Bit10 {
-        "HDR".to_owned()
-    } else {
-        format!("{}Hz", profile.target_fps)
-    }
 }

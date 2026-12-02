@@ -14,10 +14,11 @@ pub mod session;
 pub mod theme;
 
 pub use bridge::{
-    InMemoryUiBridge, LocalNodeStatus, SessionCommandBridge, SessionLaunchRequest,
-    TransferProgressItem, UiAppBridge,
+    AccountSessionSnapshot, AssistAuthMode, InMemoryUiBridge, LocalNodeStatus, MacKeyMapping,
+    MacModifierTarget, ServerProbeResult, SessionCommandBridge, SessionLaunchRequest,
+    TransferProgressItem, UiAppBridge, UiExtraPreferences,
 };
-pub use console::{ConsoleNav, MainConsoleView};
+pub use console::{ConsoleNav, MainConsoleView, settings_view::SettingsTab};
 pub use session::{
     RemoteSessionView,
     fullscreen_hud::{FULLSCREEN_INITIAL_REVEAL_DURATION, FullscreenHudState},
@@ -35,5 +36,5 @@ pub use theme::{
 
 /// 返回界面层对齐的默认窗口基础标题，供桌面端组合根校验依赖接线与窗口标题。
 pub fn application_title() -> &'static str {
-    "NNDesk"
+    "nnDesk"
 }

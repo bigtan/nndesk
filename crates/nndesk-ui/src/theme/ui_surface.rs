@@ -114,24 +114,69 @@ pub fn status_dot(theme: ThemeTokens, online: bool) -> Div {
         })
 }
 
-/// 渲染侧栏与设备卡片的 `20px` 操作系统字母徽标（`W` / `M` / `L` / `?`）。
+/// 渲染侧栏、设备清单与局域网列表的 `20px` 原创几何系统图标（Windows 四宫格 / macOS 极简显示器 / Linux 终端，离线态柔和灰）。
 pub fn os_badge(theme: ThemeTokens, os: DeviceOs, online: bool) -> Div {
-    let (label, bg) = if !online {
-        let code = match os {
-            DeviceOs::Windows => "W",
-            DeviceOs::MacOs => "M",
-            DeviceOs::Linux => "L",
-            DeviceOs::Unknown => "?",
-        };
-        (code, theme.os_offline)
+    let bg = if !online {
+        theme.os_offline
     } else {
         match os {
-            DeviceOs::Windows => ("W", theme.os_windows),
-            DeviceOs::MacOs => ("M", theme.os_macos),
-            DeviceOs::Linux => ("L", theme.os_linux),
-            DeviceOs::Unknown => ("?", theme.muted),
+            DeviceOs::Windows => theme.os_windows,
+            DeviceOs::MacOs => theme.os_macos,
+            DeviceOs::Linux => theme.os_linux,
+            DeviceOs::Unknown => theme.muted,
         }
     };
+    let fg = theme.primary_foreground;
+    let glyph: AnyElement = match os {
+        DeviceOs::Windows => {
+            let pane = || div().w(px(4.5)).h(px(4.5)).rounded(px(1.0)).bg(fg);
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(1.5))
+                        .child(pane())
+                        .child(pane()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(1.5))
+                        .child(pane())
+                        .child(pane()),
+                )
+                .into_any_element()
+        }
+        DeviceOs::MacOs => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .w(px(12.0))
+                    .h(px(8.5))
+                    .rounded(px(1.8))
+                    .border(px(1.4))
+                    .border_color(fg),
+            )
+            .child(div().w(px(2.0)).h(px(1.5)).bg(fg))
+            .child(div().w(px(6.5)).h(px(1.4)).rounded_full().bg(fg))
+            .into_any_element(),
+        DeviceOs::Linux => Icon::new(IconName::SquareTerminal)
+            .size(px(12.0))
+            .text_color(fg)
+            .into_any_element(),
+        DeviceOs::Unknown => Icon::new(IconName::Monitor)
+            .size(px(11.5))
+            .text_color(fg)
+            .into_any_element(),
+    };
+
     div()
         .w(px(20.0))
         .h(px(20.0))
@@ -141,10 +186,7 @@ pub fn os_badge(theme: ThemeTokens, os: DeviceOs, online: bool) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .text_color(theme.primary_foreground)
-        .text_size(px(10.0))
-        .font_weight(FontWeight::BOLD)
-        .child(label)
+        .child(glyph)
 }
 
 /// 渲染轻量强调标签（如侧栏 `LAN` / `P2P` 或预设 `144Hz` / `4:4:4`）。

@@ -15,6 +15,7 @@ use gpui_kit::{
     prelude::*,
     px,
 };
+use nndesk_application::RemotePowerAction;
 use nndesk_domain::SessionPhase;
 
 use crate::{session::RemoteSessionView, theme::ThemeTokens};
@@ -106,6 +107,135 @@ pub fn render_uac_warning_bar(theme: ThemeTokens) -> AnyElement {
                 .text_color(theme.foreground)
                 .shadow_md()
                 .child("远端处于安全桌面 (UAC)，需安装并启用系统服务以继续控制"),
+        )
+        .into_any_element()
+}
+
+/// 渲染会话窗口内危险电源操作（重启/关机）二次确认弹层，确认后才向远端下发真实指令。
+pub fn render_power_confirm_overlay(
+    view: &RemoteSessionView,
+    action: RemotePowerAction,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    let device_name = view.device_name.clone();
+    let (title, body, confirm_label, sent_msg) = match action {
+        RemotePowerAction::Restart => (
+            "确认重启远端设备",
+            format!(
+                "即将向「{device_name}」下发系统重启指令，远端未保存的工作可能会丢失并暂时断开本次远控。"
+            ),
+            "确认重启",
+            "已向远端发送重启指令",
+        ),
+        RemotePowerAction::Shutdown => (
+            "确认关闭远端设备",
+            format!(
+                "即将向「{device_name}」下发关机指令，关机后需物理开机或通过局域网唤醒 (WoL) 重新连接。"
+            ),
+            "确认关机",
+            "已向远端发送关机指令",
+        ),
+        RemotePowerAction::LockScreen => (
+            "确认锁定远端屏幕",
+            format!("即将锁定「{device_name}」的操作系统桌面。"),
+            "确认锁屏",
+            "已向远端发送锁屏指令",
+        ),
+        RemotePowerAction::SignOut => (
+            "确认注销远端会话",
+            format!("即将注销「{device_name}」当前操作系统登录会话，未保存的应用数据可能丢失。"),
+            "确认注销",
+            "已向远端发送注销指令",
+        ),
+        RemotePowerAction::SendCtrlAltDel => (
+            "确认发送 Ctrl+Alt+Del",
+            format!("即将向「{device_name}」发送安全组合键 Ctrl+Alt+Del。"),
+            "确认发送",
+            "已发送 Ctrl+Alt+Del 安全组合键",
+        ),
+    };
+
+    div()
+        .id("session-power-confirm-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(theme.scrim)
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(cx.listener(|view, _, _, cx| {
+            view.pending_power_confirm = None;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("session-power-confirm-card")
+                .w(px(388.0))
+                .p(px(18.0))
+                .rounded(theme.radius_panel)
+                .border_1()
+                .border_color(theme.popup_border)
+                .bg(theme.popup_surface)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .small()
+                                .text_color(theme.danger),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.text_heading)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .text_color(theme.muted)
+                        .child(body),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(
+                            Button::new("session-power-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.pending_power_confirm = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("session-power-confirm")
+                                .danger()
+                                .small()
+                                .label(confirm_label)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.pending_power_confirm = None;
+                                    match view.bridge.send_power_action(action) {
+                                        Ok(()) => view.show_banner_note(sent_msg, cx),
+                                        Err(err) => view.show_banner_note(err, cx),
+                                    }
+                                })),
+                        ),
+                ),
         )
         .into_any_element()
 }

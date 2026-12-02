@@ -82,7 +82,7 @@ pub fn render_lan_discovery_card(
                     IconName::Wifi,
                     "当前局域网暂未发现其他设备",
                     Some(SharedString::from(
-                        "同一子网内开启 mDNS 的 NNDesk 设备将自动显示于此，支持零延迟直连",
+                        "同一子网内开启 mDNS 的 nnDesk 设备将自动显示于此，支持零延迟直连",
                     )),
                 )),
         );

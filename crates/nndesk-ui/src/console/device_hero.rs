@@ -1,39 +1,41 @@
 //! 一体化 `270px` Hero 桌面预览卡与紧贴 5 格动作条（文件传输、观看模式、终端、端口映射、⊞ 更多）。
 //!
-//! 严格维持单层圆角容器，不拆分成割裂双卡。
+//! 严格维持单层圆角容器与极简无技术噪点视觉；设备活跃远控时展示柔和蓝色状态条、
+//! `断开所有远控` 与居中 `已建立远程连接 / 显示远控窗口` 聚焦入口，杜绝重复新建会话。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
     AnyElement, BoxShadow, Context, FontWeight,
     assets::IconName,
-    component::{Icon, Sizable as _},
+    component::{
+        Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
+    },
     div, point,
     prelude::*,
     px,
 };
-use nndesk_application::RemotePowerAction;
-use nndesk_domain::{AccessMode, Device, StreamProfile};
+use nndesk_domain::{AccessMode, Device, DeviceId, StreamProfile};
 
 use crate::{
-    console::{MainConsoleView, NoticeKind},
-    theme::{
-        ThemeTokens,
-        ui_popup::{menu_item_row, popup_divider, popup_surface},
-    },
+    console::{MainConsoleView, NoticeKind, device_detail::render_more_actions_popover},
+    theme::ThemeTokens,
 };
 
-/// 渲染一体化 Hero 桌面预览卡与紧贴 5 格动作条。
+/// 渲染一体化 Hero 桌面预览卡（含活跃远控状态条与居中聚焦态）及紧贴 5 格动作条。
 pub fn render_hero_card(
     view: &MainConsoleView,
     device: &Device,
     online: bool,
-    spec_summary: String,
+    active_sessions: usize,
     default_profile: StreamProfile,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let device_id = device.id;
+    let device_name = device.name.clone();
+    let connected = active_sessions > 0;
     let has_wol = device.wol.is_some();
     let profile_for_hero = default_profile.clone();
     let profile_for_view = default_profile.clone();
@@ -56,15 +58,67 @@ pub fn render_hero_card(
         .overflow_hidden()
         .flex()
         .flex_col()
+        .when(connected, |card| {
+            let status_text = if active_sessions > 1 {
+                format!("本机正在控制此电脑（{active_sessions} 个远控窗口）")
+            } else {
+                "本机正在控制此电脑".to_owned()
+            };
+            card.child(
+                div()
+                    .id("device-hero-connected-bar")
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(9.0))
+                    .rounded_t(px(9.0))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.accent_soft)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(theme.text_sm)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.accent)
+                            .child(Icon::new(IconName::MonitorPlay).small())
+                            .child(status_text),
+                    )
+                    .child(
+                        Button::new("hero-disconnect-all")
+                            .xsmall()
+                            .label("断开所有远控")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                cx.stop_propagation();
+                                match view.bridge.disconnect_device_sessions(&device_id) {
+                                    Ok(()) => {
+                                        view.refresh_snapshots(cx);
+                                        view.show_notice(
+                                            NoticeKind::Info,
+                                            "已断开该设备的全部活跃远控会话",
+                                            cx,
+                                        );
+                                    }
+                                    Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                                }
+                            })),
+                    ),
+            )
+        })
         .child(
             div()
                 .id("device-hero-preview")
                 .relative()
                 .h(theme.metrics.hero_preview_height)
                 .w_full()
-                .rounded_t(px(9.0))
+                .when(!connected, |preview| preview.rounded_t(px(9.0)))
                 .overflow_hidden()
-                .bg(if online {
+                .bg(if online || connected {
                     theme.hero_canvas_bg
                 } else {
                     theme.hero_canvas_offline_bg
@@ -74,7 +128,12 @@ pub fn render_hero_card(
                 .justify_center()
                 .cursor_pointer()
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    if online {
+                    if view.bridge.active_session_count(&device_id) > 0 {
+                        match view.bridge.focus_device_session(&device_id) {
+                            Ok(()) => view.show_notice(NoticeKind::Info, "已前置显示远控窗口", cx),
+                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                        }
+                    } else if online {
                         view.launch_device_session(
                             device_id,
                             AccessMode::FullControl,
@@ -93,7 +152,7 @@ pub fn render_hero_card(
                         }
                     }
                 }))
-                .when(online, |preview| {
+                .when(online || connected, |preview| {
                     preview
                         .child(
                             div()
@@ -145,23 +204,9 @@ pub fn render_hero_card(
                                 .bg(theme.hero_orb_inner),
                         )
                 })
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(12.0))
-                        .left(px(14.0))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(theme.hero_spec_border)
-                        .bg(theme.hero_spec_bg)
-                        .font_family(ThemeTokens::mono_font_family())
-                        .text_size(px(11.5))
-                        .text_color(theme.primary_foreground)
-                        .child(spec_summary),
-                )
-                .child(
+                .child(if connected {
+                    render_connected_center_cta(device_id, theme, cx)
+                } else {
                     div()
                         .px(px(22.0))
                         .py(px(10.0))
@@ -186,8 +231,9 @@ pub fn render_hero_card(
                         .child(cta_label)
                         .when(online, |cta| {
                             cta.child(Icon::new(IconName::ArrowRight).small())
-                        }),
-                ),
+                        })
+                        .into_any_element()
+                }),
         )
         .child(
             div()
@@ -280,6 +326,7 @@ pub fn render_hero_card(
         .when(view.more_actions_open, |card| {
             card.child(render_more_actions_popover(
                 device_id,
+                device_name,
                 profile_for_more,
                 theme,
                 cx,
@@ -288,168 +335,49 @@ pub fn render_hero_card(
         .into_any_element()
 }
 
-/// 渲染第 5 格 `⊞ 更多` 实用设备操作菜单（文件传输 / 观看模式 / 终端 / 端口映射 / WoL / 重启 / 关机）。
-fn render_more_actions_popover(
-    device_id: nndesk_domain::DeviceId,
-    default_profile: StreamProfile,
+/// 渲染活跃远控连接态的 Hero 居中引导：连接图标 + `已建立远程连接` + 主按钮 `显示远控窗口`。
+fn render_connected_center_cta(
+    device_id: DeviceId,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     div()
-        .id("hero-more-menu-popover")
-        .absolute()
-        .right(px(8.0))
-        .bottom(px(52.0))
-        .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(12.0))
         .child(
-            popup_surface(theme, px(216.0))
-                .child(
-                    menu_item_row(
-                        "hero-more-files",
-                        theme,
-                        IconName::FolderOpen,
-                        "文件传输",
-                        None,
-                        false,
-                        false,
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.more_actions_open = false;
-                        view.open_file_drawer(device_id, cx);
-                    })),
-                )
-                .child(
-                    menu_item_row(
-                        "hero-more-viewonly",
-                        theme,
-                        IconName::Eye,
-                        "观看模式",
-                        None,
-                        false,
-                        false,
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.more_actions_open = false;
-                        view.launch_device_session(
-                            device_id,
-                            AccessMode::ViewOnly,
-                            default_profile.clone(),
-                            None,
-                            cx,
-                        );
-                    })),
-                )
-                .child(
-                    menu_item_row(
-                        "hero-more-terminal",
-                        theme,
-                        IconName::SquareTerminal,
-                        "终端",
-                        None,
-                        false,
-                        false,
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.more_actions_open = false;
-                        match view.bridge.open_terminal(device_id) {
-                            Ok(()) => view.show_notice(
-                                NoticeKind::Success,
-                                "已通过独立 QUIC 批量流打开远端终端",
-                                cx,
-                            ),
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        }
-                    })),
-                )
-                .child(
-                    menu_item_row(
-                        "hero-more-port",
-                        theme,
-                        IconName::Network,
-                        "端口映射",
-                        None,
-                        false,
-                        false,
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.more_actions_open = false;
-                        match view.bridge.open_port_forward(device_id) {
-                            Ok(()) => view.show_notice(
-                                NoticeKind::Info,
-                                "端口映射面板已打开：支持 TCP/UDP 经 Iroh 安全转发",
-                                cx,
-                            ),
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        }
-                    })),
-                )
-                .child(popup_divider(theme))
-                .child(
-                    menu_item_row(
-                        "hero-more-wol",
-                        theme,
-                        IconName::Wifi,
-                        "远程开机 (WoL)",
-                        None,
-                        false,
-                        false,
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.more_actions_open = false;
-                        match view.bridge.wake_device(device_id) {
-                            Ok(()) => {
-                                view.show_notice(NoticeKind::Success, "已发送局域网唤醒魔术包", cx)
-                            }
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        }
-                    })),
-                )
-                .child(
-                    menu_item_row(
-                        "hero-more-restart",
-                        theme,
-                        IconName::RotateCw,
-                        "重启",
-                        None,
-                        false,
-                        true,
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.more_actions_open = false;
-                        match view
-                            .bridge
-                            .send_power_action(device_id, RemotePowerAction::Restart)
-                        {
-                            Ok(()) => {
-                                view.show_notice(NoticeKind::Info, "已向远端下发重启请求", cx)
-                            }
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        }
-                    })),
-                )
-                .child(
-                    menu_item_row(
-                        "hero-more-shutdown",
-                        theme,
-                        IconName::Power,
-                        "关机",
-                        None,
-                        false,
-                        true,
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.more_actions_open = false;
-                        match view
-                            .bridge
-                            .send_power_action(device_id, RemotePowerAction::Shutdown)
-                        {
-                            Ok(()) => {
-                                view.show_notice(NoticeKind::Info, "已向远端下发关机请求", cx)
-                            }
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        }
-                    })),
-                ),
+            div()
+                .w(px(46.0))
+                .h(px(46.0))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.hero_cta_border)
+                .bg(theme.hero_cta_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.primary_foreground)
+                .child(Icon::new(IconName::MonitorPlay).size(px(22.0))),
+        )
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.primary_foreground)
+                .child("已建立远程连接"),
+        )
+        .child(
+            Button::new("hero-focus-session")
+                .primary()
+                .label("显示远控窗口")
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    cx.stop_propagation();
+                    match view.bridge.focus_device_session(&device_id) {
+                        Ok(()) => view.show_notice(NoticeKind::Info, "已前置显示远控窗口", cx),
+                        Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                    }
+                })),
         )
         .into_any_element()
 }

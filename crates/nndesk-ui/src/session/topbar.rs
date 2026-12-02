@@ -1,10 +1,12 @@
-//! 远程桌面会话窗口 `36px` 超薄顶栏：品牌小标、设备名、贴底显示器标签、三格信号格、计时器、
-//! 麦克风开关、`控制中心` 胶囊按钮与原生窗口控制。
+//! 远程桌面会话窗口 `36px` 超薄多 Tab 顶栏：2B 品牌小标、设备名、「安全状态」盾牌快捷入口、
+//! 舒展浏览器式显示器 Tab + `+` 新增/切换按钮、三格信号格、计时器、麦克风开关、`控制中心`与原生窗口控制。
+//!
+//! 所有顶栏可点击元素均在 `MouseDown` 阶段截断冒泡，彻底防止 Windows `HTTOP`/`HTCAPTION` 或画布外释放吞掉点击。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString, Window, WindowControlArea,
+    AnyElement, Context, FontWeight, MouseButton, SharedString, Window, WindowControlArea,
     assets::IconName,
     component::{Icon, tooltip::Tooltip},
     div,
@@ -21,6 +23,8 @@ use crate::{
         ui_surface::{brand_mark, native_window_controls, soft_tag, titlebar_separator},
     },
 };
+
+pub use crate::session::topbar_popovers::{render_display_picker_popover, render_security_popover};
 
 /// 渲染 `36px` 超薄远程会话顶栏，让 95% 以上窗口面积留给远端画面。
 pub fn render(
@@ -42,9 +46,12 @@ pub fn render(
     };
     let mic_enabled = view.mic_passthrough_enabled;
     let cc_open = view.control_center.open;
+    let picker_open = view.display_picker_open;
+    let security_open = view.security_popover_open;
+    let security_protected = view.privacy_screen_enabled || view.lock_on_disconnect;
     let view_only = view.snapshot.access_mode == AccessMode::ViewOnly;
 
-    let mut tabs_row = div().flex().items_end().h_full().gap(px(2.0)).pt(px(4.0));
+    let mut tabs_row = div().flex().items_end().h_full().gap(px(4.0)).pt(px(5.0));
 
     for display in displays {
         let is_active = display.id == active_display_id;
@@ -55,20 +62,29 @@ pub fn render(
             display.name, display.width, display.height, display.refresh_hz
         ));
         let stable_id = SharedString::from(format!("session-display-tab-{display_id}"));
+        let tab_icon = if display.is_virtual {
+            IconName::MonitorPlay
+        } else {
+            IconName::Monitor
+        };
 
         tabs_row = tabs_row.child(
             div()
                 .id(stable_id)
-                .h(px(31.0))
-                .px(px(13.0))
+                .min_w(px(120.0))
+                .h(px(30.0))
+                .px(px(12.0))
                 .rounded_t(px(7.0))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .cursor_pointer()
                 .text_size(theme.text_xs)
                 .when(is_active, |tab| {
-                    tab.bg(theme.background)
+                    tab.border_1()
+                        .border_b_0()
+                        .border_color(theme.border)
+                        .bg(theme.background)
                         .text_color(theme.foreground)
                         .font_weight(FontWeight::SEMIBOLD)
                 })
@@ -77,15 +93,52 @@ pub fn render(
                         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
                 })
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |view, _, _, cx| {
+                    view.display_picker_open = false;
                     view.select_display(display_id, cx);
                 }))
-                .when(display.is_virtual, |tab| {
-                    tab.child(Icon::new(IconName::MonitorPlay).size(px(13.0)))
-                })
+                .child(Icon::new(tab_icon).size(px(13.0)).text_color(if is_active {
+                    theme.accent
+                } else {
+                    theme.muted
+                }))
                 .child(label),
         );
     }
+
+    tabs_row = tabs_row.child(
+        div()
+            .id("session-display-add-trigger")
+            .mb(px(2.0))
+            .w(px(26.0))
+            .h(px(26.0))
+            .rounded(theme.radius_ctrl)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(if picker_open {
+                theme.accent
+            } else {
+                theme.muted
+            })
+            .when(picker_open, |btn| btn.bg(theme.selected))
+            .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
+            .tooltip(|window, cx| Tooltip::new("切换显示器或启用超级屏").build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.display_picker_open = !view.display_picker_open;
+                if view.display_picker_open {
+                    view.security_popover_open = false;
+                    view.close_control_center(cx);
+                } else {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            .child(Icon::new(IconName::Plus).size(px(14.0))),
+    );
 
     div()
         .id("session-topbar")
@@ -105,7 +158,7 @@ pub fn render(
                 .flex()
                 .items_center()
                 .h_full()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .flex_shrink_0()
                 .child(brand_mark(20.0))
                 .child(
@@ -113,8 +166,39 @@ pub fn render(
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .pr(px(4.0))
                         .child(view.device_name.clone()),
+                )
+                .child(
+                    div()
+                        .id("session-security-status-trigger")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .mr(px(4.0))
+                        .rounded(theme.radius_ctrl)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(if security_protected {
+                            theme.success
+                        } else {
+                            theme.warning
+                        })
+                        .when(security_open, |btn| btn.bg(theme.selected))
+                        .hover(move |style| style.bg(theme.hover))
+                        .tooltip(|window, cx| Tooltip::new("安全状态").build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.security_popover_open = !view.security_popover_open;
+                            if view.security_popover_open {
+                                view.display_picker_open = false;
+                                view.close_control_center(cx);
+                            } else {
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .child(Icon::new(IconName::Shield).size(px(14.0))),
                 )
                 .child(tabs_row)
                 .child(
@@ -175,8 +259,10 @@ pub fn render(
                             };
                             Tooltip::new(label).build(window, cx)
                         })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.toggle_mic_passthrough(cx);
+                            cx.stop_propagation();
                         }))
                         .child(
                             Icon::new(if mic_enabled {
@@ -212,6 +298,7 @@ pub fn render(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .hover(move |style| style.bg(theme.hover).border_color(theme.border))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.toggle_control_center(cx);
                             cx.stop_propagation();
@@ -300,7 +387,7 @@ fn effective_display_tabs(displays: &[DisplayDescriptor]) -> Vec<DisplayDescript
     }
     vec![DisplayDescriptor {
         id: 0,
-        name: "显示器 1".to_owned(),
+        name: "显示屏 1".to_owned(),
         width: 1920,
         height: 1080,
         refresh_hz: 60,
@@ -312,7 +399,7 @@ fn effective_display_tabs(displays: &[DisplayDescriptor]) -> Vec<DisplayDescript
     }]
 }
 
-/// 格式化顶栏显示器标签：虚拟屏显示`超级屏`，Win32 内核路径 `\\.\DISPLAY<N>` 转为友好标签 `显示器 <N>`。
+/// 格式化顶栏显示器标签：虚拟屏显示`超级屏`，Win32 内核路径 `\\.\DISPLAY<N>` 转为友好标签 `显示屏 <N>`。
 ///
 /// 原始系统设备名与分辨率刷新率继续保留在悬停 Tooltip 中供排障查看。
 pub fn display_tab_label(display: &DisplayDescriptor) -> String {
@@ -321,7 +408,7 @@ pub fn display_tab_label(display: &DisplayDescriptor) -> String {
     }
     let trimmed = display.name.trim();
     if trimmed.is_empty() {
-        return format!("显示器 {}", display.id.saturating_add(1));
+        return format!("显示屏 {}", display.id.saturating_add(1));
     }
     let lower = trimmed.to_ascii_lowercase();
     if let Some(rest) = lower
@@ -330,9 +417,9 @@ pub fn display_tab_label(display: &DisplayDescriptor) -> String {
     {
         let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
         if !digits.is_empty() {
-            return format!("显示器 {digits}");
+            return format!("显示屏 {digits}");
         }
-        return format!("显示器 {}", display.id.saturating_add(1));
+        return format!("显示屏 {}", display.id.saturating_add(1));
     }
     trimmed.to_owned()
 }

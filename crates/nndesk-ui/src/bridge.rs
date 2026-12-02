@@ -62,6 +62,101 @@ pub struct TransferProgressItem {
     pub path_kind: TransportPathKind,
 }
 
+/// 自建服务器账号登录态与设备同步快照（供组合根接入 `nndesk-server` HTTP 客户端）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountSessionSnapshot {
+    pub signed_in: bool,
+    pub username: Option<String>,
+    pub server_url: String,
+    pub sync_summary: String,
+    pub last_synced_at: Option<String>,
+}
+
+impl Default for AccountSessionSnapshot {
+    /// 构造默认未登录快照，保证纯局域网/P2P 离线使用无需依赖外部账号服务。
+    fn default() -> Self {
+        Self {
+            signed_in: false,
+            username: None,
+            server_url: String::new(),
+            sync_summary: "未登录（纯局域网 / P2P 模式运行）".to_owned(),
+            last_synced_at: None,
+        }
+    }
+}
+
+/// 自建服务器连通性测试结果，包含实测 HTTP 往返延迟与中继服务状态描述。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServerProbeResult {
+    pub latency_ms: u32,
+    pub relay_status: String,
+}
+
+/// 远程协助验证方式策略：仅临时验证码、仅固定无人值守密码或两者均可。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AssistAuthMode {
+    #[default]
+    PinOnly,
+    UnattendedOnly,
+    Both,
+}
+
+/// 远控 macOS 时本地修饰键映射目标。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MacModifierTarget {
+    Command,
+    Option,
+    Control,
+}
+
+/// 远控 macOS 修饰键映射配置（Win / Alt / Ctrl 分别映射至 Command / Option / Control）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MacKeyMapping {
+    pub win_key: MacModifierTarget,
+    pub alt_key: MacModifierTarget,
+    pub ctrl_key: MacModifierTarget,
+}
+
+impl Default for MacKeyMapping {
+    /// 默认将 Win→Command、Alt→Option、Ctrl→Control，贴合 Windows 远控 macOS 直觉。
+    fn default() -> Self {
+        Self {
+            win_key: MacModifierTarget::Command,
+            alt_key: MacModifierTarget::Option,
+            ctrl_key: MacModifierTarget::Control,
+        }
+    }
+}
+
+/// 扩展界面偏好配置（常规/安全/键盘/网络中暂未纳入 `AppSettings` 的项，经桥接安全持久同步）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiExtraPreferences {
+    pub prevent_sleep: bool,
+    pub clipboard_assist_auto_detect: bool,
+    pub file_receive_dir: String,
+    pub allow_same_account_control: bool,
+    pub assist_auth_mode: AssistAuthMode,
+    pub allow_assist_file_transfer: bool,
+    pub mac_key_mapping: MacKeyMapping,
+    pub server_url: String,
+}
+
+impl Default for UiExtraPreferences {
+    /// 返回开箱即用且遵循最小权限原则的默认扩展界面偏好。
+    fn default() -> Self {
+        Self {
+            prevent_sleep: false,
+            clipboard_assist_auto_detect: true,
+            file_receive_dir: "Downloads/nnDesk".to_owned(),
+            allow_same_account_control: true,
+            assist_auth_mode: AssistAuthMode::PinOnly,
+            allow_assist_file_transfer: true,
+            mac_key_mapping: MacKeyMapping::default(),
+            server_url: String::new(),
+        }
+    }
+}
+
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。
 pub trait UiAppBridge: Send + Sync {
     /// 返回本机节点状态胶囊数据与 `EndpointIdentity`。
@@ -155,6 +250,86 @@ pub trait UiAppBridge: Send + Sync {
 
     /// 重试已失败或已取消的文件传输任务。
     fn retry_transfer(&self, transfer_id: TransferId) -> Result<TransferProgressItem, String>;
+
+    /// 返回指定设备当前活跃远控会话窗口数量（默认 `0` 以保持组合根向后兼容）。
+    fn active_session_count(&self, _device_id: &DeviceId) -> usize {
+        0
+    }
+
+    /// 聚焦并前置展示指定设备已打开的远控会话窗口，避免重复建立冗余会话。
+    fn focus_device_session(&self, _device_id: &DeviceId) -> Result<(), String> {
+        Err("当前未找到该设备的活跃远控窗口".to_owned())
+    }
+
+    /// 断开指定设备的全部活跃远控会话并清理窗口与传输资源。
+    fn disconnect_device_sessions(&self, _device_id: &DeviceId) -> Result<(), String> {
+        Err("当前无活跃远控会话可断开".to_owned())
+    }
+
+    /// 读取持久化的最近远程协助目标列表（默认空列表，供组合根按需落盘）。
+    fn recent_assist_targets(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// 持久化保存最近远程协助目标列表（默认空操作以保持兼容）。
+    fn save_recent_assist_targets(&self, _targets: Vec<String>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// 读取当前自建服务器账号登录态与设备同步摘要（默认未登录态）。
+    fn account_snapshot(&self) -> AccountSessionSnapshot {
+        AccountSessionSnapshot::default()
+    }
+
+    /// 登录自建 `nndesk-server` 账号并返回最新账号会话快照。
+    fn login_account(
+        &self,
+        _server_url: &str,
+        _username: &str,
+        _password: &str,
+    ) -> Result<AccountSessionSnapshot, String> {
+        Err("当前尚未接入自建服务器客户端，可先在设置→网络配置服务器或使用 P2P 直连".to_owned())
+    }
+
+    /// 在自建 `nndesk-server` 注册新账号并登录。
+    fn register_account(
+        &self,
+        _server_url: &str,
+        _username: &str,
+        _password: &str,
+    ) -> Result<AccountSessionSnapshot, String> {
+        Err("当前尚未接入自建服务器客户端，暂无法在线注册账号".to_owned())
+    }
+
+    /// 退出当前自建服务器账号并清理本地会话令牌。
+    fn logout_account(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// 立即向自建服务器同步账号下已绑定设备列表，返回同步到的设备数量。
+    fn sync_account_devices(&self) -> Result<usize, String> {
+        Err("请先登录自建服务器账号后再同步设备".to_owned())
+    }
+
+    /// 探测自建 `nndesk-server` HTTP 连通性、往返延迟与中继节点状态。
+    fn test_server_connection(&self, _server_url: &str) -> Result<ServerProbeResult, String> {
+        Err("当前未接入服务器连通性探测服务".to_owned())
+    }
+
+    /// 读取扩展界面偏好配置（防休眠、文件接收目录、安全与 macOS 键位映射等）。
+    fn ui_preferences(&self) -> UiExtraPreferences {
+        UiExtraPreferences::default()
+    }
+
+    /// 保存扩展界面偏好配置。
+    fn save_ui_preferences(&self, _prefs: UiExtraPreferences) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// 安全写入固定无人值守访问密码（应由组合根哈希后写入加密 Vault，严禁明文落盘）。
+    fn set_unattended_password(&self, _password: &str) -> Result<(), String> {
+        Err("当前尚未接入加密 Vault 无人值守密码保存服务".to_owned())
+    }
 }
 
 /// 独立远程桌面会话窗口的命令桥接接口，面向 `ViewerSessionOrchestrator` 与媒体管线解耦。
@@ -229,4 +404,16 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 触发有界优雅断开，回收所有远端与本地资源。
     fn disconnect(&self, reason: &str) -> Result<(), String>;
+
+    /// 原子执行断开会话（可选先向远端发送锁屏指令再断开），消除前端串行调用竞态。
+    fn disconnect_with_auto_lock(&self, lock_before_disconnect: bool) -> Result<(), String> {
+        if lock_before_disconnect {
+            let _ = self.send_power_action(RemotePowerAction::LockScreen);
+        }
+        self.disconnect(if lock_before_disconnect {
+            "用户断开会话并自动锁屏"
+        } else {
+            "用户主动退出远控"
+        })
+    }
 }

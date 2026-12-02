@@ -361,6 +361,7 @@ fn render_recent_chips_bar(
                             view.recent_assist_targets
                                 .retain(|item| item != &target_remove);
                             view.starred_recent_targets.remove(&target_remove);
+                            view.persist_recent_assist_targets();
                             cx.notify();
                         }))
                         .child(Icon::new(IconName::X).size(px(11.0))),
@@ -394,6 +395,7 @@ fn render_recent_chips_bar(
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.recent_assist_targets.clear();
                             view.starred_recent_targets.clear();
+                            view.persist_recent_assist_targets();
                             cx.notify();
                         })),
                 ),

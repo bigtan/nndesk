@@ -44,7 +44,7 @@ pub fn render_local_device_card(
     } else {
         "••• •••".to_owned()
     };
-    let share_bundle = format!("NNDesk 远程协助\n票据：{ticket_full}\n验证码：{formatted_pin}");
+    let share_bundle = format!("nnDesk 远程协助\n票据：{ticket_full}\n验证码：{formatted_pin}");
     let ticket_for_copy = ticket_full.clone();
 
     panel_card(theme)

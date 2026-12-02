@@ -1,11 +1,11 @@
-//! 主控制台 `40px` 自定义无框标题栏：`2ⁿ` 品牌徽标、节点状态胶囊、拖动区、极简`[身份][设置]`与原生窗口控制。
+//! 主控制台 `40px` 自定义无框极简标题栏：2B 陶瓷白·苹果蓝品牌图标 + `nnDesk`、拖动区、`[账号][设置]` 与原生窗口控制。
 //!
-//! 去掉冗余的多窗、通知铃铛与汉堡菜单图标，并将设置入口上移至顶栏右侧保持极简清爽。
+//! 左侧彻底去除冗余技术状态胶囊，右侧人物图标直接切换「账号与同步」视图，齿轮图标切换 4 分页设置视图。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString, Window, WindowControlArea,
+    AnyElement, Context, FontWeight, MouseButton, SharedString, Window, WindowControlArea,
     assets::IconName,
     component::{Icon, Sizable as _, tooltip::Tooltip},
     div,
@@ -17,11 +17,11 @@ use crate::{
     console::{ConsoleNav, MainConsoleView},
     theme::{
         ThemeTokens,
-        ui_surface::{brand_mark, native_window_controls, status_dot, titlebar_separator},
+        ui_surface::{brand_mark, native_window_controls, titlebar_separator},
     },
 };
 
-/// 渲染主控制台顶部 `40px` 自定义无框标题栏，保证拖动区与可交互按钮互不遮挡。
+/// 渲染主控制台顶部 `40px` 自定义无框极简标题栏，保证拖动区与可交互按钮互不遮挡。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -29,12 +29,7 @@ pub fn render(
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let height = theme.metrics.titlebar_height;
-    let node_ready = view.node_status.ready;
-    let node_summary = SharedString::from(view.node_status.path_summary.clone());
-    let node_tooltip = SharedString::from(view.node_status.detail_tooltip.clone());
-    let endpoint_full = view.node_status.endpoint_id.as_str().to_owned();
-    let endpoint_short = view.node_status.endpoint_id.short_label();
-    let identity_active = view.active_nav == ConsoleNav::QuickAssist;
+    let account_active = view.active_nav == ConsoleNav::Account;
     let settings_active = view.active_nav == ConsoleNav::Settings;
 
     div()
@@ -62,37 +57,7 @@ pub fn render(
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("NNDesk"),
-                )
-                .child(
-                    div()
-                        .id("console-node-status-chip")
-                        .ml(px(6.0))
-                        .px(px(9.0))
-                        .py(px(3.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.surface_subtle)
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .text_color(theme.muted)
-                        .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(node_tooltip.clone()).build(window, cx)
-                        })
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.copy_text(
-                                &endpoint_full,
-                                format!("已复制本机 Iroh EndpointId：{endpoint_short}"),
-                                cx,
-                            );
-                        }))
-                        .child(status_dot(theme, node_ready))
-                        .child(node_summary),
+                        .child("nnDesk"),
                 ),
         )
         .child(
@@ -111,13 +76,13 @@ pub fn render(
                 .flex_shrink_0()
                 .gap(px(2.0))
                 .child(titlebar_icon_button(
-                    "titlebar-identity",
+                    "titlebar-account",
                     IconName::User,
-                    "本机身份与远程协助",
-                    identity_active,
+                    "账号与设备同步",
+                    account_active,
                     theme,
                     cx.listener(|view, _, _, cx| {
-                        view.select_nav(ConsoleNav::QuickAssist, cx);
+                        view.toggle_account_nav(cx);
                     }),
                 ))
                 .child(titlebar_icon_button(
@@ -164,6 +129,7 @@ fn titlebar_icon_button(
         .when(active, |btn| btn.bg(theme.selected))
         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
         .child(Icon::new(icon).small())
         .into_any_element()

@@ -3,7 +3,7 @@
 //!
 //! @author kongweiguang
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{Keystroke, Modifiers, MouseButton as GpuiMouseButton, NavigationDirection};
 use nndesk_application::{
@@ -52,7 +52,9 @@ pub struct InputBridge {
     capturing: bool,
     modifiers: Modifiers,
     pressed_keys: HashMap<String, u32>,
+    pressed_mouse_buttons: HashSet<ProtocolMouseButton>,
     last_pointer: Option<NormalizedCoord>,
+    last_window_cursor: Option<(f32, f32)>,
 }
 
 impl InputBridge {
@@ -223,7 +225,39 @@ impl InputBridge {
         Some(coord)
     }
 
-    /// 处理鼠标按键事件；释放时即使坐标落在黑边也可回退到最后有效位置避免远端拖动卡住。
+    /// 重置游戏相对锁鼠模式锚点，避免切换模式、失焦或重连后的首帧位移跳变。
+    pub fn reset_relative_anchor(&mut self) {
+        self.last_window_cursor = None;
+    }
+
+    /// 计算游戏相对锁鼠模式的相对鼠标位移动量 `(dx, dy)`；观看模式屏蔽，首个采样仅建立锚点不跳变。
+    pub fn on_relative_mouse_move(
+        &mut self,
+        x: f32,
+        y: f32,
+        access_mode: AccessMode,
+    ) -> Option<(i16, i16)> {
+        if access_mode == AccessMode::ViewOnly || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let Some((prev_x, prev_y)) = self.last_window_cursor else {
+            self.last_window_cursor = Some((x, y));
+            return None;
+        };
+        self.last_window_cursor = Some((x, y));
+        let dx = (x - prev_x)
+            .round()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        let dy = (y - prev_y)
+            .round()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        if dx == 0 && dy == 0 {
+            return None;
+        }
+        Some((dx, dy))
+    }
+
+    /// 处理鼠标按键事件；仅释放曾经在远端画布按下的按钮，避免画布外（如顶栏按钮）点击触发幽灵抬起或吞掉 UI 事件。
     pub fn on_mouse_button(
         &mut self,
         button: GpuiMouseButton,
@@ -235,15 +269,28 @@ impl InputBridge {
         if let Some(pos) = coord {
             self.last_pointer = Some(pos);
         }
+        let proto_button = map_mouse_button(button);
         if access_mode == AccessMode::ViewOnly {
+            if state == KeyState::Released {
+                self.pressed_mouse_buttons.remove(&proto_button);
+            }
             return None;
         }
         let effective_pos = match state {
-            KeyState::Pressed => coord?,
-            KeyState::Released => coord.or(self.last_pointer)?,
+            KeyState::Pressed => {
+                let pos = coord?;
+                self.pressed_mouse_buttons.insert(proto_button);
+                pos
+            }
+            KeyState::Released => {
+                if !self.pressed_mouse_buttons.remove(&proto_button) {
+                    return None;
+                }
+                coord.or(self.last_pointer)?
+            }
         };
         Some(ReliableInputEvent::MouseButton {
-            button: map_mouse_button(button),
+            button: proto_button,
             state,
             display_id,
             pos: Some(effective_pos),
@@ -253,6 +300,8 @@ impl InputBridge {
     /// 窗口失焦、弹出本地菜单、进入断线/重连或代次变化时调用：逐个释放未抬起键并附加 `ReleaseAllModifiers`。
     pub fn on_focus_lost(&mut self, access_mode: AccessMode) -> Vec<ReliableInputEvent> {
         self.capturing = false;
+        self.last_window_cursor = None;
+        self.pressed_mouse_buttons.clear();
         if access_mode == AccessMode::ViewOnly {
             self.pressed_keys.clear();
             self.modifiers = Modifiers::none();

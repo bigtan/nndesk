@@ -433,6 +433,11 @@ pub fn render(
                     if view.control_center.open {
                         view.close_control_center(cx);
                     }
+                    if view.display_picker_open || view.security_popover_open {
+                        view.display_picker_open = false;
+                        view.security_popover_open = false;
+                        cx.notify();
+                    }
                     view.handle_mouse_button(event.button, KeyState::Pressed, event.position, cx);
                 }),
             )
@@ -445,7 +450,7 @@ pub fn render(
             .on_mouse_up_out(
                 mouse_button,
                 cx.listener(|view, event: &MouseUpEvent, _, cx| {
-                    view.handle_mouse_button(event.button, KeyState::Released, event.position, cx);
+                    view.handle_mouse_button_out(event.button, event.position, cx);
                 }),
             );
     }

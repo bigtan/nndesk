@@ -231,3 +231,98 @@ fn scancode_modifier_flags_and_mouse_button_mappings_are_accurate() {
         ProtocolMouseButton::Forward
     );
 }
+
+#[test]
+fn game_relative_mouse_computes_deltas_blocks_view_only_and_resets_on_focus_loss() {
+    let mut bridge = InputBridge::new();
+
+    // 首个采样建立锚点不跳变
+    assert_eq!(
+        bridge.on_relative_mouse_move(100.0, 200.0, AccessMode::FullControl),
+        None
+    );
+    // 后续位移准确计算相对 (dx, dy)
+    assert_eq!(
+        bridge.on_relative_mouse_move(118.4, 187.2, AccessMode::FullControl),
+        Some((18, -13))
+    );
+    // 零位移不产生无效包
+    assert_eq!(
+        bridge.on_relative_mouse_move(118.4, 187.2, AccessMode::FullControl),
+        None
+    );
+    // 观看模式严格屏蔽相对位移
+    assert_eq!(
+        bridge.on_relative_mouse_move(160.0, 240.0, AccessMode::ViewOnly),
+        None
+    );
+    // 失焦后重置相对锚点，重新获焦的首帧绝不产生大跨度跳变
+    let _ = bridge.on_focus_lost(AccessMode::FullControl);
+    assert_eq!(
+        bridge.on_relative_mouse_move(500.0, 400.0, AccessMode::FullControl),
+        None
+    );
+    assert_eq!(
+        bridge.on_relative_mouse_move(505.0, 392.0, AccessMode::FullControl),
+        Some((5, -8))
+    );
+    // 极端大位移安全钳制在 i16 范围内且拒绝 NaN
+    assert_eq!(
+        bridge.on_relative_mouse_move(f32::NAN, 10.0, AccessMode::FullControl),
+        None
+    );
+    assert_eq!(
+        bridge.on_relative_mouse_move(100_000.0, -100_000.0, AccessMode::FullControl),
+        Some((i16::MAX, i16::MIN))
+    );
+
+    // 未在画布内按下的鼠标按钮在画布外（如顶栏按钮）抬起时绝不产生幽灵释放事件
+    let coord = nndesk_application::NormalizedCoord::from_unit_f32(0.25, 0.5);
+    assert_eq!(
+        bridge.on_mouse_move(coord, AccessMode::FullControl),
+        Some(coord)
+    );
+    assert_eq!(
+        bridge.on_mouse_button(
+            GpuiMouseButton::Left,
+            KeyState::Released,
+            0,
+            None,
+            AccessMode::FullControl,
+        ),
+        None
+    );
+    // 画布内按下后拖出画布外抬起仍正常成对释放，避免远端拖拽卡死
+    assert!(
+        bridge
+            .on_mouse_button(
+                GpuiMouseButton::Left,
+                KeyState::Pressed,
+                0,
+                Some(coord),
+                AccessMode::FullControl,
+            )
+            .is_some()
+    );
+    assert!(
+        bridge
+            .on_mouse_button(
+                GpuiMouseButton::Left,
+                KeyState::Released,
+                0,
+                None,
+                AccessMode::FullControl,
+            )
+            .is_some()
+    );
+    assert_eq!(
+        bridge.on_mouse_button(
+            GpuiMouseButton::Left,
+            KeyState::Released,
+            0,
+            None,
+            AccessMode::FullControl,
+        ),
+        None
+    );
+}

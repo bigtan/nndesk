@@ -12,7 +12,7 @@ use gpui_kit::{
     AnyWindowHandle, Bounds, Context, FocusHandle, IntoElement, Pixels, Render, Subscription,
     Window, div, prelude::*, px,
 };
-use nndesk_application::{ViewerSessionSnapshot, ports::media::DecodedFrame};
+use nndesk_application::{RemotePowerAction, ViewerSessionSnapshot, ports::media::DecodedFrame};
 use nndesk_domain::{AccessMode, SessionPhase};
 
 use crate::{
@@ -21,7 +21,7 @@ use crate::{
         control_center::ControlCenterState,
         fullscreen_hud::FullscreenHudState,
         input_bridge::InputBridge,
-        overlays::{render_phase_overlay, render_uac_warning_bar},
+        overlays::{render_phase_overlay, render_power_confirm_overlay, render_uac_warning_bar},
         video_canvas::{ScaleMode, VideoFrameStore},
     },
     theme::ThemeTokens,
@@ -36,6 +36,7 @@ pub mod input_bridge;
 mod overlays;
 pub mod telemetry_hud;
 pub mod topbar;
+mod topbar_popovers;
 pub mod video_canvas;
 
 /// 控制中心分辨率档位选择状态。
@@ -64,6 +65,8 @@ pub struct RemoteSessionView {
     pub(crate) native_scroll: (f32, f32),
     pub(crate) canvas_bounds: Option<Bounds<Pixels>>,
     pub(crate) control_center: ControlCenterState,
+    pub(crate) display_picker_open: bool,
+    pub(crate) security_popover_open: bool,
     pub(crate) fullscreen_hud: FullscreenHudState,
     pub(crate) hud_visible: bool,
     pub(crate) always_on_top: bool,
@@ -72,6 +75,7 @@ pub struct RemoteSessionView {
     pub(crate) privacy_screen_enabled: bool,
     pub(crate) remote_input_locked: bool,
     pub(crate) lock_on_disconnect: bool,
+    pub(crate) pending_power_confirm: Option<RemotePowerAction>,
     pub(crate) uac_secure_desktop_warning: bool,
     pub(crate) banner_note: Option<(u64, String)>,
     banner_generation: u64,
@@ -130,6 +134,8 @@ impl RemoteSessionView {
             native_scroll: (0.0, 0.0),
             canvas_bounds: None,
             control_center: ControlCenterState::default(),
+            display_picker_open: false,
+            security_popover_open: false,
             fullscreen_hud: FullscreenHudState::default(),
             hud_visible: true,
             always_on_top: false,
@@ -138,6 +144,7 @@ impl RemoteSessionView {
             privacy_screen_enabled: false,
             remote_input_locked: false,
             lock_on_disconnect: false,
+            pending_power_confirm: None,
             uac_secure_desktop_warning: false,
             banner_note: None,
             banner_generation: 0,
@@ -354,8 +361,17 @@ impl Render for RemoteSessionView {
             .when(fullscreen, |win| {
                 win.child(fullscreen_hud::render(self, theme, cx))
             })
+            .when(self.display_picker_open && !fullscreen, |win| {
+                win.child(topbar::render_display_picker_popover(self, theme, cx))
+            })
+            .when(self.security_popover_open && !fullscreen, |win| {
+                win.child(topbar::render_security_popover(self, theme, cx))
+            })
             .when(self.control_center.open, |win| {
                 win.child(control_center::render(self, theme, cx))
+            })
+            .when_some(self.pending_power_confirm, |win, action| {
+                win.child(render_power_confirm_overlay(self, action, theme, cx))
             })
             .when_some(self.banner_note.clone(), |win, (_, text)| {
                 win.child(

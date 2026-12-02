@@ -1,6 +1,6 @@
 //! 主控制台 `228px` 极简左侧导航栏：纯粹聚焦`我的设备`与`远程协助`（设置已上移至顶栏右侧）。
 //!
-//! 选中设备使用整行 `selected` 底色 + 左侧 `3px` 圆角强调条，全部列表项绑定稳定领域 ID。
+//! 去除设备行多余 `LAN`/`P2P` 文字杂标；仅当设备处于活跃远控中时于行尾展示精致的会话数小角标 `[N]`。
 //!
 //! @author kongweiguang
 
@@ -12,13 +12,13 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use nndesk_domain::{Device, DeviceDiscoverySource, DeviceStatus};
+use nndesk_domain::{Device, DeviceStatus};
 
 use crate::{
     console::{ConsoleNav, MainConsoleView},
     theme::{
         ThemeTokens,
-        ui_surface::{os_badge, soft_tag, status_dot},
+        ui_surface::{os_badge, status_dot},
     },
 };
 
@@ -46,7 +46,14 @@ pub fn render(
     if my_devices_expanded {
         for device in &view.devices {
             let selected = view.active_nav == ConsoleNav::Device(device.id);
-            device_group = device_group.child(device_nav_item(device, selected, theme, cx));
+            let active_sessions = view.bridge.active_session_count(&device.id);
+            device_group = device_group.child(device_nav_item(
+                device,
+                selected,
+                active_sessions,
+                theme,
+                cx,
+            ));
         }
         device_group = device_group.child(static_nav_item(
             "sidebar-nav-all-devices",
@@ -155,16 +162,16 @@ fn group_header(
         .into_any_element()
 }
 
-/// 渲染单台设备侧栏导航项，包含在线/离线点、OS 徽标、设备名、`LAN/P2P` 轻标签与左侧 3px 强调条。
+/// 渲染单台设备侧栏导航项：在线/离线点、原创几何 OS 图标、设备名、左侧 3px 强调条，以及仅在远控活跃时出现的连接角标。
 fn device_nav_item(
     device: &Device,
     selected: bool,
+    active_sessions: usize,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let device_id = device.id;
     let online = device.status == DeviceStatus::Online;
-    let route_tag = device_route_tag(device);
     let label = SharedString::from(device.name.clone());
     let stable_id = SharedString::from(format!("sidebar-device-{}", device.id));
 
@@ -198,7 +205,24 @@ fn device_nav_item(
         .child(status_dot(theme, online))
         .child(os_badge(theme, device.os, online))
         .child(div().flex_1().min_w_0().truncate().child(label))
-        .when_some(route_tag, |item, tag| item.child(soft_tag(theme, tag)))
+        .when(active_sessions > 0, |item| {
+            item.child(
+                div()
+                    .min_w(px(18.0))
+                    .h(px(18.0))
+                    .px(px(5.0))
+                    .flex_shrink_0()
+                    .rounded(px(5.0))
+                    .bg(theme.accent_soft)
+                    .text_color(theme.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(active_sessions.to_string()),
+            )
+        })
         .into_any_element()
 }
 
@@ -248,17 +272,4 @@ fn selected_indicator_bar(theme: ThemeTokens) -> AnyElement {
         .rounded_r(px(3.0))
         .bg(theme.accent)
         .into_any_element()
-}
-
-/// 按设备真实在线状态与发现/局域网地址返回轻量路由标签，离线设备不展示误导性连通标签。
-fn device_route_tag(device: &Device) -> Option<&'static str> {
-    if device.status != DeviceStatus::Online {
-        return None;
-    }
-    if device.discovery_source == DeviceDiscoverySource::LanMdns || !device.lan_addresses.is_empty()
-    {
-        Some("LAN")
-    } else {
-        Some("P2P")
-    }
 }

@@ -3,7 +3,7 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString,
+    AnyElement, Context, FontWeight, PathPromptOptions, SharedString,
     assets::IconName,
     component::{
         Icon, Sizable as _,
@@ -182,19 +182,43 @@ pub fn render(
                                         );
                                         return;
                                     };
-                                    match view.bridge.start_file_upload(device_id, Vec::new()) {
-                                        Ok(_) => {
-                                            view.transfers = view.bridge.transfers();
-                                            view.show_notice(
-                                                NoticeKind::Success,
-                                                "已加入文件发送队列",
-                                                cx,
-                                            );
+                                    let prompt = cx.prompt_for_paths(PathPromptOptions {
+                                        files: true,
+                                        directories: false,
+                                        multiple: true,
+                                        prompt: Some(SharedString::from("选择要发送至远端的文件")),
+                                    });
+                                    cx.spawn(async move |this, cx| {
+                                        let Ok(Ok(Some(paths))) = prompt.await else {
+                                            return;
+                                        };
+                                        let local_paths: Vec<String> = paths
+                                            .into_iter()
+                                            .map(|path| path.to_string_lossy().into_owned())
+                                            .collect();
+                                        if local_paths.is_empty() {
+                                            return;
                                         }
-                                        Err(err) => {
-                                            view.show_notice(NoticeKind::Info, err, cx);
-                                        }
-                                    }
+                                        let _ = this.update(cx, |view, cx| {
+                                            match view
+                                                .bridge
+                                                .start_file_upload(device_id, local_paths)
+                                            {
+                                                Ok(_) => {
+                                                    view.transfers = view.bridge.transfers();
+                                                    view.show_notice(
+                                                        NoticeKind::Success,
+                                                        "已加入文件发送队列",
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    view.show_notice(NoticeKind::Error, err, cx);
+                                                }
+                                            }
+                                        });
+                                    })
+                                    .detach();
                                 })),
                         )
                         .child(

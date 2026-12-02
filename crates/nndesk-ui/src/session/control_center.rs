@@ -4,7 +4,9 @@
 //!
 //! @author kongweiguang
 
-use gpui_kit::{AnyElement, Context, SharedString, assets::IconName, div, prelude::*, px};
+use gpui_kit::{
+    AnyElement, Context, MouseButton, SharedString, assets::IconName, div, prelude::*, px,
+};
 
 use crate::{
     session::{RemoteSessionView, control_center_submenus::render_submenu},
@@ -157,6 +159,7 @@ pub fn render(
         .flex_row()
         .items_start()
         .gap(px(6.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .when_some(submenu_entry, |container, entry| {
             container.child(
