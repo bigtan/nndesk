@@ -1,5 +1,6 @@
 //! NNDesk 基础设施适配 crate：SQLite 设备簿、乐观并发 TOML 设置、加密 Vault 与节点身份、
-//! 双向防回环剪贴板、Wake-on-LAN 魔术包、虚拟显示器拓扑安全管理与 Windows 服务/Session 0 适配。
+//! 跨平台双向防回环剪贴板、Wake-on-LAN 魔术包、虚拟显示器拓扑安全管理，
+//! 以及 Windows / macOS / Linux 系统电源控制、开机自启、防休眠与权限探针适配。
 //!
 //! @author kongweiguang
 
@@ -13,27 +14,52 @@ pub use error::InfraError;
 pub use nndesk_application::ports::{
     media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
     storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore, ThemePreference},
-    system::{ClipboardPayload, ClipboardPort, WakeOnLanPort},
+    system::{
+        AutoStartPort, ClipboardPayload, ClipboardPort, HostPlatformCapabilities,
+        HostPowerControlPort, PermissionStatus, PlatformPermissionPort, PlatformPermissionState,
+        RemotePowerAction, SleepInhibitPort, WakeOnLanPort,
+    },
 };
 pub use paths::{CONFIG_ROOT_ENV_VAR, DEV_DATA_DIR_NAME, DataDirLayout, RELEASE_DATA_DIR_NAME};
 pub use platform::{
-    ArboardClipboardBackend, ClipboardBackend, DesktopKind, DisplayAdapterInfo,
-    DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot, InputLockGuard,
-    MAGIC_PACKET_LEN, ManagedWorkerProcess, MemoryClipboardBackend, NNDESK_SERVICE_DISPLAY_NAME,
-    NNDESK_SERVICE_NAME, OsProbeOnlyDisplayBackend, ServiceDispatchHooks, SessionSnapshot,
-    SessionSupervisorBackend, SessionSystemControlGuard, SpawnedWorkerHandle, SystemClipboardPort,
-    SystemControlAdapter, SystemControlBackend, SystemVirtualDisplayPort, UdpWakeOnLanPort,
-    VIRTUAL_DISPLAY_STATE_FILENAME, VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION,
+    ArboardClipboardBackend, CLIPBOARD_LOOP_SUPPRESSION_WINDOW,
+    CLIPBOARD_LOOP_SUPPRESSION_WINDOW_MS, ClipboardBackend, ClipboardLoopSuppressor,
+    ClipboardReadDecision, DesktopKind, DisplayAdapterInfo, DisplayModeCandidate,
+    DisplayTopologyEntry, DisplayTopologySnapshot, DualLayerInhibitStatus, InputLockGuard,
+    LINUX_AUTOSTART_DESKTOP_FILENAME, LINUX_SYSTEMD_IMPORT_ENV_COMMAND,
+    LINUX_SYSTEMD_UNIT_FILENAME, LinuxAutoStart, LinuxDisplayEnvDiagnostic,
+    LinuxDisplayEnvSnapshot, LinuxDisplaySessionKind, LinuxPermissionChecker,
+    LinuxPermissionProbeSnapshot, LinuxPowerControl, LinuxSleepInhibitBackend, LinuxSleepInhibitor,
+    MAC_ASSERTION_TYPE_DISPLAY_SLEEP, MAC_ASSERTION_TYPE_SYSTEM_SLEEP, MAC_LAUNCH_AGENT_FILENAME,
+    MAC_LAUNCH_AGENT_LABEL, MAC_SETTINGS_ACCESSIBILITY_URL, MAC_SETTINGS_AUDIO_URL,
+    MAC_SETTINGS_PRIVACY_ROOT_URL, MAC_SETTINGS_SCREEN_CAPTURE_URL, MAGIC_PACKET_LEN, MacAutoStart,
+    MacPermissionChecker, MacPowerControl, MacSleepInhibitor, ManagedWorkerProcess,
+    MemoryClipboardBackend, NNDESK_SERVICE_DISPLAY_NAME, NNDESK_SERVICE_NAME,
+    OsProbeOnlyDisplayBackend, PersistentClipboardWorkerBackend, ServiceDispatchHooks,
+    SessionInhibitProvider, SessionSnapshot, SessionSupervisorBackend, SessionSystemControlGuard,
+    SingleThreadClipboardDriver, SpawnedWorkerHandle, SystemClipboardPort, SystemControlAdapter,
+    SystemControlBackend, SystemVirtualDisplayPort, TccPromptState, TccPromptTracker,
+    UdpWakeOnLanPort, VIRTUAL_DISPLAY_STATE_FILENAME, VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION,
     VirtualDisplayDriverBackend, VirtualDisplayDriverKind, VirtualDisplayProbeReport,
-    WINDOWS_DEFAULT_DESKTOP, WINDOWS_WINLOGON_DESKTOP, WindowsDisplayBackend, WindowsServiceConfig,
-    WindowsSessionSupervisorBackend, WindowsSystemControlBackend, active_console_session_id,
-    build_magic_packet, build_worker_command_line, canonical_clipboard_digest,
-    classify_virtual_driver, compute_primary_switch_shifts, decode_png_to_rgba,
-    detect_input_desktop, encode_rgba_to_png, install_windows_service, is_session_locked,
-    probe_from_adapters, query_host_session_snapshot, quote_windows_command_arg,
-    run_windows_service_dispatcher, select_best_display_mode, should_use_system_token_for_desktop,
-    spawn_worker_in_session, uninstall_windows_service, validate_service_name,
-    virtual_display_state_path,
+    WINDOWS_AUTOSTART_VALUE_NAME, WINDOWS_DEFAULT_DESKTOP, WINDOWS_RUN_SUBKEY,
+    WINDOWS_WINLOGON_DESKTOP, WindowsAutoStart, WindowsDisplayBackend, WindowsPermissionChecker,
+    WindowsServiceConfig, WindowsSessionSupervisorBackend, WindowsSleepInhibitor,
+    WindowsSystemControlBackend, active_console_session_id, build_magic_packet,
+    build_windows_autostart_command, build_worker_command_line, canonical_clipboard_digest,
+    classify_virtual_driver, compute_primary_switch_shifts, create_auto_start,
+    create_host_power_control, create_permission_checker, create_sleep_inhibitor,
+    decode_png_to_rgba, detect_input_desktop, diagnose_linux_systemd_user_env, encode_rgba_to_png,
+    escape_desktop_exec_arg, escape_plist_xml, escape_systemd_exec_arg, evaluate_linux_permissions,
+    evaluate_windows_permissions, install_windows_service, is_session_locked,
+    launch_agent_plist_path, linux_host_capabilities, mac_host_capabilities,
+    mac_permission_settings_url, normalize_clipboard_line_endings, normalize_clipboard_payload,
+    parse_pactl_muted_output, parse_wpctl_muted_output, probe_from_adapters,
+    query_host_session_snapshot, quote_windows_command_arg, render_launch_agent_plist,
+    render_systemd_user_unit, render_xdg_autostart_desktop, run_windows_service_dispatcher,
+    sanitize_linux_inhibit_reason, sanitize_mac_assertion_reason, select_best_display_mode,
+    should_use_system_token_for_desktop, spawn_worker_in_session, systemd_user_unit_path,
+    uninstall_windows_service, validate_service_name, virtual_display_state_path,
+    windows_host_capabilities, xdg_autostart_desktop_path,
 };
 pub use security::{
     Argon2Params, EncryptedSecretVault, HybridMasterKeyProvider, LocalSealedKeyFileProvider,

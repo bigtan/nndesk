@@ -6,14 +6,19 @@
 
 use std::{
     error::Error,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use nndesk_application::{AppError, RemotePowerAction};
-use nndesk_infrastructure::{InfraError, SystemControlAdapter, SystemControlBackend};
+use nndesk_application::{AppError, RemotePowerAction, ports::system::HostPowerControlPort};
+use nndesk_infrastructure::{
+    InfraError, SystemControlAdapter, SystemControlBackend, build_windows_autostart_command,
+    create_auto_start, create_host_power_control, create_permission_checker,
+    create_sleep_inhibitor, evaluate_windows_permissions, windows_host_capabilities,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -374,5 +379,82 @@ fn restore_safe_defaults_still_restores_host_audio_mute_on_partial_failure() -> 
     assert!(!adapter.is_host_audio_muted());
     assert_eq!(adapter.original_host_audio_muted(), None);
     assert!(!adapter.is_privacy_screen_enabled());
+    Ok(())
+}
+
+/// 验证 Windows 能力矩阵、权限评估、开机自启命令行转义、`HostPowerControlPort` 适配以及 4 个跨平台统一工厂。
+#[test]
+fn windows_ports_capabilities_and_cross_platform_factories() -> TestResult {
+    let std_caps = windows_host_capabilities(false, false);
+    assert!(std_caps.supports_privacy_screen);
+    assert!(std_caps.supports_host_mute);
+    assert!(!std_caps.supports_lock_input);
+    assert!(!std_caps.supports_ctrl_alt_del);
+    assert!(!std_caps.supports_virtual_display);
+
+    let admin_caps = windows_host_capabilities(true, true);
+    assert!(admin_caps.supports_lock_input);
+    assert!(admin_caps.supports_ctrl_alt_del);
+    assert!(admin_caps.supports_virtual_display);
+
+    let std_perms = evaluate_windows_permissions(false);
+    assert!(std_perms.is_ready_for_host());
+    assert!(std_perms.guidance.is_some());
+    let admin_perms = evaluate_windows_permissions(true);
+    assert!(admin_perms.is_ready_for_host());
+    assert!(admin_perms.guidance.is_none());
+
+    let cmd = build_windows_autostart_command(
+        Path::new(r"C:\Program Files\NNDesk\nndesk-desktop.exe"),
+        &[
+            "--minimized".to_owned(),
+            "--profile".to_owned(),
+            "my work".to_owned(),
+        ],
+    )?;
+    assert_eq!(
+        cmd,
+        "\"C:\\Program Files\\NNDesk\\nndesk-desktop.exe\" --minimized --profile \"my work\""
+    );
+
+    let backend = Arc::new(RecordingSystemControlBackend::default());
+    let port: Arc<dyn HostPowerControlPort> =
+        Arc::new(SystemControlAdapter::with_backend(backend.clone()));
+    port.execute_power_action(RemotePowerAction::LockScreen)?;
+    port.set_privacy_screen(true)?;
+    port.set_input_locked(true)?;
+    port.set_host_audio_muted(true)?;
+    assert_eq!(
+        backend.snapshot()?,
+        vec![
+            "lock_screen",
+            "privacy_screen:true",
+            "input_locked:true",
+            "host_audio_muted:true",
+        ]
+    );
+
+    let power_ctrl = create_host_power_control();
+    let _caps = power_ctrl.capabilities();
+    let _auto_start = create_auto_start();
+    let sleep = create_sleep_inhibitor();
+    let checker = create_permission_checker();
+    let perms = checker.check_permissions();
+
+    #[cfg(windows)]
+    {
+        assert!(perms.is_ready_for_host());
+        assert!(!sleep.is_inhibited());
+        sleep.set_inhibited(true, "unit-test")?;
+        assert!(sleep.is_inhibited());
+        sleep.set_inhibited(true, "unit-test")?;
+        sleep.set_inhibited(false, "unit-test")?;
+        assert!(!sleep.is_inhibited());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (sleep, perms);
+    }
+
     Ok(())
 }

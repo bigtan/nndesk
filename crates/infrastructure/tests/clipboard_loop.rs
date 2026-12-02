@@ -3,12 +3,22 @@
 //!
 //! @author kongweiguang
 
-use std::{error::Error, sync::Arc};
+use std::{
+    error::Error,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread::{self, ThreadId},
+    time::{Duration, Instant},
+};
 
 use nndesk_application::ports::system::{ClipboardPayload, ClipboardPort};
 use nndesk_infrastructure::{
-    MemoryClipboardBackend, SystemClipboardPort, canonical_clipboard_digest, decode_png_to_rgba,
-    encode_rgba_to_png,
+    CLIPBOARD_LOOP_SUPPRESSION_WINDOW, ClipboardBackend, ClipboardLoopSuppressor,
+    ClipboardReadDecision, InfraError, MemoryClipboardBackend, PersistentClipboardWorkerBackend,
+    SingleThreadClipboardDriver, SystemClipboardPort, canonical_clipboard_digest,
+    decode_png_to_rgba, encode_rgba_to_png, normalize_clipboard_line_endings,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -182,5 +192,172 @@ async fn clipboard_concurrent_write_and_poll_never_leaks_remote_echo() -> TestRe
 
     writer.await??;
     reader.await?.map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+/// 验证跨平台文本换行符统一规范为 LF，且 CRLF / CR / LF 产出完全一致的 BLAKE3 内容指纹。
+#[tokio::test]
+async fn clipboard_normalizes_crlf_and_cr_to_lf_with_identical_digest() -> TestResult {
+    assert_eq!(
+        normalize_clipboard_line_endings("line1\r\nline2\rline3\n"),
+        "line1\nline2\nline3\n"
+    );
+
+    let lf = ClipboardPayload::Text("alpha\nbeta\ngamma".to_owned());
+    let crlf = ClipboardPayload::Text("alpha\r\nbeta\r\ngamma".to_owned());
+    let cr = ClipboardPayload::Text("alpha\rbeta\rgamma".to_owned());
+    assert_eq!(
+        canonical_clipboard_digest(&lf)?,
+        canonical_clipboard_digest(&crlf)?
+    );
+    assert_eq!(
+        canonical_clipboard_digest(&lf)?,
+        canonical_clipboard_digest(&cr)?
+    );
+
+    // 远端写入 LF，本机平台回读变为 CRLF 时仍须命中防回环抑制；本地新复制的 CRLF 输出统一为 LF。
+    let backend = Arc::new(MemoryClipboardBackend::new());
+    let port = SystemClipboardPort::with_backend(backend.clone());
+    port.write(&lf).await?;
+    backend.simulate_local_copy(Some(crlf))?;
+    assert_eq!(port.read().await?, None);
+
+    backend.simulate_local_copy(Some(ClipboardPayload::Text("new\r\nlocal".to_owned())))?;
+    assert_eq!(
+        port.read().await?,
+        Some(ClipboardPayload::Text("new\nlocal".to_owned()))
+    );
+    Ok(())
+}
+
+/// 验证 1000ms 回环抑制窗口：窗口内瞬时空读不清除远端指纹，窗口过期后空读清除抑制态以放行后续同内容复制。
+#[test]
+fn clipboard_suppression_window_absorbs_transient_empty_bounce_and_expires_after_1000ms()
+-> TestResult {
+    let mut suppressor = ClipboardLoopSuppressor::new(CLIPBOARD_LOOP_SUPPRESSION_WINDOW);
+    let digest_a = canonical_clipboard_digest(&ClipboardPayload::Text("hello".to_owned()))?;
+    let digest_b = canonical_clipboard_digest(&ClipboardPayload::Text("world".to_owned()))?;
+
+    let t0 = Instant::now();
+    suppressor.record_remote_write(digest_a, t0);
+    assert!(suppressor.is_within_suppression_window(t0 + Duration::from_millis(500)));
+    assert!(!suppressor.is_within_suppression_window(t0 + Duration::from_millis(1_000)));
+
+    // 模拟 X11/Wayland 在写入后 200ms 出现短暂空读抖动：抑制指纹必须保留，400ms 回弹仍被抑制。
+    suppressor.on_empty_read(t0 + Duration::from_millis(200));
+    assert_eq!(suppressor.last_suppressed_digest(), Some(digest_a));
+    assert_eq!(
+        suppressor.evaluate_read(digest_a, false, t0 + Duration::from_millis(400)),
+        ClipboardReadDecision::SuppressRemoteEcho
+    );
+
+    // 超出 1000ms 保护期后若剪贴板真实清空，解除抑制标记；此后用户再手动复制相同文本应放行。
+    suppressor.on_empty_read(t0 + Duration::from_millis(1_200));
+    assert_eq!(suppressor.last_suppressed_digest(), None);
+    assert_eq!(
+        suppressor.evaluate_read(digest_a, false, t0 + Duration::from_millis(1_300)),
+        ClipboardReadDecision::Emit
+    );
+
+    // 写入远端内容后若本机立即复制不同内容 B，不需等待 1000ms 立即放行并清空远端抑制标记。
+    let t1 = t0 + Duration::from_millis(2_000);
+    suppressor.record_remote_write(digest_a, t1);
+    assert_eq!(
+        suppressor.evaluate_read(digest_b, true, t1 + Duration::from_millis(50)),
+        ClipboardReadDecision::Emit
+    );
+    assert_eq!(suppressor.last_suppressed_digest(), None);
+    assert_eq!(
+        suppressor.evaluate_read(digest_b, true, t1 + Duration::from_millis(100)),
+        ClipboardReadDecision::SuppressUnchangedLocal
+    );
+    Ok(())
+}
+
+/// 观测型单线程剪贴板驱动：记录实例创建次数、执行线程 ID 与 Drop 回收状态。
+struct MockPersistentDriver {
+    slot: Option<ClipboardPayload>,
+    owner_thread: ThreadId,
+    observed_threads: Arc<Mutex<Vec<ThreadId>>>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl SingleThreadClipboardDriver for MockPersistentDriver {
+    fn read(&mut self) -> Result<Option<ClipboardPayload>, InfraError> {
+        let current = thread::current().id();
+        assert_eq!(current, self.owner_thread);
+        if let Ok(mut guard) = self.observed_threads.lock() {
+            guard.push(current);
+        }
+        Ok(self.slot.clone())
+    }
+
+    fn write(&mut self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+        let current = thread::current().id();
+        assert_eq!(current, self.owner_thread);
+        if let Ok(mut guard) = self.observed_threads.lock() {
+            guard.push(current);
+        }
+        self.slot = Some(payload.clone());
+        Ok(())
+    }
+}
+
+impl Drop for MockPersistentDriver {
+    fn drop(&mut self) {
+        assert_eq!(thread::current().id(), self.owner_thread);
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 验证专用长生命周期后台单线程只创建一次驱动实例（绝不因读写返回销毁 selection owner），
+/// 并在 `Drop` 时优雅退出工作线程且在同线程销毁底层驱动实例。
+#[test]
+fn persistent_clipboard_worker_reuses_single_instance_and_drops_gracefully() -> TestResult {
+    let caller_thread = thread::current().id();
+    let create_count = Arc::new(AtomicUsize::new(0));
+    let observed_threads = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(AtomicBool::new(false));
+
+    let factory_count = create_count.clone();
+    let factory_threads = observed_threads.clone();
+    let factory_dropped = dropped.clone();
+
+    {
+        let backend = PersistentClipboardWorkerBackend::from_factory(move || {
+            factory_count.fetch_add(1, Ordering::SeqCst);
+            Ok(MockPersistentDriver {
+                slot: None,
+                owner_thread: thread::current().id(),
+                observed_threads: factory_threads.clone(),
+                dropped: factory_dropped.clone(),
+            })
+        });
+
+        // 惰性初始化：尚未调用读写前不创建驱动实例。
+        assert_eq!(create_count.load(Ordering::SeqCst), 0);
+
+        let first = ClipboardPayload::Text("stay-alive-on-x11-wayland".to_owned());
+        backend.write_raw(&first)?;
+        assert_eq!(backend.read_raw()?, Some(first));
+
+        let second = ClipboardPayload::Text("second-write-same-owner".to_owned());
+        backend.write_raw(&second)?;
+        assert_eq!(backend.read_raw()?, Some(second));
+
+        // 多次读写全程复用唯一实例，绝不重复创建/销毁。
+        assert_eq!(create_count.load(Ordering::SeqCst), 1);
+        assert!(!dropped.load(Ordering::SeqCst));
+    }
+
+    // Drop 后后台线程必然已优雅退出，且驱动实例在工作线程内部完成析构。
+    assert!(dropped.load(Ordering::SeqCst));
+
+    let threads = observed_threads
+        .lock()
+        .map_err(|_| "threads lock poisoned")?;
+    assert_eq!(threads.len(), 4);
+    assert!(threads.iter().all(|&tid| tid != caller_thread));
+    assert!(threads.iter().all(|&tid| tid == threads[0]));
     Ok(())
 }

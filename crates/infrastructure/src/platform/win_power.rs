@@ -9,11 +9,87 @@
 //!
 //! @author kongweiguang
 
-use std::sync::{Arc, Mutex};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
-use nndesk_application::RemotePowerAction;
+use nndesk_application::{
+    AppError, RemotePowerAction,
+    ports::system::{
+        AutoStartPort, HostPlatformCapabilities, HostPowerControlPort, PermissionStatus,
+        PlatformPermissionPort, PlatformPermissionState, SleepInhibitPort,
+    },
+};
 
-use crate::error::InfraError;
+use crate::{error::InfraError, platform::win_session::quote_windows_command_arg};
+
+/// Windows 当前用户登录自启动注册表子键（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`）。
+pub const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Windows 登录自启动注册表值名称。
+pub const WINDOWS_AUTOSTART_VALUE_NAME: &str = "NNDesk";
+
+/// 构造 Windows 宿主机真实平台能力声明：
+/// 未提权/非系统服务运行时诚实声明 `supports_lock_input = false` 与 `supports_ctrl_alt_del = false`，
+/// 虚拟屏按真实 IddCx 驱动探测结果上报，杜绝假开关。
+pub fn windows_host_capabilities(
+    is_elevated: bool,
+    has_virtual_display: bool,
+) -> HostPlatformCapabilities {
+    HostPlatformCapabilities {
+        supports_privacy_screen: true,
+        supports_lock_input: is_elevated,
+        supports_host_mute: true,
+        supports_virtual_display: has_virtual_display,
+        supports_ctrl_alt_del: is_elevated,
+        supports_system_audio: true,
+        supports_clipboard: true,
+        missing_permissions: Vec::new(),
+    }
+}
+
+/// 评估 Windows 宿主机权限状态：普通交互桌面即可采屏、键鼠注入与系统音频回环，未提权时给出 UAC/SAS 提示文案。
+pub fn evaluate_windows_permissions(is_elevated: bool) -> PlatformPermissionState {
+    let guidance = if is_elevated {
+        None
+    } else {
+        Some(
+            "当前以标准用户运行：支持常规远程协助；如需操作 UAC 提权窗口、发送 Ctrl+Alt+Del 或锁定物理键鼠，请以管理员或系统服务运行。"
+                .to_owned(),
+        )
+    };
+    PlatformPermissionState {
+        screen_capture: PermissionStatus::Granted,
+        input_injection: PermissionStatus::Granted,
+        audio_capture: PermissionStatus::Granted,
+        missing_permissions: Vec::new(),
+        guidance,
+    }
+}
+
+/// 构造写入 Windows `HKCU\...\Run` 的启动命令行（遵循 `CommandLineToArgvW` 精确引号转义）。
+pub fn build_windows_autostart_command(
+    executable_path: &Path,
+    args: &[String],
+) -> Result<String, InfraError> {
+    let exe_str = executable_path.to_str().ok_or_else(|| {
+        InfraError::invalid_input("executable_path", "可执行文件路径包含非 UTF-8 字符")
+    })?;
+    if exe_str.trim().is_empty() {
+        return Err(InfraError::invalid_input(
+            "executable_path",
+            "可执行文件路径不能为空",
+        ));
+    }
+
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(quote_windows_command_arg(exe_str, true)?);
+    for arg in args {
+        parts.push(quote_windows_command_arg(arg, false)?);
+    }
+    Ok(parts.join(" "))
+}
 
 /// 操作系统电源与安全控制底层后端抽象，生产使用 `WindowsSystemControlBackend`，测试注入零副作用桩。
 pub trait SystemControlBackend: Send + Sync {
@@ -308,6 +384,310 @@ impl Drop for SessionSystemControlGuard {
     }
 }
 
+impl HostPowerControlPort for SystemControlAdapter {
+    /// 诚实上报 Windows 宿主机能力（实时检测提权态与虚拟屏驱动，杜绝假开关）。
+    fn capabilities(&self) -> HostPlatformCapabilities {
+        #[cfg(windows)]
+        {
+            let elevated = win_impl::is_current_process_elevated().unwrap_or(false);
+            let has_vdd = win_impl::has_virtual_display_driver();
+            windows_host_capabilities(elevated, has_vdd)
+        }
+        #[cfg(not(windows))]
+        {
+            HostPlatformCapabilities {
+                supports_privacy_screen: false,
+                supports_lock_input: false,
+                supports_host_mute: false,
+                supports_virtual_display: false,
+                supports_ctrl_alt_del: false,
+                supports_system_audio: false,
+                supports_clipboard: true,
+                missing_permissions: Vec::new(),
+            }
+        }
+    }
+
+    /// 派发电源与安全动作，并将基础设施错误转换为应用层强类型 `AppError`。
+    fn execute_power_action(&self, action: RemotePowerAction) -> Result<(), AppError> {
+        SystemControlAdapter::execute_power_action(self, action).map_err(AppError::from)
+    }
+
+    /// 开关被控端隐私防窥黑屏。
+    fn set_privacy_screen(&self, enabled: bool) -> Result<(), AppError> {
+        SystemControlAdapter::set_privacy_screen(self, enabled).map_err(AppError::from)
+    }
+
+    /// 开关被控端物理键鼠锁定。
+    fn set_input_locked(&self, locked: bool) -> Result<(), AppError> {
+        SystemControlAdapter::set_remote_input_locked(self, locked).map_err(AppError::from)
+    }
+
+    /// 开关被控端物理扬声器静音（记录原态并在 `SessionSystemControlGuard` 释放时还原）。
+    fn set_host_audio_muted(&self, muted: bool) -> Result<(), AppError> {
+        SystemControlAdapter::set_host_audio_muted(self, muted)
+            .map(|_| ())
+            .map_err(AppError::from)
+    }
+}
+
+/// Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 开机自启适配器。
+#[derive(Clone, Debug)]
+pub struct WindowsAutoStart {
+    value_name: String,
+    executable_path_override: Option<PathBuf>,
+    args: Vec<String>,
+}
+
+impl Default for WindowsAutoStart {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowsAutoStart {
+    /// 构造默认 Windows 登录自启适配器（注册表值名 `NNDesk`，指向当前可执行文件）。
+    pub fn new() -> Self {
+        Self {
+            value_name: WINDOWS_AUTOSTART_VALUE_NAME.to_owned(),
+            executable_path_override: None,
+            args: Vec::new(),
+        }
+    }
+
+    /// 构造自定义值名与启动参数的 Windows 自启适配器（仅在需要自定义入口或隔离配置时使用）。
+    pub fn with_config(
+        value_name: impl Into<String>,
+        executable_path: impl Into<PathBuf>,
+        args: Vec<String>,
+    ) -> Self {
+        Self {
+            value_name: value_name.into(),
+            executable_path_override: Some(executable_path.into()),
+            args,
+        }
+    }
+
+    /// 构造拟写入注册表的启动命令行。
+    pub fn resolve_command_line(&self) -> Result<String, InfraError> {
+        let exe = match &self.executable_path_override {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()
+                .map_err(|err| InfraError::storage_io("获取当前可执行文件路径", err))?,
+        };
+        build_windows_autostart_command(&exe, &self.args)
+    }
+}
+
+impl AutoStartPort for WindowsAutoStart {
+    /// 查询 `HKCU\...\Run` 下是否已登记本应用自启动条目。
+    fn is_enabled(&self) -> Result<bool, AppError> {
+        #[cfg(windows)]
+        {
+            win_impl::hkcu_run_is_enabled(&self.value_name).map_err(AppError::from)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &self.value_name;
+            Err(AppError::from(InfraError::Unsupported {
+                feature: "windows_autostart",
+                reason: "当前非 Windows 平台，不支持 HKCU Run 注册表开机自启".to_owned(),
+            }))
+        }
+    }
+
+    /// 开启时写入 `HKCU\...\Run` 字符串值；关闭时幂等删除该注册表值。
+    fn set_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        #[cfg(windows)]
+        {
+            if enabled {
+                let command_line = self.resolve_command_line().map_err(AppError::from)?;
+                win_impl::hkcu_run_set_enabled(&self.value_name, Some(&command_line))
+                    .map_err(AppError::from)
+            } else {
+                win_impl::hkcu_run_set_enabled(&self.value_name, None).map_err(AppError::from)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (enabled, &self.value_name);
+            Err(AppError::from(InfraError::Unsupported {
+                feature: "windows_autostart",
+                reason: "当前非 Windows 平台，不支持 HKCU Run 注册表开机自启".to_owned(),
+            }))
+        }
+    }
+}
+
+/// Windows 防休眠底层状态机句柄：
+/// 因 Win32 `SetThreadExecutionState` 是**线程局部（per-thread）**状态，这里在开启抑制时拉起专用轻量持锁线程，
+/// 确保释放与 `Drop` 严格在同一线程调用 `SetThreadExecutionState(ES_CONTINUOUS)`，避免跨 Tokio 线程释放失效。
+#[cfg(windows)]
+struct ExecutionStateHolder {
+    release_tx: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl ExecutionStateHolder {
+    /// 启动专用持锁线程并立即应用 `ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED`。
+    fn acquire() -> Result<Self, InfraError> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), InfraError>>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let thread = std::thread::Builder::new()
+            .name("nndesk-win-sleep-inhibit".to_owned())
+            .spawn(move || {
+                let acquired = win_impl::set_thread_execution_state(true);
+                let is_ok = acquired.is_ok();
+                let _ = ready_tx.send(acquired);
+                if !is_ok {
+                    return;
+                }
+                let _ = release_rx.recv();
+                let _ = win_impl::set_thread_execution_state(false);
+            })
+            .map_err(|err| InfraError::SystemControl {
+                action: "windows_sleep_inhibit",
+                reason: format!("启动 Windows 防休眠持锁线程失败：{err}"),
+            })?;
+
+        ready_rx.recv().map_err(|_| InfraError::SystemControl {
+            action: "windows_sleep_inhibit",
+            reason: "Windows 防休眠持锁线程初始化前异常退出".to_owned(),
+        })??;
+
+        Ok(Self {
+            release_tx: Some(release_tx),
+            thread: Some(thread),
+        })
+    }
+
+    /// 唤醒同一持锁线程清除 `SetThreadExecutionState` 并等待线程退出。
+    fn release(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// 基于 Win32 `SetThreadExecutionState` 的 Windows 防息屏/防休眠抑制器。
+#[derive(Default)]
+pub struct WindowsSleepInhibitor {
+    #[cfg(windows)]
+    holder: Mutex<Option<ExecutionStateHolder>>,
+    #[cfg(not(windows))]
+    inhibited: Mutex<bool>,
+}
+
+impl WindowsSleepInhibitor {
+    /// 构造默认 Windows 防休眠抑制器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl SleepInhibitPort for WindowsSleepInhibitor {
+    /// 开启或关闭 Windows 防休眠/防息屏抑制（幂等且线程安全，允许在任意异步工作线程调用）。
+    fn set_inhibited(&self, inhibited: bool, _reason: &str) -> Result<(), AppError> {
+        #[cfg(windows)]
+        {
+            let mut guard = self.holder.lock().map_err(|_| {
+                AppError::from(InfraError::SystemControl {
+                    action: "windows_sleep_inhibit",
+                    reason: "Windows 防休眠状态锁已中毒".to_owned(),
+                })
+            })?;
+            if inhibited {
+                if guard.is_some() {
+                    return Ok(());
+                }
+                *guard = Some(ExecutionStateHolder::acquire().map_err(AppError::from)?);
+            } else if let Some(mut holder) = guard.take() {
+                holder.release();
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&self.inhibited, inhibited);
+            Err(AppError::from(InfraError::Unsupported {
+                feature: "windows_sleep_inhibit",
+                reason: "当前非 Windows 平台，不支持 SetThreadExecutionState 防休眠".to_owned(),
+            }))
+        }
+    }
+
+    /// 返回当前是否正处于防休眠抑制状态。
+    fn is_inhibited(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.holder
+                .lock()
+                .map(|guard| guard.is_some())
+                .unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            self.inhibited.lock().map(|guard| *guard).unwrap_or(false)
+        }
+    }
+}
+
+impl Drop for WindowsSleepInhibitor {
+    /// 销毁时无条件清除持锁线程的 `SetThreadExecutionState` 标志，防止宿主机无法自动息屏。
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Ok(mut guard) = self.holder.lock()
+                && let Some(mut holder) = guard.take()
+            {
+                holder.release();
+            }
+        }
+    }
+}
+
+/// Windows 平台权限探针适配器：检测当前交互式桌面权限与提权状态（UIPI/UAC 提示）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsPermissionChecker;
+
+impl WindowsPermissionChecker {
+    /// 构造默认 Windows 权限探针。
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl PlatformPermissionPort for WindowsPermissionChecker {
+    /// 非阻塞检测 Windows 当前权限状态。
+    fn check_permissions(&self) -> PlatformPermissionState {
+        #[cfg(windows)]
+        {
+            let elevated = win_impl::is_current_process_elevated().unwrap_or(false);
+            evaluate_windows_permissions(elevated)
+        }
+        #[cfg(not(windows))]
+        {
+            PlatformPermissionState {
+                screen_capture: PermissionStatus::Unsupported,
+                input_injection: PermissionStatus::Unsupported,
+                audio_capture: PermissionStatus::Unsupported,
+                missing_permissions: Vec::new(),
+                guidance: Some("当前非 Windows 平台，Windows 权限探针不适用".to_owned()),
+            }
+        }
+    }
+
+    /// Windows 常规远程协助无需系统隐私弹窗，返回实时检测快照。
+    fn request_missing_permissions(&self) -> Result<PlatformPermissionState, AppError> {
+        Ok(self.check_permissions())
+    }
+}
+
 /// 基于真实 Win32 API 的系统电源与安全控制后端；非 Windows 平台显式返回不支持错误。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsSystemControlBackend;
@@ -423,6 +803,7 @@ mod win_impl {
         core::PCWSTR,
     };
 
+    use super::WINDOWS_RUN_SUBKEY;
     use crate::error::InfraError;
 
     const EWX_LOGOFF: u32 = 0x0000_0000;
@@ -435,6 +816,17 @@ mod win_impl {
     const MONITOR_POWER_OFF: isize = 2;
     const MONITOR_POWER_ON: isize = -1;
     const MONITOR_MESSAGE_TIMEOUT_MS: u32 = 1_000;
+
+    type Hkey = isize;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001_u32 as i32 as isize;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_FILE_NOT_FOUND_CODE: u32 = 2;
+
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -462,6 +854,31 @@ mod win_impl {
             reboot_after_shutdown: i32,
             reason: u32,
         ) -> i32;
+        fn RegOpenKeyExW(
+            h_key: Hkey,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: Hkey,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            h_key: Hkey,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteValueW(h_key: Hkey, lp_value_name: *const u16) -> i32;
+        fn RegCloseKey(h_key: Hkey) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -470,6 +887,19 @@ mod win_impl {
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
         fn SetLastError(dw_err_code: u32);
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+
+    /// 注册表键句柄 RAII 包装，确保 `RegOpenKeyExW` 打开的句柄必然关闭。
+    struct OwnedHkey(Hkey);
+
+    impl Drop for OwnedHkey {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: `self.0` 由 `RegOpenKeyExW` 成功返回且仅关闭一次。
+                let _ = unsafe { RegCloseKey(self.0) };
+            }
+        }
     }
 
     /// 进程句柄 RAII 包装，确保 `OpenProcessToken` 获取的令牌必然关闭。
@@ -666,7 +1096,7 @@ mod win_impl {
     }
 
     /// 查询当前进程令牌是否已提权（管理员或 LocalSystem 均为 elevated）。
-    fn is_current_process_elevated() -> Result<bool, InfraError> {
+    pub(super) fn is_current_process_elevated() -> Result<bool, InfraError> {
         let mut token = HANDLE::default();
         // SAFETY: `GetCurrentProcess()` 返回伪句柄，`token` 由 `OwnedHandle` 托管关闭。
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.map_err(
@@ -830,6 +1260,156 @@ mod win_impl {
             })?;
             Ok(previous)
         }
+    }
+
+    /// 只读探测当前 Windows 宿主机是否已安装受支持的虚拟显示器驱动（IddCx / Parsec / MttVDD 等）。
+    pub(super) fn has_virtual_display_driver() -> bool {
+        crate::platform::virtual_display_win::enumerate_host_display_adapters()
+            .map(|adapters| {
+                adapters
+                    .iter()
+                    .any(|adapter| adapter.detected_virtual_driver.is_some())
+            })
+            .unwrap_or(false)
+    }
+
+    /// 检查 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下是否存在指定的开机自启值。
+    pub(super) fn hkcu_run_is_enabled(value_name: &str) -> Result<bool, InfraError> {
+        let subkey_w = to_wide_null(WINDOWS_RUN_SUBKEY);
+        let value_w = to_wide_null(value_name);
+        let mut hkey: Hkey = 0;
+        // SAFETY: `subkey_w` 以 NUL 结尾，`hkey` 立即交由 `OwnedHkey` 释放。
+        let open_rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        };
+        if open_rc == ERROR_FILE_NOT_FOUND_CODE as i32 {
+            return Ok(false);
+        }
+        if open_rc != 0 {
+            return Err(InfraError::SystemControl {
+                action: "windows_autostart",
+                reason: format!("打开 HKCU\\{WINDOWS_RUN_SUBKEY} 失败（Win32 错误码 {open_rc}）"),
+            });
+        }
+        let _key_guard = OwnedHkey(hkey);
+
+        let mut value_type: u32 = 0;
+        let mut data_len: u32 = 0;
+        // SAFETY: 传入空数据指针仅查询值是否存在及长度。
+        let query_rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_w.as_ptr(),
+                ptr::null_mut(),
+                &mut value_type,
+                ptr::null_mut(),
+                &mut data_len,
+            )
+        };
+        if query_rc == 0 {
+            Ok(data_len > 0)
+        } else if query_rc == ERROR_FILE_NOT_FOUND_CODE as i32 {
+            Ok(false)
+        } else {
+            Err(InfraError::SystemControl {
+                action: "windows_autostart",
+                reason: format!(
+                    "查询开机自启注册表值 {value_name} 失败（Win32 错误码 {query_rc}）"
+                ),
+            })
+        }
+    }
+
+    /// 在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 写入或幂等删除开机自启条目。
+    pub(super) fn hkcu_run_set_enabled(
+        value_name: &str,
+        command_line: Option<&str>,
+    ) -> Result<(), InfraError> {
+        let subkey_w = to_wide_null(WINDOWS_RUN_SUBKEY);
+        let value_w = to_wide_null(value_name);
+        let mut hkey: Hkey = 0;
+        // SAFETY: 打开当前用户 `Run` 子键以写入或删除单个字符串值。
+        let open_rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if open_rc == ERROR_FILE_NOT_FOUND_CODE as i32 && command_line.is_none() {
+            return Ok(());
+        }
+        if open_rc != 0 {
+            return Err(InfraError::SystemControl {
+                action: "windows_autostart",
+                reason: format!("打开 HKCU\\{WINDOWS_RUN_SUBKEY} 失败（Win32 错误码 {open_rc}）"),
+            });
+        }
+        let _key_guard = OwnedHkey(hkey);
+
+        if let Some(cmd) = command_line {
+            let cmd_w = to_wide_null(cmd);
+            let byte_len = u32::try_from(cmd_w.len() * size_of::<u16>()).map_err(|_| {
+                InfraError::invalid_input("command_line", "开机自启命令行长度超出 Win32 u32 上限")
+            })?;
+            // SAFETY: `cmd_w` 为以 NUL 结尾的 UTF-16 缓冲区，`byte_len` 为其准确字节数。
+            let set_rc = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    value_w.as_ptr(),
+                    0,
+                    REG_SZ,
+                    cmd_w.as_ptr().cast::<u8>(),
+                    byte_len,
+                )
+            };
+            if set_rc != 0 {
+                return Err(InfraError::SystemControl {
+                    action: "windows_autostart",
+                    reason: format!(
+                        "写入开机自启注册表值 {value_name} 失败（Win32 错误码 {set_rc}）"
+                    ),
+                });
+            }
+        } else {
+            // SAFETY: 删除目标注册表值，不存在时按幂等成功处理。
+            let del_rc = unsafe { RegDeleteValueW(hkey, value_w.as_ptr()) };
+            if del_rc != 0 && del_rc != ERROR_FILE_NOT_FOUND_CODE as i32 {
+                return Err(InfraError::SystemControl {
+                    action: "windows_autostart",
+                    reason: format!(
+                        "删除开机自启注册表值 {value_name} 失败（Win32 错误码 {del_rc}）"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 在当前线程调用 Win32 `SetThreadExecutionState` 开启或解除系统/显示器防休眠状态。
+    pub(super) fn set_thread_execution_state(inhibit: bool) -> Result<(), InfraError> {
+        let flags = if inhibit {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        // SAFETY: `SetThreadExecutionState` 仅修改调用线程的电源执行标志，返回 0 表示失败。
+        let previous = unsafe { SetThreadExecutionState(flags) };
+        if previous == 0 {
+            return Err(InfraError::SystemControl {
+                action: "windows_sleep_inhibit",
+                reason: format!("Win32 SetThreadExecutionState(0x{flags:08X}) 执行失败"),
+            });
+        }
+        Ok(())
     }
 
     /// 将 Rust 字符串编码为以 NUL 结尾的 UTF-16 宽字符切片。

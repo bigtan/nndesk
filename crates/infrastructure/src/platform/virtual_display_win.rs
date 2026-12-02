@@ -19,12 +19,14 @@ use windows::Win32::Graphics::Gdi::{
 #[cfg(windows)]
 use windows::core::PCWSTR;
 
+#[cfg(windows)]
+use crate::platform::virtual_display::{
+    DisplayModeCandidate, DisplayTopologyEntry, classify_virtual_driver,
+    compute_primary_switch_shifts, select_best_display_mode,
+};
 use crate::{
     error::InfraError,
-    platform::virtual_display::{
-        DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot,
-        classify_virtual_driver, compute_primary_switch_shifts, select_best_display_mode,
-    },
+    platform::virtual_display::{DisplayAdapterInfo, DisplayTopologySnapshot},
 };
 
 /// 枚举当前宿主操作系统的全部显示适配器；非 Windows 平台返回空切片。

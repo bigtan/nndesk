@@ -7,10 +7,9 @@
 //!
 //! @author kongweiguang
 
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+#[cfg(windows)]
+use std::sync::Mutex;
+use std::{path::PathBuf, sync::Arc};
 
 use crate::error::InfraError;
 
