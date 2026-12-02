@@ -6,14 +6,7 @@
 
 use std::time::Instant;
 
-use nndesk_application::ports::media::{
-    DecodedFrame, EncodedFrame, EncoderConfig, PixelFormat, VideoEncoder,
-};
-use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
-use nndesk_media::{
-    ColorSpace, DecoderFactory, FrameBufferPool, Nv12Layout, bgra_to_nv12_into, nv12_to_bgra_into,
-};
-use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
+use nndesk_media::{ColorSpace, FrameBufferPool, Nv12Layout, bgra_to_nv12_into};
 
 /// 计算有序耗时样本（微秒）的第 `pct` 百分位（如 50 / 95）。
 fn percentile_us(samples: &mut [u64], pct: usize) -> u64 {
@@ -55,49 +48,6 @@ fn make_motion_pattern_bgra(width: u32, height: u32, frame_idx: u32) -> Vec<u8> 
         }
     }
     bgra
-}
-
-/// 校验解码输出帧的左蓝右红主色准确，杜绝绿屏、黑屏或步长错位。
-fn assert_decoded_left_blue_right_red(decoded: &DecodedFrame) {
-    let bgra = match decoded.pixel_format {
-        PixelFormat::Bgra8 => decoded.data.clone(),
-        PixelFormat::Nv12 => {
-            let layout = Nv12Layout::with_strides(
-                decoded.width,
-                decoded.height,
-                decoded.stride,
-                decoded.stride,
-            )
-            .expect("解码 NV12 布局合法");
-            let mut out = Vec::new();
-            nv12_to_bgra_into(
-                &decoded.data,
-                layout,
-                ColorSpace::Bt709Limited,
-                decoded.width * 4,
-                &mut out,
-            )
-            .expect("解码 NV12 转 BGRA 成功");
-            out
-        }
-        other => panic!("意外的解码像素格式：{other:?}"),
-    };
-    let w = decoded.width as usize;
-    let h = decoded.height as usize;
-    let y = h / 2;
-    let left_off = (y * w + w / 4) * 4;
-    let right_off = (y * w + (w * 3) / 4) * 4;
-
-    let (lb, lg, lr) = (bgra[left_off], bgra[left_off + 1], bgra[left_off + 2]);
-    let (rb, rg, rr) = (bgra[right_off], bgra[right_off + 1], bgra[right_off + 2]);
-    assert!(
-        lb > lr.saturating_add(80) && lb > lg.saturating_add(50),
-        "左侧像素应偏蓝，实际 BGRA=({lb},{lg},{lr})"
-    );
-    assert!(
-        rr > rb.saturating_add(80) && rr > rg.saturating_add(50),
-        "右侧像素应偏红，实际 BGRA=({rb},{rg},{rr})"
-    );
 }
 
 /// 跨平台 300 帧缓冲池零稳态分配与 SIMD BGRA->NV12 基准测试。
@@ -152,11 +102,16 @@ fn benchmark_300_frames_simd_and_pool_reuse() {
 mod win_vram_perf {
     use super::*;
 
-    use nndesk_media::{
-        CodecBackendKind, D3d11VideoColorConverter, GpuCaptureOutcome, MfHardwareEncoder,
-        capture::win_dxgi::DxgiScreenCapturer, probe_hardware_encoder_format_support,
-        probe_local_codecs, texture_belongs_to_device,
+    use nndesk_application::ports::media::{
+        DecodedFrame, EncodedFrame, EncoderConfig, PixelFormat, VideoEncoder,
     };
+    use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
+    use nndesk_media::{
+        CodecBackendKind, D3d11VideoColorConverter, DecoderFactory, GpuCaptureOutcome,
+        MfHardwareEncoder, capture::win_dxgi::DxgiScreenCapturer, nv12_to_bgra_into,
+        probe_hardware_encoder_format_support, probe_local_codecs, texture_belongs_to_device,
+    };
+    use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
     use windows::{
         Win32::Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
@@ -176,6 +131,49 @@ mod win_vram_perf {
         },
         core::Interface,
     };
+
+    /// 校验解码输出帧的左蓝右红主色准确，杜绝绿屏、黑屏或步长错位。
+    fn assert_decoded_left_blue_right_red(decoded: &DecodedFrame) {
+        let bgra = match decoded.pixel_format {
+            PixelFormat::Bgra8 => decoded.data.clone(),
+            PixelFormat::Nv12 => {
+                let layout = Nv12Layout::with_strides(
+                    decoded.width,
+                    decoded.height,
+                    decoded.stride,
+                    decoded.stride,
+                )
+                .expect("解码 NV12 布局合法");
+                let mut out = Vec::new();
+                nv12_to_bgra_into(
+                    &decoded.data,
+                    layout,
+                    ColorSpace::Bt709Limited,
+                    decoded.width * 4,
+                    &mut out,
+                )
+                .expect("解码 NV12 转 BGRA 成功");
+                out
+            }
+            other => panic!("意外的解码像素格式：{other:?}"),
+        };
+        let w = decoded.width as usize;
+        let h = decoded.height as usize;
+        let y = h / 2;
+        let left_off = (y * w + w / 4) * 4;
+        let right_off = (y * w + (w * 3) / 4) * 4;
+
+        let (lb, lg, lr) = (bgra[left_off], bgra[left_off + 1], bgra[left_off + 2]);
+        let (rb, rg, rr) = (bgra[right_off], bgra[right_off + 1], bgra[right_off + 2]);
+        assert!(
+            lb > lr.saturating_add(80) && lb > lg.saturating_add(50),
+            "左侧像素应偏蓝，实际 BGRA=({lb},{lg},{lr})"
+        );
+        assert!(
+            rr > rb.saturating_add(80) && rr > rg.saturating_add(50),
+            "右侧像素应偏红，实际 BGRA=({rb},{rg},{rr})"
+        );
+    }
 
     /// 枚举物理 DXGI 硬件适配器并尝试创建支持视频加速的独立 D3D11 设备。
     /// 无物理 GPU（例如仅含 Microsoft Basic Render Driver 的 CI 虚拟机）时返回 `None`，

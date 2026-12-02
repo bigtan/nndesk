@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nndesk_media::{AudioHotRebindTracker, build_pcm_audio_frame};
+use nndesk_media::AudioHotRebindTracker;
 
 /// 验证音频热重绑状态机在设备失效、默认设备切换、无设备退避与恢复后的全状态转换。
 #[test]
@@ -66,8 +66,9 @@ mod win_wave5_tests {
     use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
     use nndesk_media::{
         CpalAudioCapturer, CpalAudioPlayer, D3d11Yuv444ShaderConverter, DecoderFactory,
-        NvencNativeEncoder, WasapiDefaultDeviceWatcher, is_native_nvenc_dll_available,
-        is_wasapi_device_invalidated_error, probe_local_codecs, probe_native_nvenc_capabilities,
+        NvencNativeEncoder, WasapiDefaultDeviceWatcher, build_pcm_audio_frame,
+        is_native_nvenc_dll_available, is_wasapi_device_invalidated_error, probe_local_codecs,
+        probe_native_nvenc_capabilities,
     };
     use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
     use windows::{
