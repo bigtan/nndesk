@@ -5,14 +5,11 @@
 use std::sync::{Arc, OnceLock};
 
 use gpui_kit::{
-    AnyElement, Div, FontWeight, Hsla, Image, ImageFormat, ObjectFit, Pixels, Role, SharedString,
-    Window, WindowControlArea,
-    assets::IconName,
-    component::{Icon, Sizable as _},
-    div, img,
-    prelude::*,
-    px,
+    AnyElement, Div, FontWeight, Image, ImageFormat, ObjectFit, Pixels, SharedString, Window,
+    assets::IconName, component::Icon, div, img, prelude::*, px,
 };
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::{Hsla, Role, WindowControlArea, component::Sizable as _};
 use nndesk_domain::DeviceOs;
 
 use crate::theme::ThemeTokens;
@@ -402,7 +399,7 @@ pub fn native_window_controls(
     #[cfg(target_os = "macos")]
     {
         let _ = (id_prefix, height, window, theme);
-        return div().into_any_element();
+        div().into_any_element()
     }
     #[cfg(not(target_os = "macos"))]
     {
