@@ -1,0 +1,65 @@
+//! NNDesk 统一质量门禁入口：`cargo xtask architecture|fmt|check|clippy|test|ci`。
+//!
+//! @author kongweiguang
+
+mod architecture;
+mod command;
+mod source_policy;
+
+use std::{env, error::Error};
+
+/// 将命令行参数分发至固定质量门禁任务，确保本地与 CI 执行同一套检查顺序。
+fn main() {
+    if let Err(error) = dispatch(env::args().skip(1).collect()) {
+        eprintln!("xtask failed: {error}");
+        std::process::exit(1);
+    }
+}
+
+/// 解析并执行 `xtask` 子命令；所有子命令固定以工作区根目录作为执行基准。
+fn dispatch(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
+    let root = command::workspace_root()?;
+    let Some(task) = arguments.first().map(String::as_str) else {
+        return Err("expected a task: architecture, fmt, check, clippy, test, ci".into());
+    };
+
+    match task {
+        "architecture" => architecture::check(&root),
+        "fmt" => command::cargo(&root, &["fmt", "--all", "--", "--check"]),
+        "check" => command::cargo(
+            &root,
+            &["--locked", "check", "--workspace", "--all-targets"],
+        ),
+        "clippy" => command::cargo(
+            &root,
+            &[
+                "--locked",
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
+        "test" => command::cargo(&root, &["--locked", "test", "--workspace"]),
+        "ci" | "verify" => {
+            architecture::check(&root)?;
+            command::cargo(&root, &["fmt", "--all", "--", "--check"])?;
+            command::cargo(
+                &root,
+                &[
+                    "--locked",
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            )?;
+            command::cargo(&root, &["--locked", "test", "--workspace"])
+        }
+        other => Err(format!("unknown xtask command: {other}").into()),
+    }
+}

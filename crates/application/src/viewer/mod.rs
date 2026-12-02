@@ -1,0 +1,11 @@
+//! 主控端（Viewer）会话编排模块导出。
+//!
+//! @author kongweiguang
+
+pub mod handshake;
+pub mod session_orchestrator;
+
+pub use handshake::compute_auth_proof_digest;
+pub use session_orchestrator::{
+    ViewerConnectRequest, ViewerSessionOrchestrator, ViewerSessionSnapshot,
+};

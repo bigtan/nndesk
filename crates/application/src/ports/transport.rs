@@ -1,0 +1,164 @@
+//! 传输层端口 Trait：Iroh 1.x 四平面 QUIC 复用端点、对端连接、批量子流与局域网 mDNS 发现。
+//!
+//! @author kongweiguang
+
+use std::time::Instant;
+
+use chrono::{DateTime, Utc};
+use nndesk_domain::{DeviceOs, EndpointIdentity, TransportPathKind};
+use nndesk_protocol::{
+    BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, VideoFrameHeader,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppError;
+
+/// Iroh 中继访问策略，支持默认 N0 中继、自建私有 `iroh-relay` 或纯局域网禁用公网中继。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RelayPolicy {
+    #[default]
+    DefaultN0,
+    Custom(Vec<String>),
+    Disabled,
+}
+
+/// 发起 P2P 建链所需的对端寻址信息。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PeerAddress {
+    pub endpoint_id: EndpointIdentity,
+    pub direct_addrs: Vec<String>,
+    pub relay_url: Option<String>,
+}
+
+impl PeerAddress {
+    /// 仅凭 `EndpointIdentity` 构造默认寻址信息，由 Iroh 节点自动解析直连或中继地址。
+    pub fn from_endpoint(endpoint_id: EndpointIdentity) -> Self {
+        Self {
+            endpoint_id,
+            direct_addrs: Vec::new(),
+            relay_url: None,
+        }
+    }
+}
+
+/// 从底层 QUIC 连接实时采样的链路统计，供 ABR 自适应码率与 HUD 真实展示。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PeerConnectionStats {
+    pub path_kind: TransportPathKind,
+    pub rtt_ms: u32,
+    pub packet_loss_pct: f32,
+    pub tx_bitrate_kbps: u32,
+    pub rx_bitrate_kbps: u32,
+}
+
+/// 从 Plane 2 独立 Uni-Stream 接收到的完整编码视频帧。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IncomingVideoFrame {
+    pub header: VideoFrameHeader,
+    pub payload: Vec<u8>,
+}
+
+/// Plane 3 低优先级双向批量子流（承载文件传输、端口映射或远端终端），与画面/输入严格隔离。
+#[async_trait::async_trait]
+pub trait BulkStream: Send + Sync {
+    /// 发送一条批量流协议帧。
+    async fn send_frame(&self, frame: &BulkFrame) -> Result<(), AppError>;
+
+    /// 读取下一条批量流协议帧；对端正常关闭返回 `Ok(None)`。
+    async fn recv_frame(&self) -> Result<Option<BulkFrame>, AppError>;
+
+    /// 优雅关闭该批量子流。
+    async fn close(&self) -> Result<(), AppError>;
+}
+
+/// 单条 P2P 对端四平面复用连接端口。
+#[async_trait::async_trait]
+pub trait PeerTransport: Send + Sync {
+    /// 返回经 TLS 1.3 公钥验证的对端节点标识。
+    fn remote_endpoint_id(&self) -> EndpointIdentity;
+
+    /// 采样当前活跃传输路径（DirectLan / DirectWan / Relay）、RTT 与丢包率。
+    fn stats(&self) -> PeerConnectionStats;
+
+    /// Plane 0：发送最高优先级可靠控制消息（鉴权、按键、光标形状、配置热切、PLI）。
+    async fn send_control(&self, message: &ControlMessage) -> Result<(), AppError>;
+
+    /// Plane 0：接收下一条可靠控制消息；连接正常关闭返回 `Ok(None)`。
+    async fn recv_control(&self) -> Result<Option<ControlMessage>, AppError>;
+
+    /// Plane 1：发送超低延迟不可靠 Datagram（合并鼠标移动、Opus 音频、RTT 探测）。
+    async fn send_datagram(&self, packet: &DatagramPacket) -> Result<(), AppError>;
+
+    /// Plane 1：接收下一条 Datagram；连接关闭返回 `Ok(None)`。
+    async fn recv_datagram(&self) -> Result<Option<DatagramPacket>, AppError>;
+
+    /// Plane 2：通过每帧独立 Uni-Stream 发送视频帧；底层拥塞队列超限时应 `reset()` 弃旧保新。
+    async fn send_video_frame(
+        &self,
+        header: &VideoFrameHeader,
+        payload: &[u8],
+    ) -> Result<(), AppError>;
+
+    /// Plane 2：接收下一帧解码输入视频包；连接关闭返回 `Ok(None)`。
+    async fn recv_video_frame(&self) -> Result<Option<IncomingVideoFrame>, AppError>;
+
+    /// Plane 3：主动打开指定业务类型的低优先级双向批量流。
+    async fn open_bulk_stream(
+        &self,
+        kind: BulkChannelKind,
+    ) -> Result<Box<dyn BulkStream>, AppError>;
+
+    /// Plane 3：接收对端打开的低优先级双向批量流。
+    async fn accept_bulk_stream(
+        &self,
+    ) -> Result<Option<(BulkChannelKind, Box<dyn BulkStream>)>, AppError>;
+
+    /// 在给定绝对截止时间内优雅关闭连接并通知对端原因。
+    async fn close(&self, reason: &str, deadline: Instant) -> Result<(), AppError>;
+}
+
+/// 本地 P2P 传输端点端口（由 `nndesk-transport` 使用 Iroh 1.x 实现）。
+#[async_trait::async_trait]
+pub trait TransportEndpoint: Send + Sync {
+    /// 返回本机节点公钥标识。
+    fn local_endpoint_id(&self) -> EndpointIdentity;
+
+    /// 热更新中继策略（默认 N0 / 自定义中继 / 禁用公网中继）。
+    async fn apply_relay_policy(&self, policy: RelayPolicy) -> Result<(), AppError>;
+
+    /// 在绝对截止时间前发起对目标节点的 QUIC P2P 建链。
+    async fn connect(
+        &self,
+        target: PeerAddress,
+        deadline: Instant,
+    ) -> Result<Box<dyn PeerTransport>, AppError>;
+
+    /// 等待并接受下一个入站 P2P 连接。
+    async fn accept(&self) -> Result<Box<dyn PeerTransport>, AppError>;
+
+    /// 在绝对截止时间前优雅关闭本地端点并释放所有 UDP/Relay 资源。
+    async fn shutdown(&self, deadline: Instant) -> Result<(), AppError>;
+}
+
+/// 通过局域网 mDNS 自动发现的同网段 NNDesk 节点。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredLanPeer {
+    pub endpoint_id: EndpointIdentity,
+    pub device_name: String,
+    pub os: DeviceOs,
+    pub addresses: Vec<String>,
+    pub discovered_at: DateTime<Utc>,
+}
+
+/// 局域网零配置发现端口（mDNS 广播与扫描）。
+#[async_trait::async_trait]
+pub trait LanDiscovery: Send + Sync {
+    /// 启动本机 mDNS 局域网广播，公布设备名称与操作系统类型。
+    async fn start_advertising(&self, device_name: &str, os: DeviceOs) -> Result<(), AppError>;
+
+    /// 停止局域网广播。
+    async fn stop_advertising(&self) -> Result<(), AppError>;
+
+    /// 返回当前可见的局域网 NNDesk 设备快照。
+    async fn discovered_peers(&self) -> Result<Vec<DiscoveredLanPeer>, AppError>;
+}

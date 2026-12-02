@@ -1,0 +1,84 @@
+# @author kongweiguang
+[workspace]
+resolver = "3"
+members = [
+    "crates/domain",
+    "crates/protocol",
+    "crates/application",
+    "crates/transport",
+    "crates/media",
+    "crates/infrastructure",
+    "crates/nndesk-ui",
+    "crates/nndesk-host",
+    "crates/nndesk-desktop",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+authors = ["kongweiguang"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/kongweiguang/nndesk.git"
+
+[workspace.dependencies]
+# 工作区内部 Crate
+nndesk-domain = { path = "crates/domain", version = "0.1.0" }
+nndesk-protocol = { path = "crates/protocol", version = "0.1.0" }
+nndesk-application = { path = "crates/application", version = "0.1.0" }
+nndesk-transport = { path = "crates/transport", version = "0.1.0" }
+nndesk-media = { path = "crates/media", version = "0.1.0" }
+nndesk-infrastructure = { path = "crates/infrastructure", version = "0.1.0" }
+nndesk-ui = { path = "crates/nndesk-ui", version = "0.1.0" }
+
+# 核心基础与序列化
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+blake3 = "1.8"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+postcard = { version = "1.2", features = ["alloc"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1", features = ["derive"] }
+
+# 异步运行时
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io-util", "rt"] }
+
+# P2P 网络与局域网发现（Wave 1 transport-eng 使用）
+iroh = "1.5"
+iroh-mdns-address-lookup = "0.6"
+
+# 媒体采集、色彩转换与编解码（Wave 1 media-eng 使用）
+cpal = "0.18"
+openh264 = "0.9"
+yuvutils-rs = "0.8"
+
+# 持久化、安全与系统集成（Wave 1 infra-eng 使用）
+arboard = "3.7"
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = "=0.11.0"
+dirs = "7"
+keyring = "=4.2.0"
+rusqlite = { version = "=0.43.0", features = ["backup", "bundled"] }
+tempfile = "3"
+windows = { version = "=0.62.2", features = ["Win32_System_Threading"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation"] }
+
+# GPUI 与 GPUI Kit（精确锁定兼容发布线，由 xtask architecture 强校验）
+gpui_kit = { package = "gpui-kit", version = "=0.11.0" }
+gpui_pre = { package = "gpui-pre", version = "=0.3.14" }
+gpui_pre_macros = { package = "gpui-pre-macros", version = "=0.3.14" }
+gpui_pre_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
+
+# 开发期对热路径渲染包开启高级优化，保障调试期帧率与交互流畅
+[profile.dev.package.gpui-pre]
+opt-level = 3

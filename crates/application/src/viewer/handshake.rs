@@ -1,0 +1,147 @@
+//! 主控端与被控端共享的挑战响应摘要及有界控制通道收发辅助函数。
+//!
+//! @author kongweiguang
+
+use std::sync::Arc;
+
+use nndesk_domain::AccessMode;
+use nndesk_protocol::{
+    AuthProof, ControlMessage, DisplayDescriptor, HandshakeHello, PROTOCOL_VERSION,
+    StreamNegotiation,
+};
+use uuid::Uuid;
+
+use crate::{
+    error::AppError, executor::ShutdownDeadline, ports::transport::PeerTransport,
+    viewer::session_orchestrator::ViewerConnectRequest,
+};
+
+/// 计算挑战响应 BLAKE3 证明摘要，确保 PIN 或无人值守凭据不以明文形式在线缆上传输。
+pub fn compute_auth_proof_digest(
+    server_nonce: &[u8; 32],
+    client_nonce: &[u8; 16],
+    credential: &[u8],
+) -> Vec<u8> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"nndesk-auth-v1:");
+    hasher.update(server_nonce);
+    hasher.update(client_nonce);
+    hasher.update(credential);
+    hasher.finalize().as_bytes().to_vec()
+}
+
+/// 在共享绝对截止时间内发送控制消息，超时立即返回 `AppError::Timeout`。
+pub async fn send_control_with_deadline(
+    transport: &Arc<dyn PeerTransport>,
+    message: &ControlMessage,
+    deadline: ShutdownDeadline,
+) -> Result<(), AppError> {
+    let remaining = deadline.remaining();
+    if remaining.is_zero() {
+        return Err(AppError::Timeout("控制消息发送前已到达截止时间".to_owned()));
+    }
+    tokio::time::timeout(remaining, transport.send_control(message))
+        .await
+        .map_err(|_| AppError::Timeout("发送控制消息超时".to_owned()))?
+}
+
+/// 在共享绝对截止时间内读取下一条控制消息，对端提前断开返回 `AppError::Transport`。
+pub async fn recv_control_with_deadline(
+    transport: &Arc<dyn PeerTransport>,
+    deadline: ShutdownDeadline,
+) -> Result<ControlMessage, AppError> {
+    let remaining = deadline.remaining();
+    if remaining.is_zero() {
+        return Err(AppError::Timeout("等待控制消息前已到达截止时间".to_owned()));
+    }
+    let received = tokio::time::timeout(remaining, transport.recv_control())
+        .await
+        .map_err(|_| AppError::Timeout("等待控制消息超时".to_owned()))??;
+    received.ok_or_else(|| AppError::Transport("对端提前关闭了控制通道".to_owned()))
+}
+
+/// 执行主控端 `Hello` → `AuthChallenge` → `AuthResponse` → `AuthResult` 鉴权子流程。
+pub async fn execute_viewer_auth(
+    transport: &Arc<dyn PeerTransport>,
+    request: &ViewerConnectRequest,
+    deadline: ShutdownDeadline,
+) -> Result<AccessMode, AppError> {
+    let hello = ControlMessage::Hello(HandshakeHello {
+        protocol_version: PROTOCOL_VERSION,
+        client_name: request.client_name.clone(),
+        os: request.client_os,
+        capabilities: request.capabilities.clone(),
+        requested_mode: request.access_mode,
+    });
+    send_control_with_deadline(transport, &hello, deadline).await?;
+
+    let (nonce, allowed_methods) = match recv_control_with_deadline(transport, deadline).await? {
+        ControlMessage::AuthChallenge { nonce, methods } => (nonce, methods),
+        other => {
+            return Err(AppError::Transport(format!(
+                "握手阶段收到非预期控制消息：{other:?}"
+            )));
+        }
+    };
+
+    if !allowed_methods.contains(&request.auth_method) {
+        return Err(AppError::AuthFailed(format!(
+            "被控端未启用所选鉴权方式：{:?}",
+            request.auth_method
+        )));
+    }
+
+    let client_nonce = *Uuid::new_v4().as_bytes();
+    let proof_bytes = compute_auth_proof_digest(&nonce, &client_nonce, &request.credential);
+    let auth_response = ControlMessage::AuthResponse(AuthProof {
+        method: request.auth_method,
+        proof_bytes,
+        client_nonce,
+    });
+    send_control_with_deadline(transport, &auth_response, deadline).await?;
+
+    match recv_control_with_deadline(transport, deadline).await? {
+        ControlMessage::AuthResult {
+            accepted: true,
+            granted_mode,
+            ..
+        } => Ok(granted_mode),
+        ControlMessage::AuthResult {
+            accepted: false,
+            reason,
+            ..
+        } => Err(AppError::AuthFailed(
+            reason.unwrap_or_else(|| "对端拒绝认证".to_owned()),
+        )),
+        other => Err(AppError::Transport(format!(
+            "鉴权阶段收到非预期控制消息：{other:?}"
+        ))),
+    }
+}
+
+/// 执行主控端 `UpdateProfile` → `DisplayTopology` + `NegotiateStream` 流参数协商子流程。
+pub async fn execute_viewer_stream_negotiation(
+    transport: &Arc<dyn PeerTransport>,
+    request: &ViewerConnectRequest,
+    deadline: ShutdownDeadline,
+) -> Result<(Vec<DisplayDescriptor>, StreamNegotiation), AppError> {
+    send_control_with_deadline(
+        transport,
+        &ControlMessage::UpdateProfile(request.profile.clone()),
+        deadline,
+    )
+    .await?;
+
+    let mut displays = Vec::new();
+    let negotiated = loop {
+        match recv_control_with_deadline(transport, deadline).await? {
+            ControlMessage::DisplayTopology(list) => displays = list,
+            ControlMessage::NegotiateStream(negotiation) => break negotiation,
+            ControlMessage::SessionClosing { reason } => {
+                return Err(AppError::Transport(format!("对端关闭协商：{reason}")));
+            }
+            _ => {}
+        }
+    };
+    Ok((displays, negotiated))
+}

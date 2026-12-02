@@ -1,0 +1,23 @@
+# @author kongweiguang
+
+# 构建与测试产物
+/target/
+**/target/
+/dist/
+*.local
+
+# 日志与临时文件
+/logs/
+*.log
+*.sw?
+*.tmp
+.DS_Store
+
+# 编辑器与本地辅助配置
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.codegraph/
+.env
+.env.*
+!.env.example

@@ -1,0 +1,28 @@
+//! NNDesk 应用层：全部出站端口 Trait、共享异步任务执行器、有界关闭截止时间与核心用例编排器。
+//!
+//! 本层严禁依赖具体网络/媒体/存储/UI 适配器，供 `nndesk-ui`、`nndesk-desktop` 与 `nndesk-host` 面向契约协作。
+//!
+//! @author kongweiguang
+
+pub mod directory;
+pub mod error;
+pub mod executor;
+pub mod host;
+pub mod ports;
+pub mod tools;
+pub mod viewer;
+
+pub use directory::{DeviceDirectoryService, ShareTicket};
+pub use error::AppError;
+pub use executor::{ApplicationTaskExecutor, ShutdownDeadline, TaskHandle, TokioTaskExecutor};
+pub use host::{
+    DefaultHostAuthVerifier, HostAuthVerifier, HostSessionConfig, HostSessionOrchestrator,
+    HostSessionRecord,
+};
+pub use nndesk_protocol::{
+    AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload, CodecCapabilities,
+    ControlMessage, CursorShapeUpdate, DisplayDescriptor, IdrReason, KeyState, ModifierFlags,
+    MouseButton, NormalizedCoord, ReliableInputEvent, RemotePowerAction, StreamNegotiation,
+};
+pub use tools::{FileTransferService, PortForwardService};
+pub use viewer::{ViewerConnectRequest, ViewerSessionOrchestrator, ViewerSessionSnapshot};

@@ -1,0 +1,15 @@
+# @author kongweiguang
+[package]
+name = "nndesk-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nndesk-domain.workspace = true
+nndesk-application.workspace = true
+gpui_kit.workspace = true
+gpui_pre.workspace = true

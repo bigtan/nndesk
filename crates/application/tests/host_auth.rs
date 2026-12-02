@@ -1,0 +1,442 @@
+//! 被控端鉴权与防爆破锁定、设备目录 mDNS 合并、文件传输 BLAKE3 校验与端口映射冲突测试。
+//!
+//! @author kongweiguang
+
+mod support;
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use chrono::{Duration as ChronoDuration, Utc};
+use nndesk_application::{
+    AppError, AuthMethod, CodecCapabilities, ControlMessage, DefaultHostAuthVerifier,
+    DeviceDirectoryService, DisplayDescriptor, FileTransferService, HostSessionConfig,
+    HostSessionOrchestrator, PortForwardService, ReliableInputEvent, ShutdownDeadline,
+    ViewerConnectRequest, ViewerSessionOrchestrator,
+    ports::{
+        media::{InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
+        storage::DeviceRepository,
+        transport::{DiscoveredLanPeer, LanDiscovery, PeerAddress, TransportEndpoint},
+    },
+};
+use nndesk_domain::{
+    AccessMode, AccessPolicy, Device, DeviceDiscoverySource, DeviceId, DeviceOs, DeviceStatus,
+    DomainErrorCode, EndpointIdentity, PortForwardDirection, PortMappingRule, PortProtocol,
+    StreamProfile, TransferState,
+};
+use support::{MemoryBulkStream, MemoryEndpoint};
+use uuid::Uuid;
+
+fn peer_id(tag: &str) -> EndpointIdentity {
+    EndpointIdentity::parse(format!("nndesk_auth_{tag}_0123456789")).expect("valid endpoint")
+}
+
+#[derive(Default)]
+struct SpyInputInjector {
+    events: Vec<ReliableInputEvent>,
+}
+
+impl InputInjector for SpyInputInjector {
+    fn inject_reliable(&mut self, event: &ReliableInputEvent) -> Result<(), AppError> {
+        self.events.push(event.clone());
+        Ok(())
+    }
+
+    fn inject_mouse_move(&mut self, _display_id: u16, _x: u16, _y: u16) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn inject_mouse_relative(&mut self, _dx: i16, _dy: i16) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn release_all_modifiers(&mut self) -> Result<(), AppError> {
+        self.events.push(ReliableInputEvent::ReleaseAllModifiers);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct SpyVirtualDisplay {
+    active: Mutex<Vec<VirtualDisplayHandle>>,
+    restored_all: Mutex<bool>,
+}
+
+impl VirtualDisplayPort for SpyVirtualDisplay {
+    fn create_or_activate(
+        &self,
+        _spec: VirtualDisplaySpec,
+    ) -> Result<VirtualDisplayHandle, AppError> {
+        let handle = VirtualDisplayHandle {
+            display_id: 99,
+            token: "vdisp-99".to_owned(),
+        };
+        self.active.lock().expect("lock").push(handle.clone());
+        Ok(handle)
+    }
+
+    fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+        self.active
+            .lock()
+            .expect("lock")
+            .retain(|item| item.token != handle.token);
+        Ok(())
+    }
+
+    fn restore_all(&self) -> Result<(), AppError> {
+        self.active.lock().expect("lock").clear();
+        *self.restored_all.lock().expect("lock") = true;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct InMemoryDeviceRepo {
+    devices: Mutex<HashMap<DeviceId, Device>>,
+}
+
+#[async_trait::async_trait]
+impl DeviceRepository for InMemoryDeviceRepo {
+    async fn list_devices(&self) -> Result<Vec<Device>, AppError> {
+        Ok(self
+            .devices
+            .lock()
+            .expect("lock")
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    async fn get_device(&self, id: DeviceId) -> Result<Option<Device>, AppError> {
+        Ok(self.devices.lock().expect("lock").get(&id).cloned())
+    }
+
+    async fn find_by_endpoint(
+        &self,
+        endpoint_id: &EndpointIdentity,
+    ) -> Result<Option<Device>, AppError> {
+        Ok(self
+            .devices
+            .lock()
+            .expect("lock")
+            .values()
+            .find(|item| &item.endpoint_id == endpoint_id)
+            .cloned())
+    }
+
+    async fn save_device(&self, device: &Device) -> Result<(), AppError> {
+        self.devices
+            .lock()
+            .expect("lock")
+            .insert(device.id, device.clone());
+        Ok(())
+    }
+
+    async fn delete_device(&self, id: DeviceId) -> Result<bool, AppError> {
+        Ok(self.devices.lock().expect("lock").remove(&id).is_some())
+    }
+}
+
+struct StaticLanDiscovery {
+    peers: Vec<DiscoveredLanPeer>,
+}
+
+#[async_trait::async_trait]
+impl LanDiscovery for StaticLanDiscovery {
+    async fn start_advertising(&self, _name: &str, _os: DeviceOs) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn stop_advertising(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn discovered_peers(&self) -> Result<Vec<DiscoveredLanPeer>, AppError> {
+        Ok(self.peers.clone())
+    }
+}
+
+#[tokio::test]
+async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutdown() {
+    let viewer_id = peer_id("attacker");
+    let host_id = peer_id("target");
+    let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
+
+    let policy = AccessPolicy {
+        max_auth_failures_before_lockout: 2,
+        base_lockout_secs: 30,
+        max_lockout_secs: 120,
+        ..AccessPolicy::default()
+    };
+    let vdisp = Arc::new(SpyVirtualDisplay::default());
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            policy,
+            HostSessionConfig {
+                host_name: "host-box".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: CodecCapabilities::baseline(),
+                displays: vec![DisplayDescriptor {
+                    id: 0,
+                    name: "Display 1".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    x: 0,
+                    y: 0,
+                    is_primary: true,
+                    is_virtual: false,
+                    scale_percent: 100,
+                }],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(vdisp.clone()),
+        )
+        .expect("host"),
+    );
+
+    let t0 = Utc::now();
+    let pin = host
+        .rotate_temporary_pin([5, 4, 3, 2, 1, 0, 9, 8], t0, 600, false)
+        .expect("pin");
+
+    // 连续 2 次错误 PIN 触发防爆破锁定，第 3 次（即使仍在锁定期内提交正确 PIN）必须立即被拦截
+    for attempt in 0..3 {
+        let host_clone = Arc::clone(&host);
+        let host_ep_clone = Arc::clone(&host_ep);
+        let now_for_host = t0 + ChronoDuration::seconds(attempt);
+        let host_task = tokio::spawn(async move {
+            let incoming = host_ep_clone.accept().await.expect("accept");
+            host_clone
+                .handle_incoming_peer(
+                    incoming,
+                    now_for_host,
+                    ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+                )
+                .await
+        });
+
+        let viewer = ViewerSessionOrchestrator::new(
+            viewer_ep.clone(),
+            host_id.clone(),
+            None,
+            AccessMode::FullControl,
+            StreamProfile::balanced(),
+        )
+        .expect("viewer");
+
+        let credential = if attempt < 2 {
+            b"wrong-pin".to_vec()
+        } else {
+            pin.code().as_bytes().to_vec()
+        };
+
+        let _ = viewer
+            .connect(
+                ViewerConnectRequest {
+                    target: PeerAddress::from_endpoint(host_id.clone()),
+                    device_id: None,
+                    access_mode: AccessMode::FullControl,
+                    profile: StreamProfile::balanced(),
+                    auth_method: AuthMethod::TemporaryPin,
+                    credential,
+                    capabilities: CodecCapabilities::baseline(),
+                    client_name: "Attacker".to_owned(),
+                    client_os: DeviceOs::Linux,
+                },
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await;
+
+        let host_res = host_task.await.expect("host task");
+        if attempt < 2 {
+            assert!(matches!(host_res, Err(AppError::AuthFailed(_))));
+        } else {
+            match host_res {
+                Err(AppError::Domain(err)) => {
+                    assert_eq!(err.code(), DomainErrorCode::AuthLockedOut);
+                }
+                other => panic!("expected AuthLockedOut, got {other:?}"),
+            }
+        }
+    }
+
+    // 锁定期过期后使用正确 PIN 可正常建链、激活超级屏并在 shutdown_all 时强制还原物理屏
+    let host_clone = Arc::clone(&host);
+    let host_ep_clone = Arc::clone(&host_ep);
+    let after_lockout = t0 + ChronoDuration::seconds(45);
+    let host_task = tokio::spawn(async move {
+        let incoming = host_ep_clone.accept().await.expect("accept");
+        host_clone
+            .handle_incoming_peer(
+                incoming,
+                after_lockout,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+            .expect("auth succeeds after lockout")
+    });
+
+    let viewer = ViewerSessionOrchestrator::new(
+        viewer_ep,
+        host_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer");
+    viewer
+        .connect(
+            ViewerConnectRequest {
+                target: PeerAddress::from_endpoint(host_id),
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin.code().as_bytes().to_vec(),
+                capabilities: CodecCapabilities::baseline(),
+                client_name: "TrustedViewer".to_owned(),
+                client_os: DeviceOs::Windows,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+        )
+        .await
+        .expect("viewer connects after lockout");
+
+    let record = host_task.await.expect("host record");
+    let mut injector = SpyInputInjector::default();
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::RequestVirtualDisplay {
+            width: 2560,
+            height: 1440,
+            refresh_hz: 120,
+            make_primary: true,
+        },
+        &mut injector,
+    )
+    .expect("virtual display activated");
+    assert_eq!(vdisp.active.lock().expect("lock").len(), 1);
+
+    host.shutdown_all(ShutdownDeadline::from_timeout(Duration::from_secs(2)))
+        .await
+        .expect("shutdown restores displays");
+    assert!(vdisp.active.lock().expect("lock").is_empty());
+    assert!(*vdisp.restored_all.lock().expect("lock"));
+}
+
+#[tokio::test]
+async fn directory_merges_lan_peers_and_tools_verify_blake3_and_port_conflicts() {
+    let saved_id = peer_id("saved");
+    let lan_only_id = peer_id("lanonly");
+    let repo = Arc::new(InMemoryDeviceRepo::default());
+    let discovery = Arc::new(StaticLanDiscovery {
+        peers: vec![
+            DiscoveredLanPeer {
+                endpoint_id: saved_id.clone(),
+                device_name: "bwy-bjb".to_owned(),
+                os: DeviceOs::Windows,
+                addresses: vec!["192.168.1.20:4433".to_owned()],
+                discovered_at: Utc::now(),
+            },
+            DiscoveredLanPeer {
+                endpoint_id: lan_only_id.clone(),
+                device_name: "studio-mac".to_owned(),
+                os: DeviceOs::MacOs,
+                addresses: vec!["192.168.1.35:4433".to_owned()],
+                discovered_at: Utc::now(),
+            },
+        ],
+    });
+    let dir = DeviceDirectoryService::new(repo, Some(discovery), None);
+    dir.add_device("我的笔记本", saved_id.clone(), DeviceOs::Windows)
+        .await
+        .expect("device added");
+
+    let merged = dir.list_merged_devices().await.expect("merged list");
+    assert_eq!(merged.len(), 2);
+    let saved_item = merged
+        .iter()
+        .find(|item| item.endpoint_id == saved_id)
+        .expect("saved item");
+    assert_eq!(saved_item.name, "我的笔记本");
+    assert_eq!(saved_item.status, DeviceStatus::Online);
+    assert_eq!(saved_item.discovery_source, DeviceDiscoverySource::Saved);
+
+    let lan_item = merged
+        .iter()
+        .find(|item| item.endpoint_id == lan_only_id)
+        .expect("lan item");
+    assert_eq!(lan_item.discovery_source, DeviceDiscoverySource::LanMdns);
+
+    let ticket = dir
+        .generate_share_ticket(
+            PeerAddress::from_endpoint(saved_id.clone()),
+            Some("我的笔记本".to_owned()),
+            Some(DeviceOs::Windows),
+        )
+        .expect("ticket encoded");
+    let parsed = dir.parse_connect_target(&ticket).expect("ticket decoded");
+    assert_eq!(parsed.address.endpoint_id, saved_id);
+
+    // 文件传输 BLAKE3 完整性端到端闭环
+    let (sender_stream, receiver_stream) = MemoryBulkStream::pair();
+    let sender_svc = Arc::new(FileTransferService::new());
+    let receiver_svc = Arc::new(FileTransferService::new());
+    let payload = vec![0x5Au8; 150_000];
+    let payload_for_send = payload.clone();
+    let sender_svc_clone = Arc::clone(&sender_svc);
+
+    let send_task = tokio::spawn(async move {
+        sender_svc_clone
+            .send_bytes(
+                &sender_stream,
+                "bundle.tar".to_owned(),
+                "C:\\tmp\\bundle.tar".to_owned(),
+                "/tmp/bundle.tar".to_owned(),
+                &payload_for_send,
+                Some(32_768),
+            )
+            .await
+            .expect("send succeeds")
+    });
+
+    let (recv_task, received_bytes) = receiver_svc
+        .receive_bytes(&receiver_stream, "D:\\recv\\bundle.tar".to_owned())
+        .await
+        .expect("receive succeeds");
+    let sent_task = send_task.await.expect("send joined");
+
+    assert_eq!(sent_task.state, TransferState::Completed);
+    assert_eq!(recv_task.state, TransferState::Completed);
+    assert_eq!(received_bytes, payload);
+
+    // 端口映射冲突检测
+    let pf = PortForwardService::new();
+    let rule1 = PortMappingRule {
+        id: Uuid::new_v4(),
+        name: "Web".to_owned(),
+        protocol: PortProtocol::Tcp,
+        direction: PortForwardDirection::LocalToRemote,
+        bind_host: "127.0.0.1".to_owned(),
+        bind_port: 8080,
+        target_host: "127.0.0.1".to_owned(),
+        target_port: 8080,
+        enabled: true,
+    };
+    let rule2 = PortMappingRule {
+        id: Uuid::new_v4(),
+        name: "Conflict".to_owned(),
+        bind_host: "0.0.0.0".to_owned(),
+        ..rule1.clone()
+    };
+    pf.upsert_rule(rule1).expect("rule1 ok");
+    let conflict = pf
+        .upsert_rule(rule2)
+        .expect_err("wildcard port conflict rejected");
+    assert!(matches!(conflict, AppError::Conflict(_)));
+}

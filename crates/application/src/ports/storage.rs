@@ -1,0 +1,96 @@
+//! 持久化与密钥保险库端口 Trait：设备簿仓储、乐观 revision 设置存储与加密 SecretVault。
+//!
+//! @author kongweiguang
+
+use nndesk_domain::{AccessPolicy, Device, DeviceId, EndpointIdentity, StreamProfile};
+use serde::{Deserialize, Serialize};
+
+use crate::{error::AppError, ports::transport::RelayPolicy};
+
+/// 应用外观主题偏好，对应 `design.md` 浅色/深色/跟随系统三态。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum ThemePreference {
+    Light,
+    Dark,
+    #[default]
+    System,
+}
+
+/// 应用全局可持久化设置模型，携带单调 `revision` 用于并发写门禁与异常保留草稿。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub revision: u64,
+    pub theme: ThemePreference,
+    pub reduce_motion: bool,
+    pub device_name: String,
+    pub relay_policy: RelayPolicy,
+    pub default_profile: StreamProfile,
+    pub access_policy: AccessPolicy,
+    pub launch_on_startup: bool,
+    pub enable_lan_discovery: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            theme: ThemePreference::System,
+            reduce_motion: false,
+            device_name: "NNDesk-Host".to_owned(),
+            relay_policy: RelayPolicy::DefaultN0,
+            default_profile: StreamProfile::balanced(),
+            access_policy: AccessPolicy::default(),
+            launch_on_startup: false,
+            enable_lan_discovery: true,
+        }
+    }
+}
+
+/// 设备簿持久化仓储端口（SQLite 实现位于 `nndesk-infrastructure`）。
+#[async_trait::async_trait]
+pub trait DeviceRepository: Send + Sync {
+    /// 列出全部已保存设备。
+    async fn list_devices(&self) -> Result<Vec<Device>, AppError>;
+
+    /// 按主键读取单个设备。
+    async fn get_device(&self, id: DeviceId) -> Result<Option<Device>, AppError>;
+
+    /// 按 `EndpointIdentity` 查找已保存设备，用于 mDNS 去重与信任匹配。
+    async fn find_by_endpoint(
+        &self,
+        endpoint_id: &EndpointIdentity,
+    ) -> Result<Option<Device>, AppError>;
+
+    /// 新增或覆盖保存设备聚合。
+    async fn save_device(&self, device: &Device) -> Result<(), AppError>;
+
+    /// 按主键删除设备；不存在时返回 `Ok(false)`。
+    async fn delete_device(&self, id: DeviceId) -> Result<bool, AppError>;
+}
+
+/// 原子配置存储端口（TOML 原子替换 + revision 并发门禁）。
+#[async_trait::async_trait]
+pub trait SettingsStore: Send + Sync {
+    /// 加载当前已持久化设置，首次运行不存在文件时返回默认值。
+    async fn load(&self) -> Result<AppSettings, AppError>;
+
+    /// 仅当磁盘当前 `revision == expected_revision` 时原子写入并递增 `revision`，否则返回 `AppError::Conflict`。
+    async fn save_if_revision_matches(
+        &self,
+        settings: &AppSettings,
+        expected_revision: u64,
+    ) -> Result<AppSettings, AppError>;
+}
+
+/// 敏感凭据加密保险库端口（用于安全保存节点 Ed25519 私钥与无人值守密码哈希，严禁明文落盘）。
+#[async_trait::async_trait]
+pub trait SecretVault: Send + Sync {
+    /// 安全写入指定键对应的机密字节。
+    async fn store_secret(&self, key: &str, secret: &[u8]) -> Result<(), AppError>;
+
+    /// 读取指定键对应的机密字节；不存在返回 `Ok(None)`。
+    async fn load_secret(&self, key: &str) -> Result<Option<Vec<u8>>, AppError>;
+
+    /// 删除指定键对应的机密条目。
+    async fn delete_secret(&self, key: &str) -> Result<(), AppError>;
+}

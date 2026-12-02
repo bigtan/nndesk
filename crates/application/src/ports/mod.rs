@@ -1,0 +1,8 @@
+//! 应用层全部出站端口（Outbound Ports）汇总模块，冻结四条基础设施适配边界。
+//!
+//! @author kongweiguang
+
+pub mod media;
+pub mod storage;
+pub mod system;
+pub mod transport;
