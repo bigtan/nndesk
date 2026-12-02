@@ -13,11 +13,11 @@ use std::{
     process::Command,
     ptr,
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use cpal::traits::{DeviceTrait, HostTrait};
@@ -36,6 +36,9 @@ use crate::audio::{
 
 /// 有界音频帧队列上限（8 帧 × 5ms = 40ms），消费者滞后时丢弃旧帧防止音频延迟累积。
 const MAX_QUEUED_LINUX_AUDIO_FRAMES: usize = 8;
+
+/// `Drop` 等待后台采集线程退出的有界上限，防止 `.monitor` 源处于 `SUSPENDED` 阻塞 `pa_simple_read` 导致停机挂死。
+const AUDIO_STOP_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// PulseAudio 录制流方向常量（`PA_STREAM_RECORD`）。
 const PA_STREAM_RECORD: c_int = 2;
@@ -170,6 +173,7 @@ pub fn has_linux_monitor_audio_source() -> bool {
 pub struct LinuxMonitorAudioCapturer {
     rx: Receiver<AudioFrame>,
     stop: Arc<AtomicBool>,
+    worker_done: Arc<(Mutex<bool>, Condvar)>,
     worker: Option<JoinHandle<()>>,
     source_name: String,
     sample_rate: u32,
@@ -191,7 +195,8 @@ impl LinuxMonitorAudioCapturer {
         let (tx, rx) = bounded::<AudioFrame>(MAX_QUEUED_LINUX_AUDIO_FRAMES);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop);
-        let seq = Arc::new(AtomicU32::new(1));
+        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_done_clone = Arc::clone(&worker_done);
         let frame_samples = samples_per_frame(
             STREAM_AUDIO_SAMPLE_RATE,
             STREAM_AUDIO_CHANNELS,
@@ -207,6 +212,7 @@ impl LinuxMonitorAudioCapturer {
                 let mut f32_buf = vec![0.0f32; frame_samples];
                 let mut pcm_bytes = Vec::with_capacity(frame_samples * 2);
                 let read_bytes = frame_samples * std::mem::size_of::<f32>();
+                let mut seq: u32 = 1;
 
                 while !stop_clone.load(Ordering::Acquire) {
                     let mut pa_err: c_int = 0;
@@ -226,25 +232,39 @@ impl LinuxMonitorAudioCapturer {
                         );
                         break;
                     }
+                    if stop_clone.load(Ordering::Acquire) {
+                        break;
+                    }
 
                     encode_f32_to_pcm16_le(&f32_buf, &mut pcm_bytes);
                     let frame = AudioFrame {
-                        seq: seq.fetch_add(1, Ordering::Relaxed),
+                        seq,
                         timestamp_us: now_unix_micros(),
                         sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                         channels: STREAM_AUDIO_CHANNELS,
                         frame_ms: DEFAULT_AUDIO_FRAME_MS,
                         payload: pcm_bytes.clone(),
                     };
-                    if let Err(TrySendError::Full(_)) = tx.try_send(frame) {
-                        // 消费者滞后时直接丢弃以保持低延迟。
+                    seq = seq.wrapping_add(1);
+                    match tx.try_send(frame) {
+                        Ok(()) | Err(TrySendError::Full(_)) => {
+                            // 消费者滞后时直接丢弃以保持低延迟。
+                        }
+                        Err(TrySendError::Disconnected(_)) => break,
                     }
                 }
 
-                // SAFETY: 退出线程前释放本线程独占的 `PaSimple` 句柄。
+                // SAFETY: 仅由独占该句柄的工作线程在 `pa_simple_read` 返回后释放，彻底杜绝并发释放/UAF。
                 unsafe {
                     (api.pa_simple_free)(handle);
                 }
+                let (lock, cvar) = &*worker_done_clone;
+                let mut finished = match lock.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                *finished = true;
+                cvar.notify_all();
                 debug!(source = source_for_log, "Linux .monitor 音频采集线程已退出");
             })
             .map_err(|err| {
@@ -265,6 +285,7 @@ impl LinuxMonitorAudioCapturer {
         Ok(Self {
             rx,
             stop,
+            worker_done,
             worker: Some(worker),
             source_name,
             sample_rate: STREAM_AUDIO_SAMPLE_RATE,
@@ -304,8 +325,44 @@ impl AudioCapturer for LinuxMonitorAudioCapturer {
 impl Drop for LinuxMonitorAudioCapturer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.worker.take() {
+        let Some(handle) = self.worker.take() else {
+            return;
+        };
+
+        // 有界等待采集线程自然退出：若 `.monitor` 源处于 `SUSPENDED` 态导致阻塞 `pa_simple_read`
+        // 超过退避上限，则安全分离线程由其苏醒后自行调用 `pa_simple_free` 清理，确保会话退出不挂死且零 UAF。
+        let deadline = Instant::now() + AUDIO_STOP_JOIN_TIMEOUT;
+        let (lock, cvar) = &*self.worker_done;
+        let mut finished = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while !*finished {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_guard, wait_res) = match cvar.wait_timeout(finished, remaining) {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            finished = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        let exited = *finished;
+        drop(finished);
+
+        if exited {
             let _ = handle.join();
+        } else {
+            warn!(
+                source = self.source_name,
+                timeout_ms = AUDIO_STOP_JOIN_TIMEOUT.as_millis() as u64,
+                "Linux .monitor 音频源可能处于 SUSPENDED 阻塞态，已放弃无限 join 并交由工作线程唤醒后自行释放句柄"
+            );
         }
     }
 }

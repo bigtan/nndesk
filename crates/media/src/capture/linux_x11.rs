@@ -206,6 +206,7 @@ impl X11ShmSegment {
 
         let attach_res = conn
             .shm_attach(seg_id, shmid as u32, false)
+            .map_err(x11rb::errors::ReplyError::from)
             .and_then(|cookie| cookie.check());
 
         // 无论 X 服务器附着成功与否，均立即标记 IPC_RMID：
