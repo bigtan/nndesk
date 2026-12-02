@@ -21,10 +21,10 @@ use nndesk_application::ports::transport::RelayPolicy;
 
 use crate::{
     bridge::{MacKeyMapping, MacModifierTarget},
-    console::{MainConsoleView, NoticeKind},
+    console::{MainConsoleView, NoticeKind, actions::relay_policy_matches_url},
     theme::{
         ThemeTokens,
-        ui_surface::{mono_meta_badge, panel_card, section_header},
+        ui_surface::{mono_meta_badge, panel_card, section_header, status_dot},
     },
 };
 
@@ -151,7 +151,21 @@ pub(crate) fn render_network_tab(
         view.editing_custom_relay || matches!(relay_policy, RelayPolicy::Custom(_));
     let mdns_enabled = settings.enable_lan_discovery;
     let probe_busy = view.server_probe_busy;
+    let relay_busy = view.relay_switch_busy;
     let probe_note = view.server_probe_note.clone();
+    let candidate_relay = view
+        .probed_relay_url
+        .as_deref()
+        .or(view.account_snapshot.advertised_relay_url.as_deref())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned);
+    let candidate_quic_port = view
+        .probed_relay_quic_port
+        .or(view.account_snapshot.relay_quic_port);
+    let candidate_relay_active = candidate_relay
+        .as_deref()
+        .is_some_and(|url| relay_policy_matches_url(relay_policy, url));
 
     let server_card = panel_card(theme)
         .child(section_header(
@@ -214,10 +228,16 @@ pub(crate) fn render_network_tab(
                                     view.server_probe_busy = false;
                                     match res {
                                         Ok(probe) => {
+                                            view.probed_relay_url = probe.relay_url.clone();
+                                            view.probed_relay_quic_port = probe.relay_quic_port;
+                                            let port_suffix = match probe.relay_quic_port {
+                                                Some(port) => format!(" · UDP {port}"),
+                                                None => String::new(),
+                                            };
                                             view.server_probe_note = Some((
                                                 true,
                                                 format!(
-                                                    "连通正常 · 延迟 {} ms · {}",
+                                                    "连通正常 · 延迟 {} ms · {}{port_suffix}",
                                                     probe.latency_ms, probe.relay_status
                                                 ),
                                             ));
@@ -229,6 +249,8 @@ pub(crate) fn render_network_tab(
                                             cx.notify();
                                         }
                                         Err(err) => {
+                                            view.probed_relay_url = None;
+                                            view.probed_relay_quic_port = None;
                                             view.server_probe_note = Some((false, err));
                                             cx.notify();
                                         }
@@ -246,6 +268,72 @@ pub(crate) fn render_network_tab(
                     .text_color(if ok { theme.success } else { theme.danger })
                     .child(text),
             )
+        })
+        .when_some(candidate_relay, |card, relay_url| {
+            if candidate_relay_active {
+                let active_label = match candidate_quic_port {
+                    Some(port) => {
+                        format!("已启用该自建中继：{relay_url}（UDP {port} P2P 打洞就绪）")
+                    }
+                    None => format!("已启用该自建中继：{relay_url}"),
+                };
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(theme.text_xs)
+                        .text_color(theme.success)
+                        .child(status_dot(theme, true))
+                        .child(active_label),
+                )
+            } else {
+                let relay_for_click = relay_url.clone();
+                let desc = match candidate_quic_port {
+                    Some(port) => format!("检测到可用自建中继：{relay_url}（UDP {port}）"),
+                    None => format!("检测到可用自建中继：{relay_url}"),
+                };
+                card.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(theme.radius_ctrl)
+                        .border_1()
+                        .border_color(theme.accent)
+                        .bg(theme.accent_soft)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(ThemeTokens::mono_font_family())
+                                .text_size(theme.text_xs)
+                                .text_color(theme.foreground)
+                                .child(desc),
+                        )
+                        .child(
+                            Button::new("settings-switch-probed-relay")
+                                .primary()
+                                .xsmall()
+                                .disabled(relay_busy)
+                                .label(if relay_busy {
+                                    "切换中…"
+                                } else {
+                                    "切换至该自建中继"
+                                })
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.apply_custom_relay_async(
+                                        relay_for_click.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+            }
         });
 
     let relay_card = panel_card(theme)

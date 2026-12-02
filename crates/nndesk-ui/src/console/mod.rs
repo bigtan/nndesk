@@ -29,6 +29,7 @@ use crate::{
 
 pub mod account_view;
 mod actions;
+pub use actions::relay_policy_matches_url;
 pub mod device_detail;
 pub mod device_grid;
 pub mod device_hero;
@@ -95,6 +96,9 @@ pub struct MainConsoleView {
     pub(crate) server_url_input: Entity<InputState>,
     pub(crate) server_probe_busy: bool,
     pub(crate) server_probe_note: Option<(bool, String)>,
+    pub(crate) probed_relay_url: Option<String>,
+    pub(crate) probed_relay_quic_port: Option<u16>,
+    pub(crate) relay_switch_busy: bool,
     pub(crate) unattended_password_input: Entity<InputState>,
     pub(crate) active_nav: ConsoleNav,
     pub(crate) last_non_settings_nav: ConsoleNav,
@@ -210,9 +214,9 @@ impl MainConsoleView {
         let account_pwd_sub = cx.subscribe_in(
             &account_password_input,
             window,
-            |view, _, event: &InputEvent, _window, cx| {
+            |view, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    account_view::submit_account_auth(view, cx);
+                    account_view::submit_account_auth(view, window, cx);
                 }
             },
         );
@@ -321,6 +325,9 @@ impl MainConsoleView {
             server_url_input,
             server_probe_busy: false,
             server_probe_note: None,
+            probed_relay_url: None,
+            probed_relay_quic_port: None,
+            relay_switch_busy: false,
             unattended_password_input,
             active_nav: initial_nav,
             last_non_settings_nav: initial_nav,

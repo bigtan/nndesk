@@ -323,20 +323,51 @@ fn in_memory_bridge_tracks_active_sessions_recent_targets_and_account_lifecycle(
         vec!["nnd1:recent-peer-01".to_owned()]
     );
 
-    // 账号登录 / 同步 / 退出与服务器连通性探测闭环
+    // 账号登录 / 同步 / 退出与服务器连通性探测及一键切换自建中继闭环
     assert!(!bridge.account_snapshot().signed_in);
+    assert_eq!(bridge.account_snapshot().advertised_relay_url, None);
+    assert_eq!(bridge.account_snapshot().relay_quic_port, None);
     let probe = bridge
-        .test_server_connection("https://nndesk.example.com")
+        .test_server_connection("https://nndesk.example.com/")
         .expect("probe server");
     assert!(probe.latency_ms > 0);
+    assert_eq!(
+        probe.relay_url.as_deref(),
+        Some("https://nndesk.example.com")
+    );
+    assert_eq!(probe.relay_quic_port, Some(7842));
+
     let logged = bridge
         .login_account("https://nndesk.example.com", "alice", "secret123")
         .expect("login");
     assert!(logged.signed_in);
     assert_eq!(logged.username.as_deref(), Some("alice"));
+    assert_eq!(
+        logged.advertised_relay_url.as_deref(),
+        Some("https://nndesk.example.com")
+    );
+    assert_eq!(logged.relay_quic_port, Some(7842));
+
+    // 默认策略为 DefaultN0，不应误判为已启用自建中继；一键切换后应写入 Custom 并递增 revision
+    let rev_before = bridge.settings().revision;
+    assert!(!nndesk_ui::console::relay_policy_matches_url(
+        &bridge.settings().relay_policy,
+        "https://nndesk.example.com"
+    ));
+    let updated = bridge
+        .apply_custom_relay("https://nndesk.example.com/")
+        .expect("apply custom relay");
+    assert_eq!(updated.revision, rev_before + 1);
+    assert!(nndesk_ui::console::relay_policy_matches_url(
+        &updated.relay_policy,
+        "https://nndesk.example.com"
+    ));
+    assert!(bridge.apply_custom_relay("   ").is_err());
+
     assert_eq!(bridge.sync_account_devices().expect("sync"), 1);
     bridge.logout_account().expect("logout");
     assert!(!bridge.account_snapshot().signed_in);
+    assert_eq!(bridge.account_snapshot().advertised_relay_url, None);
 
     // 端口映射规则新增、冲突检测、实时启停与删除闭环
     assert!(bridge.port_forward_rules().is_empty());

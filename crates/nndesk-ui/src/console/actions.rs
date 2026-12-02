@@ -4,10 +4,10 @@
 //!
 //! @author kongweiguang
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use gpui_kit::{Context, Window};
-use nndesk_application::ports::storage::AppSettings;
+use nndesk_application::ports::{storage::AppSettings, transport::RelayPolicy};
 use nndesk_domain::{AccessMode, Device, DeviceId, StreamProfile, TransferId};
 
 use crate::{
@@ -322,5 +322,92 @@ impl MainConsoleView {
             }
         }
         cx.notify();
+    }
+
+    /// 将持久化后的 `AppSettings` 同步回草稿、修订号与自定义中继输入框（确保登录自动切中继后界面立刻一致）。
+    pub(crate) fn sync_settings_from_saved(
+        &mut self,
+        saved: AppSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_committed_revision = saved.revision;
+        match &saved.relay_policy {
+            RelayPolicy::Custom(urls) => {
+                self.editing_custom_relay = true;
+                let joined = urls.join(", ");
+                self.custom_relay_input.update(cx, |state, cx| {
+                    state.set_value(joined, window, cx);
+                });
+            }
+            _ => {
+                self.editing_custom_relay = false;
+            }
+        }
+        self.settings_draft = saved;
+        self.settings_save_error = None;
+        cx.notify();
+    }
+
+    /// 非阻塞一键切换至自建私有中继：在后台线程调用桥接并同步刷新设置草稿与自定义中继输入框。
+    pub(crate) fn apply_custom_relay_async(
+        &mut self,
+        relay_url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = relay_url.trim().to_owned();
+        if trimmed.is_empty() || self.relay_switch_busy {
+            return;
+        }
+        self.relay_switch_busy = true;
+        cx.notify();
+
+        let bridge = Arc::clone(&self.bridge);
+        let target_for_bg = trimmed.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { bridge.apply_custom_relay(&target_for_bg) })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.relay_switch_busy = false;
+                match result {
+                    Ok(saved) => {
+                        view.sync_settings_from_saved(saved, window, cx);
+                        view.settings_status_note = Some(format!(
+                            "已切换至自建中继（修订号 #{}）",
+                            view.settings_committed_revision
+                        ));
+                        view.show_notice(
+                            NoticeKind::Success,
+                            format!("已切换并启用自建中继：{trimmed}"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.settings_save_error = Some(err.clone());
+                        view.show_notice(NoticeKind::Error, err, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+/// 判断当前中继策略是否已启用指定自建中继地址（忽略首尾空白与末尾斜杠及大小写差异）。
+pub fn relay_policy_matches_url(policy: &RelayPolicy, relay_url: &str) -> bool {
+    let target = relay_url.trim().trim_end_matches('/');
+    if target.is_empty() {
+        return false;
+    }
+    match policy {
+        RelayPolicy::Custom(urls) => urls.iter().any(|item| {
+            item.trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(target)
+        }),
+        RelayPolicy::DefaultN0 | RelayPolicy::Disabled => false,
     }
 }

@@ -673,4 +673,13 @@ impl UiAppBridge for InMemoryUiBridge {
             .map_err(|_| "内部状态锁不可用".to_owned())?;
         ext::remove_port_forward_rule(&mut guard, rule_id)
     }
+
+    /// 一键切换内存态中继策略为指定自建私有中继并递增配置修订号。
+    fn apply_custom_relay(&self, relay_url: &str) -> Result<AppSettings, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        ext::apply_custom_relay(&mut guard, relay_url)
+    }
 }

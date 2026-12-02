@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString,
+    AnyElement, Context, FontWeight, SharedString, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -19,7 +19,10 @@ use gpui_kit::{
 };
 
 use crate::{
-    console::{ConsoleNav, MainConsoleView, NoticeKind, settings_view::SettingsTab},
+    console::{
+        ConsoleNav, MainConsoleView, NoticeKind, actions::relay_policy_matches_url,
+        settings_view::SettingsTab,
+    },
     theme::{
         ThemeTokens,
         ui_surface::{panel_card, soft_tag, status_dot},
@@ -189,8 +192,8 @@ fn render_signed_out_card(
                                         } else {
                                             "登录"
                                         })
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            submit_account_auth(view, cx);
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            submit_account_auth(view, window, cx);
                                         })),
                                 )
                                 .child(
@@ -230,6 +233,7 @@ fn render_signed_in_card(
 ) -> AnyElement {
     let account = &view.account_snapshot;
     let busy = view.account_busy;
+    let relay_busy = view.relay_switch_busy;
     let username = account
         .username
         .clone()
@@ -239,6 +243,16 @@ fn render_signed_in_card(
         Some(ts) => format!("{} · 最近同步 {}", account.sync_summary, ts),
         None => account.sync_summary.clone(),
     };
+    let advertised_relay = account
+        .advertised_relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned);
+    let relay_quic_port = account.relay_quic_port;
+    let relay_active = advertised_relay
+        .as_deref()
+        .is_some_and(|url| relay_policy_matches_url(&view.settings_draft.relay_policy, url));
 
     panel_card(theme)
         .bg(theme.surface)
@@ -391,6 +405,113 @@ fn render_signed_in_card(
                         })),
                 ),
         )
+        .when_some(advertised_relay, |card, relay_url| {
+            card.child(render_advertised_relay_banner(
+                relay_url,
+                relay_quic_port,
+                relay_active,
+                relay_busy,
+                theme,
+                cx,
+            ))
+        })
+        .into_any_element()
+}
+
+/// 渲染已登录账号卡内的自建中继状态条：已启用时给出柔和成功确认，未启用时提供一键切换按钮。
+fn render_advertised_relay_banner(
+    relay_url: String,
+    relay_quic_port: Option<u16>,
+    relay_active: bool,
+    relay_busy: bool,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    if relay_active {
+        let message = match relay_quic_port {
+            Some(port) => format!("已启用自建中继（UDP {port} P2P 打洞就绪）"),
+            None => format!("已启用自建中继（{relay_url}）"),
+        };
+        return div()
+            .mt(px(2.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(theme.radius_ctrl)
+            .border_1()
+            .border_color(theme.border)
+            .bg(if theme.is_dark() {
+                theme.surface_subtle
+            } else {
+                theme.background
+            })
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(status_dot(theme, true))
+            .child(
+                div()
+                    .text_size(theme.text_xs)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.success)
+                    .child(message),
+            )
+            .into_any_element();
+    }
+
+    let relay_for_click = relay_url.clone();
+    let detail = match relay_quic_port {
+        Some(port) => format!("{relay_url}（UDP {port}）"),
+        None => relay_url,
+    };
+
+    div()
+        .mt(px(2.0))
+        .px(px(12.0))
+        .py(px(9.0))
+        .rounded(theme.radius_ctrl)
+        .border_1()
+        .border_color(theme.accent)
+        .bg(theme.accent_soft)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(theme.text_xs)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("检测到服务器内置自建中继，当前尚未启用"),
+                )
+                .child(
+                    div()
+                        .font_family(ThemeTokens::mono_font_family())
+                        .text_size(px(11.0))
+                        .text_color(theme.muted)
+                        .truncate()
+                        .child(detail),
+                ),
+        )
+        .child(
+            Button::new("account-switch-custom-relay")
+                .primary()
+                .xsmall()
+                .disabled(relay_busy)
+                .label(if relay_busy {
+                    "切换中…"
+                } else {
+                    "一键切换自建中继"
+                })
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.apply_custom_relay_async(relay_for_click.clone(), window, cx);
+                })),
+        )
         .into_any_element()
 }
 
@@ -472,8 +593,12 @@ fn render_local_node_identity_card(
         .into_any_element()
 }
 
-/// 统一异步执行账号登录或注册请求（提交前自动保存服务器地址，后台线程调用网络 I/O 绝不卡顿 UI）。
-pub(crate) fn submit_account_auth(view: &mut MainConsoleView, cx: &mut Context<MainConsoleView>) {
+/// 统一异步执行账号登录或注册请求（提交前自动保存服务器地址，登录后同步最新中继设置与设备簿）。
+pub(crate) fn submit_account_auth(
+    view: &mut MainConsoleView,
+    window: &mut Window,
+    cx: &mut Context<MainConsoleView>,
+) {
     if view.account_busy {
         return;
     }
@@ -501,7 +626,7 @@ pub(crate) fn submit_account_auth(view: &mut MainConsoleView, cx: &mut Context<M
     view.account_error = None;
     cx.notify();
 
-    cx.spawn(async move |this, cx| {
+    cx.spawn_in(window, async move |this, cx| {
         let result = cx
             .background_executor()
             .spawn(async move {
@@ -512,12 +637,14 @@ pub(crate) fn submit_account_auth(view: &mut MainConsoleView, cx: &mut Context<M
                 }
             })
             .await;
-        let _ = this.update(cx, |view, cx| {
+        let _ = this.update_in(cx, |view, window, cx| {
             view.account_busy = false;
             match result {
                 Ok(snapshot) => {
                     view.account_snapshot = snapshot;
                     view.account_error = None;
+                    let latest_settings = view.bridge.settings();
+                    view.sync_settings_from_saved(latest_settings, window, cx);
                     view.refresh_snapshots(cx);
                     view.show_notice(
                         NoticeKind::Success,

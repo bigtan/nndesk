@@ -3,6 +3,7 @@
 //! @author kongweiguang
 
 use chrono::Utc;
+use nndesk_application::ports::{storage::AppSettings, transport::RelayPolicy};
 use nndesk_domain::{DeviceId, PortForwardDirection, PortMappingRule, PortProtocol};
 use uuid::Uuid;
 
@@ -26,12 +27,15 @@ pub(super) fn login_account(
     if user.is_empty() || password.is_empty() {
         return Err("请输入用户名与密码".to_owned());
     }
+    let advertised_relay_url = Some(server.trim_end_matches('/').to_owned());
     let snap = AccountSessionSnapshot {
         signed_in: true,
         username: Some(user.to_owned()),
         server_url: server.to_owned(),
         sync_summary: format!("已同步 {} 台设备", state.devices.len()),
         last_synced_at: Some(Utc::now().format("%H:%M:%S").to_string()),
+        advertised_relay_url,
+        relay_quic_port: Some(7842),
     };
     state.account = snap.clone();
     state.ui_prefs.server_url = server.to_owned();
@@ -73,7 +77,23 @@ pub(super) fn test_server_connection(server_url: &str) -> Result<ServerProbeResu
     Ok(ServerProbeResult {
         latency_ms: 8,
         relay_status: "自建中继就绪".to_owned(),
+        relay_url: Some(trimmed.trim_end_matches('/').to_owned()),
+        relay_quic_port: Some(7842),
     })
+}
+
+/// 一键更新内存态 `settings.relay_policy` 为指定自建私有中继并递增修订号。
+pub(super) fn apply_custom_relay(
+    state: &mut InMemoryBridgeState,
+    relay_url: &str,
+) -> Result<AppSettings, String> {
+    let trimmed = relay_url.trim();
+    if trimmed.is_empty() {
+        return Err("自建中继地址不能为空".to_owned());
+    }
+    state.settings.relay_policy = RelayPolicy::Custom(vec![trimmed.to_owned()]);
+    state.settings.revision = state.settings.revision.saturating_add(1);
+    Ok(state.settings.clone())
 }
 
 /// 保存扩展界面偏好，并同步未登录快照中的服务器地址。

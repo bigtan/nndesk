@@ -78,6 +78,8 @@ pub struct AccountSessionSnapshot {
     pub server_url: String,
     pub sync_summary: String,
     pub last_synced_at: Option<String>,
+    pub advertised_relay_url: Option<String>,
+    pub relay_quic_port: Option<u16>,
 }
 
 impl Default for AccountSessionSnapshot {
@@ -89,15 +91,19 @@ impl Default for AccountSessionSnapshot {
             server_url: String::new(),
             sync_summary: "未登录（纯局域网 / P2P 模式运行）".to_owned(),
             last_synced_at: None,
+            advertised_relay_url: None,
+            relay_quic_port: None,
         }
     }
 }
 
-/// 自建服务器连通性测试结果，包含实测 HTTP 往返延迟与中继服务状态描述。
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// 自建服务器连通性测试结果，包含实测 HTTP 往返延迟、中继状态与通告的自建中继地址/端口。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ServerProbeResult {
     pub latency_ms: u32,
     pub relay_status: String,
+    pub relay_url: Option<String>,
+    pub relay_quic_port: Option<u16>,
 }
 
 /// 远程协助验证方式策略：仅临时验证码、仅固定无人值守密码或两者均可。
@@ -368,6 +374,19 @@ pub trait UiAppBridge: Send + Sync {
     /// 停止并删除指定端口映射规则。
     fn remove_port_forward_rule(&self, _rule_id: Uuid) -> Result<(), String> {
         Err("当前尚未接入端口映射隧道服务".to_owned())
+    }
+
+    /// 一键切换并持久化应用自建私有中继地址（默认通过 `save_settings` 写入 `RelayPolicy::Custom`）。
+    fn apply_custom_relay(&self, relay_url: &str) -> Result<AppSettings, String> {
+        let trimmed = relay_url.trim();
+        if trimmed.is_empty() {
+            return Err("自建中继地址不能为空".to_owned());
+        }
+        let mut next = self.settings();
+        let expected_revision = next.revision;
+        next.relay_policy =
+            nndesk_application::ports::transport::RelayPolicy::Custom(vec![trimmed.to_owned()]);
+        self.save_settings(next, expected_revision)
     }
 }
 
