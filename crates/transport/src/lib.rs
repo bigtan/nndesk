@@ -1,10 +1,38 @@
-//! NNDesk 传输层适配 crate（Wave 1 由 transport-eng 填充 Iroh 1.x、mDNS 与 ABR 实现）。
+//! NNDesk 传输层适配 crate：基于 Iroh 1.5 的四平面 QUIC 复用端点、局域网 mDNS 发现与 AIMD/GCC-Lite 自适应码率控制。
 //!
 //! @author kongweiguang
 
+pub mod abr;
+pub mod bulk_stream;
+pub mod discovery;
+pub mod endpoint;
+pub mod multiplexer;
+pub mod stats;
+pub mod video_plane;
+pub mod video_queue;
+
+pub use abr::{
+    AbrAdjustmentReason, AbrConfig, AbrController, AbrDecision, AbrSample, CongestionLevel,
+};
+pub use bulk_stream::IrohBulkStream;
+pub use discovery::{
+    LanDiscoveryConfig, MdnsLanDiscovery, NNDESK_MDNS_SERVICE_NAME,
+    build_peer_address_from_endpoint, build_share_ticket, decode_mdns_user_data,
+    encode_mdns_user_data, parse_share_ticket, peer_address_to_endpoint_addr,
+};
+pub use endpoint::{
+    EndpointConfig, IrohTransportEndpoint, ValidatedRelayMode, parse_relay_policy_urls,
+    validate_relay_policy,
+};
+pub use multiplexer::IrohPeerTransport;
 pub use nndesk_application::ports::transport::{
     BulkStream, DiscoveredLanPeer, IncomingVideoFrame, LanDiscovery, PeerAddress,
     PeerConnectionStats, PeerTransport, RelayPolicy, TransportEndpoint,
+};
+pub use stats::{ConnectionPathSnapshot, classify_ip_path_kind, inspect_connection_path};
+pub use video_queue::{
+    DEFAULT_MAX_PENDING_VIDEO_FRAMES, DEFAULT_VIDEO_FRAME_TIMEOUT, QueuedVideoFrame,
+    VideoFrameBacklog, VideoQueueConfig, VideoQueueMetrics,
 };
 
 /// 返回传输层冻结的协议 ALPN 标识，供组合根与测试确认线缆契约版本。

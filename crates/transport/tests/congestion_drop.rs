@@ -1,0 +1,248 @@
+//! Plane 2 视频零积压队列与拥塞弃旧（`reset()`）集成测试：验证关键帧优先保护与零 bufferbloat。
+//!
+//! @author kongweiguang
+
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use nndesk_application::ports::transport::{PeerTransport, TransportEndpoint};
+use nndesk_protocol::{ControlMessage, FrameFlags, VideoFrameHeader, WireVideoCodec};
+use nndesk_transport::{
+    EndpointConfig, IrohTransportEndpoint, QueuedVideoFrame, VideoFrameBacklog, VideoQueueConfig,
+};
+
+/// 辅助函数：构造带有指定序号、关键帧标志与载荷大小的 `VideoFrameHeader`。
+fn make_video_header(seq: u64, keyframe: bool, payload_len: usize) -> VideoFrameHeader {
+    let flags = if keyframe {
+        FrameFlags::empty()
+            .with(FrameFlags::KEY_FRAME)
+            .with(FrameFlags::END_OF_ACCESS_UNIT)
+    } else {
+        FrameFlags::empty().with(FrameFlags::END_OF_ACCESS_UNIT)
+    };
+    VideoFrameHeader::new(
+        seq,
+        seq * 16_666,
+        0,
+        WireVideoCodec::Hevc,
+        flags,
+        payload_len as u32,
+    )
+}
+
+/// 验证待发积压超过 2 帧时优先淘汰最旧的非关键帧，严密保护关键帧不被普通 P 帧挤出。
+#[test]
+fn backlog_drops_oldest_delta_and_protects_keyframe() -> Result<(), Box<dyn std::error::Error>> {
+    let mut backlog = VideoFrameBacklog::new(VideoQueueConfig {
+        max_pending_frames: 2,
+        frame_timeout: Duration::from_millis(120),
+        keyframe_timeout_multiplier: 2,
+    });
+    let base = Instant::now();
+
+    let push_frame = |q: &mut VideoFrameBacklog, seq: u64, kf: bool, at: Instant| {
+        q.push(
+            QueuedVideoFrame {
+                header: make_video_header(seq, kf, 1024),
+                payload: Bytes::from_static(&[0x11; 16]),
+                enqueued_at: at,
+            },
+            at,
+        )
+    };
+
+    assert!(push_frame(&mut backlog, 1, true, base).is_empty());
+    assert!(push_frame(&mut backlog, 2, false, base).is_empty());
+    // 第 3 帧（普通增量帧）入队后，应淘汰最旧的普通增量帧 #2，而保留关键帧 #1！
+    let evicted = push_frame(&mut backlog, 3, false, base);
+    assert_eq!(evicted, vec![2]);
+    assert_eq!(backlog.len(), 2);
+
+    let first = backlog.pop_next(base).ok_or("期望弹出关键帧 #1")?;
+    let second = backlog.pop_next(base).ok_or("期望弹出最新增量帧 #3")?;
+    assert_eq!(first.header.frame_seq, 1);
+    assert!(first.is_keyframe());
+    assert_eq!(second.header.frame_seq, 3);
+    assert_eq!(backlog.metrics().dropped_backlog_frames, 1);
+    Ok(())
+}
+
+/// 验证新关键帧（IDR）到达时立即清空队列中所有更旧的非关键帧，并正确处理超时帧过期清理。
+#[test]
+fn new_keyframe_evicts_stale_deltas_and_timeout_prunes_expired()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut backlog = VideoFrameBacklog::new(VideoQueueConfig {
+        max_pending_frames: 2,
+        frame_timeout: Duration::from_millis(100),
+        keyframe_timeout_multiplier: 2,
+    });
+    let t0 = Instant::now();
+
+    for seq in 1..=2 {
+        let _ = backlog.push(
+            QueuedVideoFrame {
+                header: make_video_header(seq, false, 512),
+                payload: Bytes::from_static(&[0x22; 8]),
+                enqueued_at: t0,
+            },
+            t0,
+        );
+    }
+
+    // 新 IDR #3 到来应立刻清除旧增量帧 #1 与 #2。
+    let evicted = backlog.push(
+        QueuedVideoFrame {
+            header: make_video_header(3, true, 2048),
+            payload: Bytes::from_static(&[0x33; 8]),
+            enqueued_at: t0,
+        },
+        t0,
+    );
+    assert_eq!(evicted, vec![1, 2]);
+    assert_eq!(backlog.len(), 1);
+
+    // 经过 150ms：超过普通帧 100ms，但仍在关键帧 200ms 保护期内，关键帧 #3 应保留。
+    assert!(
+        backlog
+            .prune_expired(t0 + Duration::from_millis(150))
+            .is_empty()
+    );
+    assert_eq!(backlog.len(), 1);
+
+    // 经过 250ms：超过关键帧 200ms 上限，应被彻底过期淘汰，避免发送严重陈旧画面。
+    let expired = backlog.prune_expired(t0 + Duration::from_millis(250));
+    assert_eq!(expired, vec![3]);
+    assert!(backlog.is_empty());
+    assert_eq!(backlog.metrics().dropped_expired_frames, 1);
+    Ok(())
+}
+
+/// 在真实双 Iroh Endpoint 环回连接上模拟突发高帧率大帧压测：
+/// 验证 Plane 2 严格执行拥塞丢旧/reset 不发生无限积压，且关键帧送达后控制流仍保持畅通。
+#[tokio::test]
+async fn real_iroh_burst_video_triggers_congestion_drop_without_breaking_connection()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tight_queue = VideoQueueConfig {
+        max_pending_frames: 2,
+        frame_timeout: Duration::from_millis(80),
+        keyframe_timeout_multiplier: 2,
+    };
+    let host_ep =
+        IrohTransportEndpoint::bind(EndpointConfig::loopback().with_video_queue(tight_queue))
+            .await?;
+    let viewer_ep =
+        IrohTransportEndpoint::bind(EndpointConfig::loopback().with_video_queue(tight_queue))
+            .await?;
+    let host_addr = host_ep.local_peer_address()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    let (viewer_res, host_res) = tokio::join!(
+        viewer_ep.connect_peer(host_addr, deadline),
+        host_ep.accept_peer()
+    );
+    let viewer = viewer_res?;
+    let host = host_res?;
+
+    // 突发连续压入 24 帧大载荷（256 KiB/帧）视频帧，其中第 1 帧和最后一帧 #24 为关键帧。
+    let big_delta = vec![0x55u8; 256 * 1024];
+    let big_keyframe = vec![0xAAu8; 256 * 1024];
+
+    for seq in 1..=24u64 {
+        let is_kf = seq == 1 || seq == 24;
+        let payload = if is_kf { &big_keyframe } else { &big_delta };
+        let header = make_video_header(seq, is_kf, payload.len());
+        host.send_video_frame(&header, payload).await?;
+    }
+
+    // 故意暂缓一小段时间模拟解码端处理抖动，让发送端队列积压并淘汰/reset 旧帧。
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let mut received_seqs = Vec::new();
+    let collect_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < collect_deadline {
+        match tokio::time::timeout(Duration::from_millis(250), viewer.recv_video_frame()).await {
+            Ok(Ok(Some(frame))) => {
+                received_seqs.push(frame.header.frame_seq);
+                if frame.header.frame_seq == 24 {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let sender_metrics = host.video_queue_metrics();
+    assert_eq!(sender_metrics.enqueued_frames, 24);
+    assert!(
+        sender_metrics.total_send_drops() > 0,
+        "突发 24 帧大载荷应触发零积压淘汰或流 reset，实际指标：{sender_metrics:?}"
+    );
+    assert!(
+        received_seqs.len() < 24,
+        "拥塞弃旧生效后不应全量积压 24 帧全部排队送达，实际收到 {} 帧",
+        received_seqs.len()
+    );
+    assert!(
+        received_seqs.contains(&24),
+        "最新关键帧 #24 必须优先送达，实际收到序号：{received_seqs:?}"
+    );
+
+    // 拥塞弃旧与 reset 后，连接和 Plane 0 控制面必须保持 100% 健康可用。
+    let ping = ControlMessage::Ping {
+        seq: 777,
+        client_ts_us: 42_000,
+    };
+    viewer.send_control(&ping).await?;
+    assert_eq!(host.recv_control().await?, Some(ping));
+
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    viewer.close("congestion test done", close_deadline).await?;
+    host.close("congestion test done", close_deadline).await?;
+    viewer_ep.shutdown(close_deadline).await?;
+    host_ep.shutdown(close_deadline).await?;
+    Ok(())
+}
+
+/// 回归测试：并发执行 `recv_video_frame()` 与 `close()`，连续多轮压测绝不触发 `Notify` 唤醒丢失死锁。
+#[tokio::test]
+async fn concurrent_recv_video_frame_and_close_never_deadlocks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let host_ep = IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?;
+    let viewer_ep = IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?;
+    let host_addr = host_ep.local_peer_address()?;
+
+    for round in 0..12 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (viewer_res, host_res) = tokio::join!(
+            viewer_ep.connect_peer(host_addr.clone(), deadline),
+            host_ep.accept_peer()
+        );
+        let viewer = viewer_res?;
+        let host = host_res?;
+
+        // 并发启动接收与关闭，精准覆盖 `IncomingVideoQueue::pop` 与 `close` 之间的竞态窗口。
+        let recv_fut =
+            async { tokio::time::timeout(Duration::from_secs(2), viewer.recv_video_frame()).await };
+        let close_fut = async {
+            if round % 2 == 1 {
+                tokio::task::yield_now().await;
+            }
+            viewer
+                .close("race close", Instant::now() + Duration::from_secs(2))
+                .await
+        };
+        let (recv_result, close_result) = tokio::join!(recv_fut, close_fut);
+        close_result?;
+        let frame =
+            recv_result.map_err(|_| format!("第 {round} 轮并发 pop+close 疑似死锁超时"))??;
+        assert!(frame.is_none());
+
+        host.close("peer closed", Instant::now() + Duration::from_secs(2))
+            .await?;
+    }
+
+    let shutdown_deadline = Instant::now() + Duration::from_secs(5);
+    viewer_ep.shutdown(shutdown_deadline).await?;
+    host_ep.shutdown(shutdown_deadline).await?;
+    Ok(())
+}
