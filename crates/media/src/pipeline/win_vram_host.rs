@@ -1,6 +1,6 @@
 //! Windows 纯显存（VRAM）零拷贝被控端媒体管线运行器：
-//! 共享同一 `ID3D11Device` 串联 `DxgiScreenCapturer::capture_gpu_frame` → `D3d11VideoColorConverter`
-//! → `MfHardwareEncoder::encode_d3d11_texture`，全程免除 CPU 像素读回；仅在编码器设备指针
+//! 共享同一 `ID3D11Device` 串联 `DxgiScreenCapturer::capture_gpu_frame` → GPU 色彩转换（`D3D11VideoProcessor` / HLSL AYUV 着色器）
+//! → `MfHardwareEncoder` 或 `NvencNativeEncoder`，全程免除 CPU 像素读回；仅在编码器设备指针
 //! 实际变化时重绑采集器（纯改码率零抖动），跨适配器或驱动异常时自动无缝回退。
 //!
 //! @author kongweiguang
@@ -17,15 +17,21 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use nndesk_application::{
     AppError,
-    ports::media::{CursorInfo, EncodedFrame, ScreenCapturer, VideoEncoder},
+    ports::media::{
+        CursorInfo, EncodedFrame, EncodedPacketMeta, EncoderConfig, ScreenCapturer, VideoEncoder,
+    },
 };
+use nndesk_domain::VideoCodecKind;
 use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
 use tracing::{debug, warn};
-use windows::{Win32::Graphics::Direct3D11::ID3D11Device, core::Interface};
+use windows::{
+    Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
+    core::Interface,
+};
 
 use crate::{
     capture::{win_dxgi::DxgiScreenCapturer, win_dxgi_gpu::GpuCaptureOutcome},
-    codec::win_mf_enc::MfHardwareEncoder,
+    codec::{win_mf_enc::MfHardwareEncoder, win_nvenc_native::NvencNativeEncoder},
     frame_pool::FrameBufferPool,
     input::CursorStateTracker,
     pipeline::{
@@ -37,62 +43,140 @@ use crate::{
     },
 };
 
+/// 内部统一封装支持 `ID3D11Texture2D` 显存零拷贝输入的 Windows 硬件编码后端。
+enum VramEncoderBackend {
+    Mf(Box<MfHardwareEncoder>),
+    NativeNvenc(Box<NvencNativeEncoder>),
+}
+
+impl VramEncoderBackend {
+    /// 返回编码标准类型。
+    fn kind(&self) -> VideoCodecKind {
+        match self {
+            Self::Mf(e) => e.kind(),
+            Self::NativeNvenc(e) => e.kind(),
+        }
+    }
+
+    /// 返回当前绑定的 `ID3D11Device`（供同设备 DXGI 采集共享零拷贝）。
+    fn d3d11_device(&self) -> Option<&ID3D11Device> {
+        match self {
+            Self::Mf(e) => e.d3d11_device(),
+            Self::NativeNvenc(e) => Some(e.d3d11_device()),
+        }
+    }
+
+    /// 标记下一帧强制输出 IDR。
+    fn request_keyframe(&mut self) {
+        match self {
+            Self::Mf(e) => e.request_keyframe(),
+            Self::NativeNvenc(e) => e.request_keyframe(),
+        }
+    }
+
+    /// 热重配码率、分辨率或色度/色深参数。
+    fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
+        match self {
+            Self::Mf(e) => e.reconfigure(cfg),
+            Self::NativeNvenc(e) => e.reconfigure(cfg),
+        }
+    }
+
+    /// 直接编码 GPU `ID3D11Texture2D` 纹理。
+    fn encode_d3d11_texture(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        capture_timestamp_us: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<EncodedPacketMeta, AppError> {
+        match self {
+            Self::Mf(e) => e.encode_d3d11_texture(texture, capture_timestamp_us, out),
+            Self::NativeNvenc(e) => e.encode_d3d11_texture(texture, capture_timestamp_us, out),
+        }
+    }
+}
+
 impl HostMediaRunner {
-    /// 启动 Windows 原生纯显存（VRAM）零拷贝采集 + 硬编管线运行器；
-    /// 自动将 `DxgiScreenCapturer` 绑定到 `MfHardwareEncoder` 的 `ID3D11Device`（同 GPU 适配器时零 CPU 读回，
-    /// 跨适配器时透明回退至 SIMD 路径，对外保持与 `HostMediaRunner::spawn` 完全一致的控制与通道接口）。
+    /// 启动基于 Media Foundation 硬件 MFT 的 Windows 纯显存（VRAM）零拷贝采集 + 硬编管线运行器。
     pub fn spawn_vram_zero_copy(
         encoder: MfHardwareEncoder,
         config: HostMediaConfig,
         fallback_pool: FrameBufferPool,
     ) -> Result<Self, AppError> {
-        let shared_dev = encoder.d3d11_device().cloned();
-        let capturer = DxgiScreenCapturer::new_with_device(
-            Some(config.initial_display_id),
+        spawn_vram_runner_with_backend(
+            VramEncoderBackend::Mf(Box::new(encoder)),
+            config,
             fallback_pool,
-            shared_dev,
-        )?;
-        let (cmd_tx, cmd_rx) = bounded::<HostPipelineCommand>(32);
-        let (encoded_tx, encoded_rx) = bounded::<EncodedFrame>(config.encoded_queue_depth.max(1));
-        let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let counters = Arc::new(SharedHostCounters::new());
-
-        let stop_for_thread = Arc::clone(&stop_flag);
-        let counters_for_thread = Arc::clone(&counters);
-
-        let join_handle = thread::Builder::new()
-            .name("nndesk-host-vram".to_owned())
-            .spawn(move || {
-                elevate_current_thread_priority();
-                run_vram_host_loop(VramHostLoopContext {
-                    capturer,
-                    encoder,
-                    config,
-                    cmd_rx,
-                    encoded_tx,
-                    cursor_tx,
-                    stop_flag: stop_for_thread,
-                    counters: counters_for_thread,
-                });
-            })
-            .map_err(|err| AppError::Media(format!("启动 VRAM 零拷贝被控端线程失败：{err}")))?;
-
-        Ok(Self::from_worker_parts(
-            cmd_tx,
-            encoded_rx,
-            cursor_rx,
-            stop_flag,
-            counters,
-            join_handle,
-        ))
+        )
     }
+
+    /// 启动基于原生 NVIDIA NVENC DirectX 11 的纯显存（VRAM）零拷贝采集 + 硬编管线运行器，
+    /// 端到端解锁真 4:4:4（HLSL AYUV 着色器）与 10-bit HDR（P010）零 CPU 读回推流。
+    pub fn spawn_native_nvenc_zero_copy(
+        encoder: NvencNativeEncoder,
+        config: HostMediaConfig,
+        fallback_pool: FrameBufferPool,
+    ) -> Result<Self, AppError> {
+        spawn_vram_runner_with_backend(
+            VramEncoderBackend::NativeNvenc(Box::new(encoder)),
+            config,
+            fallback_pool,
+        )
+    }
+}
+
+/// 统一构建共享 `ID3D11Device` 采集器与高优先级 VRAM 零拷贝被控端媒体线程。
+fn spawn_vram_runner_with_backend(
+    encoder: VramEncoderBackend,
+    config: HostMediaConfig,
+    fallback_pool: FrameBufferPool,
+) -> Result<HostMediaRunner, AppError> {
+    let shared_dev = encoder.d3d11_device().cloned();
+    let capturer = DxgiScreenCapturer::new_with_device(
+        Some(config.initial_display_id),
+        fallback_pool,
+        shared_dev,
+    )?;
+    let (cmd_tx, cmd_rx) = bounded::<HostPipelineCommand>(32);
+    let (encoded_tx, encoded_rx) = bounded::<EncodedFrame>(config.encoded_queue_depth.max(1));
+    let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let counters = Arc::new(SharedHostCounters::new());
+
+    let stop_for_thread = Arc::clone(&stop_flag);
+    let counters_for_thread = Arc::clone(&counters);
+
+    let join_handle = thread::Builder::new()
+        .name("nndesk-host-vram".to_owned())
+        .spawn(move || {
+            elevate_current_thread_priority();
+            run_vram_host_loop(VramHostLoopContext {
+                capturer,
+                encoder,
+                config,
+                cmd_rx,
+                encoded_tx,
+                cursor_tx,
+                stop_flag: stop_for_thread,
+                counters: counters_for_thread,
+            });
+        })
+        .map_err(|err| AppError::Media(format!("启动 VRAM 零拷贝被控端线程失败：{err}")))?;
+
+    Ok(HostMediaRunner::from_worker_parts(
+        cmd_tx,
+        encoded_rx,
+        cursor_rx,
+        stop_flag,
+        counters,
+        join_handle,
+    ))
 }
 
 /// Windows VRAM 零拷贝媒体线程运行上下文。
 struct VramHostLoopContext {
     capturer: DxgiScreenCapturer,
-    encoder: MfHardwareEncoder,
+    encoder: VramEncoderBackend,
     config: HostMediaConfig,
     cmd_rx: Receiver<HostPipelineCommand>,
     encoded_tx: Sender<EncodedFrame>,
@@ -151,8 +235,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                     frame.capture_timestamp_us,
                     &mut encoded_scratch,
                 );
-                // 若桌面分辨率变更导致 `encode_d3d11_texture` 内部重建了编码器并更换了 D3D11 设备，
-                // 立即安全重绑采集器以保持后续帧继续走同设备纯 VRAM 零拷贝路径。
+                // 若桌面分辨率变更导致内部重建编码器并更换了 D3D11 设备，立即安全重绑采集器以保持纯 VRAM 零拷贝。
                 sync_capturer_device_if_changed(&mut capturer, &encoder, prev_dev_raw);
 
                 match encode_res {
@@ -223,7 +306,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
 fn drain_vram_commands(
     cmd_rx: &Receiver<HostPipelineCommand>,
     capturer: &mut DxgiScreenCapturer,
-    encoder: &mut MfHardwareEncoder,
+    encoder: &mut VramEncoderBackend,
     frame_interval: &mut Duration,
     cursor_tracker: &mut CursorStateTracker,
 ) -> bool {
@@ -262,7 +345,7 @@ fn device_raw_addr(device: Option<&ID3D11Device>) -> usize {
 /// 仅当编码器底层 `ID3D11Device` 实际变更时先释放再重绑采集器共享设备，避免无谓重建或双会话并存。
 fn sync_capturer_device_if_changed(
     capturer: &mut DxgiScreenCapturer,
-    encoder: &MfHardwareEncoder,
+    encoder: &VramEncoderBackend,
     prev_dev_raw: usize,
 ) {
     let current_dev_raw = device_raw_addr(encoder.d3d11_device());

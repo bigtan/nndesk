@@ -4,8 +4,122 @@
 
 pub mod capture;
 pub mod player;
+#[cfg(windows)]
+pub mod win_wasapi_notify;
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use nndesk_application::{AppError, ports::media::AudioFrame};
+
+/// 音频设备热重绑最小重试退避间隔（防止全部音频输出拔出时忙等占满 CPU）。
+pub const DEFAULT_AUDIO_REBIND_BACKOFF: Duration = Duration::from_millis(250);
+
+/// 音频端点热切换与失效重建状态机：统一聚合系统默认设备变更代数与流失效标志，
+/// 配合有界退避防抖动，供 WASAPI Loopback 采集与播放端共用并支持无硬件确定性单测。
+#[derive(Debug)]
+pub struct AudioHotRebindTracker {
+    change_epoch: Arc<AtomicU64>,
+    invalidated: Arc<AtomicBool>,
+    observed_epoch: u64,
+    last_attempt: Option<Instant>,
+    backoff: Duration,
+    rebind_count: u64,
+    consecutive_failures: u32,
+}
+
+impl AudioHotRebindTracker {
+    /// 创建绑定外部设备变更代数原子计数器的热重绑状态机。
+    pub fn new(change_epoch: Arc<AtomicU64>, backoff: Duration) -> Self {
+        let observed_epoch = change_epoch.load(Ordering::Acquire);
+        Self {
+            change_epoch,
+            invalidated: Arc::new(AtomicBool::new(false)),
+            observed_epoch,
+            last_attempt: None,
+            backoff,
+            rebind_count: 0,
+            consecutive_failures: 0,
+        }
+    }
+
+    /// 返回流错误回调共享的失效原子标志句柄。
+    pub fn invalidated_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.invalidated)
+    }
+
+    /// 标记当前音频流已失效（如 `AUDCLNT_E_DEVICE_INVALIDATED` 或通道断开）。
+    pub fn mark_invalidated(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+
+    /// 外部主动触发一次默认设备变更重绑检查。
+    pub fn bump_epoch(&self) {
+        self.change_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// 判断当前是否需要重绑且已满足退避窗口（`stream_missing` 为 `true` 表示当前无活跃流待恢复）。
+    pub fn should_attempt_rebind(&self, stream_missing: bool, now: Instant) -> bool {
+        let current_epoch = self.change_epoch.load(Ordering::Acquire);
+        let dirty = stream_missing
+            || current_epoch != self.observed_epoch
+            || self.invalidated.load(Ordering::Acquire);
+        if !dirty {
+            return false;
+        }
+        match self.last_attempt {
+            Some(prev) => now.saturating_duration_since(prev) >= self.backoff,
+            None => true,
+        }
+    }
+
+    /// 记录一次成功重绑：同步最新代数、清零失效标志与失败计数，并递增成功重绑次数。
+    pub fn record_rebind_success(&mut self, now: Instant) {
+        self.observed_epoch = self.change_epoch.load(Ordering::Acquire);
+        self.invalidated.store(false, Ordering::Release);
+        self.last_attempt = Some(now);
+        self.consecutive_failures = 0;
+        self.rebind_count = self.rebind_count.saturating_add(1);
+    }
+
+    /// 记录一次重绑失败（如用户拔掉了全部扬声器）：保留待重绑状态并推进退避计时器。
+    pub fn record_rebind_failure(&mut self, now: Instant) {
+        self.last_attempt = Some(now);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+    }
+
+    /// 返回自启动以来累计成功热重绑的次数。
+    pub fn rebind_count(&self) -> u64 {
+        self.rebind_count
+    }
+
+    /// 返回当前连续重绑失败次数。
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+}
+
+/// 判断 `cpal::Error` 是否代表底层音频端点失效/拔出（含 `AUDCLNT_E_DEVICE_INVALIDATED`）。
+pub fn is_stream_device_invalidated(err: &cpal::Error) -> bool {
+    if err.kind() == cpal::ErrorKind::DeviceNotAvailable {
+        return true;
+    }
+    let msg = err.to_string();
+    #[cfg(windows)]
+    {
+        win_wasapi_notify::is_wasapi_device_invalidated_error(&msg)
+    }
+    #[cfg(not(windows))]
+    {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("invalidated") || lower.contains("no longer available")
+    }
+}
 
 /// 统一内部串流采样率（48 kHz，与 Opus 及 WASAPI 共享模式默认速率对齐）。
 pub const STREAM_AUDIO_SAMPLE_RATE: u32 = 48_000;

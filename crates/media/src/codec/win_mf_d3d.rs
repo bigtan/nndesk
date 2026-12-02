@@ -139,7 +139,7 @@ pub fn create_d3d11_context_for_backend(
     backend: CodecBackendKind,
 ) -> Result<MfD3d11Context, AppError> {
     let preferred_vendor = match backend {
-        CodecBackendKind::MfNvenc => Some(0x10DEu32),
+        CodecBackendKind::NvencNative | CodecBackendKind::MfNvenc => Some(0x10DEu32),
         CodecBackendKind::MfAmf => Some(0x1002u32),
         CodecBackendKind::MfQsv => Some(0x8086u32),
         _ => None,

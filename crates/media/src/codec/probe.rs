@@ -9,6 +9,7 @@ use nndesk_protocol::CodecCapabilities;
 /// 编解码实现后端标识，供工厂择优选择并在 HUD 中如实展示硬件加速来源。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CodecBackendKind {
+    NvencNative,
     MfNvenc,
     MfAmf,
     MfQsv,
@@ -22,9 +23,10 @@ impl CodecBackendKind {
         !matches!(self, Self::OpenH264Software)
     }
 
-    /// 返回固定优先级分值（NVIDIA NVENC > AMD AMF > Intel QSV > 通用硬件 MFT > 软编解）。
+    /// 返回固定优先级分值（原生 NVENC > MF NVENC > AMD AMF > Intel QSV > 通用硬件 MFT > 软编解）。
     pub const fn priority_score(self) -> u16 {
         match self {
+            Self::NvencNative => 1100,
             Self::MfNvenc => 1000,
             Self::MfAmf => 900,
             Self::MfQsv => 850,
@@ -73,9 +75,20 @@ impl CodecProbeReport {
         self.decoders.iter().any(|entry| entry.is_hardware)
     }
 
-    /// 返回作为被控端（编码侧）对外声明的协议能力清单，仅包含本机真实可编码的格式。
+    /// 返回作为被控端（编码侧）对外声明的协议能力清单，如实反映本机已探测到的真实编码能力（含原生 NVENC 4:4:4 / 10-bit）。
     pub fn host_capabilities(&self) -> CodecCapabilities {
-        build_role_capabilities(&self.encoders)
+        let mut caps = build_role_capabilities(&self.encoders);
+        #[cfg(windows)]
+        if self
+            .encoders
+            .iter()
+            .any(|entry| entry.backend == CodecBackendKind::NvencNative)
+            && let Some(nv_caps) = crate::codec::win_nvenc_native::probe_native_nvenc_capabilities()
+        {
+            caps.supports_yuv444 = nv_caps.h264_yuv444 || nv_caps.hevc_yuv444;
+            caps.supports_hdr10 = nv_caps.hevc_10bit;
+        }
+        caps
     }
 
     /// 返回作为主控端（解码侧）对外声明的协议能力清单，仅包含本机真实可解码的格式。
@@ -91,6 +104,26 @@ pub fn probe_local_codecs() -> CodecProbeReport {
 
     #[cfg(windows)]
     {
+        if let Some(nv_caps) = crate::codec::win_nvenc_native::probe_native_nvenc_capabilities() {
+            if nv_caps.supports_hevc {
+                encoders.push(CodecDescriptor {
+                    codec: VideoCodecKind::Hevc,
+                    backend: CodecBackendKind::NvencNative,
+                    friendly_name: "NVIDIA Native NVENC HEVC (D3D11)".to_owned(),
+                    is_hardware: true,
+                    score: CodecBackendKind::NvencNative.priority_score(),
+                });
+            }
+            if nv_caps.supports_h264 {
+                encoders.push(CodecDescriptor {
+                    codec: VideoCodecKind::H264,
+                    backend: CodecBackendKind::NvencNative,
+                    friendly_name: "NVIDIA Native NVENC H.264 (D3D11)".to_owned(),
+                    is_hardware: true,
+                    score: CodecBackendKind::NvencNative.priority_score(),
+                });
+            }
+        }
         if let Ok((hw_enc, hw_dec)) = crate::codec::win_mf_common::enumerate_hardware_mfts() {
             encoders.extend(hw_enc);
             decoders.extend(hw_dec);

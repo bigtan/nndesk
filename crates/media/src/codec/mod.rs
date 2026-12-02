@@ -6,6 +6,8 @@ pub mod annex_b;
 pub mod probe;
 pub mod sw_openh264;
 #[cfg(windows)]
+pub mod win_d3d11_shader;
+#[cfg(windows)]
 pub mod win_d3d11_vp;
 #[cfg(windows)]
 pub mod win_mf_common;
@@ -17,6 +19,12 @@ pub mod win_mf_dec;
 pub mod win_mf_enc;
 #[cfg(windows)]
 pub mod win_mf_tuning;
+#[cfg(windows)]
+pub mod win_nvenc_config;
+#[cfg(windows)]
+pub mod win_nvenc_ffi;
+#[cfg(windows)]
+pub mod win_nvenc_native;
 
 use nndesk_application::{
     AppError,
@@ -42,6 +50,25 @@ impl EncoderFactory {
     ) -> Result<(CodecBackendKind, Box<dyn VideoEncoder>), AppError> {
         #[cfg(windows)]
         if prefer_hardware && matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
+            match win_nvenc_native::NvencNativeEncoder::new(codec, config.clone()) {
+                Ok(native) => {
+                    let backend = native.backend();
+                    info!(
+                        ?codec,
+                        ?backend,
+                        name = native.friendly_name(),
+                        negotiated = ?native.negotiated_format(),
+                        "已启用 Windows 原生 NVENC DirectX 11 超低延迟硬件编码器"
+                    );
+                    return Ok((backend, Box::new(native)));
+                }
+                Err(err) => {
+                    warn!(
+                        ?codec,
+                        "原生 NVENC 初始化未命中，自动回退 Media Foundation 硬件 MFT：{err}"
+                    );
+                }
+            }
             match win_mf_enc::MfHardwareEncoder::new(codec, config.clone()) {
                 Ok(hw) => {
                     let backend = hw.backend();

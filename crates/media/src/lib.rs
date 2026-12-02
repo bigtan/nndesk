@@ -10,10 +10,16 @@ pub mod frame_pool;
 pub mod input;
 pub mod pipeline;
 
+#[cfg(windows)]
+pub use audio::win_wasapi_notify::{
+    WasapiDefaultDeviceWatcher, is_wasapi_device_invalidated_error,
+};
 pub use audio::{
-    DEFAULT_AUDIO_FRAME_MS, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, build_pcm_audio_frame,
+    AudioHotRebindTracker, DEFAULT_AUDIO_FRAME_MS, DEFAULT_AUDIO_REBIND_BACKOFF,
+    STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, build_pcm_audio_frame,
     capture::CpalAudioCapturer, decode_pcm16_le_to_f32, encode_f32_to_pcm16_le,
-    player::CpalAudioPlayer, resample_and_remix_f32, samples_per_frame,
+    is_stream_device_invalidated, player::CpalAudioPlayer, resample_and_remix_f32,
+    samples_per_frame,
 };
 #[cfg(windows)]
 pub use capture::win_dxgi_gpu::{GpuCaptureOutcome, GpuCapturedFrame};
@@ -24,6 +30,9 @@ pub use codec::{
 };
 #[cfg(windows)]
 pub use codec::{
+    win_d3d11_shader::{
+        D3d11Yuv444ShaderConverter, create_ayuv_render_target_texture, create_ayuv_rtv,
+    },
     win_d3d11_vp::{
         D3d11VideoColorConverter, create_dxgi_surface_sample, readback_texture_to_captured_frame,
         texture_belongs_to_device,
@@ -31,6 +40,10 @@ pub use codec::{
     win_mf_enc::MfHardwareEncoder,
     win_mf_tuning::{
         HardwareFormatSupport, NegotiatedInputFormat, probe_hardware_encoder_format_support,
+    },
+    win_nvenc_ffi::is_native_nvenc_dll_available,
+    win_nvenc_native::{
+        NativeNvencCapabilities, NvencNativeEncoder, probe_native_nvenc_capabilities,
     },
 };
 pub use color::{
