@@ -3,6 +3,7 @@
 //!
 //! @author kongweiguang
 
+pub mod acceptance_capturer;
 pub mod host_bulk;
 pub mod host_pumps;
 pub mod host_service;

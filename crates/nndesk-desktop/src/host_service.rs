@@ -12,10 +12,11 @@ use std::{
 
 use chrono::Utc;
 use nndesk_application::{
-    AppError, FileTransferService, HostSessionOrchestrator, ShutdownDeadline,
+    AppError, ControlMessage, FileTransferService, HostSessionOrchestrator, ShutdownDeadline,
     ports::{
         media::{DisplayInfo, InputInjector, ScreenCapturer},
         system::ClipboardPort,
+        transport::PeerTransport,
     },
 };
 use nndesk_domain::SessionId;
@@ -27,7 +28,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     host_pumps::{RunningHostSession, spawn_session_pumps},
-    shared_peer::SharedPeerTransport,
+    shared_peer::{SharedPeerTransport, format_media_start_failure},
 };
 
 const SESSION_RECLAIM_TIMEOUT: Duration = Duration::from_secs(3);
@@ -172,7 +173,8 @@ impl HostRuntimeService {
             "被控端入站会话握手完成，启动媒体与控制管线"
         );
 
-        match spawn_session_pumps(&self.deps, &self.cancel, record.clone(), peer).await {
+        match spawn_session_pumps(&self.deps, &self.cancel, record.clone(), Arc::clone(&peer)).await
+        {
             Ok(running) => {
                 let sid = running.session_id();
                 let session_cancel = running.cancel_token();
@@ -192,13 +194,22 @@ impl HostRuntimeService {
                 });
             }
             Err(err) => {
+                let readable_reason = format_media_start_failure(&err);
                 warn!(session_id = %record.session_id, "启动被控端会话媒体管线失败：{err}");
+                // 先在 Plane 0 回传可读中文关闭原因，再断开底层传输，避免主控端停留在无提示黑屏。
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    peer.send_control(&ControlMessage::SessionClosing {
+                        reason: readable_reason.clone(),
+                    }),
+                )
+                .await;
                 let _ = self
                     .deps
                     .orchestrator
                     .disconnect_session(
                         record.session_id,
-                        "media pipeline start failed",
+                        &readable_reason,
                         ShutdownDeadline::from_timeout(Duration::from_secs(2)),
                     )
                     .await;

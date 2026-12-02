@@ -81,17 +81,23 @@ async fn viewer_leaves_streaming_and_stops_decoder_when_host_disconnects() {
         .await
         .expect("host disconnect session");
 
-    // 主控端必须自动离开 Streaming、落入 Closed 并立即停止解码线程。
+    // 主控端必须自动离开 Streaming、切入 Failed（附可读 last_error）并立即停止解码线程。
     let wait_deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let phase = viewer.snapshot().phase;
+        let snap = viewer.snapshot();
         let dec_running = viewer.is_decoder_running().await;
-        if phase == SessionPhase::Closed && !dec_running && viewer.active_transport().is_none() {
+        if snap.phase == SessionPhase::Failed
+            && snap.last_error.is_some()
+            && !dec_running
+            && viewer.active_transport().is_none()
+        {
             break;
         }
         assert!(
             Instant::now() < wait_deadline,
-            "被控端断开后主控端未自动切离 Streaming 或未停止解码线程：phase={phase:?}, dec_running={dec_running}"
+            "被控端断开后主控端未自动切入 Failed 或未停止解码线程：phase={:?}, err={:?}, dec_running={dec_running}",
+            snap.phase,
+            snap.last_error
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -101,6 +107,137 @@ async fn viewer_leaves_streaming_and_stops_decoder_when_host_disconnects() {
         releases >= 1,
         "被控端断开 FullControl 会话后必须兜底释放修饰键"
     );
+}
+
+#[tokio::test]
+async fn host_capture_access_denied_propagates_failed_phase_and_uac_warning() {
+    let temp = TempDir::new().expect("temp dir");
+    let host_ep = Arc::new(
+        nndesk_transport::IrohTransportEndpoint::bind(nndesk_transport::EndpointConfig::loopback())
+            .await
+            .expect("bind host endpoint"),
+    );
+    let viewer_ep = Arc::new(
+        nndesk_transport::IrohTransportEndpoint::bind(nndesk_transport::EndpointConfig::loopback())
+            .await
+            .expect("bind viewer endpoint"),
+    );
+    let host_addr = host_ep.local_peer_address().expect("host addr");
+
+    let host_config = nndesk_application::HostSessionConfig {
+        host_name: "uac-host".to_owned(),
+        host_os: current_device_os(),
+        capabilities: h264_software_caps(),
+        displays: vec![nndesk_application::DisplayDescriptor {
+            id: 0,
+            name: "显示器 1".to_owned(),
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+            x: 0,
+            y: 0,
+            is_primary: true,
+            is_virtual: false,
+            scale_percent: 100,
+        }],
+        default_profile: StreamProfile::balanced(),
+    };
+    let host_orch = Arc::new(
+        nndesk_application::HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            host_config,
+            Arc::new(nndesk_application::DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host orch"),
+    );
+    let pin = host_orch
+        .rotate_temporary_pin([9, 8, 7, 6, 5, 4, 3, 2], Utc::now(), 300, false)
+        .expect("pin")
+        .code()
+        .to_owned();
+
+    let deps = nndesk_desktop::host_service::HostRuntimeDeps {
+        endpoint: Arc::clone(&host_ep),
+        orchestrator: Arc::clone(&host_orch),
+        file_transfer: Arc::new(FileTransferService::new()),
+        clipboard: None,
+        displays: vec![],
+        download_dir: temp.path().join("downloads"),
+        prefer_hardware_encoder: false,
+        enable_audio_capture: false,
+        capturer_builder: Arc::new(|_, _| {
+            Err(nndesk_application::AppError::Media(
+                "DuplicateOutput 失败：拒绝访问。 (0x80070005)".to_owned(),
+            ))
+        }),
+        injector_builder: Arc::new(|_| {
+            Err(nndesk_application::AppError::Media("unused".to_owned()))
+        }),
+    };
+    let host_service = nndesk_desktop::host_service::HostRuntimeService::start(
+        &tokio::runtime::Handle::current(),
+        deps,
+    );
+
+    let viewer = LiveViewerSession::create(ViewerSessionInit {
+        device_name: "uac-host".to_owned(),
+        runtime: tokio::runtime::Handle::current(),
+        endpoint: Arc::clone(&viewer_ep) as Arc<dyn TransportEndpoint>,
+        request: ViewerConnectRequest {
+            target: host_addr,
+            device_id: None,
+            access_mode: AccessMode::FullControl,
+            profile: StreamProfile::balanced(),
+            auth_method: AuthMethod::TemporaryPin,
+            credential: pin.as_bytes().to_vec(),
+            capabilities: h264_software_caps(),
+            client_name: "viewer-uac-test".to_owned(),
+            client_os: current_device_os(),
+        },
+        file_transfer: Arc::new(FileTransferService::new()),
+        clipboard: None,
+        diagnostics_dir: temp.path().to_path_buf(),
+        prefer_hardware_decoder: false,
+        enable_audio_playback: false,
+    })
+    .expect("create viewer");
+
+    let _ = viewer
+        .connect_and_start(ShutdownDeadline::from_timeout(Duration::from_secs(8)))
+        .await;
+
+    // 必须收到被控端可读中文关闭原因、切入 Failed 且触发 UAC 安全桌面告警开关。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = viewer.snapshot();
+        if snap.phase == SessionPhase::Failed
+            && snap
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("0x80070005") && e.contains("UAC"))
+            && viewer.uac_warning()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "期望捕获 0x80070005 后主控端切入 Failed + UAC 告警，实际 phase={:?}, err={:?}, uac={}",
+            snap.phase,
+            snap.last_error,
+            viewer.uac_warning()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let sd = ShutdownDeadline::from_timeout(Duration::from_secs(3));
+    let _ = viewer.disconnect_and_stop("cleanup", sd).await;
+    host_service.shutdown(sd).await.expect("host shutdown");
+    viewer_ep
+        .shutdown(sd.as_instant())
+        .await
+        .expect("viewer ep");
+    host_ep.shutdown(sd.as_instant()).await.expect("host ep");
 }
 
 #[test]

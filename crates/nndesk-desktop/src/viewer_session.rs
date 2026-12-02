@@ -21,7 +21,7 @@ use nndesk_application::{
         transport::{PeerTransport, TransportEndpoint},
     },
 };
-use nndesk_domain::{SessionId, StreamProfile, TelemetrySnapshot};
+use nndesk_domain::{SessionGeneration, SessionId, SessionPhase, StreamProfile, TelemetrySnapshot};
 use nndesk_media::{
     AtomicLatestFrameSlot, CpalAudioPlayer, DecoderFactory, FrameBufferPool, ViewerMediaRunner,
 };
@@ -30,7 +30,7 @@ use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
-use crate::shared_peer::now_unix_us;
+use crate::shared_peer::{is_access_denied_or_uac_reason, now_unix_us};
 
 /// 主控端活跃会话内部运行任务与解码线程集合。
 struct ActiveViewerPipelines {
@@ -78,6 +78,8 @@ pub struct LiveViewerSession {
     pub(crate) enable_audio_playback: bool,
     pub(crate) host_muted: AtomicBool,
     pub(crate) mic_passthrough: AtomicBool,
+    uac_warning: AtomicBool,
+    remote_failure: Mutex<Option<(SessionGeneration, String)>>,
     latest_slot: Mutex<Arc<AtomicLatestFrameSlot<DecodedFrame>>>,
     last_rendered_frame: Mutex<Option<DecodedFrame>>,
     active_pipelines: AsyncMutex<Option<ActiveViewerPipelines>>,
@@ -118,6 +120,8 @@ impl LiveViewerSession {
             enable_audio_playback: init.enable_audio_playback,
             host_muted: AtomicBool::new(false),
             mic_passthrough: AtomicBool::new(false),
+            uac_warning: AtomicBool::new(false),
+            remote_failure: Mutex::new(None),
             latest_slot: Mutex::new(Arc::new(AtomicLatestFrameSlot::new())),
             last_rendered_frame: Mutex::new(None),
             active_pipelines: AsyncMutex::new(None),
@@ -129,9 +133,26 @@ impl LiveViewerSession {
         self.orchestrator.snapshot().session_id
     }
 
-    /// 返回当前只读会话快照（含状态机阶段、显示器拓扑与最新实时遥测）。
+    /// 返回被控端是否触发 UAC / 安全桌面访问拒绝提示（供会话窗顶部告警条消费）。
+    pub fn uac_warning(&self) -> bool {
+        self.uac_warning.load(Ordering::Relaxed)
+    }
+
+    /// 返回当前只读会话快照；若因远端异常关闭或断线导致退出，投影为 `Failed` 与可读 `last_error`。
     pub fn snapshot(&self) -> ViewerSessionSnapshot {
-        self.orchestrator.snapshot()
+        let mut snap = self.orchestrator.snapshot();
+        if snap.phase == SessionPhase::Closed
+            && let Some((failed_gen, reason)) = self
+                .remote_failure
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            && *failed_gen == snap.generation
+        {
+            snap.phase = SessionPhase::Failed;
+            snap.last_error = Some(reason.clone());
+        }
+        snap
     }
 
     /// 判断当前会话是否仍持有运行中的 `ViewerMediaRunner` 解码线程，供资源回收测试核验。
@@ -174,6 +195,7 @@ impl LiveViewerSession {
         self: &Arc<Self>,
         deadline: ShutdownDeadline,
     ) -> Result<ViewerSessionSnapshot, AppError> {
+        self.clear_remote_failure();
         let req = self
             .request
             .lock()
@@ -190,6 +212,7 @@ impl LiveViewerSession {
         reason: &str,
         deadline: ShutdownDeadline,
     ) -> Result<ViewerSessionSnapshot, AppError> {
+        self.clear_remote_failure();
         self.stop_active_pipelines(deadline).await;
         let req = self
             .request
@@ -207,12 +230,22 @@ impl LiveViewerSession {
         reason: &str,
         deadline: ShutdownDeadline,
     ) -> Result<ViewerSessionSnapshot, AppError> {
+        self.clear_remote_failure();
         self.stop_active_pipelines(deadline).await;
         *self
             .last_rendered_frame
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
         self.orchestrator.disconnect(reason, deadline).await
+    }
+
+    /// 清除历史远端异常断开错误与 UAC 安全桌面告警标记。
+    fn clear_remote_failure(&self) {
+        *self
+            .remote_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        self.uac_warning.store(false, Ordering::Relaxed);
     }
 
     /// 根据协商完成的编码标准启动 `ViewerMediaRunner` 及 Plane 0/1/2 异步接收与遥测任务。
@@ -282,12 +315,12 @@ impl LiveViewerSession {
             }
         }));
 
-        // 2. Plane 0 控制消息接收循环（剪贴板同步、Pong RTT、远端关闭或意外断线主动收尾）。
+        // 2. Plane 0 控制消息接收循环（剪贴板同步、Pong RTT、远端关闭或意外断线主动切入失败态）。
         let t_ctrl = Arc::clone(&transport);
         let clip_ctrl = self.clipboard.clone();
         let rtt_ctrl = Arc::clone(&last_rtt_ms);
         let r_ctrl = Arc::clone(&runner_arc);
-        let orch_ctrl = Arc::clone(&self.orchestrator);
+        let session_ctrl = Arc::clone(self);
         let c_ctrl = cancel.clone();
         tasks.push(tokio::spawn(async move {
             let mut remote_disconnect_reason: Option<String> = None;
@@ -340,8 +373,19 @@ impl LiveViewerSession {
                         let _ = tokio::time::timeout(remaining, stop_task).await;
                     }
                 }
-                if orch_ctrl.snapshot().generation == generation {
-                    let _ = orch_ctrl.disconnect(&reason, cleanup_deadline).await;
+                if session_ctrl.orchestrator.snapshot().generation == generation
+                    && let Ok(closed_snap) = session_ctrl
+                        .orchestrator
+                        .disconnect(&reason, cleanup_deadline)
+                        .await
+                {
+                    let is_uac = is_access_denied_or_uac_reason(&reason);
+                    session_ctrl.uac_warning.store(is_uac, Ordering::Relaxed);
+                    *session_ctrl
+                        .remote_failure
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) =
+                        Some((closed_snap.generation, reason));
                 }
             }
         }));

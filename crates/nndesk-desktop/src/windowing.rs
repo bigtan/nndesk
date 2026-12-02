@@ -16,6 +16,7 @@ use nndesk_application::{
 };
 use nndesk_domain::{AccessMode, AccessPolicy, Device, DeviceOs, EndpointIdentity, StreamProfile};
 use nndesk_infrastructure::CONFIG_ROOT_ENV_VAR;
+use nndesk_media::{CaptureFactory, FrameBufferPool};
 use nndesk_transport::{
     EndpointConfig, IrohTransportEndpoint, TransportEndpoint, build_share_ticket,
 };
@@ -23,6 +24,7 @@ use nndesk_ui::{MainConsoleView, RemoteSessionView, SessionLaunchRequest, applic
 use tracing::{info, warn};
 
 use crate::{
+    acceptance_capturer::AcceptanceDesktopCapturer,
     host_service::{HostRuntimeDeps, HostRuntimeService},
     runtime::{DesktopRuntime, WindowCommand},
     session_bridge::DesktopSessionBridge,
@@ -58,6 +60,29 @@ impl AcceptanceLoopbackHost {
         let displays = desktop_runtime.displays.clone();
         let download_dir = desktop_runtime.layout.root().join("acceptance-downloads");
         rt.block_on(rt.spawn(async move {
+            // 优先探测真实 DXGI 桌面采集；若当前处于非交互自动化验收桌面（0x80070005），自动切换为
+            // 1280×720 拟真桌面动态帧源，仍 100% 走真实硬件编码 → 双 Iroh QUIC → 硬解渲染闭环。
+            let dxgi_probe_err = tokio::task::spawn_blocking(|| {
+                let pool = FrameBufferPool::new(1, 16 * 1024 * 1024);
+                CaptureFactory::create(Some(0), pool)
+                    .err()
+                    .map(|err| err.to_string())
+            })
+            .await
+            .ok()
+            .flatten();
+            let use_synthetic_fallback = dxgi_probe_err.is_some();
+            if let Some(err) = &dxgi_probe_err {
+                warn!(
+                    "验收回环模式 DXGI 桌面采集受限，切换至 1280×720 拟真桌面动态帧源（仍全链路走真实硬件编解码与 Iroh）：{err}"
+                );
+            }
+            let effective_displays = if use_synthetic_fallback {
+                vec![AcceptanceDesktopCapturer::display_info(1280, 720)]
+            } else {
+                displays
+            };
+
             let endpoint = Arc::new(
                 IrohTransportEndpoint::bind(EndpointConfig::loopback())
                     .await
@@ -68,7 +93,7 @@ impl AcceptanceLoopbackHost {
                 host_name: "nndesk-loopback-host".to_owned(),
                 host_os: current_device_os(),
                 capabilities: codec_caps,
-                displays: display_infos_to_descriptors(&displays),
+                displays: display_infos_to_descriptors(&effective_displays),
                 default_profile: StreamProfile::balanced(),
             };
             let orchestrator = Arc::new(
@@ -85,14 +110,19 @@ impl AcceptanceLoopbackHost {
                 .ok()?
                 .code()
                 .to_owned();
-            let deps = HostRuntimeDeps::production(
+            let mut deps = HostRuntimeDeps::production(
                 Arc::clone(&endpoint),
                 orchestrator,
                 Arc::new(FileTransferService::new()),
                 None,
-                displays,
+                effective_displays,
                 download_dir,
             );
+            if use_synthetic_fallback {
+                deps.enable_audio_capture = false;
+                deps.capturer_builder =
+                    Arc::new(|_, _| Ok(Box::new(AcceptanceDesktopCapturer::new(1280, 720))));
+            }
             let service = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
             let share_ticket = build_share_ticket(
                 peer_addr,
@@ -273,6 +303,7 @@ fn open_remote_session_window(
                     continue;
                 }
                 let next_snapshot = should_sync_snapshot.then(|| session_for_pump.snapshot());
+                let uac_warning = session_for_pump.uac_warning();
                 let alive = weak_view
                     .update(app, |view, cx| {
                         if let Some(frame) = latest_frame {
@@ -280,6 +311,7 @@ fn open_remote_session_window(
                         }
                         if let Some(snap) = next_snapshot {
                             view.apply_snapshot(snap, cx);
+                            view.set_uac_secure_desktop_warning(uac_warning, cx);
                         }
                     })
                     .is_ok();

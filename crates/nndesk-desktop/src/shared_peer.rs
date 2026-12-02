@@ -157,3 +157,25 @@ pub fn now_unix_us() -> u64 {
         .map(|dur| dur.as_micros().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
 }
+
+/// 判断采集或远端断线错误是否属于 Windows 安全桌面（UAC/锁屏/非交互会话 `0x80070005`）权限拒绝。
+pub fn is_access_denied_or_uac_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("0x80070005")
+        || lower.contains("accessdenied")
+        || lower.contains("access_denied")
+        || lower.contains("access is denied")
+        || lower.contains("uac")
+        || reason.contains("拒绝访问")
+        || reason.contains("安全桌面")
+}
+
+/// 将被控端媒体管线启动错误转换为面向用户的可读中文说明，并在访问拒绝时提示 UAC/系统服务排查路径。
+pub fn format_media_start_failure(err: &AppError) -> String {
+    let raw = err.to_string();
+    if is_access_denied_or_uac_reason(&raw) {
+        "被控端屏幕采集被系统拒绝访问（0x80070005）：远端可能正处于 UAC 提权界面、锁屏安全桌面或非交互会话，请切换至交互桌面或启用系统服务模式".to_owned()
+    } else {
+        format!("被控端媒体管线启动失败：{raw}")
+    }
+}
