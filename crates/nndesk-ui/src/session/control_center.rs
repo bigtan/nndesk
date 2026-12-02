@@ -46,6 +46,11 @@ impl ControlCenterEntry {
         Self::Disconnect,
     ];
 
+    /// 返回主菜单项在列表中的行序，供左侧二级级联子菜单计算垂直对齐偏移。
+    pub fn row_index(self) -> usize {
+        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
+    }
+
     /// 判断当前主菜单项是否拥有左侧二级级联子菜单。
     pub const fn has_submenu(self) -> bool {
         matches!(
@@ -99,7 +104,22 @@ impl ControlCenterState {
     }
 }
 
-/// 渲染控制中心主弹出菜单（宽 `248px`）及其左侧二级级联子菜单（宽 `236px`）。
+/// 计算左侧二级级联子菜单相对主菜单顶部的垂直偏移，锚定当前悬停行并做底部防溢出钳制。
+pub fn submenu_top_offset(entry: ControlCenterEntry, theme: ThemeTokens) -> gpui_kit::Pixels {
+    let row_h = f32::from(theme.metrics.cc_item_height);
+    let raw = entry.row_index() as f32 * row_h;
+    // 主菜单总高约 11 * 34 + 分隔与内边距 ≈ 396px，子菜单最大高约 270px，按条目特性做防溢出钳制
+    let max_offset = match entry {
+        ControlCenterEntry::Quality => row_h * 3.0,
+        ControlCenterEntry::Window | ControlCenterEntry::Security | ControlCenterEntry::Tools => {
+            row_h * 5.0
+        }
+        _ => row_h * 6.5,
+    };
+    px(raw.min(max_offset))
+}
+
+/// 渲染控制中心主弹出菜单（宽 `248px`，右缘紧贴 `控制中心` 胶囊）及其左侧二级级联子菜单（宽 `236px`）。
 pub fn render(
     view: &RemoteSessionView,
     theme: ThemeTokens,
@@ -109,6 +129,11 @@ pub fn render(
         px(44.0)
     } else {
         px(40.0)
+    };
+    let right_offset = if view.fullscreen_hud.is_active() {
+        px(16.0)
+    } else {
+        theme.metrics.window_control_width * 3.0 + px(10.0)
     };
     let active_entry = view.control_center.active_entry();
     let submenu_entry = view.control_center.open_submenu;
@@ -127,14 +152,18 @@ pub fn render(
         .id("session-control-center-popover")
         .absolute()
         .top(top_offset)
-        .right(px(16.0))
+        .right(right_offset)
         .flex()
         .flex_row()
         .items_start()
         .gap(px(6.0))
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .when_some(submenu_entry, |container, entry| {
-            container.child(render_submenu(view, entry, theme, cx))
+            container.child(
+                div()
+                    .mt(submenu_top_offset(entry, theme))
+                    .child(render_submenu(view, entry, theme, cx)),
+            )
         })
         .child(menu)
         .into_any_element()

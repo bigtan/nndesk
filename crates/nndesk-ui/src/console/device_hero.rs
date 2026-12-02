@@ -5,10 +5,10 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight,
+    AnyElement, BoxShadow, Context, FontWeight,
     assets::IconName,
     component::{Icon, Sizable as _},
-    div,
+    div, point,
     prelude::*,
     px,
 };
@@ -61,6 +61,8 @@ pub fn render_hero_card(
                 .relative()
                 .h(theme.metrics.hero_preview_height)
                 .w_full()
+                .rounded_t(px(9.0))
+                .overflow_hidden()
                 .bg(if online {
                     theme.hero_canvas_bg
                 } else {
@@ -91,16 +93,56 @@ pub fn render_hero_card(
                     }
                 }))
                 .when(online, |preview| {
-                    preview.child(
-                        div()
-                            .absolute()
-                            .w(px(240.0))
-                            .h(px(240.0))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(theme.hero_orb_border)
-                            .bg(theme.hero_orb_fill),
-                    )
+                    preview
+                        .child(
+                            div()
+                                .absolute()
+                                .w(px(340.0))
+                                .h(px(340.0))
+                                .rounded_full()
+                                .bg(theme.hero_orb_outer)
+                                .shadow(vec![BoxShadow {
+                                    color: theme.hero_orb_glow,
+                                    offset: point(px(0.0), px(0.0)),
+                                    blur_radius: px(72.0),
+                                    spread_radius: px(12.0),
+                                    inset: false,
+                                }]),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .w(px(236.0))
+                                .h(px(236.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.hero_orb_border)
+                                .bg(theme.hero_orb_fill)
+                                .shadow(vec![
+                                    BoxShadow {
+                                        color: theme.hero_orb_glow,
+                                        offset: point(px(0.0), px(0.0)),
+                                        blur_radius: px(42.0),
+                                        spread_radius: px(2.0),
+                                        inset: false,
+                                    },
+                                    BoxShadow {
+                                        color: theme.hero_orb_inner,
+                                        offset: point(px(0.0), px(0.0)),
+                                        blur_radius: px(32.0),
+                                        spread_radius: px(0.0),
+                                        inset: true,
+                                    },
+                                ]),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .w(px(148.0))
+                                .h(px(148.0))
+                                .rounded_full()
+                                .bg(theme.hero_orb_inner),
+                        )
                 })
                 .child(
                     div()
@@ -110,6 +152,8 @@ pub fn render_hero_card(
                         .px(px(8.0))
                         .py(px(3.0))
                         .rounded(px(5.0))
+                        .border_1()
+                        .border_color(theme.hero_spec_border)
                         .bg(theme.hero_spec_bg)
                         .font_family(ThemeTokens::mono_font_family())
                         .text_size(px(11.5))
@@ -124,6 +168,7 @@ pub fn render_hero_card(
                         .border_1()
                         .border_color(theme.hero_cta_border)
                         .bg(theme.hero_cta_bg)
+                        .shadow_md()
                         .flex()
                         .items_center()
                         .gap(px(8.0))

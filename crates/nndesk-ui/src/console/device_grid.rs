@@ -6,7 +6,8 @@ use gpui_kit::{
     AnyElement, Context, FontWeight, SharedString, assets::IconName, div, prelude::*, px,
 };
 use nndesk_domain::{
-    ChromaSubsampling, ColorDepth, Device, DeviceDiscoverySource, DeviceStatus, VideoCodecKind,
+    ChromaSubsampling, ColorDepth, Device, DeviceDiscoverySource, DeviceOs, DeviceStatus,
+    VideoCodecKind,
 };
 
 use crate::{
@@ -194,7 +195,7 @@ pub fn device_codec_badge(device: &Device) -> String {
     format!("{codec} {depth} · {}Hz", device.default_profile.target_fps)
 }
 
-/// 生成 Hero 左上角硬件/连接规格摘要。
+/// 生成 Hero 左上角硬件/连接规格摘要，展示可读系统与串流参数而非原始十六进制节点哈希。
 pub fn device_spec_summary(device: &Device) -> String {
     if device.status != DeviceStatus::Online {
         return if let Some(wol) = &device.wol {
@@ -203,15 +204,19 @@ pub fn device_spec_summary(device: &Device) -> String {
             "设备离线 · 请开启目标主机或配置局域网唤醒".to_owned()
         };
     }
+    let os_label = match device.os {
+        DeviceOs::Windows => "Windows",
+        DeviceOs::MacOs => "macOS",
+        DeviceOs::Linux => "Linux",
+        DeviceOs::Unknown => "Remote Host",
+    };
     let chroma = match device.default_profile.chroma {
         ChromaSubsampling::Yuv444 => "4:4:4",
         ChromaSubsampling::Yuv420 => "4:2:0",
     };
     format!(
-        "{} · {}Hz · {} · {} Mbps",
-        device.endpoint_id.short_label(),
+        "{os_label} · {}Hz · {chroma} · {} Mbps",
         device.default_profile.target_fps,
-        chroma,
         device.default_profile.max_bitrate_kbps / 1000
     )
 }

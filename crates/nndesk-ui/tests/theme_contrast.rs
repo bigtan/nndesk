@@ -2,10 +2,19 @@
 //!
 //! @author kongweiguang
 
-use nndesk_application::ports::storage::ThemePreference;
+use chrono::Utc;
+use nndesk_application::{DisplayDescriptor, ports::storage::ThemePreference};
+use nndesk_domain::{Device, DeviceOs, EndpointIdentity};
 use nndesk_ui::{
-    ThemeTokens, UI_TRANSITION_DURATION, contrast_ratio, gpui_kit::WindowAppearance,
+    ThemeTokens, UI_TRANSITION_DURATION,
+    console::device_grid::device_spec_summary,
+    contrast_ratio,
+    gpui_kit::{WindowAppearance, px},
     motion_allowed, resolve_is_dark,
+    session::{
+        control_center::{ControlCenterEntry, submenu_top_offset},
+        topbar::display_tab_label,
+    },
 };
 
 #[test]
@@ -112,4 +121,75 @@ fn theme_preference_resolves_system_appearance_and_motion_gate() {
     assert!(!motion_allowed(true, false));
     assert!(!motion_allowed(false, true));
     assert!(!motion_allowed(true, true));
+}
+
+#[test]
+fn display_tab_label_hides_win32_device_paths_and_submenu_anchors_to_hovered_row() {
+    let win_display_1 = DisplayDescriptor {
+        id: 0,
+        name: r"\\.\DISPLAY1".to_owned(),
+        width: 2560,
+        height: 1440,
+        refresh_hz: 144,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        is_virtual: false,
+        scale_percent: 150,
+    };
+    let win_display_2 = DisplayDescriptor {
+        id: 1,
+        name: r"\\.\DISPLAY2".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        x: 2560,
+        y: 0,
+        is_primary: false,
+        is_virtual: false,
+        scale_percent: 100,
+    };
+    let virtual_display = DisplayDescriptor {
+        id: 2,
+        name: r"\\.\DISPLAY3".to_owned(),
+        width: 2560,
+        height: 1440,
+        refresh_hz: 144,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        is_virtual: true,
+        scale_percent: 100,
+    };
+
+    assert_eq!(display_tab_label(&win_display_1), "显示器 1");
+    assert_eq!(display_tab_label(&win_display_2), "显示器 2");
+    assert_eq!(display_tab_label(&virtual_display), "超级屏");
+
+    let theme = ThemeTokens::from_dark(true, px(16.0));
+    let vd_offset = f32::from(submenu_top_offset(
+        ControlCenterEntry::VirtualDisplay,
+        theme,
+    ));
+    let quality_offset = f32::from(submenu_top_offset(ControlCenterEntry::Quality, theme));
+    let more_offset = f32::from(submenu_top_offset(ControlCenterEntry::More, theme));
+    assert_eq!(vd_offset, 0.0);
+    assert!(quality_offset > vd_offset);
+    assert!(more_offset >= quality_offset && more_offset <= 230.0);
+}
+
+#[test]
+fn hero_device_spec_summary_shows_readable_os_spec_without_raw_endpoint_hash() {
+    let endpoint = EndpointIdentity::parse("b87e34129900aabbccddfaae").expect("valid endpoint");
+    let now = Utc::now();
+    let mut device =
+        Device::new("bwy-bjb", endpoint.clone(), DeviceOs::Windows, now).expect("valid device");
+    device.mark_online(vec!["192.168.1.42".to_owned()], now);
+
+    let spec = device_spec_summary(&device);
+    assert!(spec.starts_with("Windows · "), "实际 spec: {spec}");
+    assert!(
+        !spec.contains(&endpoint.short_label()),
+        "Hero spec 不应裸露十六进制节点哈希: {spec}"
+    );
 }

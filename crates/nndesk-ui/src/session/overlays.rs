@@ -19,7 +19,9 @@ use nndesk_domain::SessionPhase;
 
 use crate::{session::RemoteSessionView, theme::ThemeTokens};
 
-/// 根据当前会话阶段渲染对应的连接中、断线重连或失败恢复覆盖层。
+/// 根据当前会话阶段与首帧到达态渲染连接中、等待首帧、断线重连或失败恢复覆盖层。
+///
+/// 彻底杜绝 `Streaming` 无首帧或 `Closed` 携带异常原因时留下无解释纯黑画布。
 pub fn render_phase_overlay(
     view: &RemoteSessionView,
     theme: ThemeTokens,
@@ -30,10 +32,57 @@ pub fn render_phase_overlay(
         | SessionPhase::ConnectingTransport
         | SessionPhase::Authenticating
         | SessionPhase::NegotiatingStream => Some(render_connecting_card(view, theme, cx)),
+        SessionPhase::Streaming if view.frame_store.current_image().is_none() => {
+            Some(render_waiting_first_frame_card(view, theme))
+        }
         SessionPhase::Reconnecting { attempt } => Some(render_reconnecting_bar(attempt, theme, cx)),
-        SessionPhase::Failed => Some(render_failed_card(view, theme, cx)),
+        SessionPhase::Failed => Some(render_failed_card(view, "连接失败", theme, cx)),
+        SessionPhase::Closed if view.snapshot.last_error.is_some() => {
+            Some(render_failed_card(view, "会话已中断", theme, cx))
+        }
         _ => None,
     }
+}
+
+/// 渲染已建立加密连接但尚未收到首帧解码画面时的轻量过渡提示，首帧到达立即自动消失。
+fn render_waiting_first_frame_card(view: &RemoteSessionView, theme: ThemeTokens) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .px(px(20.0))
+                .py(px(14.0))
+                .rounded(theme.radius_panel)
+                .border_1()
+                .border_color(theme.popup_border)
+                .bg(theme.popup_surface)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("已建立加密连接，正在等待远端首帧画面…"),
+                )
+                .child(
+                    div()
+                        .text_size(theme.text_xs)
+                        .text_color(theme.muted)
+                        .child(format!(
+                            "目标主机：{} · 首帧到达后将自动呈现",
+                            view.device_name
+                        )),
+                ),
+        )
+        .into_any_element()
 }
 
 /// 渲染被控端进入 UAC 安全桌面且未以系统服务运行时的顶缘轻量引导提示。
@@ -172,9 +221,10 @@ fn render_reconnecting_bar(
         .into_any_element()
 }
 
-/// 渲染认证失败或远端拒绝接入后的明确中文错误与重试/退出卡片。
+/// 渲染认证失败、远端拒绝接入或异常关闭后的明确中文错误与重试/退出卡片。
 fn render_failed_card(
     view: &RemoteSessionView,
+    title: &'static str,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
@@ -212,7 +262,7 @@ fn render_failed_card(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.danger)
                         .child(Icon::new(IconName::CircleAlert).small())
-                        .child("连接失败"),
+                        .child(title),
                 )
                 .child(
                     div()

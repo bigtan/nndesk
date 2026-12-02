@@ -312,13 +312,27 @@ fn effective_display_tabs(displays: &[DisplayDescriptor]) -> Vec<DisplayDescript
     }]
 }
 
-/// 格式化顶栏显示器标签：虚拟显示器显示`超级屏`，物理显示器显示友好名称。
-fn display_tab_label(display: &DisplayDescriptor) -> String {
+/// 格式化顶栏显示器标签：虚拟屏显示`超级屏`，Win32 内核路径 `\\.\DISPLAY<N>` 转为友好标签 `显示器 <N>`。
+///
+/// 原始系统设备名与分辨率刷新率继续保留在悬停 Tooltip 中供排障查看。
+pub fn display_tab_label(display: &DisplayDescriptor) -> String {
     if display.is_virtual {
-        "超级屏".to_owned()
-    } else if display.name.trim().is_empty() {
-        format!("显示器 {}", display.id + 1)
-    } else {
-        display.name.clone()
+        return "超级屏".to_owned();
     }
+    let trimmed = display.name.trim();
+    if trimmed.is_empty() {
+        return format!("显示器 {}", display.id.saturating_add(1));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix(r"\\.\display")
+        .or_else(|| lower.strip_prefix(r"\\?\display"))
+    {
+        let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return format!("显示器 {digits}");
+        }
+        return format!("显示器 {}", display.id.saturating_add(1));
+    }
+    trimmed.to_owned()
 }

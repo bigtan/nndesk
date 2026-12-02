@@ -351,6 +351,17 @@ fn render_quick_launch_section(
         device.presets.clone()
     };
 
+    let card_bg = if theme.is_dark() {
+        theme.surface
+    } else {
+        theme.surface_subtle
+    };
+    let card_hover_bg = if theme.is_dark() {
+        theme.hover
+    } else {
+        theme.surface
+    };
+
     let mut grid = div().flex().flex_wrap().gap(px(12.0));
     for preset in presets {
         let preset_clone = preset.clone();
@@ -364,13 +375,17 @@ fn render_quick_launch_section(
                 .p(px(14.0))
                 .rounded(theme.radius_panel)
                 .border_1()
-                .border_color(theme.border)
-                .bg(theme.surface_subtle)
+                .border_color(if theme.is_dark() {
+                    theme.border_strong
+                } else {
+                    theme.border
+                })
+                .bg(card_bg)
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
                 .cursor_pointer()
-                .hover(move |style| style.border_color(theme.accent).bg(theme.surface))
+                .hover(move |style| style.border_color(theme.accent).bg(card_hover_bg))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.launch_preset(device_id, &preset_clone, cx);
                 }))

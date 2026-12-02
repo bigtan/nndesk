@@ -152,9 +152,14 @@ pub fn mono_meta_badge(theme: ThemeTokens, text: impl Into<SharedString>) -> Div
         .child(text.into())
 }
 
-/// 渲染在线/离线状态胶囊（在线采用深底高对比白字配绿点，离线采用弱化中性底）。
+/// 渲染在线/离线状态胶囊（深色模式附细描边避免融进窗口底色，在线态保持高对比白字配绿点）。
 pub fn status_pill(theme: ThemeTokens, online: bool, label: impl Into<SharedString>) -> Div {
     let (bg, fg) = theme.status_pill_colors(online);
+    let border = if online {
+        theme.success_pill_border
+    } else {
+        theme.border
+    };
     div()
         .px(px(10.0))
         .py(px(3.0))
@@ -163,6 +168,8 @@ pub fn status_pill(theme: ThemeTokens, online: bool, label: impl Into<SharedStri
         .gap(px(6.0))
         .flex_shrink_0()
         .rounded_full()
+        .border_1()
+        .border_color(border)
         .bg(bg)
         .text_color(fg)
         .text_size(theme.text_xs)

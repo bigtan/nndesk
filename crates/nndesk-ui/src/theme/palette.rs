@@ -29,6 +29,7 @@ pub struct ThemePalette {
     pub success: Hsla,
     pub success_dot: Hsla,
     pub success_pill_bg: Hsla,
+    pub success_pill_border: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
     pub danger_hover: Hsla,
@@ -38,11 +39,15 @@ pub struct ThemePalette {
     pub window_close_hover: Hsla,
     pub hero_canvas_bg: Hsla,
     pub hero_canvas_offline_bg: Hsla,
+    pub hero_orb_outer: Hsla,
     pub hero_orb_fill: Hsla,
+    pub hero_orb_inner: Hsla,
     pub hero_orb_border: Hsla,
+    pub hero_orb_glow: Hsla,
     pub hero_cta_bg: Hsla,
     pub hero_cta_border: Hsla,
     pub hero_spec_bg: Hsla,
+    pub hero_spec_border: Hsla,
     pub hud_surface: Hsla,
     pub hud_border: Hsla,
     pub hud_foreground: Hsla,
@@ -73,7 +78,8 @@ fn light_palette() -> ThemePalette {
     let white: Hsla = rgb(0xFFFFFF).into();
     let hud_base: Hsla = rgb(0x0A0C10).into();
     let hero_orb: Hsla = rgb(0x38BDF8).into();
-    let hero_indigo: Hsla = rgb(0x6366F1).into();
+    let hero_blue: Hsla = rgb(0x2563EB).into();
+    let hero_indigo: Hsla = rgb(0x818CF8).into();
 
     ThemePalette {
         background: white,
@@ -95,6 +101,7 @@ fn light_palette() -> ThemePalette {
         success: rgb(0x16A34A).into(),
         success_dot: rgb(0x22C55E).into(),
         success_pill_bg: rgb(0x111827).into(),
+        success_pill_border: slate_900.opacity(0.18),
         warning: rgb(0xD97706).into(),
         danger,
         danger_hover: danger.opacity(0.08),
@@ -102,13 +109,17 @@ fn light_palette() -> ThemePalette {
         popup_border: slate_900.opacity(0.08),
         scrim: slate_900.opacity(0.25),
         window_close_hover: rgb(0xE81123).into(),
-        hero_canvas_bg: rgb(0x0B1224).into(),
+        hero_canvas_bg: rgb(0x070D1D).into(),
         hero_canvas_offline_bg: rgb(0x1B212D).into(),
-        hero_orb_fill: hero_orb.opacity(0.26),
-        hero_orb_border: hero_indigo.opacity(0.38),
-        hero_cta_bg: slate_900.opacity(0.56),
-        hero_cta_border: white.opacity(0.24),
+        hero_orb_outer: hero_blue.opacity(0.14),
+        hero_orb_fill: hero_orb.opacity(0.16),
+        hero_orb_inner: hero_indigo.opacity(0.18),
+        hero_orb_border: white.opacity(0.10),
+        hero_orb_glow: hero_blue.opacity(0.32),
+        hero_cta_bg: slate_900.opacity(0.58),
+        hero_cta_border: white.opacity(0.28),
         hero_spec_bg: Hsla::from(rgb(0x000000)).opacity(0.42),
+        hero_spec_border: white.opacity(0.12),
         hud_surface: hud_base.opacity(0.78),
         hud_border: white.opacity(0.14),
         hud_foreground: rgb(0xE2E8F0).into(),
@@ -130,7 +141,8 @@ fn dark_palette() -> ThemePalette {
     let black: Hsla = rgb(0x000000).into();
     let hud_base: Hsla = rgb(0x0A0C10).into();
     let hero_orb: Hsla = rgb(0x38BDF8).into();
-    let hero_indigo: Hsla = rgb(0x6366F1).into();
+    let hero_blue: Hsla = rgb(0x2563EB).into();
+    let hero_indigo: Hsla = rgb(0x818CF8).into();
     let slate_900: Hsla = rgb(0x0F172A).into();
 
     ThemePalette {
@@ -152,7 +164,8 @@ fn dark_palette() -> ThemePalette {
         dark_foreground: rgb(0x0B0E14).into(),
         success: rgb(0x22C55E).into(),
         success_dot: rgb(0x22C55E).into(),
-        success_pill_bg: slate_900,
+        success_pill_bg: rgb(0x1E2636).into(),
+        success_pill_border: white.opacity(0.14),
         warning: rgb(0xF59E0B).into(),
         danger,
         danger_hover: danger.opacity(0.12),
@@ -160,13 +173,17 @@ fn dark_palette() -> ThemePalette {
         popup_border: white.opacity(0.10),
         scrim: black.opacity(0.45),
         window_close_hover: rgb(0xE81123).into(),
-        hero_canvas_bg: rgb(0x080D1B).into(),
+        hero_canvas_bg: rgb(0x070C1A).into(),
         hero_canvas_offline_bg: rgb(0x191E28).into(),
-        hero_orb_fill: hero_orb.opacity(0.22),
-        hero_orb_border: hero_indigo.opacity(0.36),
-        hero_cta_bg: slate_900.opacity(0.62),
-        hero_cta_border: white.opacity(0.24),
+        hero_orb_outer: hero_blue.opacity(0.13),
+        hero_orb_fill: hero_orb.opacity(0.15),
+        hero_orb_inner: hero_indigo.opacity(0.16),
+        hero_orb_border: white.opacity(0.10),
+        hero_orb_glow: hero_blue.opacity(0.30),
+        hero_cta_bg: slate_900.opacity(0.64),
+        hero_cta_border: white.opacity(0.28),
         hero_spec_bg: black.opacity(0.46),
+        hero_spec_border: white.opacity(0.12),
         hud_surface: hud_base.opacity(0.78),
         hud_border: white.opacity(0.14),
         hud_foreground: rgb(0xE2E8F0).into(),
