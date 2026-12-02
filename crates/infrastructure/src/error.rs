@@ -73,6 +73,20 @@ pub enum InfraError {
     #[error("虚拟显示器操作失败：{reason}")]
     VirtualDisplay { reason: String },
 
+    /// 系统电源、锁屏、输入锁定或隐私黑屏控制失败。
+    #[error("系统控制操作失败（{action}）：{reason}")]
+    SystemControl {
+        action: &'static str,
+        reason: String,
+    },
+
+    /// 当前进程缺少执行特权系统控制动作所需的系统权限或提权上下文。
+    #[error("系统控制权限不足（{action}）：{reason}")]
+    PermissionDenied {
+        action: &'static str,
+        reason: String,
+    },
+
     /// Tokio 阻塞线程池任务异常中止。
     #[error("后台存储任务异常终止：{reason}")]
     TaskJoin { reason: String },
@@ -108,6 +122,8 @@ impl From<InfraError> for AppError {
             InfraError::Conflict { reason } => AppError::Conflict(reason),
             InfraError::InvalidInput { .. } => AppError::InvalidState(error.to_string()),
             InfraError::VirtualDisplay { .. } => AppError::Media(error.to_string()),
+            InfraError::PermissionDenied { .. } => AppError::PermissionDenied(error.to_string()),
+            InfraError::SystemControl { .. } => AppError::Internal(error.to_string()),
             InfraError::StorageIo { .. }
             | InfraError::Database { .. }
             | InfraError::CorruptConfiguration { .. }

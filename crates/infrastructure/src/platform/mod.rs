@@ -7,6 +7,7 @@ pub mod clipboard;
 pub mod virtual_display;
 pub(crate) mod virtual_display_state;
 pub(crate) mod virtual_display_win;
+pub mod win_power;
 pub mod win_service;
 pub mod win_session;
 pub mod wol;
@@ -22,6 +23,10 @@ pub use virtual_display::{
     VirtualDisplayProbeReport, WindowsDisplayBackend, classify_virtual_driver,
     compute_primary_switch_shifts, probe_from_adapters, select_best_display_mode,
     virtual_display_state_path,
+};
+pub use win_power::{
+    InputLockGuard, SessionSystemControlGuard, SystemControlAdapter, SystemControlBackend,
+    WindowsSystemControlBackend,
 };
 pub use win_service::{
     NNDESK_SERVICE_DISPLAY_NAME, NNDESK_SERVICE_NAME, ServiceDispatchHooks, WindowsServiceConfig,

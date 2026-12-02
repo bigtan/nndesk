@@ -6,6 +6,7 @@ pub mod bulk_handler;
 pub mod cli;
 pub mod headless_host;
 pub mod service_runner;
+pub(crate) mod session_control;
 pub mod session_pumps;
 pub mod shared_peer;
 pub mod supervisor;

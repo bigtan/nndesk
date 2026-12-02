@@ -22,15 +22,14 @@ use nndesk_application::{
     ports::{
         media::{DisplayInfo, VirtualDisplayPort},
         storage::{AppSettings, SecretVault, SettingsStore},
-        system::ClipboardPort,
         transport::{LanDiscovery, TransportEndpoint},
     },
 };
 use nndesk_domain::{EndpointIdentity, SessionId};
 use nndesk_infrastructure::{
     DataDirLayout, EncryptedSecretVault, MasterKeyProvider, NodeIdentityStore,
-    SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort, TomlSettingsStore,
-    UnattendedPasswordStore,
+    SqliteDeviceRepository, SystemClipboardPort, SystemControlAdapter, SystemVirtualDisplayPort,
+    TomlSettingsStore, UnattendedPasswordStore,
 };
 use nndesk_media::{CaptureFactory, InputInjectorFactory, probe_local_codecs};
 use nndesk_transport::{
@@ -63,7 +62,8 @@ pub struct HeadlessHostConfig {
     pub displays_override: Option<Vec<DisplayInfo>>,
     pub master_key_provider: Option<Arc<dyn MasterKeyProvider>>,
     pub virtual_display: Option<Arc<dyn VirtualDisplayPort>>,
-    pub clipboard: Option<Arc<dyn ClipboardPort>>,
+    pub clipboard: Option<Arc<SystemClipboardPort>>,
+    pub system_control: Option<SystemControlAdapter>,
     pub capturer_factory: Option<CapturerFactoryFn>,
     pub injector_factory: Option<InjectorFactoryFn>,
 }
@@ -80,6 +80,7 @@ impl HeadlessHostConfig {
             master_key_provider: None,
             virtual_display: None,
             clipboard: None,
+            system_control: None,
             capturer_factory: None,
             injector_factory: None,
         }
@@ -95,6 +96,7 @@ pub struct HeadlessHostRuntime {
     identity_store: NodeIdentityStore,
     password_store: UnattendedPasswordStore,
     virtual_display: Arc<dyn VirtualDisplayPort>,
+    system_control: SystemControlAdapter,
     endpoint: Arc<IrohTransportEndpoint>,
     lan_discovery: Option<Arc<MdnsLanDiscovery>>,
     orchestrator: Arc<HostSessionOrchestrator>,
@@ -135,11 +137,14 @@ impl HeadlessHostRuntime {
         let virtual_display: Arc<dyn VirtualDisplayPort> = config
             .virtual_display
             .unwrap_or_else(|| Arc::new(SystemVirtualDisplayPort::new()));
-        let clipboard: Option<Arc<dyn ClipboardPort>> = Some(
+        let clipboard: Option<Arc<SystemClipboardPort>> = Some(
             config
                 .clipboard
                 .unwrap_or_else(|| Arc::new(SystemClipboardPort::system())),
         );
+        let system_control = config
+            .system_control
+            .unwrap_or_else(SystemControlAdapter::system);
 
         let codec_report = probe_local_codecs();
         let displays: Vec<DisplayInfo> = match config.displays_override {
@@ -224,6 +229,8 @@ impl HeadlessHostRuntime {
             orchestrator: Arc::clone(&orchestrator),
             file_transfer,
             clipboard,
+            system_control: system_control.clone(),
+            default_profile: settings.default_profile.clone(),
             displays,
             download_dir: config.layout.root().join("downloads"),
             prefer_hardware_encoder: config.prefer_hardware_encoder,
@@ -240,6 +247,7 @@ impl HeadlessHostRuntime {
             identity_store,
             password_store,
             virtual_display,
+            system_control,
             endpoint,
             lan_discovery,
             orchestrator,
@@ -465,19 +473,24 @@ impl HeadlessHostRuntime {
         }
         let ep_res = self.endpoint.shutdown(deadline.as_instant()).await;
 
-        // 兜底强制还原所有虚拟显示器拓扑，即便前面网络关闭超时也绝不遗留黑屏。
+        // 兜底强制还原所有虚拟显示器拓扑与宿主机键鼠/隐私屏安全态，即便前面网络关闭超时也绝不遗留黑屏或锁死。
         let vdisp_res = self.virtual_display.restore_all();
+        let ctrl_res = self
+            .system_control
+            .restore_safe_defaults()
+            .map_err(AppError::from);
         self.shutdown_completed.store(true, Ordering::SeqCst);
 
-        orch_res.and(ep_res).and(vdisp_res)
+        orch_res.and(ep_res).and(vdisp_res).and(ctrl_res)
     }
 }
 
 impl Drop for HeadlessHostRuntime {
-    /// 异常提前释放或 panic 展开时兜底执行 `virtual_display.restore_all()`，防止物理主屏留黑。
+    /// 异常提前释放或 panic 展开时兜底执行 `virtual_display.restore_all()` 与解除系统键鼠锁/隐私屏，防止物理屏留黑或输入锁死。
     fn drop(&mut self) {
         if !self.shutdown_completed.load(Ordering::SeqCst) {
             let _ = self.virtual_display.restore_all();
+            let _ = self.system_control.restore_safe_defaults();
         }
     }
 }
