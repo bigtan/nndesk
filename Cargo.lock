@@ -5522,6 +5522,7 @@ dependencies = [
  "blake3",
  "bytes",
  "chrono",
+ "futures-core",
  "iroh",
  "iroh-mdns-address-lookup",
  "nndesk-application",

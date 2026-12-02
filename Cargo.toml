@@ -40,6 +40,7 @@ blake3 = "1.8"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 crossbeam-channel = "0.5"
+futures-core = "0.3"
 getrandom = "0.4"
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 postcard = { version = "1.2", features = ["alloc"] }
