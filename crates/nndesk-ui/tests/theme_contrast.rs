@@ -83,15 +83,15 @@ fn light_and_dark_palettes_meet_wcag_aa_contrast_targets() {
             "{mode_label}: danger/popup_surface 对比度不足 ({danger_on_popup:.2})"
         );
 
-        // 性能监控 HUD 文本在更通透半透明暗底上清晰可读 (>= 10.0 且透明度控制在 0.40..=0.52)
+        // 性能监控 HUD 文本在更通透半透明暗底上清晰可读 (>= 10.0 且透明度控制在 0.25..=0.35)
         let hud_ratio = contrast_ratio(tokens.hud_foreground, tokens.hud_surface);
         assert!(
             hud_ratio >= 10.0,
             "{mode_label}: hud_foreground/hud_surface 对比度不足 ({hud_ratio:.2})"
         );
         assert!(
-            (0.40..=0.52).contains(&tokens.hud_surface.a),
-            "{mode_label}: hud_surface 透明度应为通透暗色玻璃 ({:.2})",
+            (0.25..=0.35).contains(&tokens.hud_surface.a),
+            "{mode_label}: hud_surface 透明度应为轻透暗色玻璃 ({:.2})",
             tokens.hud_surface.a
         );
     }
@@ -337,4 +337,39 @@ fn in_memory_bridge_tracks_active_sessions_recent_targets_and_account_lifecycle(
     assert_eq!(bridge.sync_account_devices().expect("sync"), 1);
     bridge.logout_account().expect("logout");
     assert!(!bridge.account_snapshot().signed_in);
+
+    // 端口映射规则新增、冲突检测、实时启停与删除闭环
+    assert!(bridge.port_forward_rules().is_empty());
+    let created = bridge
+        .add_port_forward_rule(device_id, 15432, "127.0.0.1".to_owned(), 5432)
+        .expect("add port forward rule");
+    assert!(created.rule.enabled);
+    assert_eq!(
+        created.active_local_addr.as_deref(),
+        Some("127.0.0.1:15432")
+    );
+    assert_eq!(bridge.port_forward_rules().len(), 1);
+    assert!(
+        bridge
+            .add_port_forward_rule(device_id, 15432, "127.0.0.1".to_owned(), 6379)
+            .is_err(),
+        "相同本地监听端口必须被冲突拦截"
+    );
+    let stopped = bridge
+        .toggle_port_forward_rule(device_id, created.rule.id, false)
+        .expect("stop rule");
+    assert!(!stopped.rule.enabled);
+    assert!(stopped.active_local_addr.is_none());
+    let restarted = bridge
+        .toggle_port_forward_rule(device_id, created.rule.id, true)
+        .expect("restart rule");
+    assert!(restarted.rule.enabled);
+    assert_eq!(
+        restarted.active_local_addr.as_deref(),
+        Some("127.0.0.1:15432")
+    );
+    bridge
+        .remove_port_forward_rule(created.rule.id)
+        .expect("remove rule");
+    assert!(bridge.port_forward_rules().is_empty());
 }

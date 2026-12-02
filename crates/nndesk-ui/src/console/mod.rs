@@ -21,8 +21,8 @@ use nndesk_domain::{Device, DeviceId, TransferId};
 
 use crate::{
     bridge::{
-        AccountSessionSnapshot, LocalNodeStatus, TransferProgressItem, UiAppBridge,
-        UiExtraPreferences,
+        AccountSessionSnapshot, LocalNodeStatus, PortForwardRuleView, TransferProgressItem,
+        UiAppBridge, UiExtraPreferences,
     },
     theme::{ThemeTokens, apply_theme_preference},
 };
@@ -34,6 +34,7 @@ pub mod device_grid;
 pub mod device_hero;
 pub mod file_drawer;
 mod modals;
+pub mod port_forward_drawer;
 pub mod quick_assist;
 mod quick_assist_lan;
 mod quick_assist_local;
@@ -78,8 +79,10 @@ pub struct MainConsoleView {
     pub(crate) devices: Vec<Device>,
     pub(crate) lan_peers: Vec<DiscoveredLanPeer>,
     pub(crate) transfers: Vec<TransferProgressItem>,
+    pub(crate) port_forward_rules: Vec<PortForwardRuleView>,
     pub(crate) account_snapshot: AccountSessionSnapshot,
     pub(crate) account_register_mode: bool,
+    pub(crate) account_busy: bool,
     pub(crate) account_error: Option<String>,
     pub(crate) account_username_input: Entity<InputState>,
     pub(crate) account_password_input: Entity<InputState>,
@@ -90,6 +93,7 @@ pub struct MainConsoleView {
     pub(crate) settings_tab: settings_view::SettingsTab,
     pub(crate) ui_prefs: UiExtraPreferences,
     pub(crate) server_url_input: Entity<InputState>,
+    pub(crate) server_probe_busy: bool,
     pub(crate) server_probe_note: Option<(bool, String)>,
     pub(crate) unattended_password_input: Entity<InputState>,
     pub(crate) active_nav: ConsoleNav,
@@ -108,6 +112,12 @@ pub struct MainConsoleView {
     pub(crate) rename_error: Option<String>,
     pub(crate) file_drawer_open: bool,
     pub(crate) file_drawer_device_id: Option<DeviceId>,
+    pub(crate) port_forward_drawer_open: bool,
+    pub(crate) port_forward_drawer_device_id: Option<DeviceId>,
+    pub(crate) pf_local_port_input: Entity<InputState>,
+    pub(crate) pf_remote_host_input: Entity<InputState>,
+    pub(crate) pf_remote_port_input: Entity<InputState>,
+    pub(crate) port_forward_error: Option<String>,
     pub(crate) assist_target_input: Entity<InputState>,
     pub(crate) assist_credential_input: Entity<InputState>,
     pub(crate) assist_error: Option<String>,
@@ -128,6 +138,7 @@ impl MainConsoleView {
         let devices = bridge.devices();
         let lan_peers = bridge.discovered_lan_peers();
         let transfers = bridge.transfers();
+        let port_forward_rules = bridge.port_forward_rules();
         let settings = bridge.settings();
         let account_snapshot = bridge.account_snapshot();
         let ui_prefs = bridge.ui_preferences();
@@ -238,6 +249,26 @@ impl MainConsoleView {
 
         let rename_device_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的设备显示名称"));
+        let pf_local_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("15432"));
+        let pf_remote_host_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("127.0.0.1")
+                .default_value("127.0.0.1")
+        });
+        let pf_remote_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("5432"));
+        let pf_port_sub = cx.subscribe_in(
+            &pf_remote_port_input,
+            window,
+            |view, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let target = view
+                        .port_forward_drawer_device_id
+                        .or_else(|| view.selected_device().map(|d| d.id))
+                        .or_else(|| view.devices.first().map(|d| d.id));
+                    port_forward_drawer::submit_add_port_forward(view, target, window, cx);
+                }
+            },
+        );
         let rename_sub = cx.subscribe_in(
             &rename_device_input,
             window,
@@ -274,8 +305,10 @@ impl MainConsoleView {
             devices,
             lan_peers,
             transfers,
+            port_forward_rules,
             account_snapshot,
             account_register_mode: false,
+            account_busy: false,
             account_error: None,
             account_username_input,
             account_password_input,
@@ -286,6 +319,7 @@ impl MainConsoleView {
             settings_tab: settings_view::SettingsTab::General,
             ui_prefs,
             server_url_input,
+            server_probe_busy: false,
             server_probe_note: None,
             unattended_password_input,
             active_nav: initial_nav,
@@ -304,6 +338,12 @@ impl MainConsoleView {
             rename_error: None,
             file_drawer_open: false,
             file_drawer_device_id: None,
+            port_forward_drawer_open: false,
+            port_forward_drawer_device_id: None,
+            pf_local_port_input,
+            pf_remote_host_input,
+            pf_remote_port_input,
+            port_forward_error: None,
             assist_target_input,
             assist_credential_input,
             assist_error: None,
@@ -312,7 +352,13 @@ impl MainConsoleView {
             notice: None,
             notice_generation: 0,
             _appearance_sub: appearance_sub,
-            _input_subs: vec![target_sub, cred_sub, account_pwd_sub, rename_sub],
+            _input_subs: vec![
+                target_sub,
+                cred_sub,
+                account_pwd_sub,
+                rename_sub,
+                pf_port_sub,
+            ],
         }
     }
 }
@@ -344,6 +390,10 @@ impl Render for MainConsoleView {
                 if matches!(key.as_str(), "escape" | "esc") {
                     if view.active_modal.is_some() {
                         view.close_modal(cx);
+                    } else if view.file_drawer_open {
+                        view.close_file_drawer(cx);
+                    } else if view.port_forward_drawer_open {
+                        view.close_port_forward_drawer(cx);
                     } else if view.device_menu_open || view.more_actions_open {
                         view.device_menu_open = false;
                         view.more_actions_open = false;
@@ -364,6 +414,9 @@ impl Render for MainConsoleView {
             )
             .when(self.file_drawer_open, |root| {
                 root.child(file_drawer::render(self, theme, cx))
+            })
+            .when(self.port_forward_drawer_open, |root| {
+                root.child(port_forward_drawer::render(self, theme, cx))
             })
             .when_some(self.active_modal.clone(), |root, modal| {
                 root.child(modals::render_console_modal(self, &modal, theme, cx))

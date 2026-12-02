@@ -1,14 +1,14 @@
 //! 设备详情页主视图：极简状态行、`⋮` 干净三项设备操作菜单与舒展的一体化 Hero 卡。
 //!
-//! 去除设备头冗余技术徽标与下方快捷场景卡片，让 Hero 预览卡与 5 格动作条成为主视图舒展克制的绝对主角。
+//! 去除设备头冗余技术徽标与下方快捷场景卡片，让 Hero 预览卡与 4 格动作条成为主视图舒展克制的绝对主角。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton, SharedString,
+    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, anchored,
     assets::IconName,
     component::{Icon, Sizable as _},
-    div,
+    deferred, div,
     prelude::*,
     px,
 };
@@ -26,7 +26,7 @@ use crate::{
 
 pub use crate::console::device_grid::render_device_grid;
 
-/// 渲染单台选中设备的极简详情主内容区（仅含状态行 + 一体化 Hero 预览卡与 5 格动作条）。
+/// 渲染单台选中设备的极简详情主内容区（仅含状态行 + 一体化 Hero 预览卡与 4 格动作条）。
 pub fn render_device_detail(
     view: &MainConsoleView,
     device_id: DeviceId,
@@ -54,7 +54,6 @@ pub fn render_device_detail(
     let online = device.status == DeviceStatus::Online;
     let active_sessions = view.bridge.active_session_count(&device.id);
     let default_profile = device.default_profile.clone();
-    let device_name = device.name.clone();
 
     div()
         .id("console-pane-device-detail")
@@ -76,7 +75,14 @@ pub fn render_device_detail(
                 cx.notify();
             }
         }))
-        .child(render_device_header(view, device, online, theme, cx))
+        .child(render_device_header(
+            view,
+            device,
+            online,
+            active_sessions,
+            theme,
+            cx,
+        ))
         .child(render_hero_card(
             view,
             device,
@@ -86,15 +92,6 @@ pub fn render_device_detail(
             theme,
             cx,
         ))
-        .when(view.device_menu_open, |pane| {
-            pane.child(render_device_context_menu(
-                device_id,
-                device_name,
-                active_sessions,
-                theme,
-                cx,
-            ))
-        })
         .into_any_element()
 }
 
@@ -103,10 +100,13 @@ fn render_device_header(
     view: &MainConsoleView,
     device: &Device,
     online: bool,
+    active_sessions: usize,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
+    let device_id = device.id;
     let device_name = device.name.clone();
+    let menu_device_name = device_name.clone();
 
     div()
         .relative()
@@ -135,30 +135,57 @@ fn render_device_header(
                 )
                 .child(
                     div()
-                        .id("device-more-menu-trigger")
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded(theme.radius_ctrl)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(theme.muted)
-                        .when(view.device_menu_open, |btn| btn.bg(theme.hover))
-                        .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.device_menu_open = !view.device_menu_open;
-                            view.more_actions_open = false;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
-                        .child(Icon::new(IconName::EllipsisVertical).small()),
+                        .relative()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id("device-more-menu-trigger")
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .rounded(theme.radius_ctrl)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(theme.muted)
+                                .when(view.device_menu_open, |btn| btn.bg(theme.hover))
+                                .hover(move |style| {
+                                    style.bg(theme.hover).text_color(theme.foreground)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.device_menu_open = !view.device_menu_open;
+                                    view.more_actions_open = false;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::EllipsisVertical).small()),
+                        )
+                        .when(view.device_menu_open, |anchor_host| {
+                            anchor_host.child(
+                                div().absolute().top_full().left_0().child(
+                                    deferred(
+                                        anchored()
+                                            .anchor(Anchor::TopLeft)
+                                            .snap_to_window_with_margin(px(8.0))
+                                            .child(render_device_context_menu(
+                                                device_id,
+                                                menu_device_name,
+                                                active_sessions,
+                                                theme,
+                                                cx,
+                                            )),
+                                    )
+                                    .with_priority(1),
+                                ),
+                            )
+                        }),
                 ),
         )
         .into_any_element()
 }
 
-/// 渲染设备标题旁 `⋮` 干净三项弹出菜单（置于 Hero 卡片之后确保最顶层可见）：`刷新` / `重命名` / `删除设备`。
+/// 渲染紧贴设备标题旁 `⋮` 按钮的干净三项弹出菜单（经 `deferred + anchored` 置于最顶层）：`刷新` / `重命名` / `删除设备`。
 fn render_device_context_menu(
     device_id: DeviceId,
     device_name: String,
@@ -171,9 +198,8 @@ fn render_device_context_menu(
 
     div()
         .id("device-context-menu-popover")
-        .absolute()
-        .top(px(60.0))
-        .left(px(152.0))
+        .occlude()
+        .pt(px(6.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(
@@ -246,7 +272,7 @@ fn render_device_context_menu(
         .into_any_element()
 }
 
-/// 渲染 Hero 第 5 格 `⊞ 更多` 实用设备操作菜单；重启/关机危险操作必经二次确认浮层后才执行。
+/// 渲染 Hero 第 4 格 `⊞ 更多` 实用设备操作菜单；重启/关机危险操作必经二次确认浮层后才执行。
 pub(crate) fn render_more_actions_popover(
     device_id: DeviceId,
     device_name: String,
@@ -261,6 +287,7 @@ pub(crate) fn render_more_actions_popover(
         .absolute()
         .right(px(8.0))
         .bottom(px(52.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(
             popup_surface(theme, px(216.0))
@@ -302,28 +329,6 @@ pub(crate) fn render_more_actions_popover(
                 )
                 .child(
                     menu_item_row(
-                        "hero-more-terminal",
-                        theme,
-                        IconName::SquareTerminal,
-                        "终端",
-                        None,
-                        false,
-                        false,
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.more_actions_open = false;
-                        match view.bridge.open_terminal(device_id) {
-                            Ok(()) => view.show_notice(
-                                NoticeKind::Success,
-                                "已通过独立 QUIC 批量流打开远端终端",
-                                cx,
-                            ),
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        }
-                    })),
-                )
-                .child(
-                    menu_item_row(
                         "hero-more-port",
                         theme,
                         IconName::Network,
@@ -334,14 +339,7 @@ pub(crate) fn render_more_actions_popover(
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.more_actions_open = false;
-                        match view.bridge.open_port_forward(device_id) {
-                            Ok(()) => view.show_notice(
-                                NoticeKind::Info,
-                                "端口映射面板已打开：支持 TCP/UDP 经 Iroh 安全转发",
-                                cx,
-                            ),
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        }
+                        view.open_port_forward_drawer_for(Some(device_id), cx);
                     })),
                 )
                 .child(popup_divider(theme))

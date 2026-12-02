@@ -23,6 +23,7 @@ impl MainConsoleView {
         self.devices = self.bridge.devices();
         self.lan_peers = self.bridge.discovered_lan_peers();
         self.transfers = self.bridge.transfers();
+        self.port_forward_rules = self.bridge.port_forward_rules();
         self.account_snapshot = self.bridge.account_snapshot();
         if let ConsoleNav::Device(id) = self.active_nav
             && !self.devices.iter().any(|item| item.id == id)
@@ -187,9 +188,20 @@ impl MainConsoleView {
         }
     }
 
-    /// 打开指定设备对应的右侧文件传输抽屉并同步最新任务快照。
+    /// 打开指定设备对应的右侧文件传输抽屉并同步最新任务快照（与端口映射抽屉互斥）。
     pub(crate) fn open_file_drawer(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        self.file_drawer_device_id = Some(device_id);
+        self.open_file_drawer_for(Some(device_id), cx);
+    }
+
+    /// 供组合根（如远控会话窗跨窗跳转）或控制台内打开文件传输抽屉，可选指定目标设备。
+    pub fn open_file_drawer_for(&mut self, device_id: Option<DeviceId>, cx: &mut Context<Self>) {
+        let resolved = device_id
+            .or_else(|| self.selected_device().map(|device| device.id))
+            .or_else(|| self.devices.first().map(|device| device.id));
+        self.port_forward_drawer_open = false;
+        self.device_menu_open = false;
+        self.more_actions_open = false;
+        self.file_drawer_device_id = resolved;
         self.file_drawer_open = true;
         self.transfers = self.bridge.transfers();
         cx.notify();
@@ -198,6 +210,32 @@ impl MainConsoleView {
     /// 关闭文件传输抽屉。
     pub(crate) fn close_file_drawer(&mut self, cx: &mut Context<Self>) {
         self.file_drawer_open = false;
+        cx.notify();
+    }
+
+    /// 供组合根（如远控会话窗跨窗跳转）或控制台内打开端口映射管理抽屉，可选指定目标设备。
+    pub fn open_port_forward_drawer_for(
+        &mut self,
+        device_id: Option<DeviceId>,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = device_id
+            .or_else(|| self.selected_device().map(|device| device.id))
+            .or_else(|| self.devices.first().map(|device| device.id));
+        self.file_drawer_open = false;
+        self.device_menu_open = false;
+        self.more_actions_open = false;
+        self.port_forward_drawer_device_id = resolved;
+        self.port_forward_drawer_open = true;
+        self.port_forward_error = None;
+        self.port_forward_rules = self.bridge.port_forward_rules();
+        cx.notify();
+    }
+
+    /// 关闭端口映射管理抽屉。
+    pub(crate) fn close_port_forward_drawer(&mut self, cx: &mut Context<Self>) {
+        self.port_forward_drawer_open = false;
+        self.port_forward_error = None;
         cx.notify();
     }
 

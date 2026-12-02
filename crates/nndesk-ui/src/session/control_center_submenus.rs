@@ -69,12 +69,6 @@ pub fn render_submenu(
                         view.set_scale_mode(ScaleMode::NativeOneToOne, cx);
                     })),
                 )
-                .child(
-                    submenu_option_row("sub-win-top", theme, "窗口置顶", view.always_on_top, false)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.toggle_always_on_top(cx);
-                        })),
-                )
                 .child(popup_divider(theme))
                 .child(
                     submenu_option_row(
@@ -91,7 +85,7 @@ pub fn render_submenu(
         }
         ControlCenterEntry::Audio => {
             panel = panel
-                .child(submenu_group_title(theme, "音频与麦克风"))
+                .child(submenu_group_title(theme, "音频控制"))
                 .child(
                     submenu_option_row(
                         "sub-audio-opus",
@@ -103,7 +97,12 @@ pub fn render_submenu(
                     .on_click(cx.listener(|view, _, _, cx| {
                         let mut next = view.snapshot.profile.clone();
                         next.audio_enabled = !next.audio_enabled;
-                        view.apply_profile(next, cx);
+                        let note = if next.audio_enabled {
+                            "已开启远端声音"
+                        } else {
+                            "已静音远端声音"
+                        };
+                        view.apply_profile_with_note(next, note, cx);
                     })),
                 )
                 .child(
@@ -116,18 +115,6 @@ pub fn render_submenu(
                     )
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.toggle_host_muted(cx);
-                    })),
-                )
-                .child(
-                    submenu_option_row(
-                        "sub-audio-mic",
-                        theme,
-                        "麦克风透传",
-                        view.mic_passthrough_enabled,
-                        false,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.toggle_mic_passthrough(cx);
                     })),
                 );
         }
@@ -253,14 +240,15 @@ pub fn render_submenu(
                     ),
                 )
                 .child(
-                    submenu_option_row("sub-tool-terminal", theme, "远程终端", false, false)
-                        .on_click(cx.listener(|view, _, _, cx| {
+                    submenu_option_row("sub-tool-port", theme, "端口映射", false, false).on_click(
+                        cx.listener(|view, _, _, cx| {
                             view.close_control_center(cx);
-                            match view.bridge.open_remote_terminal() {
-                                Ok(()) => view.show_banner_note("已打开独立远程终端", cx),
+                            match view.bridge.open_port_forward() {
+                                Ok(()) => view.show_banner_note("已打开端口映射抽屉", cx),
                                 Err(err) => view.show_banner_note(err, cx),
                             }
-                        })),
+                        }),
+                    ),
                 )
                 .child(
                     submenu_option_row("sub-tool-shot", theme, "截屏", false, false).on_click(

@@ -33,6 +33,8 @@ fn local_reserved_shortcuts_match_strictly_and_never_leak_to_remote() {
     let cases = [
         ("f", LocalShortcutAction::ToggleFullscreen),
         ("F", LocalShortcutAction::ToggleFullscreen),
+        ("left", LocalShortcutAction::PrevDisplay),
+        ("ArrowLeft", LocalShortcutAction::PrevDisplay),
         ("right", LocalShortcutAction::NextDisplay),
         ("ArrowRight", LocalShortcutAction::NextDisplay),
         ("m", LocalShortcutAction::ToggleControlCenter),

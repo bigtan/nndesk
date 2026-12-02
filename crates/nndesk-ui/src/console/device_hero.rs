@@ -1,4 +1,4 @@
-//! 一体化 `270px` Hero 桌面预览卡与紧贴 5 格动作条（文件传输、观看模式、终端、端口映射、⊞ 更多）。
+//! 一体化 `270px` Hero 桌面预览卡与紧贴 4 格动作条（文件传输、观看模式、端口映射、⊞ 更多）。
 //!
 //! 严格维持单层圆角容器与极简无技术噪点视觉；设备活跃远控时展示柔和蓝色状态条、
 //! `断开所有远控` 与居中 `已建立远程连接 / 显示远控窗口` 聚焦入口，杜绝重复新建会话。
@@ -23,7 +23,7 @@ use crate::{
     theme::ThemeTokens,
 };
 
-/// 渲染一体化 Hero 桌面预览卡（含活跃远控状态条与居中聚焦态）及紧贴 5 格动作条。
+/// 渲染一体化 Hero 桌面预览卡（含活跃远控状态条与居中聚焦态）及紧贴 4 格动作条。
 pub fn render_hero_card(
     view: &MainConsoleView,
     device: &Device,
@@ -273,24 +273,6 @@ pub fn render_hero_card(
                     }),
                 ))
                 .child(hero_action_cell(
-                    "hero-act-terminal",
-                    IconName::SquareTerminal,
-                    Some("终端"),
-                    true,
-                    false,
-                    theme,
-                    cx.listener(
-                        move |view, _, _, cx| match view.bridge.open_terminal(device_id) {
-                            Ok(()) => view.show_notice(
-                                NoticeKind::Success,
-                                "已通过独立 QUIC 批量流打开远端终端",
-                                cx,
-                            ),
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        },
-                    ),
-                ))
-                .child(hero_action_cell(
                     "hero-act-port-forward",
                     IconName::Network,
                     Some("端口映射"),
@@ -298,14 +280,7 @@ pub fn render_hero_card(
                     false,
                     theme,
                     cx.listener(move |view, _, _, cx| {
-                        match view.bridge.open_port_forward(device_id) {
-                            Ok(()) => view.show_notice(
-                                NoticeKind::Info,
-                                "端口映射面板已打开：支持 TCP/UDP 经 Iroh 安全转发",
-                                cx,
-                            ),
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        }
+                        view.open_port_forward_drawer_for(Some(device_id), cx);
                     }),
                 ))
                 .child(hero_action_cell(
@@ -382,7 +357,7 @@ fn render_connected_center_cta(
         .into_any_element()
 }
 
-/// 渲染 Hero 下方紧贴动作条的单个等分格（前 4 格 `flex_1`，第 5 格固定 `56px`）。
+/// 渲染 Hero 下方紧贴动作条的单个等分格（前 3 格 `flex_1`，第 4 格固定 `56px`）。
 fn hero_action_cell(
     id: &'static str,
     icon: IconName,

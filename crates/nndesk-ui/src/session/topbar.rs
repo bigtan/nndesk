@@ -1,15 +1,17 @@
 //! 远程桌面会话窗口 `36px` 超薄多 Tab 顶栏：2B 品牌小标、设备名、「安全状态」盾牌快捷入口、
-//! 舒展浏览器式显示器 Tab + `+` 新增/切换按钮、三格信号格、计时器、麦克风开关、`控制中心`与原生窗口控制。
+//! 舒展浏览器式显示器 Tab + `+` 新增/切换按钮、三格信号格、计时器、远端声音开关、`控制中心`与原生窗口控制。
 //!
-//! 所有顶栏可点击元素均在 `MouseDown` 阶段截断冒泡，彻底防止 Windows `HTTOP`/`HTCAPTION` 或画布外释放吞掉点击。
+//! 所有顶栏可点击元素均在 `MouseDown` 阶段截断冒泡，彻底防止 Windows `HTTOP`/`HTCAPTION` 或画布外释放吞掉点击；
+//! 盾牌安全卡片与 `+` 显示器选择器均经 `deferred + anchored` 紧贴触发按钮定位，展开时自动关闭按钮 Tooltip 防遮挡。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton, SharedString, Window, WindowControlArea,
+    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, Window, WindowControlArea,
+    anchored,
     assets::IconName,
     component::{Icon, tooltip::Tooltip},
-    div,
+    deferred, div,
     prelude::*,
     px,
 };
@@ -44,7 +46,7 @@ pub fn render(
         TransportPathKind::Relay => theme.warning,
         TransportPathKind::Connecting => theme.subtle,
     };
-    let mic_enabled = view.mic_passthrough_enabled;
+    let audio_enabled = view.snapshot.profile.audio_enabled;
     let cc_open = view.control_center.open;
     let picker_open = view.display_picker_open;
     let security_open = view.security_popover_open;
@@ -109,35 +111,57 @@ pub fn render(
 
     tabs_row = tabs_row.child(
         div()
-            .id("session-display-add-trigger")
+            .relative()
             .mb(px(2.0))
-            .w(px(26.0))
-            .h(px(26.0))
-            .rounded(theme.radius_ctrl)
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .text_color(if picker_open {
-                theme.accent
-            } else {
-                theme.muted
-            })
-            .when(picker_open, |btn| btn.bg(theme.selected))
-            .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
-            .tooltip(|window, cx| Tooltip::new("切换显示器或启用超级屏").build(window, cx))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.display_picker_open = !view.display_picker_open;
-                if view.display_picker_open {
-                    view.security_popover_open = false;
-                    view.close_control_center(cx);
-                } else {
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }))
-            .child(Icon::new(IconName::Plus).size(px(14.0))),
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id("session-display-add-trigger")
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(theme.radius_ctrl)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(if picker_open {
+                        theme.accent
+                    } else {
+                        theme.muted
+                    })
+                    .when(picker_open, |btn| btn.bg(theme.selected))
+                    .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
+                    .when(!picker_open, |btn| {
+                        btn.tooltip(|window, cx| {
+                            Tooltip::new("切换显示器或启用超级屏").build(window, cx)
+                        })
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.display_picker_open = !view.display_picker_open;
+                        if view.display_picker_open {
+                            view.security_popover_open = false;
+                            view.close_control_center(cx);
+                        } else {
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .child(Icon::new(IconName::Plus).size(px(14.0))),
+            )
+            .when(picker_open, |anchor_host| {
+                anchor_host.child(
+                    div().absolute().top_full().left_0().child(
+                        deferred(
+                            anchored()
+                                .anchor(Anchor::TopLeft)
+                                .snap_to_window_with_margin(px(8.0))
+                                .child(render_display_picker_popover(view, theme, cx)),
+                        )
+                        .with_priority(1),
+                    ),
+                )
+            }),
     );
 
     div()
@@ -170,35 +194,57 @@ pub fn render(
                 )
                 .child(
                     div()
-                        .id("session-security-status-trigger")
-                        .w(px(26.0))
-                        .h(px(26.0))
+                        .relative()
                         .mr(px(4.0))
-                        .rounded(theme.radius_ctrl)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(if security_protected {
-                            theme.success
-                        } else {
-                            theme.warning
-                        })
-                        .when(security_open, |btn| btn.bg(theme.selected))
-                        .hover(move |style| style.bg(theme.hover))
-                        .tooltip(|window, cx| Tooltip::new("安全状态").build(window, cx))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.security_popover_open = !view.security_popover_open;
-                            if view.security_popover_open {
-                                view.display_picker_open = false;
-                                view.close_control_center(cx);
-                            } else {
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
-                        }))
-                        .child(Icon::new(IconName::Shield).size(px(14.0))),
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id("session-security-status-trigger")
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(theme.radius_ctrl)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(if security_protected {
+                                    theme.success
+                                } else {
+                                    theme.warning
+                                })
+                                .when(security_open, |btn| btn.bg(theme.selected))
+                                .hover(move |style| style.bg(theme.hover))
+                                .when(!security_open, |btn| {
+                                    btn.tooltip(|window, cx| {
+                                        Tooltip::new("安全状态").build(window, cx)
+                                    })
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.security_popover_open = !view.security_popover_open;
+                                    if view.security_popover_open {
+                                        view.display_picker_open = false;
+                                        view.close_control_center(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                }))
+                                .child(Icon::new(IconName::Shield).size(px(14.0))),
+                        )
+                        .when(security_open, |anchor_host| {
+                            anchor_host.child(
+                                div().absolute().top_full().left_0().child(
+                                    deferred(
+                                        anchored()
+                                            .anchor(Anchor::TopLeft)
+                                            .snap_to_window_with_margin(px(8.0))
+                                            .child(render_security_popover(view, theme, cx)),
+                                    )
+                                    .with_priority(1),
+                                ),
+                            )
+                        }),
                 )
                 .child(tabs_row)
                 .child(
@@ -236,7 +282,7 @@ pub fn render(
                 .gap(px(4.0))
                 .child(
                     div()
-                        .id("session-mic-toggle")
+                        .id("session-audio-toggle")
                         .w(px(30.0))
                         .h(px(26.0))
                         .rounded(theme.radius_ctrl)
@@ -244,31 +290,38 @@ pub fn render(
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_color(if mic_enabled {
+                        .text_color(if audio_enabled {
                             theme.accent
                         } else {
                             theme.muted
                         })
-                        .when(mic_enabled, |btn| btn.bg(theme.accent_soft))
+                        .when(audio_enabled, |btn| btn.bg(theme.accent_soft))
                         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
                         .tooltip(move |window, cx| {
-                            let label = if mic_enabled {
-                                "麦克风透传（已开启）"
+                            let label = if audio_enabled {
+                                "远端声音（已开启）"
                             } else {
-                                "麦克风透传（已静音）"
+                                "远端声音（已静音）"
                             };
                             Tooltip::new(label).build(window, cx)
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|view, _, _, cx| {
-                            view.toggle_mic_passthrough(cx);
+                            let mut next = view.snapshot.profile.clone();
+                            next.audio_enabled = !next.audio_enabled;
+                            let note = if next.audio_enabled {
+                                "已开启远端声音"
+                            } else {
+                                "已静音远端声音"
+                            };
+                            view.apply_profile_with_note(next, note, cx);
                             cx.stop_propagation();
                         }))
                         .child(
-                            Icon::new(if mic_enabled {
-                                IconName::Mic
+                            Icon::new(if audio_enabled {
+                                IconName::Volume2
                             } else {
-                                IconName::MicOff
+                                IconName::VolumeX
                             })
                             .size(px(15.0)),
                         ),

@@ -1,15 +1,20 @@
-//! 控制中心`画质`二级子菜单：紧凑分段胶囊行覆盖帧率、分辨率、色彩编码（HEVC/H.264/AV1 + 4:4:4 + 10-bit HDR）与码率档位。
+//! 控制中心`画质`二级子菜单：紧凑分段胶囊行覆盖帧率、分辨率、色彩编码（HEVC/H.264 + 4:4:4 / 10-bit HDR 开关）与码率档位。
+//!
+//! 诚实展示当前真实实现的编码器（HEVC / H.264），开启 4:4:4 或 10-bit HDR 时自动切换至 HEVC，
+//! 切回 H.264 时同步关闭 4:4:4 与 10-bit HDR 并给出明确提示。
 //!
 //! @author kongweiguang
 
-use gpui_kit::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use gpui_kit::{
+    AnyElement, Context, FontWeight, SharedString, component::switch::Switch, div, prelude::*, px,
+};
 use nndesk_domain::{ChromaSubsampling, ColorDepth, QualityPreset, StreamProfile, VideoCodecKind};
 
 use crate::{
     session::{RemoteSessionView, ResolutionPreset},
     theme::{
         ThemeTokens,
-        ui_popup::{popup_divider, submenu_group_title, submenu_option_row},
+        ui_popup::{popup_divider, submenu_group_title},
     },
 };
 
@@ -128,14 +133,6 @@ pub fn render_quality_submenu(
             profile.preferred_codec,
             theme,
             cx,
-        ))
-        .child(codec_pill(
-            "sub-codec-av1",
-            "AV1",
-            VideoCodecKind::Av1,
-            profile.preferred_codec,
-            theme,
-            cx,
         ));
 
     let is_auto_bitrate =
@@ -195,49 +192,58 @@ pub fn render_quality_submenu(
         .child(popup_divider(theme))
         .child(submenu_group_title(theme, "色彩与编码"))
         .child(codec_row)
-        .child(
-            submenu_option_row(
-                "sub-q-444",
-                theme,
-                "真彩 4:4:4（文字锐利）",
-                profile.chroma == ChromaSubsampling::Yuv444,
-                false,
-            )
-            .on_click(cx.listener(|view, _, _, cx| {
+        .child(quality_switch_row(
+            "sub-q-444",
+            "真彩 4:4:4（文字锐利）",
+            profile.chroma == ChromaSubsampling::Yuv444,
+            theme,
+            cx.listener(|view, checked: &bool, _, cx| {
+                let enable = *checked;
                 let mut next = view.snapshot.profile.clone();
-                next.chroma = if next.chroma == ChromaSubsampling::Yuv444 {
-                    ChromaSubsampling::Yuv420
-                } else {
+                next.chroma = if enable {
                     ChromaSubsampling::Yuv444
-                };
-                next.quality_preset = QualityPreset::Custom;
-                view.apply_profile(next, cx);
-            })),
-        )
-        .child(
-            submenu_option_row(
-                "sub-q-hdr10",
-                theme,
-                "10-bit HDR",
-                profile.color_depth == ColorDepth::Bit10,
-                false,
-            )
-            .on_click(cx.listener(|view, _, _, cx| {
-                let mut next = view.snapshot.profile.clone();
-                next.color_depth = if next.color_depth == ColorDepth::Bit10 {
-                    ColorDepth::Bit8
                 } else {
-                    ColorDepth::Bit10
+                    ChromaSubsampling::Yuv420
                 };
-                if next.color_depth == ColorDepth::Bit10
-                    && next.preferred_codec == VideoCodecKind::H264
-                {
+                let mut note = if enable {
+                    "已开启真彩 4:4:4"
+                } else {
+                    "已关闭真彩 4:4:4"
+                };
+                if enable && next.preferred_codec == VideoCodecKind::H264 {
                     next.preferred_codec = VideoCodecKind::Hevc;
+                    note = "已开启真彩 4:4:4，编码器已自动切换为 HEVC";
                 }
                 next.quality_preset = QualityPreset::Custom;
-                view.apply_profile(next, cx);
-            })),
-        )
+                view.apply_profile_with_note(next, note, cx);
+            }),
+        ))
+        .child(quality_switch_row(
+            "sub-q-hdr10",
+            "10-bit HDR",
+            profile.color_depth == ColorDepth::Bit10,
+            theme,
+            cx.listener(|view, checked: &bool, _, cx| {
+                let enable = *checked;
+                let mut next = view.snapshot.profile.clone();
+                next.color_depth = if enable {
+                    ColorDepth::Bit10
+                } else {
+                    ColorDepth::Bit8
+                };
+                let mut note = if enable {
+                    "已开启 10-bit HDR"
+                } else {
+                    "已关闭 10-bit HDR"
+                };
+                if enable && next.preferred_codec == VideoCodecKind::H264 {
+                    next.preferred_codec = VideoCodecKind::Hevc;
+                    note = "已开启 10-bit HDR，编码器已自动切换为 HEVC";
+                }
+                next.quality_preset = QualityPreset::Custom;
+                view.apply_profile_with_note(next, note, cx);
+            }),
+        ))
         .child(popup_divider(theme))
         .child(submenu_group_title(theme, "码率档位"))
         .child(bitrate_row)
@@ -286,7 +292,7 @@ fn res_pill(
     )
 }
 
-/// 渲染视频编码器分段选择胶囊按钮。
+/// 渲染视频编码器分段选择胶囊按钮；切回 H.264 时同步关闭 4:4:4 与 10-bit HDR 并给出明确提示。
 fn codec_pill(
     id: &'static str,
     label: &'static str,
@@ -303,13 +309,51 @@ fn codec_pill(
         cx.listener(move |view, _, _, cx| {
             let mut next = view.snapshot.profile.clone();
             next.preferred_codec = codec;
+            let mut note = "串流配置已热切换生效";
             if codec == VideoCodecKind::H264 {
+                let downgraded = next.chroma == ChromaSubsampling::Yuv444
+                    || next.color_depth == ColorDepth::Bit10;
+                next.chroma = ChromaSubsampling::Yuv420;
                 next.color_depth = ColorDepth::Bit8;
+                if downgraded {
+                    note = "已切换为 H.264，真彩 4:4:4 与 10-bit HDR 已自动关闭";
+                }
             }
             next.quality_preset = QualityPreset::Custom;
-            view.apply_profile(next, cx);
+            view.apply_profile_with_note(next, note, cx);
         }),
     )
+}
+
+/// 渲染带右侧 `Switch` 控件的画质特性开关行，使开启/关闭双态一目了然。
+fn quality_switch_row(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    theme: ThemeTokens,
+    on_toggle: impl Fn(&bool, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    div()
+        .h(px(32.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .hover(move |style| style.bg(theme.hover))
+        .child(
+            div()
+                .text_size(theme.text_sm)
+                .text_color(theme.foreground)
+                .child(label),
+        )
+        .child(
+            Switch::new(SharedString::from(id))
+                .checked(checked)
+                .on_click(on_toggle),
+        )
+        .into_any_element()
 }
 
 /// 渲染码率档位分段选择胶囊按钮。

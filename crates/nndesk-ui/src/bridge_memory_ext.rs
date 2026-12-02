@@ -3,8 +3,13 @@
 //! @author kongweiguang
 
 use chrono::Utc;
+use nndesk_domain::{DeviceId, PortForwardDirection, PortMappingRule, PortProtocol};
+use uuid::Uuid;
 
-use super::{AccountSessionSnapshot, InMemoryBridgeState, ServerProbeResult, UiExtraPreferences};
+use super::{
+    AccountSessionSnapshot, InMemoryBridgeState, PortForwardRuleView, ServerProbeResult,
+    UiExtraPreferences,
+};
 
 /// 校验服务器地址、用户名与密码并建立内存态账号会话。
 pub(super) fn login_account(
@@ -75,4 +80,85 @@ pub(super) fn test_server_connection(server_url: &str) -> Result<ServerProbeResu
 pub(super) fn save_ui_preferences(state: &mut InMemoryBridgeState, prefs: UiExtraPreferences) {
     state.account.server_url = prefs.server_url.clone();
     state.ui_prefs = prefs;
+}
+
+/// 校验端口范围与绑定冲突，并在内存态新增一条已激活的 TCP 端口映射规则。
+pub(super) fn add_port_forward_rule(
+    state: &mut InMemoryBridgeState,
+    device_id: DeviceId,
+    local_port: u16,
+    remote_host: String,
+    remote_port: u16,
+) -> Result<PortForwardRuleView, String> {
+    if !state.devices.iter().any(|item| item.id == device_id) {
+        return Err("未找到目标设备".to_owned());
+    }
+    let target_host = remote_host.trim().to_owned();
+    let rule = PortMappingRule {
+        id: Uuid::new_v4(),
+        name: format!("TCP :{local_port} → {target_host}:{remote_port}"),
+        protocol: PortProtocol::Tcp,
+        direction: PortForwardDirection::LocalToRemote,
+        bind_host: "127.0.0.1".to_owned(),
+        bind_port: local_port,
+        target_host,
+        target_port: remote_port,
+        enabled: true,
+    };
+    rule.validate().map_err(|err| err.to_string())?;
+    if state
+        .port_forward_rules
+        .iter()
+        .any(|existing| existing.rule.conflicts_with(&rule))
+    {
+        return Err(format!(
+            "本地端口 {local_port} 已被其他映射规则占用，请更换监听端口"
+        ));
+    }
+    let active_local_addr = Some(format!("{}:{}", rule.bind_host, rule.bind_port));
+    let view = PortForwardRuleView {
+        rule,
+        active_local_addr,
+    };
+    state.port_forward_rules.push(view.clone());
+    Ok(view)
+}
+
+/// 启停指定内存态端口映射规则，并同步更新活跃本地监听地址。
+pub(super) fn toggle_port_forward_rule(
+    state: &mut InMemoryBridgeState,
+    device_id: DeviceId,
+    rule_id: Uuid,
+    enabled: bool,
+) -> Result<PortForwardRuleView, String> {
+    if !state.devices.iter().any(|item| item.id == device_id) {
+        return Err("未找到目标设备".to_owned());
+    }
+    let entry = state
+        .port_forward_rules
+        .iter_mut()
+        .find(|item| item.rule.id == rule_id)
+        .ok_or_else(|| "未找到目标端口映射规则".to_owned())?;
+    entry.rule.enabled = enabled;
+    entry.active_local_addr = if enabled {
+        Some(format!("{}:{}", entry.rule.bind_host, entry.rule.bind_port))
+    } else {
+        None
+    };
+    Ok(entry.clone())
+}
+
+/// 移除指定内存态端口映射规则。
+pub(super) fn remove_port_forward_rule(
+    state: &mut InMemoryBridgeState,
+    rule_id: Uuid,
+) -> Result<(), String> {
+    let before = state.port_forward_rules.len();
+    state
+        .port_forward_rules
+        .retain(|item| item.rule.id != rule_id);
+    if state.port_forward_rules.len() == before {
+        return Err("未找到目标端口映射规则".to_owned());
+    }
+    Ok(())
 }

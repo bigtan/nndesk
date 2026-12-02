@@ -1,4 +1,4 @@
-//! `400px` 右侧滑出文件传输抽屉：极简双列信息、实时吞吐率、进度条、BLAKE3 校验状态与暂停/继续/取消/重试/清除完结控制。
+//! `400px` 右侧滑出文件传输抽屉：极简双列信息、实时吞吐率、进度条、BLAKE3 校验状态与取消/重试/清除完结控制。
 //!
 //! @author kongweiguang
 
@@ -233,7 +233,7 @@ pub fn render(
         .into_any_element()
 }
 
-/// 渲染单条文件传输任务卡片：双列展示文件名、百分比/吞吐率、进度条、BLAKE3 校验与暂停/继续/取消/重试。
+/// 渲染单条文件传输任务卡片：双列展示文件名、百分比/吞吐率、进度条、BLAKE3 校验与取消/重试。
 fn render_transfer_card(
     item: &TransferProgressItem,
     theme: ThemeTokens,
@@ -254,10 +254,6 @@ fn render_transfer_card(
         TransferDirection::Upload => IconName::Upload,
         TransferDirection::Download => IconName::Download,
     };
-    let can_pause_toggle = matches!(
-        effective_state,
-        TransferState::InProgress | TransferState::Paused
-    );
     let can_cancel = matches!(
         effective_state,
         TransferState::Queued
@@ -345,48 +341,6 @@ fn render_transfer_card(
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .when(can_pause_toggle, |actions| {
-                            let is_paused = effective_state == TransferState::Paused;
-                            actions.child(
-                                Button::new(SharedString::from(format!(
-                                    "transfer-pause-{transfer_id}"
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .icon(if is_paused {
-                                    IconName::Play
-                                } else {
-                                    IconName::Pause
-                                })
-                                .label(if is_paused { "继续" } else { "暂停" })
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        let res = if is_paused {
-                                            view.bridge.resume_transfer(transfer_id)
-                                        } else {
-                                            view.bridge.pause_transfer(transfer_id)
-                                        };
-                                        match res {
-                                            Ok(()) => {
-                                                view.transfers = view.bridge.transfers();
-                                                view.show_notice(
-                                                    NoticeKind::Info,
-                                                    if is_paused {
-                                                        "已继续文件传输"
-                                                    } else {
-                                                        "已暂停文件传输"
-                                                    },
-                                                    cx,
-                                                );
-                                            }
-                                            Err(err) => {
-                                                view.show_notice(NoticeKind::Error, err, cx)
-                                            }
-                                        }
-                                    },
-                                )),
-                            )
-                        })
                         .when(can_cancel, |actions| {
                             actions.child(
                                 Button::new(SharedString::from(format!(

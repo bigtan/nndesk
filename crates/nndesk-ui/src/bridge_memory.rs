@@ -21,9 +21,10 @@ use nndesk_domain::{
 };
 
 use super::{
-    AccountSessionSnapshot, LocalNodeStatus, ServerProbeResult, SessionLaunchRequest,
-    TransferProgressItem, UiAppBridge, UiExtraPreferences,
+    AccountSessionSnapshot, LocalNodeStatus, PortForwardRuleView, ServerProbeResult,
+    SessionLaunchRequest, TransferProgressItem, UiAppBridge, UiExtraPreferences,
 };
+use uuid::Uuid;
 
 #[path = "bridge_memory_ext.rs"]
 mod ext;
@@ -41,6 +42,7 @@ pub(super) struct InMemoryBridgeState {
     pub(super) devices: Vec<Device>,
     pub(super) lan_peers: Vec<DiscoveredLanPeer>,
     pub(super) transfers: Vec<TransferProgressItem>,
+    pub(super) port_forward_rules: Vec<PortForwardRuleView>,
     pub(super) settings: AppSettings,
     pub(super) last_copied: Option<String>,
     pub(super) launched_sessions: Vec<SessionLaunchRequest>,
@@ -70,6 +72,7 @@ impl InMemoryUiBridge {
                 devices,
                 lan_peers,
                 transfers: Vec::new(),
+                port_forward_rules: Vec::new(),
                 settings,
                 last_copied: None,
                 launched_sessions: Vec::new(),
@@ -623,5 +626,51 @@ impl UiAppBridge for InMemoryUiBridge {
             .map_err(|_| "内部状态锁不可用".to_owned())?;
         guard.unattended_password_configured = true;
         Ok(())
+    }
+
+    /// 返回内存态端口映射规则列表快照。
+    fn port_forward_rules(&self) -> Vec<PortForwardRuleView> {
+        self.state
+            .lock()
+            .map(|guard| guard.port_forward_rules.clone())
+            .unwrap_or_default()
+    }
+
+    /// 校验并在内存态新增一条本地到远端 TCP 端口映射规则。
+    fn add_port_forward_rule(
+        &self,
+        device_id: DeviceId,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<PortForwardRuleView, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        ext::add_port_forward_rule(&mut guard, device_id, local_port, remote_host, remote_port)
+    }
+
+    /// 启停内存态端口映射规则并同步活跃监听地址。
+    fn toggle_port_forward_rule(
+        &self,
+        device_id: DeviceId,
+        rule_id: Uuid,
+        enabled: bool,
+    ) -> Result<PortForwardRuleView, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        ext::toggle_port_forward_rule(&mut guard, device_id, rule_id, enabled)
+    }
+
+    /// 从内存态移除指定端口映射规则。
+    fn remove_port_forward_rule(&self, rule_id: Uuid) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        ext::remove_port_forward_rule(&mut guard, rule_id)
     }
 }

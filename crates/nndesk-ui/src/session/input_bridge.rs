@@ -20,6 +20,8 @@ pub const LOCAL_CAPTURE_KEY_CONTEXT: &str = "NndeskRemoteCaptured";
 pub enum LocalShortcutAction {
     /// `Ctrl+Alt+F`：切换独占全屏。
     ToggleFullscreen,
+    /// `Ctrl+Alt+←`：切换上一个远端显示器。
+    PrevDisplay,
     /// `Ctrl+Alt+→`：切换下一个远端显示器。
     NextDisplay,
     /// `Ctrl+Alt+M`：打开或关闭控制中心弹出菜单。
@@ -97,6 +99,7 @@ impl InputBridge {
         let key = keystroke.key.to_ascii_lowercase();
         match key.as_str() {
             "f" => Some(LocalShortcutAction::ToggleFullscreen),
+            "left" | "arrowleft" => Some(LocalShortcutAction::PrevDisplay),
             "right" | "arrowright" => Some(LocalShortcutAction::NextDisplay),
             "m" => Some(LocalShortcutAction::ToggleControlCenter),
             "g" => Some(LocalShortcutAction::ToggleCursorMode),

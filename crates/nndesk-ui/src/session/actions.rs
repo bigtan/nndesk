@@ -49,25 +49,6 @@ impl RemoteSessionView {
         cx.notify();
     }
 
-    /// 切换窗口置顶并交由 `SessionCommandBridge` 真实执行，仅在返回 `Ok(())` 时更新状态。
-    pub(crate) fn toggle_always_on_top(&mut self, cx: &mut Context<Self>) {
-        let next = !self.always_on_top;
-        match self.bridge.set_always_on_top(next) {
-            Ok(()) => {
-                self.always_on_top = next;
-                self.show_banner_note(
-                    if next {
-                        "窗口置顶已开启"
-                    } else {
-                        "窗口置顶已取消"
-                    },
-                    cx,
-                );
-            }
-            Err(err) => self.show_banner_note(err, cx),
-        }
-    }
-
     /// 切换画布缩放模式并归零 1:1 滚动偏移。
     pub(crate) fn set_scale_mode(&mut self, mode: ScaleMode, cx: &mut Context<Self>) {
         self.scale_mode = mode;
@@ -193,6 +174,24 @@ impl RemoteSessionView {
         }
     }
 
+    /// 轮询切换到上一个可用远端显示器（对应 `Ctrl+Alt+←`）。
+    pub(crate) fn switch_prev_display(&mut self, cx: &mut Context<Self>) {
+        let len = self.snapshot.displays.len();
+        if len <= 1 {
+            self.show_banner_note("远端当前仅探测到单个显示器", cx);
+            return;
+        }
+        let current = self.snapshot.active_display_id.unwrap_or(0);
+        let idx = self
+            .snapshot
+            .displays
+            .iter()
+            .position(|d| d.id == current)
+            .unwrap_or(0);
+        let prev = self.snapshot.displays[(idx + len - 1) % len].id;
+        self.select_display(prev, cx);
+    }
+
     /// 轮询切换到下一个可用远端显示器（对应 `Ctrl+Alt+→`）。
     pub(crate) fn switch_next_display(&mut self, cx: &mut Context<Self>) {
         if self.snapshot.displays.len() <= 1 {
@@ -249,6 +248,16 @@ impl RemoteSessionView {
 
     /// 热更新串流画质、编码器、声音或外设策略并反馈真实结果；切换光标模式时重置相对锁鼠锚点。
     pub(crate) fn apply_profile(&mut self, profile: StreamProfile, cx: &mut Context<Self>) {
+        self.apply_profile_with_note(profile, "串流配置已热切换生效", cx);
+    }
+
+    /// 热更新串流配置并在成功后展示指定提示文案（用于编码器自动联动或音频快捷开关）。
+    pub(crate) fn apply_profile_with_note(
+        &mut self,
+        profile: StreamProfile,
+        success_note: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
         let cursor_changed = self.snapshot.profile.cursor_mode != profile.cursor_mode;
         match self.bridge.update_profile(profile.clone()) {
             Ok(()) => {
@@ -256,26 +265,7 @@ impl RemoteSessionView {
                 if cursor_changed {
                     self.input_bridge.reset_relative_anchor();
                 }
-                self.show_banner_note("串流配置已热切换生效", cx);
-            }
-            Err(err) => self.show_banner_note(err, cx),
-        }
-    }
-
-    /// 开关麦克风向远端透传。
-    pub(crate) fn toggle_mic_passthrough(&mut self, cx: &mut Context<Self>) {
-        let next = !self.mic_passthrough_enabled;
-        match self.bridge.set_mic_passthrough(next) {
-            Ok(()) => {
-                self.mic_passthrough_enabled = next;
-                self.show_banner_note(
-                    if next {
-                        "麦克风透传已开启"
-                    } else {
-                        "麦克风透传已静音"
-                    },
-                    cx,
-                );
+                self.show_banner_note(success_note, cx);
             }
             Err(err) => self.show_banner_note(err, cx),
         }
@@ -607,6 +597,7 @@ impl RemoteSessionView {
     ) {
         match action {
             LocalShortcutAction::ToggleFullscreen => self.toggle_fullscreen(window, cx),
+            LocalShortcutAction::PrevDisplay => self.switch_prev_display(cx),
             LocalShortcutAction::NextDisplay => self.switch_next_display(cx),
             LocalShortcutAction::ToggleControlCenter => self.toggle_control_center(cx),
             LocalShortcutAction::ToggleCursorMode => {

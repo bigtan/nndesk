@@ -119,9 +119,8 @@ pub fn render_display_picker_popover(
 
     div()
         .id("session-display-picker-popover")
-        .absolute()
-        .top(px(40.0))
-        .left(px(164.0))
+        .occlude()
+        .pt(px(6.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(panel)
@@ -144,9 +143,8 @@ pub fn render_security_popover(
 
     div()
         .id("session-security-popover")
-        .absolute()
-        .top(px(40.0))
-        .left(px(40.0))
+        .occlude()
+        .pt(px(6.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(

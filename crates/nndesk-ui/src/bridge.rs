@@ -10,9 +10,10 @@ use nndesk_application::{
     ports::{media::VirtualDisplaySpec, storage::AppSettings, transport::DiscoveredLanPeer},
 };
 use nndesk_domain::{
-    AccessMode, Device, DeviceId, EndpointIdentity, QuickLaunchPreset, StreamProfile, TransferId,
-    TransferTask, TransportPathKind,
+    AccessMode, Device, DeviceId, EndpointIdentity, PortMappingRule, QuickLaunchPreset,
+    StreamProfile, TransferId, TransferTask, TransportPathKind,
 };
+use uuid::Uuid;
 
 #[path = "bridge_memory.rs"]
 mod memory;
@@ -60,6 +61,13 @@ pub struct TransferProgressItem {
     pub task: TransferTask,
     pub throughput_bytes_per_sec: u64,
     pub path_kind: TransportPathKind,
+}
+
+/// 端口映射规则及当前本地监听状态快照，用于控制台抽屉如实展示活跃隧道地址。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PortForwardRuleView {
+    pub rule: PortMappingRule,
+    pub active_local_addr: Option<String>,
 }
 
 /// 自建服务器账号登录态与设备同步快照（供组合根接入 `nndesk-server` HTTP 客户端）。
@@ -329,6 +337,37 @@ pub trait UiAppBridge: Send + Sync {
     /// 安全写入固定无人值守访问密码（应由组合根哈希后写入加密 Vault，严禁明文落盘）。
     fn set_unattended_password(&self, _password: &str) -> Result<(), String> {
         Err("当前尚未接入加密 Vault 无人值守密码保存服务".to_owned())
+    }
+
+    /// 读取当前全部端口映射规则及其本地监听运行态快照。
+    fn port_forward_rules(&self) -> Vec<PortForwardRuleView> {
+        Vec::new()
+    }
+
+    /// 新增并立即激活一条本地到远端的 TCP 端口映射规则。
+    fn add_port_forward_rule(
+        &self,
+        _device_id: DeviceId,
+        _local_port: u16,
+        _remote_host: String,
+        _remote_port: u16,
+    ) -> Result<PortForwardRuleView, String> {
+        Err("当前尚未接入端口映射隧道服务".to_owned())
+    }
+
+    /// 启停指定端口映射规则的本地监听隧道并返回最新状态快照。
+    fn toggle_port_forward_rule(
+        &self,
+        _device_id: DeviceId,
+        _rule_id: Uuid,
+        _enabled: bool,
+    ) -> Result<PortForwardRuleView, String> {
+        Err("当前尚未接入端口映射隧道服务".to_owned())
+    }
+
+    /// 停止并删除指定端口映射规则。
+    fn remove_port_forward_rule(&self, _rule_id: Uuid) -> Result<(), String> {
+        Err("当前尚未接入端口映射隧道服务".to_owned())
     }
 }
 

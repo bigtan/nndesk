@@ -69,8 +69,6 @@ pub struct RemoteSessionView {
     pub(crate) security_popover_open: bool,
     pub(crate) fullscreen_hud: FullscreenHudState,
     pub(crate) hud_visible: bool,
-    pub(crate) always_on_top: bool,
-    pub(crate) mic_passthrough_enabled: bool,
     pub(crate) host_muted: bool,
     pub(crate) privacy_screen_enabled: bool,
     pub(crate) remote_input_locked: bool,
@@ -138,8 +136,6 @@ impl RemoteSessionView {
             security_popover_open: false,
             fullscreen_hud: FullscreenHudState::default(),
             hud_visible: true,
-            always_on_top: false,
-            mic_passthrough_enabled: false,
             host_muted: false,
             privacy_screen_enabled: false,
             remote_input_locked: false,
@@ -360,12 +356,6 @@ impl Render for RemoteSessionView {
             )
             .when(fullscreen, |win| {
                 win.child(fullscreen_hud::render(self, theme, cx))
-            })
-            .when(self.display_picker_open && !fullscreen, |win| {
-                win.child(topbar::render_display_picker_popover(self, theme, cx))
-            })
-            .when(self.security_popover_open && !fullscreen, |win| {
-                win.child(topbar::render_security_popover(self, theme, cx))
             })
             .when(self.control_center.open, |win| {
                 win.child(control_center::render(self, theme, cx))

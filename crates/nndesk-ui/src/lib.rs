@@ -15,8 +15,8 @@ pub mod theme;
 
 pub use bridge::{
     AccountSessionSnapshot, AssistAuthMode, InMemoryUiBridge, LocalNodeStatus, MacKeyMapping,
-    MacModifierTarget, ServerProbeResult, SessionCommandBridge, SessionLaunchRequest,
-    TransferProgressItem, UiAppBridge, UiExtraPreferences,
+    MacModifierTarget, PortForwardRuleView, ServerProbeResult, SessionCommandBridge,
+    SessionLaunchRequest, TransferProgressItem, UiAppBridge, UiExtraPreferences,
 };
 pub use console::{ConsoleNav, MainConsoleView, settings_view::SettingsTab};
 pub use session::{

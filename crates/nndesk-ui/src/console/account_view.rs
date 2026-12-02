@@ -1,13 +1,15 @@
-//! 账号与设备同步视图：支持自建 `nndesk-server` 登录/注册、设备立即同步与退出登录，
+//! 账号与设备同步视图：支持自建 `nndesk-server` 内联地址编辑、非阻塞登录/注册、设备立即同步与退出登录，
 //! 未登录时明示“不登录也可纯局域网 / P2P 票据直接使用 nnDesk”，并提供本机节点 ID 快捷复制。
 //!
 //! @author kongweiguang
+
+use std::sync::Arc;
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, SharedString,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::Input,
     },
@@ -72,19 +74,14 @@ pub fn render(
         .into_any_element()
 }
 
-/// 渲染未登录态卡片：展示当前自建服务器地址、登录/注册切换表单与安静离线说明。
+/// 渲染未登录态卡片：内联展示可编辑的自建服务器地址输入框、登录/注册表单与安静离线说明。
 fn render_signed_out_card(
     view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let register_mode = view.account_register_mode;
-    let server_url = effective_server_url(view);
-    let server_label = if server_url.is_empty() {
-        "尚未配置自建服务器地址".to_owned()
-    } else {
-        server_url.clone()
-    };
+    let busy = view.account_busy;
     let error_text = view.account_error.clone();
 
     panel_card(theme)
@@ -92,47 +89,36 @@ fn render_signed_out_card(
         .child(
             div()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
+                .flex_col()
+                .gap(px(8.0))
                 .pb(px(10.0))
                 .border_b_1()
                 .border_color(theme.border)
                 .child(
                     div()
-                        .min_w_0()
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
                         .child(
                             div()
                                 .text_size(theme.text_xs)
-                                .text_color(theme.subtle)
-                                .child("当前自建服务器"),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.muted)
+                                .child("自建服务器地址（提交登录/注册时自动保存）"),
                         )
                         .child(
-                            div()
-                                .font_family(ThemeTokens::mono_font_family())
-                                .text_size(theme.text_sm)
-                                .text_color(if server_url.is_empty() {
-                                    theme.muted
-                                } else {
-                                    theme.foreground
-                                })
-                                .truncate()
-                                .child(server_label),
+                            Button::new("account-goto-network-server")
+                                .ghost()
+                                .xsmall()
+                                .label("网络设置 →")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.settings_tab = SettingsTab::Network;
+                                    view.select_nav(ConsoleNav::Settings, cx);
+                                })),
                         ),
                 )
-                .child(
-                    Button::new("account-goto-network-server")
-                        .ghost()
-                        .small()
-                        .label("配置服务器 →")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.settings_tab = SettingsTab::Network;
-                            view.select_nav(ConsoleNav::Settings, cx);
-                        })),
-                ),
+                .child(Input::new(&view.server_url_input)),
         )
         .child(
             div()
@@ -191,7 +177,14 @@ fn render_signed_out_card(
                                     Button::new("account-submit-auth")
                                         .primary()
                                         .small()
-                                        .label(if register_mode {
+                                        .disabled(busy)
+                                        .label(if busy {
+                                            if register_mode {
+                                                "正在注册…"
+                                            } else {
+                                                "正在登录…"
+                                            }
+                                        } else if register_mode {
                                             "注册并登录"
                                         } else {
                                             "登录"
@@ -204,6 +197,7 @@ fn render_signed_out_card(
                                     Button::new("account-toggle-mode")
                                         .ghost()
                                         .small()
+                                        .disabled(busy)
                                         .label(if register_mode {
                                             "已有账号？返回登录"
                                         } else {
@@ -235,6 +229,7 @@ fn render_signed_in_card(
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let account = &view.account_snapshot;
+    let busy = view.account_busy;
     let username = account
         .username
         .clone()
@@ -304,17 +299,38 @@ fn render_signed_in_card(
                     Button::new("account-logout")
                         .ghost()
                         .small()
+                        .disabled(busy)
                         .label("退出登录")
-                        .on_click(cx.listener(
-                            |view, _, _, cx| match view.bridge.logout_account() {
-                                Ok(()) => {
-                                    view.account_snapshot = view.bridge.account_snapshot();
-                                    view.account_error = None;
-                                    view.show_notice(NoticeKind::Info, "已退出自建服务器账号", cx);
-                                }
-                                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                            },
-                        )),
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if view.account_busy {
+                                return;
+                            }
+                            view.account_busy = true;
+                            cx.notify();
+                            let bridge = Arc::clone(&view.bridge);
+                            cx.spawn(async move |this, cx| {
+                                let res = cx
+                                    .background_executor()
+                                    .spawn(async move { bridge.logout_account() })
+                                    .await;
+                                let _ = this.update(cx, |view, cx| {
+                                    view.account_busy = false;
+                                    match res {
+                                        Ok(()) => {
+                                            view.account_snapshot = view.bridge.account_snapshot();
+                                            view.account_error = None;
+                                            view.show_notice(
+                                                NoticeKind::Info,
+                                                "已退出自建服务器账号",
+                                                cx,
+                                            );
+                                        }
+                                        Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                                    }
+                                });
+                            })
+                            .detach();
+                        })),
                 ),
         )
         .child(
@@ -336,21 +352,42 @@ fn render_signed_in_card(
                     Button::new("account-sync-now")
                         .primary()
                         .small()
+                        .disabled(busy)
                         .icon(IconName::RefreshCw)
-                        .label("立即同步设备")
+                        .label(if busy {
+                            "同步中…"
+                        } else {
+                            "立即同步设备"
+                        })
                         .on_click(cx.listener(|view, _, _, cx| {
-                            match view.bridge.sync_account_devices() {
-                                Ok(count) => {
-                                    view.account_snapshot = view.bridge.account_snapshot();
-                                    view.refresh_snapshots(cx);
-                                    view.show_notice(
-                                        NoticeKind::Success,
-                                        format!("设备簿同步完成，共 {count} 台设备"),
-                                        cx,
-                                    );
-                                }
-                                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                            if view.account_busy {
+                                return;
                             }
+                            view.account_busy = true;
+                            cx.notify();
+                            let bridge = Arc::clone(&view.bridge);
+                            cx.spawn(async move |this, cx| {
+                                let res = cx
+                                    .background_executor()
+                                    .spawn(async move { bridge.sync_account_devices() })
+                                    .await;
+                                let _ = this.update(cx, |view, cx| {
+                                    view.account_busy = false;
+                                    match res {
+                                        Ok(count) => {
+                                            view.account_snapshot = view.bridge.account_snapshot();
+                                            view.refresh_snapshots(cx);
+                                            view.show_notice(
+                                                NoticeKind::Success,
+                                                format!("设备簿同步完成，共 {count} 台设备"),
+                                                cx,
+                                            );
+                                        }
+                                        Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                                    }
+                                });
+                            })
+                            .detach();
                         })),
                 ),
         )
@@ -435,9 +472,21 @@ fn render_local_node_identity_card(
         .into_any_element()
 }
 
-/// 统一执行账号登录或注册请求并刷新账号快照与设备簿。
+/// 统一异步执行账号登录或注册请求（提交前自动保存服务器地址，后台线程调用网络 I/O 绝不卡顿 UI）。
 pub(crate) fn submit_account_auth(view: &mut MainConsoleView, cx: &mut Context<MainConsoleView>) {
-    let server_url = effective_server_url(view);
+    if view.account_busy {
+        return;
+    }
+    let input_server = view.server_url_input.read(cx).value().trim().to_owned();
+    let server_url = if !input_server.is_empty() {
+        input_server
+    } else {
+        effective_server_url(view)
+    };
+    if !server_url.is_empty() && server_url != view.ui_prefs.server_url {
+        view.commit_ui_prefs_change(|prefs| prefs.server_url = server_url.clone(), cx);
+        view.account_snapshot.server_url = server_url.clone();
+    }
     let username = view
         .account_username_input
         .read(cx)
@@ -445,32 +494,49 @@ pub(crate) fn submit_account_auth(view: &mut MainConsoleView, cx: &mut Context<M
         .trim()
         .to_owned();
     let password = view.account_password_input.read(cx).value().to_string();
-    let result = if view.account_register_mode {
-        view.bridge
-            .register_account(&server_url, &username, &password)
-    } else {
-        view.bridge.login_account(&server_url, &username, &password)
-    };
-    match result {
-        Ok(snapshot) => {
-            view.account_snapshot = snapshot;
-            view.account_error = None;
-            view.refresh_snapshots(cx);
-            view.show_notice(
-                NoticeKind::Success,
-                if view.account_register_mode {
-                    "账号注册并登录成功"
+    let register_mode = view.account_register_mode;
+    let bridge = Arc::clone(&view.bridge);
+
+    view.account_busy = true;
+    view.account_error = None;
+    cx.notify();
+
+    cx.spawn(async move |this, cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                if register_mode {
+                    bridge.register_account(&server_url, &username, &password)
                 } else {
-                    "已登录自建服务器账号"
-                },
-                cx,
-            );
-        }
-        Err(err) => {
-            view.account_error = Some(err);
-            cx.notify();
-        }
-    }
+                    bridge.login_account(&server_url, &username, &password)
+                }
+            })
+            .await;
+        let _ = this.update(cx, |view, cx| {
+            view.account_busy = false;
+            match result {
+                Ok(snapshot) => {
+                    view.account_snapshot = snapshot;
+                    view.account_error = None;
+                    view.refresh_snapshots(cx);
+                    view.show_notice(
+                        NoticeKind::Success,
+                        if register_mode {
+                            "账号注册并登录成功"
+                        } else {
+                            "已登录自建服务器账号"
+                        },
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    view.account_error = Some(err);
+                    cx.notify();
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 /// 获取当前生效的自建服务器地址（优先界面偏好，其次账号快照）。
