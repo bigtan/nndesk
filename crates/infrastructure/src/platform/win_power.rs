@@ -37,13 +37,26 @@ pub trait SystemControlBackend: Send + Sync {
 
     /// 开启或关闭隐私防窥黑屏（Win32 `WM_SYSCOMMAND / SC_MONITORPOWER` 熄屏/唤醒）。
     fn set_privacy_screen(&self, enabled: bool) -> Result<(), InfraError>;
+
+    /// 开启或关闭宿主机默认音频输出设备的系统级静音，并返回变更前的原始静音状态。
+    /// 未覆写的自定义桩默认返回 `InfraError::Unsupported`（绝不假成功）。
+    fn set_host_audio_muted(&self, _muted: bool) -> Result<bool, InfraError> {
+        Err(InfraError::Unsupported {
+            feature: "host_audio_mute",
+            reason: "当前系统控制后端未实现宿主机扬声器静音控制".to_owned(),
+        })
+    }
 }
 
-/// 记录本适配器当前是否持有输入锁定或隐私黑屏状态，便于幂等恢复安全默认值。
+/// 记录本适配器当前是否持有输入锁定、隐私黑屏或宿主机扬声器静音接管状态，便于幂等恢复安全默认值。
 #[derive(Default)]
 struct SystemControlState {
     input_locked: bool,
     privacy_screen_enabled: bool,
+    /// 首次开启宿主机静音前读取到的原始物理静音态；用于断开或 `Drop` 时精确还原，绝不造成永久静音。
+    original_host_muted: Option<bool>,
+    /// 标记当前是否正处于本适配器开启的宿主机静音态，避免重复调用覆盖原始状态或多余触发系统调用。
+    host_audio_muted_active: bool,
 }
 
 /// 生产级系统电源与安全控制适配器：封装可注入后端、状态追踪与 RAII 安全回滚守卫。
@@ -125,6 +138,39 @@ impl SystemControlAdapter {
         Ok(())
     }
 
+    /// 可逆地开启或关闭宿主机默认扬声器静音，并返回变更前的静音状态：
+    /// - 首次开启静音（`muted = true`）时记住宿主机连接前的原始静音态 `original_host_muted`；
+    /// - 重复调用 `set_host_audio_muted(true)` 或在未静音状态下调用 `set_host_audio_muted(false)` 严格幂等且不覆写原态；
+    /// - 若会话结束前未手动关闭静音，`restore_safe_defaults()` / `SessionSystemControlGuard::drop` 自动恢复至原始静音态。
+    pub fn set_host_audio_muted(&self, muted: bool) -> Result<bool, InfraError> {
+        {
+            let guard = self.lock_state()?;
+            if muted && guard.host_audio_muted_active {
+                return Ok(true);
+            }
+            if !muted && !guard.host_audio_muted_active {
+                return Ok(false);
+            }
+        }
+
+        let previous = self.backend.set_host_audio_muted(muted)?;
+        let mut guard = self.lock_state()?;
+        if muted {
+            if guard.original_host_muted.is_none() {
+                guard.original_host_muted = Some(previous);
+            }
+            guard.host_audio_muted_active = true;
+        } else {
+            guard.host_audio_muted_active = false;
+            // 原态本就不静音时，手动关闭静音即已回到连接前状态，清空恢复记录；
+            // 原态原本就是静音时保留 `Some(true)`，以便退出会话时仍能恢复用户原有静音态。
+            if guard.original_host_muted == Some(false) {
+                guard.original_host_muted = None;
+            }
+        }
+        Ok(previous)
+    }
+
     /// 查询当前是否由本适配器处于输入锁定状态。
     pub fn is_remote_input_locked(&self) -> bool {
         self.state
@@ -141,6 +187,22 @@ impl SystemControlAdapter {
             .unwrap_or(false)
     }
 
+    /// 查询当前是否由本适配器开启了宿主机物理扬声器静音。
+    pub fn is_host_audio_muted(&self) -> bool {
+        self.state
+            .lock()
+            .map(|guard| guard.host_audio_muted_active)
+            .unwrap_or(false)
+    }
+
+    /// 返回首次静音前记录的宿主机原始静音状态（若尚未接管或已完整还原，则为 `None`）。
+    pub fn original_host_audio_muted(&self) -> Option<bool> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.original_host_muted)
+    }
+
     /// 立即锁定远端键鼠并返回 RAII `InputLockGuard`；离开作用域或 panic 展开时自动解除锁定。
     pub fn acquire_input_lock_guard(&self) -> Result<InputLockGuard, InfraError> {
         self.set_remote_input_locked(true)?;
@@ -150,20 +212,24 @@ impl SystemControlAdapter {
         })
     }
 
-    /// 构造绑定当前适配器的会话级 RAII 安全守卫，离开作用域时无条件解除输入锁定并关闭隐私黑屏。
+    /// 构造绑定当前适配器的会话级 RAII 安全守卫，离开作用域时无条件解除输入锁定、关闭隐私黑屏并还原宿主机扬声器原静音态。
     pub fn session_guard(&self) -> SessionSystemControlGuard {
         SessionSystemControlGuard {
             adapter: self.clone(),
         }
     }
 
-    /// 幂等恢复宿主机安全交互默认状态：若曾锁定键鼠或开启隐私黑屏，则逐项解除（单项失败不阻断其余恢复）。
+    /// 幂等恢复宿主机安全交互默认状态：逐项解除输入锁定、关闭隐私黑屏并恢复连接前宿主机静音态（单项失败不阻断其余恢复）。
     pub fn restore_safe_defaults(&self) -> Result<(), InfraError> {
-        let (need_unlock, need_wake) = {
+        let (need_unlock, need_wake, original_host_muted) = {
             let guard = self.lock_state()?;
-            (guard.input_locked, guard.privacy_screen_enabled)
+            (
+                guard.input_locked,
+                guard.privacy_screen_enabled,
+                guard.original_host_muted,
+            )
         };
-        if !need_unlock && !need_wake {
+        if !need_unlock && !need_wake && original_host_muted.is_none() {
             return Ok(());
         }
 
@@ -173,6 +239,19 @@ impl SystemControlAdapter {
         }
         if need_wake && let Err(err) = self.set_privacy_screen(false) {
             failures.push(format!("关闭隐私黑屏失败：{err}"));
+        }
+        if let Some(original_muted) = original_host_muted {
+            match self.backend.set_host_audio_muted(original_muted) {
+                Ok(_) => {
+                    if let Ok(mut guard) = self.lock_state() {
+                        guard.original_host_muted = None;
+                        guard.host_audio_muted_active = false;
+                    }
+                }
+                Err(err) => {
+                    failures.push(format!("恢复宿主机扬声器静音状态失败：{err}"));
+                }
+            }
         }
 
         if failures.is_empty() {
@@ -262,6 +341,10 @@ impl SystemControlBackend for WindowsSystemControlBackend {
     fn set_privacy_screen(&self, enabled: bool) -> Result<(), InfraError> {
         win_impl::set_monitor_privacy(enabled)
     }
+
+    fn set_host_audio_muted(&self, muted: bool) -> Result<bool, InfraError> {
+        win_impl::set_default_render_audio_muted(muted)
+    }
 }
 
 #[cfg(not(windows))]
@@ -293,6 +376,13 @@ impl SystemControlBackend for WindowsSystemControlBackend {
     fn set_privacy_screen(&self, _enabled: bool) -> Result<(), InfraError> {
         Err(unsupported_platform_error("privacy_screen"))
     }
+
+    fn set_host_audio_muted(&self, _muted: bool) -> Result<bool, InfraError> {
+        Err(InfraError::Unsupported {
+            feature: "host_audio_mute",
+            reason: "当前非 Windows 平台暂不支持宿主机物理扬声器静音控制".to_owned(),
+        })
+    }
 }
 
 #[cfg(not(windows))]
@@ -311,14 +401,24 @@ mod win_impl {
         Win32::{
             Foundation::{
                 CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS,
-                GetLastError, HANDLE, LUID,
+                GetLastError, HANDLE, LUID, RPC_E_CHANGED_MODE,
+            },
+            Media::Audio::{
+                Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole,
+                eRender,
             },
             Security::{
                 AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW,
                 SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES,
                 TOKEN_QUERY, TokenElevation,
             },
-            System::Threading::{GetCurrentProcess, OpenProcessToken},
+            System::{
+                Com::{
+                    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                    CoUninitialize,
+                },
+                Threading::{GetCurrentProcess, OpenProcessToken},
+            },
         },
         core::PCWSTR,
     };
@@ -647,6 +747,89 @@ mod win_impl {
             });
         }
         Ok(())
+    }
+
+    /// 线程局部 MTA COM 初始化守卫：仅当本次调用成功初始化 COM 时在离开作用域后配对释放，
+    /// 若调用线程已处于 STA（`RPC_E_CHANGED_MODE`）则复用既有套间且绝不误调用 `CoUninitialize`。
+    struct ComInitGuard {
+        should_uninit: bool,
+    }
+
+    impl ComInitGuard {
+        fn init_mta() -> Result<Self, InfraError> {
+            // SAFETY: 按线程初始化 MTA COM 套间，仅在 `hr.is_ok()` 时登记配对释放。
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if hr.is_ok() {
+                Ok(Self {
+                    should_uninit: true,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self {
+                    should_uninit: false,
+                })
+            } else {
+                Err(InfraError::SystemControl {
+                    action: "host_audio_mute",
+                    reason: format!("初始化线程 COM（COINIT_MULTITHREADED）失败：HRESULT={hr:?}"),
+                })
+            }
+        }
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                // SAFETY: 仅在与成功的 `CoInitializeEx` 配对释放时调用，所有 COM 接口已先于本守卫释放。
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    /// 通过 WASAPI `IMMDeviceEnumerator` -> `GetDefaultAudioEndpoint(eRender, eConsole)` ->
+    /// `Activate::<IAudioEndpointVolume>` 读取当前静音状态并应用 `muted`，返回变更前的原始静音状态。
+    pub(super) fn set_default_render_audio_muted(muted: bool) -> Result<bool, InfraError> {
+        let _com_guard = ComInitGuard::init_mta()?;
+        // 将所有 COM 对象限定在内层作用域，确保其 Release 严格早于 `_com_guard` 的 `CoUninitialize()`。
+        {
+            // SAFETY: COM 已在本线程就绪，`MMDeviceEnumerator` 为 Windows 标准系统 CLSID。
+            let enumerator: IMMDeviceEnumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(
+                    |err| InfraError::SystemControl {
+                        action: "host_audio_mute",
+                        reason: format!("创建 WASAPI IMMDeviceEnumerator 失败：{err}"),
+                    },
+                )?;
+            // SAFETY: 查询默认控制台渲染（扬声器）端点。
+            let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.map_err(
+                |err| InfraError::SystemControl {
+                    action: "host_audio_mute",
+                    reason: format!(
+                        "获取默认音频播放设备失败（宿主机可能未连接音频输出设备）：{err}"
+                    ),
+                },
+            )?;
+            // SAFETY: 激活默认输出设备的 `IAudioEndpointVolume` 接口。
+            let volume: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }
+                .map_err(|err| InfraError::SystemControl {
+                    action: "host_audio_mute",
+                    reason: format!("激活 IAudioEndpointVolume 端点音量控制失败：{err}"),
+                })?;
+            // SAFETY: 读取变更前的原始物理静音态，供上层适配器记住以便断开自动还原。
+            let previous = unsafe { volume.GetMute() }
+                .map_err(|err| InfraError::SystemControl {
+                    action: "host_audio_mute",
+                    reason: format!("读取宿主机当前扬声器静音状态失败：{err}"),
+                })?
+                .as_bool();
+            // SAFETY: 仅修改静音开关，不改动宿主机音量滑块大小。
+            unsafe { volume.SetMute(muted, ptr::null()) }.map_err(|err| {
+                InfraError::SystemControl {
+                    action: "host_audio_mute",
+                    reason: format!("设置宿主机扬声器静音（muted={muted}）失败：{err}"),
+                }
+            })?;
+            Ok(previous)
+        }
     }
 
     /// 将 Rust 字符串编码为以 NUL 结尾的 UTF-16 宽字符切片。

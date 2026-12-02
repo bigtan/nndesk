@@ -6,7 +6,10 @@
 
 use std::{
     error::Error,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nndesk_application::{AppError, RemotePowerAction};
@@ -18,10 +21,12 @@ type TestResult = Result<(), Box<dyn Error>>;
 #[derive(Default)]
 struct RecordingSystemControlBackend {
     events: Mutex<Vec<String>>,
+    host_muted: AtomicBool,
     fail_lock_input_enable: bool,
     fail_lock_input_disable: bool,
     fail_send_sas: bool,
     fail_shutdown: bool,
+    fail_host_audio_mute: bool,
 }
 
 impl RecordingSystemControlBackend {
@@ -91,6 +96,18 @@ impl SystemControlBackend for RecordingSystemControlBackend {
 
     fn set_privacy_screen(&self, enabled: bool) -> Result<(), InfraError> {
         self.record(format!("privacy_screen:{enabled}"))
+    }
+
+    fn set_host_audio_muted(&self, muted: bool) -> Result<bool, InfraError> {
+        if self.fail_host_audio_mute {
+            return Err(InfraError::Unsupported {
+                feature: "host_audio_mute",
+                reason: "模拟平台不支持扬声器静音控制".to_owned(),
+            });
+        }
+        let previous = self.host_muted.swap(muted, Ordering::SeqCst);
+        self.record(format!("host_audio_muted:{muted}"))?;
+        Ok(previous)
     }
 }
 
@@ -237,5 +254,125 @@ fn session_control_guard_restores_input_lock_and_privacy_screen_resiliently() ->
             "privacy_screen:false",
         ]
     );
+    Ok(())
+}
+
+/// 验证宿主机扬声器静音首次开启记住原态、重复调用幂等、手动关闭后恢复并清空接管状态。
+#[test]
+fn host_audio_mute_remembers_original_is_idempotent_and_unmutes_cleanly() -> TestResult {
+    let backend = Arc::new(RecordingSystemControlBackend::default());
+    let adapter = SystemControlAdapter::with_backend(backend.clone());
+
+    // 首次开启静音：记住原本未静音（false）。
+    assert!(!adapter.set_host_audio_muted(true)?);
+    assert!(adapter.is_host_audio_muted());
+    assert_eq!(adapter.original_host_audio_muted(), Some(false));
+    assert!(backend.host_muted.load(Ordering::SeqCst));
+
+    // 重复开启静音必须严格幂等：不触发多余后端调用，且绝不覆写已记录的原始状态。
+    assert!(adapter.set_host_audio_muted(true)?);
+    assert_eq!(adapter.original_host_audio_muted(), Some(false));
+    assert_eq!(backend.snapshot()?, vec!["host_audio_muted:true"]);
+
+    // 手动关闭静音：取消宿主机静音并清空原态记录。
+    assert!(adapter.set_host_audio_muted(false)?);
+    assert!(!adapter.is_host_audio_muted());
+    assert_eq!(adapter.original_host_audio_muted(), None);
+    assert!(!backend.host_muted.load(Ordering::SeqCst));
+
+    // 重复关闭静音保持幂等，不触发多余底层调用。
+    assert!(!adapter.set_host_audio_muted(false)?);
+    assert_eq!(
+        backend.snapshot()?,
+        vec!["host_audio_muted:true", "host_audio_muted:false"]
+    );
+
+    // 后端不支持时必须如实透传 `Unsupported` 错误且不脏写状态。
+    let unsupported_backend = Arc::new(RecordingSystemControlBackend {
+        fail_host_audio_mute: true,
+        ..Default::default()
+    });
+    let unsupported_adapter = SystemControlAdapter::with_backend(unsupported_backend);
+    let err = unsupported_adapter
+        .set_host_audio_muted(true)
+        .err()
+        .ok_or("不支持的后端必须返回错误")?;
+    assert!(matches!(err, InfraError::Unsupported { .. }));
+    assert!(!unsupported_adapter.is_host_audio_muted());
+    assert_eq!(unsupported_adapter.original_host_audio_muted(), None);
+    Ok(())
+}
+
+/// 验证 `SessionSystemControlGuard::drop()` 自动将宿主机恢复至连接前原始静音态（涵盖原本未静音与原本已静音两种场景）。
+#[test]
+fn host_audio_mute_drop_guard_restores_original_state_on_exit() -> TestResult {
+    // 场景 1：连接前宿主机未静音（false），会话开启静音后直接断开 -> 自动解除静音，绝不永久静音。
+    let unmuted_backend = Arc::new(RecordingSystemControlBackend::default());
+    let unmuted_adapter = SystemControlAdapter::with_backend(unmuted_backend.clone());
+    {
+        let _guard = unmuted_adapter.session_guard();
+        assert!(!unmuted_adapter.set_host_audio_muted(true)?);
+        assert!(unmuted_adapter.set_host_audio_muted(true)?);
+        assert!(unmuted_backend.host_muted.load(Ordering::SeqCst));
+    }
+    assert!(!unmuted_backend.host_muted.load(Ordering::SeqCst));
+    assert!(!unmuted_adapter.is_host_audio_muted());
+    assert_eq!(unmuted_adapter.original_host_audio_muted(), None);
+    assert_eq!(
+        unmuted_backend.snapshot()?,
+        vec!["host_audio_muted:true", "host_audio_muted:false"]
+    );
+    // 二次恢复严格幂等。
+    unmuted_adapter.restore_safe_defaults()?;
+    assert_eq!(unmuted_backend.snapshot()?.len(), 2);
+
+    // 场景 2：连接前宿主机本就静音（true），会话接管后即使中途取消静音，退出时仍自动恢复原静音态（true）。
+    let premuted_backend = Arc::new(RecordingSystemControlBackend {
+        host_muted: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let premuted_adapter = SystemControlAdapter::with_backend(premuted_backend.clone());
+    {
+        let _guard = premuted_adapter.session_guard();
+        assert!(premuted_adapter.set_host_audio_muted(true)?);
+        assert_eq!(premuted_adapter.original_host_audio_muted(), Some(true));
+        assert!(premuted_adapter.set_host_audio_muted(false)?);
+        assert!(!premuted_backend.host_muted.load(Ordering::SeqCst));
+    }
+    assert!(premuted_backend.host_muted.load(Ordering::SeqCst));
+    assert!(!premuted_adapter.is_host_audio_muted());
+    assert_eq!(premuted_adapter.original_host_audio_muted(), None);
+    assert_eq!(
+        premuted_backend.snapshot()?,
+        vec![
+            "host_audio_muted:true",
+            "host_audio_muted:false",
+            "host_audio_muted:true",
+        ]
+    );
+    Ok(())
+}
+
+/// 验证即使其他安全项恢复失败，`restore_safe_defaults()` 仍强制还原宿主机原始静音态。
+#[test]
+fn restore_safe_defaults_still_restores_host_audio_mute_on_partial_failure() -> TestResult {
+    let backend = Arc::new(RecordingSystemControlBackend {
+        fail_lock_input_disable: true,
+        ..Default::default()
+    });
+    let adapter = SystemControlAdapter::with_backend(backend.clone());
+    adapter.set_remote_input_locked(true)?;
+    adapter.set_privacy_screen(true)?;
+    adapter.set_host_audio_muted(true)?;
+
+    let err = adapter
+        .restore_safe_defaults()
+        .err()
+        .ok_or("输入锁解锁失败时应汇总报错")?;
+    assert!(matches!(AppError::from(err), AppError::Internal(_)));
+    assert!(!backend.host_muted.load(Ordering::SeqCst));
+    assert!(!adapter.is_host_audio_muted());
+    assert_eq!(adapter.original_host_audio_muted(), None);
+    assert!(!adapter.is_privacy_screen_enabled());
     Ok(())
 }

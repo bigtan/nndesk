@@ -87,6 +87,13 @@ pub enum InfraError {
         reason: String,
     },
 
+    /// 当前平台或后端不支持该基础设施能力。
+    #[error("当前平台或后端不支持该能力（{feature}）：{reason}")]
+    Unsupported {
+        feature: &'static str,
+        reason: String,
+    },
+
     /// Tokio 阻塞线程池任务异常中止。
     #[error("后台存储任务异常终止：{reason}")]
     TaskJoin { reason: String },
@@ -123,6 +130,7 @@ impl From<InfraError> for AppError {
             InfraError::InvalidInput { .. } => AppError::InvalidState(error.to_string()),
             InfraError::VirtualDisplay { .. } => AppError::Media(error.to_string()),
             InfraError::PermissionDenied { .. } => AppError::PermissionDenied(error.to_string()),
+            InfraError::Unsupported { .. } => AppError::InvalidState(error.to_string()),
             InfraError::SystemControl { .. } => AppError::Internal(error.to_string()),
             InfraError::StorageIo { .. }
             | InfraError::Database { .. }
