@@ -464,6 +464,9 @@ impl HostSessionOrchestrator {
             ControlMessage::LockRemoteInput { .. } => {
                 require_full_control(entry.record.granted_mode, "锁定远端键鼠")
             }
+            ControlMessage::MuteHostAudio { .. } => {
+                require_full_control(entry.record.granted_mode, "切换被控端物理扬声器静音")
+            }
             ControlMessage::PowerAction(_) => {
                 require_full_control(entry.record.granted_mode, "执行远端电源或安全组合键动作")
             }

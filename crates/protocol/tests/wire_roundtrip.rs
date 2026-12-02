@@ -223,6 +223,8 @@ fn control_messages_roundtrip_stream_framing_and_cursor_validation() {
         ControlMessage::InputReliable(ReliableInputEvent::ReleaseAllModifiers),
         ControlMessage::ClipboardUpdate(ClipboardPayload::Text("NNDesk".to_owned())),
         ControlMessage::PowerAction(RemotePowerAction::SendCtrlAltDel),
+        ControlMessage::MuteHostAudio { muted: true },
+        ControlMessage::MuteHostAudio { muted: false },
         ControlMessage::SessionClosing {
             reason: "user exit".to_owned(),
         },

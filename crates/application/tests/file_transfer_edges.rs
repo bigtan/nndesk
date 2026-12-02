@@ -333,6 +333,7 @@ async fn host_filters_expired_pin_and_blocks_all_view_only_mutations() {
         ControlMessage::RestoreDisplays,
         ControlMessage::PrivacyScreen { enabled: true },
         ControlMessage::LockRemoteInput { locked: true },
+        ControlMessage::MuteHostAudio { muted: true },
         ControlMessage::PowerAction(RemotePowerAction::LockScreen),
         ControlMessage::ClipboardUpdate(ClipboardPayload::Text("blocked".to_owned())),
     ];
@@ -355,4 +356,105 @@ async fn host_filters_expired_pin_and_blocks_all_view_only_mutations() {
         .expect("disconnect ok")
     );
     assert!(host.active_sessions().is_empty());
+}
+
+#[tokio::test]
+async fn host_allows_mute_host_audio_for_full_control_session() {
+    let viewer_id = EndpointIdentity::parse("nndesk_mute_viewer_0123456789").expect("valid");
+    let host_id = EndpointIdentity::parse("nndesk_mute_host_0123456789").expect("valid");
+    let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
+
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: "mute-host".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: CodecCapabilities::baseline(),
+                displays: vec![DisplayDescriptor {
+                    id: 0,
+                    name: "Primary".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    x: 0,
+                    y: 0,
+                    is_primary: true,
+                    is_virtual: false,
+                    scale_percent: 100,
+                }],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("host"),
+    );
+
+    let now = Utc::now();
+    let pin = host
+        .rotate_temporary_pin([9, 8, 7, 6, 5, 4, 3, 2], now, 300, false)
+        .expect("pin");
+    let host_c = Arc::clone(&host);
+    let ep_c = Arc::clone(&host_ep);
+    let host_task = tokio::spawn(async move {
+        let incoming = ep_c.accept().await.expect("accept");
+        host_c
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+            .expect("connected")
+    });
+
+    let viewer = ViewerSessionOrchestrator::new(
+        viewer_ep,
+        host_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer");
+    viewer
+        .connect(
+            ViewerConnectRequest {
+                target: PeerAddress::from_endpoint(host_id),
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin.code().as_bytes().to_vec(),
+                capabilities: CodecCapabilities::baseline(),
+                client_name: "FC".to_owned(),
+                client_os: DeviceOs::Windows,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+        )
+        .await
+        .expect("viewer connected");
+    let record = host_task.await.expect("record");
+
+    let mut injector = NoopInjector;
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::MuteHostAudio { muted: true },
+        &mut injector,
+    )
+    .expect("FullControl must allow MuteHostAudio(true)");
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::MuteHostAudio { muted: false },
+        &mut injector,
+    )
+    .expect("FullControl must allow MuteHostAudio(false)");
+
+    let _ = host
+        .disconnect_session(
+            record.session_id,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
 }

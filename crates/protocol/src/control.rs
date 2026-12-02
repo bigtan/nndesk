@@ -213,6 +213,10 @@ pub enum ControlMessage {
         client_ts_us: u64,
         host_rx_us: u64,
     },
+    /// 切换被控端宿主机物理扬声器静音状态（仅控制被控端本机外放，不影响主控端收听静音）。
+    MuteHostAudio {
+        muted: bool,
+    },
 }
 
 /// 将 `ControlMessage` 编码为带 4 字节大端长度前缀的线缆帧，并强制检查上限。
