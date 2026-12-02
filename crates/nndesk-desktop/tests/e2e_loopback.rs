@@ -233,6 +233,7 @@ async fn real_iroh_and_codec_e2e_loopback_full_pipeline() {
         }],
         download_dir: download_dir.clone(),
         prefer_hardware_encoder: true,
+        prefer_vram_zero_copy: false,
         enable_audio_capture: false,
         capturer_builder: Arc::new(|_, _| {
             Ok(Box::new(AnimatedPatternCapturer::new(
@@ -453,9 +454,35 @@ async fn desktop_runtime_persists_identity_and_settings_in_isolated_root() {
     let layout = DataDirLayout::from_root(temp.path()).expect("layout");
     let handle = tokio::runtime::Handle::current();
 
+    // 预置空虚拟屏恢复状态文件，验证 DesktopRuntime 启动时正确绑定 state_path 并自动清理残留。
+    let vdisp_state_path = nndesk_infrastructure::virtual_display_state_path(layout.root());
+    std::fs::create_dir_all(layout.root()).expect("create layout root");
+    std::fs::write(
+        &vdisp_state_path,
+        format!(
+            r#"{{"schema_version":{},"active_handles":[],"baseline_snapshot":null}}"#,
+            nndesk_infrastructure::VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION
+        ),
+    )
+    .expect("seed empty vdisp state");
+    assert!(vdisp_state_path.exists());
+
     let rt1 = DesktopRuntime::start(handle.clone(), layout.clone(), true)
         .await
         .expect("start desktop runtime 1");
+    assert!(
+        !vdisp_state_path.exists(),
+        "DesktopRuntime 启动后必须经 SystemVirtualDisplayPort::with_state_file 清理残留状态文件"
+    );
+    let prod_deps = HostRuntimeDeps::production(
+        Arc::clone(&rt1.endpoint),
+        Arc::clone(&rt1.host_orchestrator),
+        Arc::clone(&rt1.file_transfer),
+        None,
+        Vec::new(),
+        layout.root().join("downloads"),
+    );
+    assert_eq!(prod_deps.prefer_vram_zero_copy, cfg!(windows));
     let id1 = rt1.endpoint.local_endpoint_id();
     let pin1 = rt1.temporary_pin();
     assert_eq!(pin1.len(), 6);

@@ -165,6 +165,7 @@ async fn host_capture_access_denied_propagates_failed_phase_and_uac_warning() {
         displays: vec![],
         download_dir: temp.path().join("downloads"),
         prefer_hardware_encoder: false,
+        prefer_vram_zero_copy: false,
         enable_audio_capture: false,
         capturer_builder: Arc::new(|_, _| {
             Err(nndesk_application::AppError::Media(

@@ -15,9 +15,7 @@ use nndesk_application::{
     },
 };
 use nndesk_domain::{AccessMode, SessionId, StreamProfile};
-use nndesk_media::{
-    CpalAudioCapturer, EncoderFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
-};
+use nndesk_media::{CpalAudioCapturer, FrameBufferPool, HostMediaConfig, HostMediaRunner};
 use nndesk_protocol::DatagramPacket;
 use nndesk_transport::{AbrController, AbrSample, IrohPeerTransport};
 use tokio::task::JoinHandle;
@@ -25,7 +23,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
-    host_bulk::spawn_bulk_rx_task, host_service::HostRuntimeDeps, shared_peer::now_unix_us,
+    host_bulk::spawn_bulk_rx_task,
+    host_service::{HostRuntimeDeps, start_host_media_runner},
+    shared_peer::now_unix_us,
 };
 
 /// 单个正在推流的入站会话后台运行句柄，保证断开、顶替或整机退出时彻底回收媒体线程与全部任务。
@@ -101,7 +101,6 @@ pub async fn spawn_session_pumps(
 ) -> Result<RunningHostSession, AppError> {
     let session_cancel = parent_cancel.child_token();
     let pool = FrameBufferPool::new(4, 16 * 1024 * 1024);
-    let capturer = (deps.capturer_builder)(record.negotiated.display_id, pool.clone())?;
     let enc_cfg = EncoderConfig {
         width: record.negotiated.width,
         height: record.negotiated.height,
@@ -111,11 +110,6 @@ pub async fn spawn_session_pumps(
         color_depth: record.negotiated.color_depth,
         intra_refresh: true,
     };
-    let (_, encoder) = EncoderFactory::create(
-        record.negotiated.selected_codec,
-        enc_cfg.clone(),
-        deps.prefer_hardware_encoder,
-    )?;
     let media_config = HostMediaConfig {
         initial_display_id: record.negotiated.display_id,
         target_fps: record.negotiated.target_fps,
@@ -123,7 +117,14 @@ pub async fn spawn_session_pumps(
         encoded_queue_depth: 4,
         cursor_queue_depth: 16,
     };
-    let runner = HostMediaRunner::spawn(capturer, encoder, media_config, Some(pool))?;
+    let runner = start_host_media_runner(
+        deps,
+        record.negotiated.selected_codec,
+        enc_cfg.clone(),
+        media_config,
+        pool,
+    )
+    .await?;
     runner.request_idr();
     let encoded_rx = runner.encoded_receiver().clone();
     let cursor_rx = runner.cursor_receiver().clone();

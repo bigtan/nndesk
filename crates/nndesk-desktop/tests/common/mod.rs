@@ -221,6 +221,7 @@ pub async fn setup_real_host(download_dir: PathBuf, policy: AccessPolicy) -> Rea
         }],
         download_dir,
         prefer_hardware_encoder: false,
+        prefer_vram_zero_copy: false,
         enable_audio_capture: false,
         capturer_builder: Arc::new(|_, _| Ok(Box::new(PatternCapturer::new()))),
         injector_builder: Arc::new(move |_| {

@@ -119,6 +119,7 @@ impl AcceptanceLoopbackHost {
                 download_dir,
             );
             if use_synthetic_fallback {
+                deps.prefer_vram_zero_copy = false;
                 deps.enable_audio_capture = false;
                 deps.capturer_builder =
                     Arc::new(|_, _| Ok(Box::new(AcceptanceDesktopCapturer::new(1280, 720))));

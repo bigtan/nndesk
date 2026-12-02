@@ -26,7 +26,7 @@ use nndesk_domain::{DeviceId, EndpointIdentity, SessionId};
 use nndesk_infrastructure::{
     DataDirLayout, EncryptedSecretVault, NodeIdentityStore, SqliteDeviceRepository,
     SystemClipboardPort, SystemVirtualDisplayPort, TomlSettingsStore, UdpWakeOnLanPort,
-    UnattendedPasswordStore,
+    UnattendedPasswordStore, virtual_display_state_path,
 };
 use nndesk_media::{CaptureFactory, CodecProbeReport, probe_local_codecs};
 use nndesk_transport::{
@@ -97,7 +97,13 @@ impl DesktopRuntime {
 
         let clipboard = Arc::new(SystemClipboardPort::system());
         let wol = Arc::new(UdpWakeOnLanPort::new());
-        let virtual_display = Arc::new(SystemVirtualDisplayPort::new());
+        let virtual_display = Arc::new(SystemVirtualDisplayPort::with_state_file(
+            virtual_display_state_path(layout.root()),
+        ));
+        // 若上次异常崩溃遗留了虚拟显示器持久化基线状态，启动时立即幂等还原物理屏拓扑；无状态文件时为空操作。
+        if let Err(err) = virtual_display.restore_all() {
+            warn!("启动自检还原历史虚拟显示器状态失败：{err}");
+        }
 
         // 编解码与显示器探测在 Windows 上会以 MTA 初始化线程 COM，必须隔离在后台阻塞线程执行，
         // 绝不污染主线程 COM 套间（GPUI / Win32 OleInitialize 强制要求主线程为 STA）。

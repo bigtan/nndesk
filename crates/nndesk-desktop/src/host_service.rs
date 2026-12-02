@@ -14,13 +14,16 @@ use chrono::Utc;
 use nndesk_application::{
     AppError, ControlMessage, FileTransferService, HostSessionOrchestrator, ShutdownDeadline,
     ports::{
-        media::{DisplayInfo, InputInjector, ScreenCapturer},
+        media::{DisplayInfo, EncoderConfig, InputInjector, ScreenCapturer},
         system::ClipboardPort,
         transport::PeerTransport,
     },
 };
-use nndesk_domain::SessionId;
-use nndesk_media::{CaptureFactory, FrameBufferPool, InputInjectorFactory};
+use nndesk_domain::{SessionId, VideoCodecKind};
+use nndesk_media::{
+    CaptureFactory, EncoderFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
+    InputInjectorFactory,
+};
 use nndesk_transport::{IrohPeerTransport, IrohTransportEndpoint};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -50,13 +53,14 @@ pub struct HostRuntimeDeps {
     pub displays: Vec<DisplayInfo>,
     pub download_dir: PathBuf,
     pub prefer_hardware_encoder: bool,
+    pub prefer_vram_zero_copy: bool,
     pub enable_audio_capture: bool,
     pub capturer_builder: CapturerBuilder,
     pub injector_builder: InjectorBuilder,
 }
 
 impl HostRuntimeDeps {
-    /// 构造默认生产环境被控端依赖（真实 DXGI 屏幕采集 + Windows SendInput 注入 + 硬件 MFT 优先编码）。
+    /// 构造默认生产环境被控端依赖（Windows 优先 VRAM 零拷贝采集+硬件 MFT 编码 + SendInput 注入）。
     pub fn production(
         endpoint: Arc<IrohTransportEndpoint>,
         orchestrator: Arc<HostSessionOrchestrator>,
@@ -73,6 +77,7 @@ impl HostRuntimeDeps {
             displays,
             download_dir,
             prefer_hardware_encoder: true,
+            prefer_vram_zero_copy: cfg!(windows),
             enable_audio_capture: true,
             capturer_builder: Arc::new(|display_id, pool| {
                 CaptureFactory::create(Some(display_id), pool).map(|(_, cap)| cap)
@@ -80,6 +85,59 @@ impl HostRuntimeDeps {
             injector_builder: Arc::new(InputInjectorFactory::create),
         }
     }
+}
+
+/// 在后台阻塞线程拉起被控端采集与编码运行器：Windows 生产路径优先采用 `HostMediaRunner::spawn_vram_zero_copy`，
+/// 硬件编码器或共享 DXGI 不可用时透明回退至 `capturer_builder` + `EncoderFactory` 标准管线。
+pub(crate) async fn start_host_media_runner(
+    deps: &HostRuntimeDeps,
+    codec: VideoCodecKind,
+    enc_cfg: EncoderConfig,
+    media_config: HostMediaConfig,
+    pool: FrameBufferPool,
+) -> Result<HostMediaRunner, AppError> {
+    let prefer_hw = deps.prefer_hardware_encoder;
+    let prefer_vram = deps.prefer_vram_zero_copy;
+    let capturer_builder = Arc::clone(&deps.capturer_builder);
+    tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        if prefer_vram && prefer_hw {
+            match nndesk_media::MfHardwareEncoder::new(codec, enc_cfg.clone()) {
+                Ok(hw_encoder) => {
+                    match HostMediaRunner::spawn_vram_zero_copy(
+                        hw_encoder,
+                        media_config.clone(),
+                        pool.clone(),
+                    ) {
+                        Ok(runner) => {
+                            info!(
+                                ?codec,
+                                width = enc_cfg.width,
+                                height = enc_cfg.height,
+                                fps = enc_cfg.target_fps,
+                                "被控端已启用 Windows VRAM 零拷贝采集硬编管线"
+                            );
+                            return Ok(runner);
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Windows VRAM 零拷贝管线启动失败，透明回退标准采集编码路径：{err}"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!("Media Foundation 硬件编码器初始化失败，回退标准编码工厂路径：{err}");
+                }
+            }
+        }
+
+        let capturer = (capturer_builder)(media_config.initial_display_id, pool.clone())?;
+        let (_, encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
+        HostMediaRunner::spawn(capturer, encoder, media_config, Some(pool))
+    })
+    .await
+    .map_err(|err| AppError::Internal(format!("后台启动被控端媒体管线任务异常终止：{err}")))?
 }
 
 /// 后台运行中的被控端监听与多会话媒体服务。
