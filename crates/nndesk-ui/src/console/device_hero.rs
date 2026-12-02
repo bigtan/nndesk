@@ -19,7 +19,7 @@ use crate::{
     console::{MainConsoleView, NoticeKind},
     theme::{
         ThemeTokens,
-        ui_popup::{menu_item_row, popup_surface},
+        ui_popup::{menu_item_row, popup_divider, popup_surface},
     },
 };
 
@@ -36,7 +36,8 @@ pub fn render_hero_card(
     let device_id = device.id;
     let has_wol = device.wol.is_some();
     let profile_for_hero = default_profile.clone();
-    let profile_for_view = default_profile;
+    let profile_for_view = default_profile.clone();
+    let profile_for_more = default_profile;
 
     let cta_label = if online {
         "进入桌面"
@@ -277,14 +278,20 @@ pub fn render_hero_card(
                 )),
         )
         .when(view.more_actions_open, |card| {
-            card.child(render_more_actions_popover(device_id, theme, cx))
+            card.child(render_more_actions_popover(
+                device_id,
+                profile_for_more,
+                theme,
+                cx,
+            ))
         })
         .into_any_element()
 }
 
-/// 渲染第 5 格 `⊞ 更多` 动作弹层（锁屏 / 唤醒 / 重启）。
+/// 渲染第 5 格 `⊞ 更多` 实用设备操作菜单（文件传输 / 观看模式 / 终端 / 端口映射 / WoL / 重启 / 关机）。
 fn render_more_actions_popover(
     device_id: nndesk_domain::DeviceId,
+    default_profile: StreamProfile,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
@@ -295,34 +302,94 @@ fn render_more_actions_popover(
         .bottom(px(52.0))
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(
-            popup_surface(theme, px(208.0))
+            popup_surface(theme, px(216.0))
                 .child(
                     menu_item_row(
-                        "hero-more-lock",
+                        "hero-more-files",
                         theme,
-                        IconName::Shield,
-                        "锁定远端屏幕",
+                        IconName::FolderOpen,
+                        "文件传输",
                         None,
                         false,
                         false,
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.more_actions_open = false;
-                        match view
-                            .bridge
-                            .send_power_action(device_id, RemotePowerAction::LockScreen)
-                        {
-                            Ok(()) => view.show_notice(NoticeKind::Info, "已发送远端锁屏指令", cx),
+                        view.open_file_drawer(device_id, cx);
+                    })),
+                )
+                .child(
+                    menu_item_row(
+                        "hero-more-viewonly",
+                        theme,
+                        IconName::Eye,
+                        "观看模式",
+                        None,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.more_actions_open = false;
+                        view.launch_device_session(
+                            device_id,
+                            AccessMode::ViewOnly,
+                            default_profile.clone(),
+                            None,
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    menu_item_row(
+                        "hero-more-terminal",
+                        theme,
+                        IconName::SquareTerminal,
+                        "终端",
+                        None,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.more_actions_open = false;
+                        match view.bridge.open_terminal(device_id) {
+                            Ok(()) => view.show_notice(
+                                NoticeKind::Success,
+                                "已通过独立 QUIC 批量流打开远端终端",
+                                cx,
+                            ),
                             Err(err) => view.show_notice(NoticeKind::Error, err, cx),
                         }
                     })),
                 )
                 .child(
                     menu_item_row(
+                        "hero-more-port",
+                        theme,
+                        IconName::Network,
+                        "端口映射",
+                        None,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.more_actions_open = false;
+                        match view.bridge.open_port_forward(device_id) {
+                            Ok(()) => view.show_notice(
+                                NoticeKind::Info,
+                                "端口映射面板已打开：支持 TCP/UDP 经 Iroh 安全转发",
+                                cx,
+                            ),
+                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                        }
+                    })),
+                )
+                .child(popup_divider(theme))
+                .child(
+                    menu_item_row(
                         "hero-more-wol",
                         theme,
                         IconName::Wifi,
-                        "发送 WoL 唤醒",
+                        "远程开机 (WoL)",
                         None,
                         false,
                         false,
@@ -341,8 +408,8 @@ fn render_more_actions_popover(
                     menu_item_row(
                         "hero-more-restart",
                         theme,
-                        IconName::Power,
-                        "重启远端主机…",
+                        IconName::RotateCw,
+                        "重启",
                         None,
                         false,
                         true,
@@ -355,6 +422,29 @@ fn render_more_actions_popover(
                         {
                             Ok(()) => {
                                 view.show_notice(NoticeKind::Info, "已向远端下发重启请求", cx)
+                            }
+                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                        }
+                    })),
+                )
+                .child(
+                    menu_item_row(
+                        "hero-more-shutdown",
+                        theme,
+                        IconName::Power,
+                        "关机",
+                        None,
+                        false,
+                        true,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.more_actions_open = false;
+                        match view
+                            .bridge
+                            .send_power_action(device_id, RemotePowerAction::Shutdown)
+                        {
+                            Ok(()) => {
+                                view.show_notice(NoticeKind::Info, "已向远端下发关机请求", cx)
                             }
                             Err(err) => view.show_notice(NoticeKind::Error, err, cx),
                         }

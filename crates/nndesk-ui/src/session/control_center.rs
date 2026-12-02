@@ -181,7 +181,7 @@ fn render_main_entry(
         ControlCenterEntry::VirtualDisplay => (
             "cc-item-vdisplay",
             IconName::MonitorPlay,
-            "超级屏",
+            "显示器 / 超级屏",
             Some("›"),
             false,
         ),

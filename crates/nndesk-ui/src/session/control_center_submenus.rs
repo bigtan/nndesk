@@ -1,15 +1,19 @@
-//! 控制中心左侧二级级联子菜单面板（宽 `236px`），覆盖超级屏、画质、窗口、声音、安全、外设、工具与更多。
+//! 控制中心左侧二级级联子菜单面板：去商业化实用分层，覆盖显示器/超级屏、画质、窗口、声音、安全、外设、工具与更多。
+//!
+//! `画质` 分段子菜单拆离至 `control_center_quality.rs`，保持单文件简洁高内聚。
 //!
 //! @author kongweiguang
 
-use gpui_kit::{AnyElement, Context, prelude::*, px};
+use gpui_kit::{AnyElement, Context, SharedString, prelude::*, px};
 use nndesk_application::{IdrReason, RemotePowerAction, ports::media::VirtualDisplaySpec};
-use nndesk_domain::{
-    ChromaSubsampling, ColorDepth, CursorMode, QualityPreset, StreamProfile, VideoCodecKind,
-};
+use nndesk_domain::{AccessMode, CursorMode};
 
 use crate::{
-    session::{RemoteSessionView, control_center::ControlCenterEntry, video_canvas::ScaleMode},
+    session::{
+        RemoteSessionView, control_center::ControlCenterEntry,
+        control_center_quality::render_quality_submenu, topbar::display_tab_label,
+        video_canvas::ScaleMode,
+    },
     theme::{
         ThemeTokens,
         ui_popup::{popup_divider, popup_surface, submenu_group_title, submenu_option_row},
@@ -23,138 +27,20 @@ pub fn render_submenu(
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    let mut panel = popup_surface(theme, theme.metrics.cc_submenu_width).p(px(8.0));
+    let width = if entry == ControlCenterEntry::Quality {
+        px(268.0)
+    } else {
+        theme.metrics.cc_submenu_width
+    };
+    let mut panel = popup_surface(theme, width).p(px(8.0));
     let profile = &view.snapshot.profile;
 
     match entry {
         ControlCenterEntry::VirtualDisplay => {
-            let has_virtual = view.snapshot.displays.iter().any(|d| d.is_virtual);
-            panel = panel
-                .child(submenu_group_title(theme, "虚拟显示器与分辨率匹配"))
-                .child(
-                    submenu_option_row(
-                        "sub-vd-match",
-                        theme,
-                        "匹配本机分辨率 (2560×1440)",
-                        has_virtual,
-                        false,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.request_virtual_display(
-                            VirtualDisplaySpec {
-                                width: 2560,
-                                height: 1440,
-                                refresh_hz: 144,
-                                make_primary: true,
-                            },
-                            cx,
-                        );
-                    })),
-                )
-                .child(
-                    submenu_option_row("sub-vd-4k", theme, "3840×2160 · 120Hz", false, false)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.request_virtual_display(
-                                VirtualDisplaySpec {
-                                    width: 3840,
-                                    height: 2160,
-                                    refresh_hz: 120,
-                                    make_primary: true,
-                                },
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    submenu_option_row(
-                        "sub-vd-physical",
-                        theme,
-                        "仅使用物理显示器",
-                        !has_virtual,
-                        false,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.restore_physical_displays(cx);
-                    })),
-                );
+            panel = render_display_submenu(panel, view, theme, cx);
         }
         ControlCenterEntry::Quality => {
-            panel = panel
-                .child(submenu_group_title(theme, "画质预设与帧率"))
-                .child(
-                    submenu_option_row(
-                        "sub-q-hdr",
-                        theme,
-                        "原画（120Hz · 10-bit HDR）",
-                        profile.quality_preset == QualityPreset::UltraHdr,
-                        false,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.apply_profile(StreamProfile::ultra_hdr(), cx);
-                    })),
-                )
-                .child(
-                    submenu_option_row(
-                        "sub-q-office",
-                        theme,
-                        "真彩办公（4:4:4 文字锐利）",
-                        profile.chroma == ChromaSubsampling::Yuv444,
-                        false,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.apply_profile(StreamProfile::office_true_color(), cx);
-                    })),
-                )
-                .child(
-                    submenu_option_row(
-                        "sub-q-balanced",
-                        theme,
-                        "高清（60Hz · 均衡）",
-                        profile.quality_preset == QualityPreset::Balanced,
-                        false,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.apply_profile(StreamProfile::balanced(), cx);
-                    })),
-                )
-                .child(
-                    submenu_option_row(
-                        "sub-q-game",
-                        theme,
-                        "极速高刷（144Hz · 低延迟）",
-                        profile.quality_preset == QualityPreset::LowLatencyGame,
-                        false,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.apply_profile(StreamProfile::high_refresh_game(), cx);
-                    })),
-                )
-                .child(popup_divider(theme))
-                .child(submenu_group_title(theme, "编码器热切换"))
-                .child(codec_option(
-                    "sub-codec-hevc",
-                    "HEVC（硬件优先）",
-                    VideoCodecKind::Hevc,
-                    profile,
-                    theme,
-                    cx,
-                ))
-                .child(codec_option(
-                    "sub-codec-av1",
-                    "AV1（硬件优先）",
-                    VideoCodecKind::Av1,
-                    profile,
-                    theme,
-                    cx,
-                ))
-                .child(codec_option(
-                    "sub-codec-h264",
-                    "H.264（极速兼容）",
-                    VideoCodecKind::H264,
-                    profile,
-                    theme,
-                    cx,
-                ));
+            panel = render_quality_submenu(panel, view, profile, theme, cx);
         }
         ControlCenterEntry::Window => {
             panel = panel
@@ -194,7 +80,7 @@ pub fn render_submenu(
                     submenu_option_row(
                         "sub-win-hud",
                         theme,
-                        "性能监控浮窗 (HUD)",
+                        "性能监控浮窗 (Ctrl+Alt+H)",
                         view.hud_visible,
                         false,
                     )
@@ -205,12 +91,12 @@ pub fn render_submenu(
         }
         ControlCenterEntry::Audio => {
             panel = panel
-                .child(submenu_group_title(theme, "声音与静音"))
+                .child(submenu_group_title(theme, "音频与麦克风"))
                 .child(
                     submenu_option_row(
                         "sub-audio-opus",
                         theme,
-                        "远端音频（Opus）",
+                        "远端声音",
                         profile.audio_enabled,
                         false,
                     )
@@ -231,6 +117,18 @@ pub fn render_submenu(
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.toggle_host_muted(cx);
                     })),
+                )
+                .child(
+                    submenu_option_row(
+                        "sub-audio-mic",
+                        theme,
+                        "麦克风透传",
+                        view.mic_passthrough_enabled,
+                        false,
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.toggle_mic_passthrough(cx);
+                    })),
                 );
         }
         ControlCenterEntry::Security => {
@@ -240,7 +138,7 @@ pub fn render_submenu(
                     submenu_option_row(
                         "sub-sec-privacy",
                         theme,
-                        "开启隐私防窥黑屏",
+                        "隐私防窥黑屏",
                         view.privacy_screen_enabled,
                         false,
                     )
@@ -283,12 +181,12 @@ pub fn render_submenu(
         }
         ControlCenterEntry::Peripherals => {
             panel = panel
-                .child(submenu_group_title(theme, "光标与剪贴板"))
+                .child(submenu_group_title(theme, "光标与外设"))
                 .child(
                     submenu_option_row(
                         "sub-periph-desktop",
                         theme,
-                        "桌面模式（本地 0ms 光标）",
+                        "桌面模式（本地光标）",
                         profile.cursor_mode == CursorMode::DesktopLocal,
                         false,
                     )
@@ -302,7 +200,7 @@ pub fn render_submenu(
                     submenu_option_row(
                         "sub-periph-game",
                         theme,
-                        "游戏模式（相对锁鼠）",
+                        "游戏相对锁鼠 (Ctrl+Alt+G)",
                         profile.cursor_mode == CursorMode::GameRelativeLocked,
                         false,
                     )
@@ -326,6 +224,18 @@ pub fn render_submenu(
                         next.clipboard_sync = !next.clipboard_sync;
                         view.apply_profile(next, cx);
                     })),
+                )
+                .child(
+                    submenu_option_row(
+                        "sub-periph-syskeys",
+                        theme,
+                        "捕获系统组合键",
+                        view.capture_system_combos,
+                        false,
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.toggle_capture_system_combos(cx);
+                    })),
                 );
         }
         ControlCenterEntry::Tools => {
@@ -343,6 +253,16 @@ pub fn render_submenu(
                     ),
                 )
                 .child(
+                    submenu_option_row("sub-tool-terminal", theme, "远程终端", false, false)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.close_control_center(cx);
+                            match view.bridge.open_remote_terminal() {
+                                Ok(()) => view.show_banner_note("已打开独立远程终端", cx),
+                                Err(err) => view.show_banner_note(err, cx),
+                            }
+                        })),
+                )
+                .child(
                     submenu_option_row("sub-tool-shot", theme, "截屏", false, false).on_click(
                         cx.listener(|view, _, _, cx| {
                             view.close_control_center(cx);
@@ -354,7 +274,7 @@ pub fn render_submenu(
                     ),
                 )
                 .child(
-                    submenu_option_row("sub-tool-idr", theme, "强制刷新关键帧 (IDR)", false, false)
+                    submenu_option_row("sub-tool-idr", theme, "强制刷新画面 (IDR)", false, false)
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.close_control_center(cx);
                             match view.bridge.request_idr(IdrReason::ManualRefresh) {
@@ -362,22 +282,19 @@ pub fn render_submenu(
                                 Err(err) => view.show_banner_note(err, cx),
                             }
                         })),
-                )
-                .child(
-                    submenu_option_row("sub-tool-port", theme, "端口映射", false, false).on_click(
-                        cx.listener(|view, _, _, cx| {
-                            view.close_control_center(cx);
-                            match view.bridge.open_port_forward() {
-                                Ok(()) => view.show_banner_note("已打开端口映射面板", cx),
-                                Err(err) => view.show_banner_note(err, cx),
-                            }
-                        }),
-                    ),
                 );
         }
         ControlCenterEntry::More => {
+            let is_view_only = view.snapshot.access_mode == AccessMode::ViewOnly;
             panel = panel
-                .child(submenu_group_title(theme, "设备维护与诊断"))
+                .child(submenu_group_title(theme, "模式与设备维护"))
+                .child(
+                    submenu_option_row("sub-more-viewonly", theme, "观看模式", is_view_only, false)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.toggle_view_only_mode(cx);
+                        })),
+                )
+                .child(popup_divider(theme))
                 .child(
                     submenu_option_row("sub-more-restart", theme, "重启远端设备…", false, false)
                         .on_click(cx.listener(|view, _, _, cx| {
@@ -407,23 +324,89 @@ pub fn render_submenu(
     panel.into_any_element()
 }
 
-/// 构造编码器热切换选项行，并在切换至 H.264 时将位深回退至兼容的 8-bit。
-fn codec_option(
-    id: &'static str,
-    label: &'static str,
-    codec: VideoCodecKind,
-    profile: &StreamProfile,
+/// 渲染`显示器 / 超级屏`子菜单：包含全部物理显示器切换与虚拟屏分辨率匹配。
+fn render_display_submenu(
+    mut panel: gpui_kit::Div,
+    view: &RemoteSessionView,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
-) -> AnyElement {
-    submenu_option_row(id, theme, label, profile.preferred_codec == codec, false)
-        .on_click(cx.listener(move |view, _, _, cx| {
-            let mut next = view.snapshot.profile.clone();
-            next.preferred_codec = codec;
-            if codec == VideoCodecKind::H264 {
-                next.color_depth = ColorDepth::Bit8;
-            }
-            view.apply_profile(next, cx);
-        }))
-        .into_any_element()
+) -> gpui_kit::Div {
+    let active_id = view.snapshot.active_display_id.unwrap_or(0);
+    let has_virtual = view.snapshot.displays.iter().any(|d| d.is_virtual);
+
+    if !view.snapshot.displays.is_empty() {
+        panel = panel.child(submenu_group_title(theme, "切换显示器"));
+        for display in &view.snapshot.displays {
+            let display_id = display.id;
+            let label = format!(
+                "{}（{}×{}）",
+                display_tab_label(display),
+                display.width,
+                display.height
+            );
+            let stable_id = SharedString::from(format!("sub-disp-{display_id}"));
+            panel = panel.child(
+                submenu_option_row(stable_id, theme, label, display_id == active_id, false)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.select_display(display_id, cx);
+                        view.close_control_center(cx);
+                    })),
+            );
+        }
+        panel = panel.child(popup_divider(theme));
+    }
+
+    panel
+        .child(submenu_group_title(theme, "超级屏虚拟显示器"))
+        .child(
+            submenu_option_row(
+                "sub-vd-match",
+                theme,
+                "匹配本机分辨率 (2K@144Hz)",
+                has_virtual,
+                false,
+            )
+            .on_click(cx.listener(|view, _, _, cx| {
+                if view.request_virtual_display(
+                    VirtualDisplaySpec {
+                        width: 2560,
+                        height: 1440,
+                        refresh_hz: 144,
+                        make_primary: true,
+                    },
+                    cx,
+                ) {
+                    view.resolution_preset = crate::session::ResolutionPreset::P1440;
+                }
+            })),
+        )
+        .child(
+            submenu_option_row("sub-vd-4k", theme, "3840×2160 · 120Hz", false, false).on_click(
+                cx.listener(|view, _, _, cx| {
+                    if view.request_virtual_display(
+                        VirtualDisplaySpec {
+                            width: 3840,
+                            height: 2160,
+                            refresh_hz: 120,
+                            make_primary: true,
+                        },
+                        cx,
+                    ) {
+                        view.resolution_preset = crate::session::ResolutionPreset::P2160;
+                    }
+                }),
+            ),
+        )
+        .child(
+            submenu_option_row(
+                "sub-vd-physical",
+                theme,
+                "仅使用物理显示器",
+                !has_virtual,
+                false,
+            )
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.restore_physical_displays(cx);
+            })),
+        )
 }

@@ -478,19 +478,19 @@ fn render_quick_launch_section(
         .gap(px(10.0))
         .child(section_header(
             theme,
-            "快速启动",
-            Some(SharedString::from("预设串流配置或远端常用场景，一键直达")),
+            "快捷场景",
+            Some(SharedString::from("绑定串流参数预设，一键直达")),
         ))
         .child(grid)
         .into_any_element()
 }
 
-/// 生成内置默认快速启动场景，避免新设备首次打开详情页时底部留白。
+/// 生成内置默认串流快捷场景，专注画质与键鼠配置、不做商业化应用启动器。
 fn default_quick_launch_presets() -> Vec<QuickLaunchPreset> {
     vec![
         QuickLaunchPreset {
             id: Uuid::from_u128(1),
-            name: "高刷游戏模式".to_owned(),
+            name: "高刷游戏 144Hz".to_owned(),
             description: "HEVC · 144Hz · 相对锁鼠".to_owned(),
             profile: StreamProfile::high_refresh_game(),
             preferred_display_id: None,
@@ -498,7 +498,7 @@ fn default_quick_launch_presets() -> Vec<QuickLaunchPreset> {
         },
         QuickLaunchPreset {
             id: Uuid::from_u128(2),
-            name: "超清办公模式".to_owned(),
+            name: "真彩办公 4:4:4".to_owned(),
             description: "HEVC 4:4:4 · 60Hz · 剪贴板同步".to_owned(),
             profile: StreamProfile::office_true_color(),
             preferred_display_id: None,

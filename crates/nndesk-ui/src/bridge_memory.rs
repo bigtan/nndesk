@@ -402,6 +402,38 @@ impl UiAppBridge for InMemoryUiBridge {
             .map_err(|err| err.to_string())
     }
 
+    /// 将进行中的传输任务推进到 `Paused` 态。
+    fn pause_transfer(&self, transfer_id: TransferId) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        let item = guard
+            .transfers
+            .iter_mut()
+            .find(|entry| entry.task.id == transfer_id)
+            .ok_or_else(|| "未找到目标传输任务".to_owned())?;
+        item.task
+            .transition_to(TransferState::Paused, Utc::now())
+            .map_err(|err| err.to_string())
+    }
+
+    /// 将已暂停的传输任务恢复为 `InProgress` 态。
+    fn resume_transfer(&self, transfer_id: TransferId) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "内部状态锁不可用".to_owned())?;
+        let item = guard
+            .transfers
+            .iter_mut()
+            .find(|entry| entry.task.id == transfer_id)
+            .ok_or_else(|| "未找到目标传输任务".to_owned())?;
+        item.task
+            .transition_to(TransferState::InProgress, Utc::now())
+            .map_err(|err| err.to_string())
+    }
+
     /// 为失败或取消的传输任务创建一条新的排队重传任务。
     fn retry_transfer(&self, transfer_id: TransferId) -> Result<TransferProgressItem, String> {
         let mut guard = self

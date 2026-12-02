@@ -1,4 +1,4 @@
-//! 主控制台 `228px` 左侧导航栏：`我的设备`、`远程协助`与底部固定`设置`入口。
+//! 主控制台 `228px` 极简左侧导航栏：纯粹聚焦`我的设备`与`远程协助`（设置已上移至顶栏右侧）。
 //!
 //! 选中设备使用整行 `selected` 底色 + 左侧 `3px` 圆角强调条，全部列表项绑定稳定领域 ID。
 //!
@@ -22,7 +22,7 @@ use crate::{
     },
 };
 
-/// 渲染 `228px` 左侧导航栏，包含滚动设备分组与底部固定设置区。
+/// 渲染 `228px` 极简左侧导航栏，无底部设置栏，聚焦设备与远程协助两大分组。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -53,7 +53,6 @@ pub fn render(
             IconName::LayoutGrid,
             "全部设备",
             view.active_nav == ConsoleNav::AllDevices,
-            true,
             theme,
             cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::AllDevices, cx)),
         ));
@@ -78,7 +77,6 @@ pub fn render(
                 IconName::Link2,
                 "开始协助",
                 view.active_nav == ConsoleNav::QuickAssist,
-                true,
                 theme,
                 cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::QuickAssist, cx)),
             ))
@@ -87,7 +85,6 @@ pub fn render(
                 IconName::Star,
                 "收藏设备",
                 view.active_nav == ConsoleNav::Favorites,
-                true,
                 theme,
                 cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::Favorites, cx)),
             ));
@@ -113,22 +110,6 @@ pub fn render(
                 .py(px(12.0))
                 .child(device_group)
                 .child(assist_group),
-        )
-        .child(
-            div()
-                .border_t_1()
-                .border_color(theme.border)
-                .px(px(10.0))
-                .py(px(8.0))
-                .child(static_nav_item(
-                    "sidebar-nav-settings",
-                    IconName::Settings,
-                    "设置",
-                    view.active_nav == ConsoleNav::Settings,
-                    false,
-                    theme,
-                    cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::Settings, cx)),
-                )),
         )
         .into_any_element()
 }
@@ -221,22 +202,15 @@ fn device_nav_item(
         .into_any_element()
 }
 
-/// 渲染固定功能导航项（如`全部设备`、`开始协助`、`收藏设备`、`设置`）。
+/// 渲染固定功能导航项（如`全部设备`、`开始协助`、`收藏设备`）。
 fn static_nav_item(
     id: &'static str,
     icon: IconName,
     title: &'static str,
     selected: bool,
-    accent_icon: bool,
     theme: ThemeTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
-    let icon_color = if accent_icon {
-        theme.accent
-    } else {
-        theme.muted
-    };
-
     div()
         .id(id)
         .relative()
@@ -258,7 +232,7 @@ fn static_nav_item(
         })
         .on_click(on_click)
         .when(selected, |item| item.child(selected_indicator_bar(theme)))
-        .child(Icon::new(icon).small().text_color(icon_color))
+        .child(Icon::new(icon).small().text_color(theme.accent))
         .child(div().flex_1().min_w_0().truncate().child(title))
         .into_any_element()
 }

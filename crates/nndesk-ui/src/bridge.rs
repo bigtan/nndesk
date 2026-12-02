@@ -143,6 +143,16 @@ pub trait UiAppBridge: Send + Sync {
     /// 取消进行中的文件传输任务。
     fn cancel_transfer(&self, transfer_id: TransferId) -> Result<(), String>;
 
+    /// 暂停进行中的文件传输任务（默认返回不支持说明，避免组合根未接线时伪造成功态）。
+    fn pause_transfer(&self, _transfer_id: TransferId) -> Result<(), String> {
+        Err("当前传输通道暂不支持中途暂停，可先取消后重试".to_owned())
+    }
+
+    /// 恢复已暂停的文件传输任务（默认返回不支持说明）。
+    fn resume_transfer(&self, _transfer_id: TransferId) -> Result<(), String> {
+        Err("当前传输通道暂不支持恢复暂停任务".to_owned())
+    }
+
     /// 重试已失败或已取消的文件传输任务。
     fn retry_transfer(&self, transfer_id: TransferId) -> Result<TransferProgressItem, String>;
 }
@@ -208,6 +218,11 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 打开端口映射窗口或管理抽屉。
     fn open_port_forward(&self) -> Result<(), String>;
+
+    /// 打开独立远程终端通道（提供默认实现以保持现有组合根兼容）。
+    fn open_remote_terminal(&self) -> Result<(), String> {
+        Err("请在主控制台设备页通过独立 QUIC 批量流打开远程终端".to_owned())
+    }
 
     /// 触发一次有界重连流程。
     fn reconnect(&self) -> Result<(), String>;

@@ -193,3 +193,67 @@ fn hero_device_spec_summary_shows_readable_os_spec_without_raw_endpoint_hash() {
         "Hero spec 不应裸露十六进制节点哈希: {spec}"
     );
 }
+
+#[test]
+fn brand_badge_gradient_and_assist_pin_formatting_meet_visual_contracts() {
+    for dark in [false, true] {
+        let tokens = ThemeTokens::from_dark(dark, px(16.0));
+        // 2^n 品牌徽章白字在深蓝起点与青蓝终点上均需具备清晰可读对比度
+        let on_start = contrast_ratio(tokens.primary_foreground, tokens.brand_start);
+        let on_end = contrast_ratio(tokens.primary_foreground, tokens.brand_end);
+        assert!(on_start >= 4.5, "brand_start 白字对比度不足: {on_start:.2}");
+        assert!(on_end >= 2.7, "brand_end 白字对比度不足: {on_end:.2}");
+    }
+
+    assert_eq!(
+        nndesk_ui::console::quick_assist::format_pin("847291"),
+        "847 291"
+    );
+    assert_eq!(
+        nndesk_ui::console::quick_assist::format_pin(" 847 291 "),
+        "847 291"
+    );
+    // 多字节 UTF-8 / 中文输入按字符边界切分，绝不因字节索引越界 panic
+    assert_eq!(nndesk_ui::console::quick_assist::format_pin("中文"), "中文");
+    assert_eq!(
+        nndesk_ui::console::quick_assist::format_pin("远程协助验证"),
+        "远程协 助验证"
+    );
+    assert_eq!(
+        nndesk_ui::console::quick_assist::compact_ticket("中文设备测试连接票据共十二字"),
+        "中文设备测试连接票据共十二字"
+    );
+    assert_eq!(
+        nndesk_ui::console::quick_assist::compact_ticket(
+            "这是一段超过二十四个汉字的远程协助多字节测试目标字符串末尾标识"
+        ),
+        "这是一段超过二十四个汉字…符串末尾标识"
+    );
+    assert_eq!(
+        nndesk_ui::console::quick_assist::compact_ticket("nnd1:0123456789abcdef0123456789abcdef"),
+        "nnd1:0123456…abcdef"
+    );
+
+    // 分享口令智能解析：支持微信/飞书多行口令、单行空格拼接、EndpointId + PIN 及纯多字节中文无 panic
+    let (ticket, pin) = nndesk_ui::console::quick_assist::parse_assist_share_input(
+        "NNDesk 远程协助\n票据：nnd1:0123456789abcdef\n验证码：847 291",
+    );
+    assert_eq!(ticket, "nnd1:0123456789abcdef");
+    assert_eq!(pin.as_deref(), Some("847291"));
+
+    let (ticket_inline, pin_inline) =
+        nndesk_ui::console::quick_assist::parse_assist_share_input("nnd1:abc-def_123456 902314");
+    assert_eq!(ticket_inline, "nnd1:abc-def_123456");
+    assert_eq!(pin_inline.as_deref(), Some("902314"));
+
+    let (ep_target, ep_pin) = nndesk_ui::console::quick_assist::parse_assist_share_input(
+        "EndpointId：b87e34129900aabbccddfaae\nPIN: 314 159",
+    );
+    assert_eq!(ep_target, "b87e34129900aabbccddfaae");
+    assert_eq!(ep_pin.as_deref(), Some("314159"));
+
+    let (cjk_target, cjk_pin) =
+        nndesk_ui::console::quick_assist::parse_assist_share_input("中文设备备注测试");
+    assert_eq!(cjk_target, "中文设备备注测试");
+    assert_eq!(cjk_pin, None);
+}

@@ -29,6 +29,7 @@ use crate::{
 
 mod actions;
 pub mod control_center;
+mod control_center_quality;
 mod control_center_submenus;
 pub mod fullscreen_hud;
 pub mod input_bridge;
@@ -36,6 +37,17 @@ mod overlays;
 pub mod telemetry_hud;
 pub mod topbar;
 pub mod video_canvas;
+
+/// 控制中心分辨率档位选择状态。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResolutionPreset {
+    #[default]
+    Auto,
+    Native,
+    P1080,
+    P1440,
+    P2160,
+}
 
 /// 独立远程桌面会话根视图，面向 `SessionCommandBridge` 解耦且不持有传输或编解码句柄。
 pub struct RemoteSessionView {
@@ -45,6 +57,10 @@ pub struct RemoteSessionView {
     pub(crate) frame_store: VideoFrameStore,
     pub(crate) input_bridge: InputBridge,
     pub(crate) scale_mode: ScaleMode,
+    pub(crate) resolution_preset: ResolutionPreset,
+    pub(crate) capture_system_combos: bool,
+    pub(crate) granted_access_mode: AccessMode,
+    pub(crate) local_view_only_override: bool,
     pub(crate) native_scroll: (f32, f32),
     pub(crate) canvas_bounds: Option<Bounds<Pixels>>,
     pub(crate) control_center: ControlCenterState,
@@ -96,8 +112,9 @@ impl RemoteSessionView {
             }
         });
 
+        let granted_access_mode = snapshot.access_mode;
         let mut input_bridge = InputBridge::new();
-        input_bridge.set_capturing(snapshot.access_mode == AccessMode::FullControl);
+        input_bridge.set_capturing(granted_access_mode == AccessMode::FullControl);
 
         Self {
             bridge,
@@ -106,6 +123,10 @@ impl RemoteSessionView {
             frame_store: VideoFrameStore::default(),
             input_bridge,
             scale_mode: ScaleMode::Fit,
+            resolution_preset: ResolutionPreset::Auto,
+            capture_system_combos: true,
+            granted_access_mode,
+            local_view_only_override: false,
             native_scroll: (0.0, 0.0),
             canvas_bounds: None,
             control_center: ControlCenterState::default(),
@@ -145,9 +166,14 @@ impl RemoteSessionView {
         if gen_changed || left_streaming {
             self.release_input_guard(cx);
         }
+        self.granted_access_mode = next.access_mode;
         self.snapshot = next;
+        if self.local_view_only_override {
+            self.snapshot.access_mode = AccessMode::ViewOnly;
+        }
         if self.snapshot.phase == SessionPhase::Streaming
             && self.snapshot.access_mode == AccessMode::FullControl
+            && self.capture_system_combos
         {
             self.input_bridge.set_capturing(true);
         } else {

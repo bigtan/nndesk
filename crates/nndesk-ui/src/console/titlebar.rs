@@ -1,4 +1,6 @@
-//! 主控制台 `40px` 自定义无框标题栏：品牌徽标、节点状态胶囊、拖动区、快捷图标与原生窗口控制。
+//! 主控制台 `40px` 自定义无框标题栏：`2ⁿ` 品牌徽标、节点状态胶囊、拖动区、极简`[身份][设置]`与原生窗口控制。
+//!
+//! 去掉冗余的多窗、通知铃铛与汉堡菜单图标，并将设置入口上移至顶栏右侧保持极简清爽。
 //!
 //! @author kongweiguang
 
@@ -12,7 +14,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    console::{ConsoleNav, MainConsoleView, NoticeKind},
+    console::{ConsoleNav, MainConsoleView},
     theme::{
         ThemeTokens,
         ui_surface::{brand_mark, native_window_controls, status_dot, titlebar_separator},
@@ -32,6 +34,8 @@ pub fn render(
     let node_tooltip = SharedString::from(view.node_status.detail_tooltip.clone());
     let endpoint_full = view.node_status.endpoint_id.as_str().to_owned();
     let endpoint_short = view.node_status.endpoint_id.short_label();
+    let identity_active = view.active_nav == ConsoleNav::QuickAssist;
+    let settings_active = view.active_nav == ConsoleNav::Settings;
 
     div()
         .id("console-titlebar")
@@ -107,44 +111,23 @@ pub fn render(
                 .flex_shrink_0()
                 .gap(px(2.0))
                 .child(titlebar_icon_button(
-                    "titlebar-multiwindow",
-                    IconName::AppWindow,
-                    "多窗口模式：支持同时开启多个独立远控会话窗",
-                    theme,
-                    cx.listener(|view, _, _, cx| {
-                        view.show_notice(
-                            NoticeKind::Info,
-                            "多窗口模式已就绪：每个远控会话将在独立原生窗口打开",
-                            cx,
-                        );
-                    }),
-                ))
-                .child(titlebar_icon_button(
-                    "titlebar-notifications",
-                    IconName::Bell,
-                    "刷新设备与局域网发现状态",
-                    theme,
-                    cx.listener(|view, _, _, cx| {
-                        view.refresh_snapshots(cx);
-                        view.show_notice(NoticeKind::Info, "已静默刷新设备与局域网节点状态", cx);
-                    }),
-                ))
-                .child(titlebar_icon_button(
                     "titlebar-identity",
                     IconName::User,
                     "本机身份与远程协助",
+                    identity_active,
                     theme,
                     cx.listener(|view, _, _, cx| {
                         view.select_nav(ConsoleNav::QuickAssist, cx);
                     }),
                 ))
                 .child(titlebar_icon_button(
-                    "titlebar-menu",
-                    IconName::Menu,
-                    "打开应用设置",
+                    "titlebar-settings",
+                    IconName::Settings,
+                    "应用设置",
+                    settings_active,
                     theme,
                     cx.listener(|view, _, _, cx| {
-                        view.select_nav(ConsoleNav::Settings, cx);
+                        view.toggle_settings_nav(cx);
                     }),
                 ))
                 .child(titlebar_separator(theme))
@@ -158,11 +141,12 @@ pub fn render(
         .into_any_element()
 }
 
-/// 渲染标题栏右侧 `32×30` 图标功能按钮，悬停采用中性底色并带清晰工具提示。
+/// 渲染标题栏右侧 `32×30` 图标功能按钮，激活态采用选中底色与强调色，悬停保持中性叠层。
 fn titlebar_icon_button(
     id: &'static str,
     icon: IconName,
     tooltip: &'static str,
+    active: bool,
     theme: ThemeTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
@@ -176,7 +160,8 @@ fn titlebar_icon_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_color(theme.muted)
+        .text_color(if active { theme.accent } else { theme.muted })
+        .when(active, |btn| btn.bg(theme.selected))
         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_click(on_click)

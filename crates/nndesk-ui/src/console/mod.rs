@@ -4,11 +4,14 @@
 //!
 //! @author kongweiguang
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use gpui_kit::{
-    Context, Entity, IntoElement, Render, Subscription, Window, component::input::InputState, div,
-    prelude::*, px,
+    Context, Entity, IntoElement, Render, Subscription, Window,
+    component::input::{InputEvent, InputState},
+    div,
+    prelude::*,
+    px,
 };
 use nndesk_application::ports::{
     storage::{AppSettings, ThemePreference},
@@ -26,6 +29,8 @@ pub mod device_grid;
 pub mod device_hero;
 pub mod file_drawer;
 pub mod quick_assist;
+mod quick_assist_lan;
+mod quick_assist_local;
 pub mod settings_view;
 pub mod sidebar;
 pub mod titlebar;
@@ -70,8 +75,14 @@ pub struct MainConsoleView {
     pub(crate) settings_save_error: Option<String>,
     pub(crate) settings_status_note: Option<String>,
     pub(crate) active_nav: ConsoleNav,
+    pub(crate) last_non_settings_nav: ConsoleNav,
     pub(crate) my_devices_expanded: bool,
     pub(crate) assist_group_expanded: bool,
+    pub(crate) allow_remote_assist: bool,
+    pub(crate) pin_visible: bool,
+    pub(crate) recent_assist_targets: Vec<String>,
+    pub(crate) starred_recent_targets: HashSet<String>,
+    pub(crate) hidden_finished_transfers: HashSet<TransferId>,
     pub(crate) device_menu_open: bool,
     pub(crate) more_actions_open: bool,
     pub(crate) file_drawer_open: bool,
@@ -84,6 +95,7 @@ pub struct MainConsoleView {
     pub(crate) notice: Option<ConsoleNotice>,
     notice_generation: u64,
     _appearance_sub: Subscription,
+    _assist_input_subs: Vec<Subscription>,
 }
 
 impl MainConsoleView {
@@ -110,13 +122,53 @@ impl MainConsoleView {
             .map(|device| ConsoleNav::Device(device.id))
             .unwrap_or(ConsoleNav::QuickAssist);
 
-        let assist_target_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("粘贴 EndpointId 或 nnd1:... 票据"));
+        let assist_target_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("粘贴对端设备票据 / EndpointId / 完整分享口令")
+        });
         let assist_credential_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("访问 PIN 或无人值守密码")
+                .placeholder("验证码 / PIN")
                 .masked(true)
         });
+        let target_sub = cx.subscribe_in(
+            &assist_target_input,
+            window,
+            |view, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let raw = input.read(cx).value().to_string();
+                    let (parsed_target, parsed_pin) = quick_assist::parse_assist_share_input(&raw);
+                    if let Some(pin) = parsed_pin
+                        && parsed_target != raw.trim()
+                    {
+                        view.assist_target_input.update(cx, |state, cx| {
+                            state.set_value(parsed_target, window, cx);
+                        });
+                        view.assist_credential_input.update(cx, |state, cx| {
+                            state.set_value(pin, window, cx);
+                        });
+                        view.assist_error = None;
+                        view.show_notice(
+                            NoticeKind::Info,
+                            "已自动识别分享口令中的票据与验证码",
+                            cx,
+                        );
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
+                    quick_assist::submit_assist_connection(view, window, cx);
+                }
+                _ => {}
+            },
+        );
+        let cred_sub = cx.subscribe_in(
+            &assist_credential_input,
+            window,
+            |view, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    quick_assist::submit_assist_connection(view, window, cx);
+                }
+            },
+        );
         let editing_custom_relay = matches!(
             settings.relay_policy,
             nndesk_application::ports::transport::RelayPolicy::Custom(_)
@@ -143,6 +195,13 @@ impl MainConsoleView {
             }
         });
 
+        let allow_remote_assist = settings.access_policy.allow_incoming;
+        let recent_assist_targets = devices
+            .iter()
+            .take(3)
+            .map(|device| device.endpoint_id.as_str().to_owned())
+            .collect();
+
         Self {
             bridge,
             node_status,
@@ -156,8 +215,14 @@ impl MainConsoleView {
             settings_save_error: None,
             settings_status_note: None,
             active_nav: initial_nav,
+            last_non_settings_nav: initial_nav,
             my_devices_expanded: true,
             assist_group_expanded: true,
+            allow_remote_assist,
+            pin_visible: false,
+            recent_assist_targets,
+            starred_recent_targets: HashSet::new(),
+            hidden_finished_transfers: HashSet::new(),
             device_menu_open: false,
             more_actions_open: false,
             file_drawer_open: false,
@@ -170,6 +235,7 @@ impl MainConsoleView {
             notice: None,
             notice_generation: 0,
             _appearance_sub: appearance_sub,
+            _assist_input_subs: vec![target_sub, cred_sub],
         }
     }
 
@@ -191,12 +257,39 @@ impl MainConsoleView {
         cx.notify();
     }
 
-    /// 切换左侧导航目标并收起残留的设备上下文浮层。
+    /// 切换左侧导航目标并收起残留的设备上下文浮层；进入设置前记住原页面便于顶部按钮二次切回。
     pub(crate) fn select_nav(&mut self, nav: ConsoleNav, cx: &mut Context<Self>) {
+        if nav != ConsoleNav::Settings {
+            self.last_non_settings_nav = nav;
+        } else if self.active_nav != ConsoleNav::Settings {
+            self.last_non_settings_nav = self.active_nav;
+        }
         self.active_nav = nav;
         self.device_menu_open = false;
         self.more_actions_open = false;
         cx.notify();
+    }
+
+    /// 顶部设置图标切换：非设置页时进入设置，已在设置页时切回先前页面。
+    pub(crate) fn toggle_settings_nav(&mut self, cx: &mut Context<Self>) {
+        if self.active_nav == ConsoleNav::Settings {
+            let fallback = self.last_non_settings_nav;
+            self.select_nav(fallback, cx);
+        } else {
+            self.select_nav(ConsoleNav::Settings, cx);
+        }
+    }
+
+    /// 记录最近一次手动发起远程协助的目标并去重截断（最多保留 6 条）。
+    pub(crate) fn record_recent_assist_target(&mut self, target: &str) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_assist_targets
+            .retain(|item| !item.eq_ignore_ascii_case(trimmed));
+        self.recent_assist_targets.insert(0, trimmed.to_owned());
+        self.recent_assist_targets.truncate(6);
     }
 
     /// 返回当前选中的设备引用；当未停留在单设备页时返回 `None`。

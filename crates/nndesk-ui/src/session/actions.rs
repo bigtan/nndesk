@@ -73,6 +73,107 @@ impl RemoteSessionView {
         self.close_control_center(cx);
     }
 
+    /// 切换分辨率档位：自适应/原始直接联动缩放，1080P/2K/4K 仅在虚拟屏请求成功后更新选中态。
+    pub(crate) fn apply_resolution_preset(
+        &mut self,
+        preset: crate::session::ResolutionPreset,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::session::ResolutionPreset;
+        match preset {
+            ResolutionPreset::Auto => {
+                self.resolution_preset = preset;
+                self.scale_mode = ScaleMode::Fit;
+                self.native_scroll = (0.0, 0.0);
+                self.show_banner_note("分辨率：自适应窗口", cx);
+            }
+            ResolutionPreset::Native => {
+                self.resolution_preset = preset;
+                self.scale_mode = ScaleMode::NativeOneToOne;
+                self.native_scroll = (0.0, 0.0);
+                self.show_banner_note("分辨率：原始 1:1 像素", cx);
+            }
+            ResolutionPreset::P1080 => {
+                if self.request_virtual_display(
+                    VirtualDisplaySpec {
+                        width: 1920,
+                        height: 1080,
+                        refresh_hz: self.snapshot.profile.target_fps,
+                        make_primary: true,
+                    },
+                    cx,
+                ) {
+                    self.resolution_preset = preset;
+                }
+            }
+            ResolutionPreset::P1440 => {
+                if self.request_virtual_display(
+                    VirtualDisplaySpec {
+                        width: 2560,
+                        height: 1440,
+                        refresh_hz: self.snapshot.profile.target_fps,
+                        make_primary: true,
+                    },
+                    cx,
+                ) {
+                    self.resolution_preset = preset;
+                }
+            }
+            ResolutionPreset::P2160 => {
+                if self.request_virtual_display(
+                    VirtualDisplaySpec {
+                        width: 3840,
+                        height: 2160,
+                        refresh_hz: self.snapshot.profile.target_fps.min(120),
+                        make_primary: true,
+                    },
+                    cx,
+                ) {
+                    self.resolution_preset = preset;
+                }
+            }
+        }
+    }
+
+    /// 在完全控制模式与观看模式间安全切换；被控端仅授予观看权限时拒绝客户端越权升级。
+    pub(crate) fn toggle_view_only_mode(&mut self, cx: &mut Context<Self>) {
+        use nndesk_domain::AccessMode;
+        if self.granted_access_mode == AccessMode::ViewOnly {
+            self.show_banner_note("当前会话由被控端限定为仅观看权限，无法切回控制模式", cx);
+            return;
+        }
+        if self.snapshot.access_mode == AccessMode::FullControl {
+            self.release_input_guard(cx);
+            self.local_view_only_override = true;
+            self.snapshot.access_mode = AccessMode::ViewOnly;
+            self.show_banner_note("已切换至观看模式（屏蔽远端键鼠输入）", cx);
+        } else {
+            self.local_view_only_override = false;
+            self.snapshot.access_mode = self.granted_access_mode;
+            self.input_bridge
+                .set_capturing(self.capture_system_combos && self.is_streaming());
+            self.show_banner_note("已恢复完全控制模式", cx);
+        }
+    }
+
+    /// 切换捕获系统组合键（`NndeskRemoteCaptured` 作用域）开关。
+    pub(crate) fn toggle_capture_system_combos(&mut self, cx: &mut Context<Self>) {
+        self.capture_system_combos = !self.capture_system_combos;
+        if !self.capture_system_combos {
+            self.release_input_guard(cx);
+        } else if self.can_control_remote() {
+            self.input_bridge.set_capturing(true);
+        }
+        self.show_banner_note(
+            if self.capture_system_combos {
+                "已开启捕获系统组合键"
+            } else {
+                "已关闭捕获系统组合键"
+            },
+            cx,
+        );
+    }
+
     /// 显隐右下角性能监控浮窗 (HUD)。
     pub(crate) fn toggle_telemetry_hud(&mut self, cx: &mut Context<Self>) {
         self.hud_visible = !self.hud_visible;
@@ -107,30 +208,39 @@ impl RemoteSessionView {
         self.select_display(next, cx);
     }
 
-    /// 请求远端创建或激活超级屏虚拟显示器。
+    /// 请求远端创建或激活超级屏虚拟显示器；仅桥接返回成功时返回 `true`，便于调用方安全同步选中态。
     pub(crate) fn request_virtual_display(
         &mut self,
         spec: VirtualDisplaySpec,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         self.close_control_center(cx);
         match self.bridge.request_virtual_display(spec) {
-            Ok(()) => self.show_banner_note(
-                format!(
-                    "已请求虚拟显示器 {}×{} @ {}Hz",
-                    spec.width, spec.height, spec.refresh_hz
-                ),
-                cx,
-            ),
-            Err(err) => self.show_banner_note(err, cx),
+            Ok(()) => {
+                self.show_banner_note(
+                    format!(
+                        "已请求虚拟显示器 {}×{} @ {}Hz",
+                        spec.width, spec.height, spec.refresh_hz
+                    ),
+                    cx,
+                );
+                true
+            }
+            Err(err) => {
+                self.show_banner_note(err, cx);
+                false
+            }
         }
     }
 
-    /// 请求还原远端物理显示器拓扑。
+    /// 请求还原远端物理显示器拓扑，成功时将分辨率档位复位为自适应。
     pub(crate) fn restore_physical_displays(&mut self, cx: &mut Context<Self>) {
         self.close_control_center(cx);
         match self.bridge.restore_physical_displays() {
-            Ok(()) => self.show_banner_note("已恢复物理显示器拓扑", cx),
+            Ok(()) => {
+                self.resolution_preset = crate::session::ResolutionPreset::Auto;
+                self.show_banner_note("已恢复物理显示器拓扑", cx);
+            }
             Err(err) => self.show_banner_note(err, cx),
         }
     }

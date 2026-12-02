@@ -1,4 +1,4 @@
-//! `400px` 右侧滑出文件传输抽屉：展示实时吞吐率、进度条、BLAKE3 校验状态与发送/取消/重试动作。
+//! `400px` 右侧滑出文件传输抽屉：极简双列信息、实时吞吐率、进度条、BLAKE3 校验状态与暂停/继续/取消/重试/清除完结控制。
 //!
 //! @author kongweiguang
 
@@ -24,7 +24,7 @@ use crate::{
     },
 };
 
-/// 渲染覆盖在标题栏下方的非破坏性文件传输右侧抽屉（宽 `400px`）。
+/// 渲染覆盖在标题栏下方的非破坏性文件传输右侧抽屉（宽 `400px`），零商业化引导。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -39,6 +39,18 @@ pub fn render(
         .map(|device| device.name.clone())
         .unwrap_or_else(|| "当前设备".to_owned());
 
+    let visible_transfers: Vec<&TransferProgressItem> = view
+        .transfers
+        .iter()
+        .filter(|item| !view.hidden_finished_transfers.contains(&item.task.id))
+        .collect();
+    let has_finished = visible_transfers.iter().any(|item| {
+        matches!(
+            item.task.state,
+            TransferState::Completed | TransferState::Cancelled | TransferState::Failed
+        )
+    });
+
     let mut list = div()
         .id("file-drawer-transfer-list")
         .flex_1()
@@ -47,7 +59,7 @@ pub fn render(
         .flex()
         .flex_col()
         .gap(px(10.0));
-    if view.transfers.is_empty() {
+    if visible_transfers.is_empty() {
         list = list.child(empty_state(
             theme,
             IconName::FolderOpen,
@@ -57,7 +69,7 @@ pub fn render(
             )),
         ));
     } else {
-        for item in &view.transfers {
+        for item in visible_transfers {
             list = list.child(render_transfer_card(item, theme, cx));
         }
     }
@@ -95,30 +107,58 @@ pub fn render(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.0))
                         .child(
                             div()
                                 .text_size(px(15.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme.foreground)
+                                .truncate()
                                 .child(format!("文件传输 · {target_name}")),
                         )
                         .child(
-                            Button::new("file-drawer-close")
-                                .ghost()
-                                .small()
-                                .icon(IconName::X)
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.close_file_drawer(cx);
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .when(has_finished, |header_actions| {
+                                    header_actions.child(
+                                        Button::new("file-drawer-clear-finished")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("清除已完结")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                for item in &view.transfers {
+                                                    if matches!(
+                                                        item.task.state,
+                                                        TransferState::Completed
+                                                            | TransferState::Cancelled
+                                                            | TransferState::Failed
+                                                    ) {
+                                                        view.hidden_finished_transfers
+                                                            .insert(item.task.id);
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("file-drawer-close")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::X)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.close_file_drawer(cx);
+                                        })),
+                                ),
                         ),
                 )
                 .child(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child(
-                            "独立低优先级 QUIC 双向流，传输大文件时绝不抢占远程画面与键鼠输入带宽。",
-                        ),
+                        .child("独立低优先级 QUIC 双向流，传输大文件时绝不抢占远程画面与键鼠输入带宽。"),
                 )
                 .child(list)
                 .child(
@@ -169,7 +209,7 @@ pub fn render(
         .into_any_element()
 }
 
-/// 渲染单条文件传输任务卡片：含方向图标、百分比、实时吞吐率、进度条、BLAKE3 状态及操作按钮。
+/// 渲染单条文件传输任务卡片：双列展示文件名、百分比/吞吐率、进度条、BLAKE3 校验与暂停/继续/取消/重试。
 fn render_transfer_card(
     item: &TransferProgressItem,
     theme: ThemeTokens,
@@ -177,26 +217,38 @@ fn render_transfer_card(
 ) -> AnyElement {
     let task = &item.task;
     let transfer_id = task.id;
+    let effective_state = task.state;
     let ratio = task.progress_ratio().clamp(0.0, 1.0);
     let pct = (ratio * 100.0).round() as u32;
-    let throughput = format_throughput(item.throughput_bytes_per_sec);
-    let state_summary = format_transfer_integrity(task.state, item.path_kind);
+    let throughput = if effective_state == TransferState::Paused {
+        "已暂停".to_owned()
+    } else {
+        format_throughput(item.throughput_bytes_per_sec)
+    };
+    let state_summary = format_transfer_integrity(effective_state, item.path_kind);
     let dir_icon = match task.direction {
         TransferDirection::Upload => IconName::Upload,
         TransferDirection::Download => IconName::Download,
     };
+    let can_pause_toggle = matches!(
+        effective_state,
+        TransferState::InProgress | TransferState::Paused
+    );
     let can_cancel = matches!(
-        task.state,
+        effective_state,
         TransferState::Queued
             | TransferState::InProgress
             | TransferState::Paused
             | TransferState::Verifying
     );
-    let can_retry = matches!(task.state, TransferState::Failed | TransferState::Cancelled);
-    let bar_color = match task.state {
+    let can_retry = matches!(
+        effective_state,
+        TransferState::Failed | TransferState::Cancelled
+    );
+    let bar_color = match effective_state {
         TransferState::Completed => theme.success,
         TransferState::Failed => theme.danger,
-        TransferState::Cancelled => theme.subtle,
+        TransferState::Cancelled | TransferState::Paused => theme.subtle,
         _ => theme.accent,
     };
 
@@ -269,6 +321,48 @@ fn render_transfer_card(
                         .flex()
                         .items_center()
                         .gap(px(4.0))
+                        .when(can_pause_toggle, |actions| {
+                            let is_paused = effective_state == TransferState::Paused;
+                            actions.child(
+                                Button::new(SharedString::from(format!(
+                                    "transfer-pause-{transfer_id}"
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .icon(if is_paused {
+                                    IconName::Play
+                                } else {
+                                    IconName::Pause
+                                })
+                                .label(if is_paused { "继续" } else { "暂停" })
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        let res = if is_paused {
+                                            view.bridge.resume_transfer(transfer_id)
+                                        } else {
+                                            view.bridge.pause_transfer(transfer_id)
+                                        };
+                                        match res {
+                                            Ok(()) => {
+                                                view.transfers = view.bridge.transfers();
+                                                view.show_notice(
+                                                    NoticeKind::Info,
+                                                    if is_paused {
+                                                        "已继续文件传输"
+                                                    } else {
+                                                        "已暂停文件传输"
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                            Err(err) => {
+                                                view.show_notice(NoticeKind::Error, err, cx)
+                                            }
+                                        }
+                                    },
+                                )),
+                            )
+                        })
                         .when(can_cancel, |actions| {
                             actions.child(
                                 Button::new(SharedString::from(format!(
@@ -295,6 +389,7 @@ fn render_transfer_card(
                                 .label("重试")
                                 .on_click(cx.listener(
                                     move |view, _, _, cx| {
+                                        view.hidden_finished_transfers.remove(&transfer_id);
                                         view.retry_transfer(transfer_id, cx);
                                     },
                                 )),

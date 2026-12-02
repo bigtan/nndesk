@@ -1,9 +1,16 @@
-//! 全部设备 / 收藏设备总览栅格视图与设备规格元数据格式化辅助函数。
+//! 全部设备 / 收藏设备分组清单视图（`电脑 N`）与设备规格元数据格式化辅助函数。
+//!
+//! 每行展示在线点、OS 徽标、设备名、`本机` 或 `LAN/P2P` 轻标签、收藏指示与右侧 `›` 箭头，点击直达设备详情。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString, assets::IconName, div, prelude::*, px,
+    AnyElement, Context, FontWeight, SharedString,
+    assets::IconName,
+    component::{Icon, Sizable as _},
+    div,
+    prelude::*,
+    px,
 };
 use nndesk_domain::{
     ChromaSubsampling, ColorDepth, Device, DeviceDiscoverySource, DeviceOs, DeviceStatus,
@@ -14,11 +21,11 @@ use crate::{
     console::{ConsoleNav, MainConsoleView},
     theme::{
         ThemeTokens,
-        ui_surface::{empty_state, os_badge, panel_card, soft_tag, status_dot},
+        ui_surface::{empty_state, os_badge, soft_tag, status_dot},
     },
 };
 
-/// 渲染`全部设备`或`收藏设备`设备簿栅格视图，点击任意卡片切入对应设备详情。
+/// 渲染`全部设备`或`收藏设备`分组设备清单视图（`电脑 N`），点击任意行切入对应设备详情页。
 pub fn render_device_grid(
     view: &MainConsoleView,
     favorites_only: bool,
@@ -40,89 +47,79 @@ pub fn render_device_grid(
         .filter(|item| item.status == DeviceStatus::Online)
         .count();
     let subtitle = format!(
-        "共 {} 台设备（{} 在线 / {} 离线）",
+        "共 {} 台电脑（{} 在线 / {} 离线）",
         filtered.len(),
         online_count,
         filtered.len().saturating_sub(online_count)
     );
-
-    let mut body = div().flex().flex_wrap().gap(px(12.0));
-    if filtered.is_empty() {
-        body = body.child(empty_state(
-            theme,
-            if favorites_only {
-                IconName::Star
-            } else {
-                IconName::Monitor
-            },
-            if favorites_only {
-                "暂无收藏设备"
-            } else {
-                "设备簿为空"
-            },
-            Some(SharedString::from(
-                "可在设备详情右上角“⋮”菜单中将常用主机加入收藏，或在“开始协助”中发现局域网设备",
-            )),
-        ));
+    let local_endpoint = &view.node_status.endpoint_id;
+    let card_bg = if theme.is_dark() {
+        theme.surface
     } else {
-        for device in filtered {
-            let id = device.id;
-            let online = device.status == DeviceStatus::Online;
-            let name = device.name.clone();
-            let short_ep = device.endpoint_id.short_label();
-            let stable_id = SharedString::from(format!("device-grid-card-{id}"));
-            body = body.child(
-                panel_card(theme)
-                    .id(stable_id)
-                    .w(px(280.0))
-                    .p(px(14.0))
-                    .gap(px(10.0))
-                    .cursor_pointer()
-                    .hover(move |style| style.border_color(theme.accent).bg(theme.surface))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.select_nav(ConsoleNav::Device(id), cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .min_w_0()
-                                    .child(os_badge(theme, device.os, online))
-                                    .child(
-                                        div()
-                                            .text_size(theme.text_body)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .truncate()
-                                            .child(name),
-                                    ),
-                            )
-                            .child(status_dot(theme, online)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .font_family(ThemeTokens::mono_font_family())
-                                    .text_size(theme.text_xs)
-                                    .text_color(theme.subtle)
-                                    .child(short_ep),
-                            )
-                            .child(soft_tag(theme, if online { "进入详情" } else { "离线" })),
-                    ),
-            );
+        theme.surface_subtle
+    };
+
+    let body: AnyElement = if filtered.is_empty() {
+        div()
+            .rounded(theme.radius_panel)
+            .border_1()
+            .border_color(theme.border)
+            .bg(card_bg)
+            .child(empty_state(
+                theme,
+                if favorites_only {
+                    IconName::Star
+                } else {
+                    IconName::Monitor
+                },
+                if favorites_only {
+                    "暂无收藏设备"
+                } else {
+                    "设备簿为空"
+                },
+                Some(SharedString::from(
+                    "可在设备详情右上角“⋮”菜单中将常用主机加入收藏，或在“开始协助”中发现局域网设备",
+                )),
+            ))
+            .into_any_element()
+    } else {
+        let mut list = div()
+            .rounded(theme.radius_panel)
+            .border_1()
+            .border_color(if theme.is_dark() {
+                theme.border_strong
+            } else {
+                theme.border
+            })
+            .bg(card_bg)
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+
+        for (idx, device) in filtered.iter().enumerate() {
+            let is_last = idx + 1 == filtered.len();
+            let is_local = &device.endpoint_id == local_endpoint;
+            list = list.child(render_device_list_row(device, is_local, is_last, theme, cx));
         }
-    }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_size(theme.text_sm)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(Icon::new(IconName::Monitor).small().text_color(theme.muted))
+                    .child(format!("电脑 {}", filtered.len())),
+            )
+            .child(list)
+            .into_any_element()
+    };
 
     div()
         .id("console-pane-device-grid")
@@ -155,6 +152,113 @@ pub fn render_device_grid(
                 ),
         )
         .child(body)
+        .into_any_element()
+}
+
+/// 渲染分组设备清单中的单台电脑行：在线点 + OS 徽标 + 名称 + `本机`/路由标签 + 规格 + `›` 箭头。
+fn render_device_list_row(
+    device: &Device,
+    is_local: bool,
+    is_last: bool,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let id = device.id;
+    let online = device.status == DeviceStatus::Online;
+    let name = device.name.clone();
+    let spec = device_spec_summary(device);
+    let route_tag = if is_local {
+        Some("本机")
+    } else if !online {
+        None
+    } else if device.discovery_source == DeviceDiscoverySource::LanMdns
+        || !device.lan_addresses.is_empty()
+    {
+        Some("LAN")
+    } else {
+        Some("P2P")
+    };
+    let stable_id = SharedString::from(format!("device-list-row-{id}"));
+
+    div()
+        .id(stable_id)
+        .h(px(54.0))
+        .px(px(16.0))
+        .when(!is_last, |row| row.border_b_1().border_color(theme.border))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .cursor_pointer()
+        .hover(move |style| style.bg(theme.hover))
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.select_nav(ConsoleNav::Device(id), cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .min_w_0()
+                .child(status_dot(theme, online))
+                .child(os_badge(theme, device.os, online))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(theme.text_body)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if online {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .truncate()
+                                        .child(name),
+                                )
+                                .when_some(route_tag, |row, tag| row.child(soft_tag(theme, tag))),
+                        )
+                        .child(
+                            div()
+                                .font_family(ThemeTokens::mono_font_family())
+                                .text_size(px(11.5))
+                                .text_color(theme.subtle)
+                                .truncate()
+                                .child(spec),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .flex_shrink_0()
+                .when(device.favorite, |right| {
+                    right.child(Icon::new(IconName::Star).small().text_color(theme.accent))
+                })
+                .child(
+                    div()
+                        .text_size(theme.text_xs)
+                        .text_color(if online { theme.success } else { theme.subtle })
+                        .child(if online { "在线" } else { "离线" }),
+                )
+                .child(
+                    Icon::new(IconName::ChevronRight)
+                        .small()
+                        .text_color(theme.subtle),
+                ),
+        )
         .into_any_element()
 }
 

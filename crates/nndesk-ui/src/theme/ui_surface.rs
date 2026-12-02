@@ -6,7 +6,7 @@ use gpui_kit::{
     AnyElement, Div, FontWeight, Hsla, Pixels, Role, SharedString, Window, WindowControlArea,
     assets::IconName,
     component::{Icon, Sizable as _},
-    div,
+    div, linear_color_stop, linear_gradient,
     prelude::*,
     px,
 };
@@ -58,21 +58,47 @@ pub fn section_header(
         })
 }
 
-/// 渲染 `NN` 品牌方圆徽标（控制台 `22px`、会话超薄顶栏 `20px`）。
+/// 渲染 `2ⁿ`（2 的 n 次方）几何品牌徽标：深蓝至青蓝 135° 渐变圆角徽章 + 粗体 `2` 与右上角精致上标 `n`。
+///
+/// 在主控台 `22px` 与会话顶栏 `20px` 尺寸下均采用像素对齐微偏移，保证极客极简辨识度与边缘锐度。
 pub fn brand_mark(theme: ThemeTokens, size_px: f32) -> Div {
+    let base_font = (size_px * 0.59).max(11.0);
+    let exp_font = (size_px * 0.38).max(8.0);
+    let badge_bg = linear_gradient(
+        135.0,
+        linear_color_stop(theme.brand_start, 0.0),
+        linear_color_stop(theme.brand_end, 1.0),
+    );
     div()
+        .relative()
         .w(px(size_px))
         .h(px(size_px))
         .flex_shrink_0()
         .rounded(theme.radius_ctrl)
-        .bg(theme.brand_start)
-        .flex()
-        .items_center()
-        .justify_center()
+        .border_1()
+        .border_color(theme.brand_border)
+        .bg(badge_bg)
         .text_color(theme.primary_foreground)
-        .text_size(px((size_px * 0.5).max(10.0)))
-        .font_weight(FontWeight::BOLD)
-        .child("NN")
+        .child(
+            div()
+                .absolute()
+                .left(px((size_px * 0.16).round()))
+                .top(px((size_px * 0.14).round()))
+                .text_size(px(base_font))
+                .line_height(px(base_font))
+                .font_weight(FontWeight::EXTRA_BOLD)
+                .child("2"),
+        )
+        .child(
+            div()
+                .absolute()
+                .right(px((size_px * 0.15).round()))
+                .top(px((size_px * 0.09).round()))
+                .text_size(px(exp_font))
+                .line_height(px(exp_font))
+                .font_weight(FontWeight::BOLD)
+                .child("n"),
+        )
 }
 
 /// 渲染 `7px` 在线/离线状态圆点。
