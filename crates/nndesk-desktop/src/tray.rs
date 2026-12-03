@@ -3,6 +3,7 @@
 //!
 //! @author kongweiguang
 
+use image::{ImageFormat, imageops::FilterType};
 use tracing::warn;
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -11,6 +12,12 @@ use tray_icon::{
 
 const TRAY_MENU_SHOW_ID: &str = "nndesk.tray.show";
 const TRAY_MENU_QUIT_ID: &str = "nndesk.tray.quit";
+
+/// 品牌 2B 陶瓷白·苹果蓝 256×256 高清图标编译期内嵌字节（与标题栏、任务栏图标 100% 统一）。
+pub const BRAND_TRAY_ICON_PNG: &[u8] = include_bytes!("../../../resources/icons/nndesk-256.png");
+
+/// 系统托盘标准 RGBA 图标尺寸（32×32，兼顾高 DPI 托盘清晰度与各平台内存开销）。
+pub const TRAY_ICON_SIZE: u32 = 32;
 
 /// 系统托盘投递给 GPUI 窗口编排层的用户意图动作。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,7 +36,7 @@ pub struct DesktopTray {
 impl DesktopTray {
     /// 尝试在当前平台创建轻量系统托盘图标与右键菜单；无托盘服务或无头环境时记录日志并返回 `None`。
     pub fn try_create() -> Option<Self> {
-        let icon = match build_procedural_tray_icon() {
+        let icon = match build_brand_tray_icon() {
             Ok(icon) => icon,
             Err(err) => {
                 warn!("构造系统托盘图标失败，已降级为无托盘模式：{err}");
@@ -94,7 +101,31 @@ impl DesktopTray {
     }
 }
 
-/// 程序化生成 32×32 RGBA 品牌托盘图标（深靛蓝圆角底 + 白色几何 N 字形），零外部图标文件依赖。
+/// 解码品牌 PNG 图标并以 `Lanczos3` 高质量滤波缩放到目标边长 RGBA8 字节缓冲。
+pub fn decode_tray_icon_rgba(png_bytes: &[u8], target_size: u32) -> Result<Vec<u8>, String> {
+    if target_size == 0 {
+        return Err("托盘图标目标尺寸必须大于 0".to_owned());
+    }
+    let decoded = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
+        .map_err(|err| format!("解码品牌 PNG 托盘图标失败：{err}"))?;
+    let resized = decoded.resize_exact(target_size, target_size, FilterType::Lanczos3);
+    Ok(resized.into_rgba8().into_raw())
+}
+
+/// 优先使用编译期内嵌的品牌 2B 陶瓷白·苹果蓝高清 PNG 构造 32×32 托盘图标，仅在极端解码异常时回退程序化图标。
+pub fn build_brand_tray_icon() -> Result<Icon, String> {
+    match decode_tray_icon_rgba(BRAND_TRAY_ICON_PNG, TRAY_ICON_SIZE).and_then(|rgba| {
+        Icon::from_rgba(rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE).map_err(|err| err.to_string())
+    }) {
+        Ok(icon) => Ok(icon),
+        Err(err) => {
+            warn!("加载品牌 2B 高清 PNG 托盘图标失败，已回退程序化图标：{err}");
+            build_procedural_tray_icon()
+        }
+    }
+}
+
+/// 极端异常回退：程序化生成 32×32 RGBA 品牌托盘图标（深靛蓝圆角底 + 白色几何 N 字形），零外部图标文件依赖。
 fn build_procedural_tray_icon() -> Result<Icon, String> {
     const SIZE: u32 = 32;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];

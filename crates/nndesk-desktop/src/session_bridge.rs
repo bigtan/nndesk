@@ -8,9 +8,10 @@ use std::{
     fs,
     path::Path,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    thread::{self, ThreadId},
     time::Duration,
 };
 
@@ -33,6 +34,55 @@ use crate::{
 /// 单会话 FIFO 可靠输入队列深度上限：根治多线程 `tokio::spawn` 乱序卡键并防止极端拥塞下无界积压。
 const RELIABLE_INPUT_QUEUE_CAPACITY: usize = 512;
 
+/// Windows `ShowCursor` 幂等归零对齐循环上限，防止极端驱动状态导致无限循环。
+#[cfg(windows)]
+const MAX_SHOW_CURSOR_ITERS: u32 = 32;
+
+/// 进程级当前要求隐藏本地系统光标的会话持有者计数：多会话并行时仅在 `0 <-> 1` 边缘切换系统光标。
+static HIDDEN_CURSOR_OWNERS: AtomicUsize = AtomicUsize::new(0);
+
+/// 记录当前进程已向操作系统实际下发的系统光标隐藏态，避免跨线程异步同步乱序导致重复调用或计数漂移。
+static OS_CURSOR_HIDDEN_APPLIED: AtomicBool = AtomicBool::new(false);
+
+/// 记录 GPUI 前台主线程 ID，用于在 Windows 跨线程 Drop 会话时将 `ShowCursor` 恢复投递回主线程执行。
+static GUI_THREAD_ID: Mutex<Option<ThreadId>> = Mutex::new(None);
+
+/// 记录当前线程为 GPUI 主 UI 线程（在 `run_native_windows` 入口调用）。
+pub fn record_gui_thread() {
+    *GUI_THREAD_ID.lock().unwrap_or_else(|p| p.into_inner()) = Some(thread::current().id());
+}
+
+/// 判断当前线程是否属于已登记的 GPUI 主 UI 线程；若尚未登记（如纯后台单元测试），默认返回 `true`。
+pub fn is_gui_thread() -> bool {
+    match *GUI_THREAD_ID.lock().unwrap_or_else(|p| p.into_inner()) {
+        Some(gui_id) => thread::current().id() == gui_id,
+        None => true,
+    }
+}
+
+/// 返回当前进程级正在隐藏本地系统光标的活跃会话数量（用于状态校验与多会话回归测试）。
+pub fn hidden_cursor_owner_count() -> usize {
+    HIDDEN_CURSOR_OWNERS.load(Ordering::Acquire)
+}
+
+/// 在 GPUI 主线程依据进程级 `HIDDEN_CURSOR_OWNERS` 幂等对齐本地系统光标可见性。
+pub fn sync_system_cursor_visibility() {
+    let should_hide = HIDDEN_CURSOR_OWNERS.load(Ordering::Acquire) > 0;
+    let prev_applied = OS_CURSOR_HIDDEN_APPLIED.swap(should_hide, Ordering::AcqRel);
+    if prev_applied != should_hide {
+        os_cursor::set_system_cursor_visible(!should_hide);
+    }
+}
+
+/// 原子递减进程级光标隐藏持有者计数并返回递减前数值，使用饱和减法防止任何异常下溢。
+fn decrement_hidden_cursor_owners() -> usize {
+    HIDDEN_CURSOR_OWNERS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            Some(current.saturating_sub(1))
+        })
+        .unwrap_or(0)
+}
+
 /// 单会话串行可靠输入泵投递条目（保序派发按键/点击/滚轮与 `ReleaseAllModifiers`）。
 enum ReliableInputQueueItem {
     Input(ReliableInputEvent),
@@ -47,6 +97,7 @@ pub struct DesktopSessionBridge {
     reliable_input_tx: mpsc::Sender<ReliableInputQueueItem>,
     pending_release_all: Arc<AtomicBool>,
     local_cursor_hidden: AtomicBool,
+    local_display_probed: AtomicBool,
 }
 
 impl DesktopSessionBridge {
@@ -103,12 +154,33 @@ impl DesktopSessionBridge {
             reliable_input_tx: tx,
             pending_release_all,
             local_cursor_hidden: AtomicBool::new(false),
+            local_display_probed: AtomicBool::new(false),
         })
     }
 
     /// 返回当前是否已由本会话隐藏本地系统光标（用于单元测试与状态校验）。
     pub fn is_local_cursor_hidden(&self) -> bool {
         self.local_cursor_hidden.load(Ordering::Acquire)
+    }
+
+    /// 若当前处于非 GPUI 主线程且持有窗口命令发送端，则投递 `SyncSystemCursorVisibility` 到主线程执行；
+    /// 否则直接在当前线程幂等对齐系统光标可见性。
+    fn apply_or_dispatch_cursor_visibility(&self) {
+        if !is_gui_thread()
+            && let Some(tx) = &self.window_cmd_tx
+            && tx.send(WindowCommand::SyncSystemCursorVisibility).is_ok()
+        {
+            return;
+        }
+        sync_system_cursor_visibility();
+    }
+
+    /// 归还当前会话持有的进程级光标隐藏计数，并在计数归零时触发系统光标恢复。
+    fn release_hidden_cursor_owner(&self) {
+        let prev_owners = decrement_hidden_cursor_owners();
+        if prev_owners == 1 {
+            self.apply_or_dispatch_cursor_visibility();
+        }
     }
 
     /// 异步派发一条不阻塞 GPUI 前台渲染线程的控制指令，并在失败时写入诊断日志。
@@ -127,10 +199,11 @@ impl DesktopSessionBridge {
 }
 
 impl Drop for DesktopSessionBridge {
-    /// 销毁会话桥接时强制恢复本地系统光标可见性，彻底避免窗口异常关闭后系统光标永久隐藏。
+    /// 销毁会话桥接时归还进程级光标隐藏引用计数；若在非 GPUI 主线程使计数归零，则通过 `window_cmd_tx`
+    /// 投递 `WindowCommand::SyncSystemCursorVisibility` 回到主线程执行 `ShowCursor` 恢复，根治跨线程隐身。
     fn drop(&mut self) {
         if self.local_cursor_hidden.swap(false, Ordering::AcqRel) {
-            os_cursor::set_system_cursor_visible(true);
+            self.release_hidden_cursor_owner();
         }
     }
 }
@@ -455,6 +528,9 @@ impl SessionCommandBridge for DesktopSessionBridge {
         if let Some(spec) = self.session.local_display_spec() {
             return Some(spec);
         }
+        if self.local_display_probed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
         let displays = nndesk_media::CaptureFactory::enumerate_displays().ok()?;
         let primary = displays
             .iter()
@@ -463,12 +539,15 @@ impl SessionCommandBridge for DesktopSessionBridge {
         if primary.width == 0 || primary.height == 0 {
             return None;
         }
-        Some(VirtualDisplaySpec {
+        let spec = VirtualDisplaySpec {
             width: primary.width,
             height: primary.height,
             refresh_hz: primary.refresh_hz.max(30),
             make_primary: true,
-        })
+        };
+        // 首次探测后写回会话缓存，避免后续 UI 渲染或热路径反复触发硬件显示器枚举。
+        self.session.set_local_display_spec(Some(spec));
+        Some(spec)
     }
 
     fn mac_key_mapping(&self) -> MacKeyMapping {
@@ -477,8 +556,16 @@ impl SessionCommandBridge for DesktopSessionBridge {
 
     fn set_local_cursor_hidden(&self, hidden: bool) {
         let prev = self.local_cursor_hidden.swap(hidden, Ordering::AcqRel);
-        if prev != hidden {
-            os_cursor::set_system_cursor_visible(!hidden);
+        if prev == hidden {
+            return;
+        }
+        if hidden {
+            let prev_owners = HIDDEN_CURSOR_OWNERS.fetch_add(1, Ordering::AcqRel);
+            if prev_owners == 0 {
+                self.apply_or_dispatch_cursor_visibility();
+            }
+        } else {
+            self.release_hidden_cursor_owner();
         }
     }
 
@@ -487,9 +574,12 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
 }
 
-/// 跨平台本地系统光标显隐薄封装（由上层边缘触发保护，杜绝引用计数失衡）。
+/// 跨平台本地系统光标显隐薄封装（由进程级引用计数与主线程归零同步保护，杜绝多会话或跨线程计数失衡）。
 mod os_cursor {
-    /// 切换本地系统光标可见性（Windows `ShowCursor` / macOS `CGDisplayHideCursor`/`ShowCursor`）。
+    #[cfg(windows)]
+    use super::MAX_SHOW_CURSOR_ITERS;
+
+    /// 切换本地系统光标可见性（Windows 有界 `ShowCursor` 幂等归零对齐 / macOS `CGDisplayHideCursor`/`ShowCursor`）。
     pub(super) fn set_system_cursor_visible(visible: bool) {
         #[cfg(windows)]
         {
@@ -497,9 +587,21 @@ mod os_cursor {
             unsafe extern "system" {
                 fn ShowCursor(b_show: i32) -> i32;
             }
-            // SAFETY: `ShowCursor` 仅接收布尔整型并由 `DesktopSessionBridge` 边缘触发保证成对调用。
+            // SAFETY: `ShowCursor` 仅接收布尔整型，在有界循环内将 Win32 线程光标显示计数幂等对齐到 `< 0` 或 `>= 0`。
             unsafe {
-                let _ = ShowCursor(i32::from(visible));
+                if visible {
+                    for _ in 0..MAX_SHOW_CURSOR_ITERS {
+                        if ShowCursor(1) >= 0 {
+                            break;
+                        }
+                    }
+                } else {
+                    for _ in 0..MAX_SHOW_CURSOR_ITERS {
+                        if ShowCursor(0) < 0 {
+                            break;
+                        }
+                    }
+                }
             }
         }
         #[cfg(target_os = "macos")]

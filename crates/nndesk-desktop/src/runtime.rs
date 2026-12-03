@@ -82,6 +82,8 @@ pub enum WindowCommand {
         preference: ThemePreference,
         reduce_motion: bool,
     },
+    /// 在 GPUI 主线程同步操作系统光标显隐状态，防止后台线程 Drop 会话桥接时 Windows `ShowCursor` 跨线程失效。
+    SyncSystemCursorVisibility,
     QuitApplication,
 }
 

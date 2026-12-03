@@ -38,7 +38,7 @@ use crate::{
     acceptance_capturer::AcceptanceDesktopCapturer,
     host_service::{HostRuntimeDeps, HostRuntimeService},
     runtime::{DesktopRuntime, WindowCommand},
-    session_bridge::DesktopSessionBridge,
+    session_bridge::{DesktopSessionBridge, record_gui_thread, sync_system_cursor_visibility},
     shared_peer::{current_device_os, display_infos_to_descriptors, generate_pin_entropy},
     tray::{DesktopTray, TrayAction},
     viewer_session::LiveViewerSession,
@@ -172,6 +172,7 @@ impl AcceptanceLoopbackHost {
 
 /// 启动原生 GPUI 事件循环，打开主控制台窗口并持续响应独立远程桌面会话窗口打开、聚焦、关闭与主题同步指令。
 pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
+    record_gui_thread();
     let acceptance_mode = resolve_isolated_acceptance_mode();
     if let Some(mode) = acceptance_mode.as_deref() {
         prepare_acceptance_fixture(&desktop_runtime, mode);
@@ -194,6 +195,7 @@ pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
         let _ = reopen_cmd_tx.send(WindowCommand::FocusConsoleWindow);
     });
     application.run(move |cx| {
+        record_gui_thread();
         gpui_kit::init(cx);
         let registry = Rc::new(RefCell::new(WindowRegistry::default()));
         let quitting = Rc::new(Cell::new(false));
@@ -449,6 +451,9 @@ fn handle_window_command(
         } => {
             refresh_all_window_themes(registry, preference, reduce_motion, cx);
         }
+        WindowCommand::SyncSystemCursorVisibility => {
+            sync_system_cursor_visibility();
+        }
         WindowCommand::QuitApplication => {
             quitting.set(true);
             cx.quit();
@@ -550,6 +555,11 @@ fn open_remote_session_window(
                 {
                     continue;
                 }
+                let pending_acks = if has_pending_acks {
+                    session_for_pump.drain_system_control_acks()
+                } else {
+                    Vec::new()
+                };
                 let next_snapshot = should_sync_snapshot.then(|| session_for_pump.snapshot());
                 let uac_warning = session_for_pump.uac_warning();
                 let alive = weak_view
@@ -560,11 +570,12 @@ fn open_remote_session_window(
                         if let Some(cursor_shape) = pending_cursor {
                             view.push_cursor_shape(&cursor_shape, cx);
                         }
+                        for ack in pending_acks {
+                            view.apply_system_control_ack(ack, cx);
+                        }
                         if let Some(snap) = next_snapshot {
                             view.apply_snapshot(snap, cx);
                             view.set_uac_secure_desktop_warning(uac_warning, cx);
-                        } else if has_pending_acks {
-                            cx.notify();
                         }
                     })
                     .is_ok();
