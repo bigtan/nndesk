@@ -3,26 +3,36 @@
 //!
 //! @author kongweiguang
 
+use std::sync::Mutex;
+
 use nndesk_application::{
-    CursorShapeUpdate, HostPlatformCapabilities, KeyState, MacKeyMapping, MacModifierTarget,
-    ModifierFlags, ReliableInputEvent, RemotePowerAction, SystemControlKind, hid,
+    CursorShapeUpdate, HostPlatformCapabilities, IdrReason, KeyState, MacKeyMapping,
+    MacModifierTarget, ModifierFlags, ReliableInputEvent, RemotePowerAction, SystemControlKind,
+    ViewerSessionSnapshot, hid,
     ports::{
         media::VirtualDisplaySpec,
         storage::AppSettings,
         system::{PermissionStatus, PlatformPermissionState},
     },
 };
-use nndesk_domain::{AccessMode, DeviceOs, EndpointIdentity};
+use nndesk_domain::{
+    AccessMode, CursorMode, DeviceOs, EndpointIdentity, SessionGeneration, SessionId, SessionPhase,
+    StreamProfile, TelemetrySnapshot,
+};
 use nndesk_ui::{
     BannerTone, CursorOverlayStore, InMemoryUiBridge, InputBridge, KeyDispatchOutcome,
-    LocalShortcutAction, MACOS_TRAFFIC_LIGHT_INSET_PX, ScaleMode, SessionFeature, SystemControlAck,
-    SystemControlAckTracker, ThemeTokens, UiAppBridge, ViewportGeometry,
-    compute_cursor_overlay_bounds, console_titlebar_budget, control_center_right_offset_px,
-    evaluate_feature_capability, format_shortcut_for_os,
+    LocalShortcutAction, MACOS_TRAFFIC_LIGHT_INSET_PX, ScaleMode, SessionCommandBridge,
+    SessionFeature, SystemControlAck, SystemControlAckTracker, ThemeTokens, UiAppBridge,
+    ViewportGeometry, compute_cursor_overlay_bounds, console_titlebar_budget,
+    control_center_right_offset_px, evaluate_feature_capability, format_shortcut_for_os,
     gpui_kit::{Keystroke, Modifiers, ScrollDelta, point, px},
     is_modifier_hid, key_name_to_scancode, map_scroll_delta_to_wheel, permission_banner_summary,
-    resolve_key_name_to_hid, resolve_local_display_spec, session_topbar_budget,
-    settings_shortcut_labels_for_os,
+    resolve_key_name_to_hid, resolve_local_display_spec,
+    session::capabilities::{
+        CustomCursorGateInput, evaluate_custom_cursor_render, should_refresh_local_display_spec,
+        sync_input_bridge_from_snapshot,
+    },
+    session_topbar_budget, settings_shortcut_labels_for_os,
 };
 
 /// 构造指定修饰键与键名的测试按键事件。
@@ -790,4 +800,269 @@ fn capability_gating_ack_state_machine_local_display_spec_and_permission_banner_
         .open_permission_settings("屏幕录制")
         .expect("open permission settings");
     assert_eq!(bridge.opened_permission_settings(), vec!["屏幕录制"]);
+}
+
+/// 轻量测试用 `SessionCommandBridge`：可按需控制 `supports_local_cursor_hiding` 与实时 `MacKeyMapping`。
+struct MockSessionBridge {
+    can_hide_local_cursor: Option<bool>,
+    mac_key_mapping: Mutex<MacKeyMapping>,
+}
+
+impl MockSessionBridge {
+    /// 构造默认测试桥接（可选覆盖本地光标隐藏能力，便于模拟 Linux 等不可隐藏平台）。
+    fn new(can_hide_local_cursor: Option<bool>, mapping: MacKeyMapping) -> Self {
+        Self {
+            can_hide_local_cursor,
+            mac_key_mapping: Mutex::new(mapping),
+        }
+    }
+
+    /// 模拟用户在设置页实时修改 `MacKeyMapping` 配置。
+    fn set_mac_key_mapping(&self, mapping: MacKeyMapping) {
+        *self.mac_key_mapping.lock().expect("mapping lock") = mapping;
+    }
+}
+
+impl SessionCommandBridge for MockSessionBridge {
+    fn send_reliable_input(&self, _event: ReliableInputEvent) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn send_mouse_move(&self, _display_id: u16, _x_norm: u16, _y_norm: u16) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn send_mouse_relative(&self, _dx: i16, _dy: i16) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn release_all_modifiers(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn switch_display(&self, _display_id: u16) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn request_virtual_display(&self, _spec: VirtualDisplaySpec) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn restore_physical_displays(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn update_profile(&self, _profile: StreamProfile) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn request_idr(&self, _reason: IdrReason) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_privacy_screen(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_lock_remote_input(&self, _locked: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_host_muted(&self, _muted: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_mic_passthrough(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_always_on_top(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn send_power_action(&self, _action: RemotePowerAction) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn capture_screenshot(&self) -> Result<String, String> {
+        Ok("ok".to_owned())
+    }
+
+    fn export_diagnostics(&self) -> Result<String, String> {
+        Ok("ok".to_owned())
+    }
+
+    fn upload_dropped_files(&self, _paths: Vec<String>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn open_file_transfer(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn open_port_forward(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn reconnect(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn disconnect(&self, _reason: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn mac_key_mapping(&self) -> MacKeyMapping {
+        *self.mac_key_mapping.lock().expect("mapping lock")
+    }
+
+    fn supports_local_cursor_hiding(&self) -> bool {
+        self.can_hide_local_cursor
+            .unwrap_or(cfg!(any(windows, target_os = "macos")))
+    }
+}
+
+/// 构造用于测试快照同步与自定义光标门控的最小推流态 `ViewerSessionSnapshot`。
+fn make_streaming_snapshot(remote_os: Option<DeviceOs>) -> ViewerSessionSnapshot {
+    ViewerSessionSnapshot {
+        session_id: SessionId::new(),
+        generation: SessionGeneration(1),
+        phase: SessionPhase::Streaming,
+        target_endpoint: EndpointIdentity::parse("b87e34129900aabbccddfaae").expect("endpoint"),
+        access_mode: AccessMode::FullControl,
+        profile: StreamProfile::default(),
+        negotiated: None,
+        displays: Vec::new(),
+        active_display_id: Some(0),
+        remote_os,
+        remote_capabilities: None,
+        telemetry: TelemetrySnapshot::default(),
+        last_error: None,
+    }
+}
+
+#[test]
+fn unsupported_local_cursor_hiding_never_renders_custom_cursor_overlay() {
+    // 默认实现严格与平台能力一致：仅 Windows / macOS 返回 true
+    let default_bridge = MockSessionBridge::new(None, MacKeyMapping::default());
+    assert_eq!(
+        default_bridge.supports_local_cursor_hiding(),
+        cfg!(any(windows, target_os = "macos"))
+    );
+
+    // 即使收到有效 CursorShapeUpdate 并激活 CursorOverlayStore
+    let mut cursor_store = CursorOverlayStore::default();
+    cursor_store
+        .apply_update(&CursorShapeUpdate {
+            shape_id: 7,
+            visible: true,
+            width: 2,
+            height: 2,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_pixels: vec![0xFF; 16],
+        })
+        .expect("cursor shape update");
+    assert!(cursor_store.is_active());
+
+    let linux_bridge = MockSessionBridge::new(Some(false), MacKeyMapping::default());
+    assert!(!linux_bridge.supports_local_cursor_hiding());
+
+    let base_input = CustomCursorGateInput {
+        supports_local_cursor_hiding: linux_bridge.supports_local_cursor_hiding(),
+        is_streaming: true,
+        cursor_mode: CursorMode::DesktopLocal,
+        cursor_overlay_active: cursor_store.is_active(),
+        has_blocking_overlay: false,
+        canvas_size: Some((1280.0, 720.0)),
+        pointer_canvas: Some((640.0, 360.0)),
+        remote_resolution: (1920, 1080),
+        scale_mode: ScaleMode::Fit,
+        window_scale_factor: 1.0,
+        native_scroll: (0.0, 0.0),
+    };
+    // 核心铁律：supports_local_cursor_hiding() == false 时绝不叠加自定义光标（零双光标）
+    assert!(!evaluate_custom_cursor_render(base_input));
+
+    // 对照组：支持隐藏本地系统光标时，同一有效画布状态正常允许绘制自定义光标
+    let supported_bridge = MockSessionBridge::new(Some(true), MacKeyMapping::default());
+    assert!(evaluate_custom_cursor_render(CustomCursorGateInput {
+        supports_local_cursor_hiding: supported_bridge.supports_local_cursor_hiding(),
+        ..base_input
+    }));
+    // 打开控制中心等遮挡弹层时仍会立即关闭自定义光标
+    assert!(!evaluate_custom_cursor_render(CustomCursorGateInput {
+        supports_local_cursor_hiding: true,
+        has_blocking_overlay: true,
+        ..base_input
+    }));
+}
+
+#[test]
+fn apply_snapshot_hot_refreshes_mac_key_mapping_and_scale_refresh_guard() {
+    let bridge = MockSessionBridge::new(Some(true), MacKeyMapping::default());
+    let mut input_bridge = InputBridge::with_local_os(DeviceOs::Windows);
+    let snapshot = make_streaming_snapshot(Some(DeviceOs::MacOs));
+
+    // 初始快照同步：保持默认直觉映射，本地 Ctrl 仍发 CONTROL_LEFT
+    sync_input_bridge_from_snapshot(
+        &mut input_bridge,
+        &bridge,
+        &snapshot,
+        AccessMode::FullControl,
+        true,
+    );
+    assert_eq!(input_bridge.mac_key_mapping(), MacKeyMapping::default());
+    assert!(input_bridge.is_capturing());
+    let before = input_bridge.on_modifiers_changed(
+        Modifiers {
+            control: true,
+            ..Modifiers::none()
+        },
+        AccessMode::FullControl,
+    );
+    assert!(matches!(
+        before.as_slice(),
+        [ReliableInputEvent::Key {
+            hid_usage: Some(hid::usage::CONTROL_LEFT),
+            state: KeyState::Pressed,
+            ..
+        }]
+    ));
+    let _ = input_bridge.on_modifiers_changed(Modifiers::none(), AccessMode::FullControl);
+
+    // 设置页实时切换为「Ctrl ↔ ⌘ 办公互换」，无需重连，下一次快照同步立即热生效
+    let swapped = MacKeyMapping::ctrl_command_swap();
+    bridge.set_mac_key_mapping(swapped);
+    sync_input_bridge_from_snapshot(
+        &mut input_bridge,
+        &bridge,
+        &snapshot,
+        AccessMode::FullControl,
+        true,
+    );
+    assert_eq!(input_bridge.mac_key_mapping(), swapped);
+    let after = input_bridge.on_modifiers_changed(
+        Modifiers {
+            control: true,
+            ..Modifiers::none()
+        },
+        AccessMode::FullControl,
+    );
+    assert!(matches!(
+        after.as_slice(),
+        [ReliableInputEvent::Key {
+            hid_usage: Some(hid::usage::META_LEFT),
+            state: KeyState::Pressed,
+            modifiers,
+            ..
+        }] if modifiers.contains(ModifierFlags::META) && !modifiers.contains(ModifierFlags::CTRL)
+    ));
+
+    // 验证 render() 仅在 DPI scale_factor 变化超过阈值（> 0.001）时才重新解析本机屏幕规格
+    assert!(!should_refresh_local_display_spec(1.0, 1.0));
+    assert!(!should_refresh_local_display_spec(1.5, 1.5005));
+    assert!(!should_refresh_local_display_spec(1.0, f32::NAN));
+    assert!(should_refresh_local_display_spec(1.0, 1.25));
+    assert!(should_refresh_local_display_spec(2.0, 1.5));
 }

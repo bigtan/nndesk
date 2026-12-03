@@ -5,12 +5,18 @@
 //! @author kongweiguang
 
 use nndesk_application::{
-    HostPlatformCapabilities, RemotePowerAction, SystemControlKind,
+    HostPlatformCapabilities, RemotePowerAction, SystemControlKind, ViewerSessionSnapshot,
     ports::media::VirtualDisplaySpec,
 };
-use nndesk_domain::DeviceOs;
+use nndesk_domain::{AccessMode, CursorMode, DeviceOs, SessionPhase};
 
-use crate::bridge::SystemControlAck;
+use crate::{
+    bridge::{SessionCommandBridge, SystemControlAck},
+    session::{
+        input_bridge::InputBridge,
+        video_canvas::{ScaleMode, ViewportGeometry},
+    },
+};
 
 /// 控制中心与安全快捷卡片受远端平台能力矩阵门控的功能分类。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -413,4 +419,79 @@ pub fn resolve_local_display_spec(
         refresh_hz: hz,
         make_primary: true,
     }
+}
+
+/// 判定是否允许在画布上叠加 0ms 远端硬件光标所需的无窗口纯状态参数。
+#[derive(Clone, Copy, Debug)]
+pub struct CustomCursorGateInput {
+    pub supports_local_cursor_hiding: bool,
+    pub is_streaming: bool,
+    pub cursor_mode: CursorMode,
+    pub cursor_overlay_active: bool,
+    pub has_blocking_overlay: bool,
+    pub canvas_size: Option<(f32, f32)>,
+    pub pointer_canvas: Option<(f32, f32)>,
+    pub remote_resolution: (u32, u32),
+    pub scale_mode: ScaleMode,
+    pub window_scale_factor: f32,
+    pub native_scroll: (f32, f32),
+}
+
+/// 判定当前会话状态是否应叠加 0ms 远端硬件光标并隐藏冗余本地系统光标。
+///
+/// 首要守卫：当宿主机不支持可靠隐藏本地系统光标（`supports_local_cursor_hiding == false`）时，
+/// 即使收到 `CursorShapeUpdate` 且指针位于画布有效区域内也必须返回 `false`，彻底杜绝双光标。
+pub fn evaluate_custom_cursor_render(input: CustomCursorGateInput) -> bool {
+    if !input.supports_local_cursor_hiding
+        || !input.is_streaming
+        || input.cursor_mode != CursorMode::DesktopLocal
+        || !input.cursor_overlay_active
+        || input.has_blocking_overlay
+    {
+        return false;
+    }
+    let (Some((width, height)), Some(pointer)) = (input.canvas_size, input.pointer_canvas) else {
+        return false;
+    };
+    let geometry = ViewportGeometry::new_with_scale_factor(
+        width,
+        height,
+        input.remote_resolution.0,
+        input.remote_resolution.1,
+        input.scale_mode,
+        input.window_scale_factor,
+    );
+    let geometry = if input.scale_mode == ScaleMode::NativeOneToOne {
+        geometry.with_native_scroll(input.native_scroll)
+    } else {
+        geometry
+    };
+    geometry.map_to_normalized(pointer.0, pointer.1).is_some()
+}
+
+/// 将最新会话快照与桥接当前的 `MacKeyMapping` 热同步至 `InputBridge`。
+///
+/// 供 `RemoteSessionView::apply_snapshot()` 复用，确保用户在设置页切换跨平台按键映射后，
+/// 已打开的远控会话无需重连即可立即生效。
+pub fn sync_input_bridge_from_snapshot(
+    input_bridge: &mut InputBridge,
+    bridge: &dyn SessionCommandBridge,
+    snapshot: &ViewerSessionSnapshot,
+    effective_access_mode: AccessMode,
+    capture_system_combos: bool,
+) {
+    input_bridge.set_remote_os(snapshot.remote_os);
+    input_bridge.set_mac_key_mapping(bridge.mac_key_mapping());
+    let should_capture = snapshot.phase == SessionPhase::Streaming
+        && effective_access_mode == AccessMode::FullControl
+        && capture_system_combos;
+    input_bridge.set_capturing(should_capture);
+}
+
+/// 判定窗口 DPI 缩放因子是否发生超过阈值的变化，避免 60/144fps `render()` 热路径每帧枚举显示器。
+pub fn should_refresh_local_display_spec(
+    previous_scale_factor: f32,
+    current_scale_factor: f32,
+) -> bool {
+    (previous_scale_factor - current_scale_factor).abs() > 0.001
 }

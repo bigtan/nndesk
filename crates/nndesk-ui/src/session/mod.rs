@@ -16,14 +16,16 @@ use nndesk_application::{
     CursorShapeUpdate, MacKeyMapping, RemotePowerAction, ViewerSessionSnapshot,
     ports::media::{DecodedFrame, VirtualDisplaySpec},
 };
-use nndesk_domain::{AccessMode, CursorMode, SessionPhase};
+use nndesk_domain::{AccessMode, SessionPhase};
 
 use crate::{
     bridge::{SessionCommandBridge, SystemControlAck},
     session::{
         capabilities::{
-            BannerTone, ControlCapabilityDecision, SessionFeature, SystemControlAckTracker,
-            evaluate_feature_capability, resolve_local_display_spec,
+            BannerTone, ControlCapabilityDecision, CustomCursorGateInput, SessionFeature,
+            SystemControlAckTracker, evaluate_custom_cursor_render, evaluate_feature_capability,
+            resolve_local_display_spec, should_refresh_local_display_spec,
+            sync_input_bridge_from_snapshot,
         },
         control_center::ControlCenterState,
         fullscreen_hud::FullscreenHudState,
@@ -220,9 +222,27 @@ impl RemoteSessionView {
         self.show_banner_with_tone(outcome.tone, outcome.message, cx);
     }
 
+    /// 批量拉取并应用桥接队列中待处理的 `SystemControlAck` 回执，供外部 16ms 帧泵在非渲染期调用。
+    ///
+    /// 当队列为空时立即返回且不产生任何状态变更或 `cx.notify()` 副作用。
+    pub fn drain_and_apply_system_control_acks(&mut self, cx: &mut Context<Self>) {
+        let polled_acks = self.bridge.poll_system_control_acks();
+        if polled_acks.is_empty() {
+            return;
+        }
+        for ack in polled_acks {
+            self.apply_system_control_ack(ack, cx);
+        }
+    }
+
     /// 热更新会话的跨平台 macOS 修饰键映射配置。
     pub fn set_mac_key_mapping(&mut self, mapping: MacKeyMapping) {
         self.input_bridge.set_mac_key_mapping(mapping);
+    }
+
+    /// 返回当前会话生效的跨平台 macOS 修饰键映射配置。
+    pub const fn mac_key_mapping(&self) -> MacKeyMapping {
+        self.input_bridge.mac_key_mapping()
     }
 
     /// 按当前快照的 `remote_os` 与 `remote_capabilities` 判定指定功能是否支持。
@@ -234,7 +254,8 @@ impl RemoteSessionView {
         )
     }
 
-    /// 接收应用层推送的最新只读会话快照；当会话代次递增或脱离推流阶段时先执行防卡键释放再切换状态。
+    /// 接收应用层推送的最新只读会话快照；当会话代次递增或脱离推流阶段时先执行防卡键释放再切换状态，
+    /// 并同步刷新来自桥接的 `MacKeyMapping`，确保设置页修改跨平台按键映射后免重连热生效。
     pub fn apply_snapshot(&mut self, next: ViewerSessionSnapshot, cx: &mut Context<Self>) {
         let gen_changed = next.generation != self.snapshot.generation;
         let left_streaming =
@@ -256,19 +277,17 @@ impl RemoteSessionView {
             self.frozen_elapsed_secs = None;
         }
         self.granted_access_mode = next.access_mode;
-        self.input_bridge.set_remote_os(next.remote_os);
         self.snapshot = next;
         if self.local_view_only_override {
             self.snapshot.access_mode = AccessMode::ViewOnly;
         }
-        if self.snapshot.phase == SessionPhase::Streaming
-            && self.snapshot.access_mode == AccessMode::FullControl
-            && self.capture_system_combos
-        {
-            self.input_bridge.set_capturing(true);
-        } else {
-            self.input_bridge.set_capturing(false);
-        }
+        sync_input_bridge_from_snapshot(
+            &mut self.input_bridge,
+            self.bridge.as_ref(),
+            &self.snapshot,
+            self.snapshot.access_mode,
+            self.capture_system_combos,
+        );
         self.sync_local_cursor_visibility();
         cx.notify();
     }
@@ -293,35 +312,30 @@ impl RemoteSessionView {
     }
 
     /// 判断当前是否应在画布内叠加绘制 0ms 远端硬件光标并隐藏冗余本地系统光标。
+    ///
+    /// 若桥接表明当前平台无法可靠隐藏本地系统光标，则直接返回 `false` 杜绝双光标叠加。
     pub fn should_render_custom_cursor(&self) -> bool {
-        if !self.is_streaming()
-            || self.snapshot.profile.cursor_mode != CursorMode::DesktopLocal
-            || !self.cursor_overlay.is_active()
-            || self.control_center.open
-            || self.display_picker_open
-            || self.security_popover_open
-            || self.pending_power_confirm.is_some()
-        {
+        if !self.bridge.supports_local_cursor_hiding() {
             return false;
         }
-        let (Some(bounds), Some(pointer)) = (self.canvas_bounds, self.local_pointer_canvas) else {
-            return false;
-        };
-        let res = self.effective_resolution();
-        let geometry = ViewportGeometry::new_with_scale_factor(
-            f32::from(bounds.size.width),
-            f32::from(bounds.size.height),
-            res.0,
-            res.1,
-            self.scale_mode,
-            self.window_scale_factor,
-        );
-        let geometry = if self.scale_mode == ScaleMode::NativeOneToOne {
-            geometry.with_native_scroll(self.native_scroll)
-        } else {
-            geometry
-        };
-        geometry.map_to_normalized(pointer.0, pointer.1).is_some()
+        evaluate_custom_cursor_render(CustomCursorGateInput {
+            supports_local_cursor_hiding: true,
+            is_streaming: self.is_streaming(),
+            cursor_mode: self.snapshot.profile.cursor_mode,
+            cursor_overlay_active: self.cursor_overlay.is_active(),
+            has_blocking_overlay: self.control_center.open
+                || self.display_picker_open
+                || self.security_popover_open
+                || self.pending_power_confirm.is_some(),
+            canvas_size: self
+                .canvas_bounds
+                .map(|b| (f32::from(b.size.width), f32::from(b.size.height))),
+            pointer_canvas: self.local_pointer_canvas,
+            remote_resolution: self.effective_resolution(),
+            scale_mode: self.scale_mode,
+            window_scale_factor: self.window_scale_factor,
+            native_scroll: self.native_scroll,
+        })
     }
 
     /// 同步本地系统光标显隐状态：启用自定义光标叠加时隐藏冗余系统光标，移出画布或弹窗时立即恢复。
@@ -499,17 +513,28 @@ fn resolve_window_local_display_spec(
 }
 
 impl Render for RemoteSessionView {
-    /// 绘制前回收退休视频/光标纹理、消费待处理 Ack、刷新真实 DPI 与本机屏幕规格，再组合整窗界面。
+    /// 绘制前回收退休视频/光标纹理、仅在 DPI 变化时刷新本机屏幕规格并兜底消费待处理 Ack，再组合整窗界面。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame_store.flush_retired(window);
         self.cursor_overlay.flush_retired(window);
-        self.window_scale_factor = window.scale_factor();
-        self.local_display_spec =
-            resolve_window_local_display_spec(self.bridge.as_ref(), window, cx);
-        let polled_acks = self.bridge.poll_system_control_acks();
-        for ack in polled_acks {
-            self.apply_system_control_ack(ack, cx);
+        let current_scale_factor = window.scale_factor();
+        if should_refresh_local_display_spec(self.window_scale_factor, current_scale_factor) {
+            self.window_scale_factor = current_scale_factor;
+            self.local_display_spec =
+                resolve_window_local_display_spec(self.bridge.as_ref(), window, cx);
+            if let Some(bounds) = self.canvas_bounds {
+                let res = self.effective_resolution();
+                self.native_scroll = ViewportGeometry::clamp_native_scroll_with_scale(
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                    res.0,
+                    res.1,
+                    current_scale_factor,
+                    self.native_scroll,
+                );
+            }
         }
+        self.drain_and_apply_system_control_acks(cx);
         self.sync_window_fullscreen(window.is_fullscreen(), cx);
         self.sync_local_cursor_visibility();
 

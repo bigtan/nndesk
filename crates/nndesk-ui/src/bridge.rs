@@ -491,6 +491,11 @@ pub trait SessionCommandBridge: Send + Sync {
         MacKeyMapping::default()
     }
 
+    /// 返回当前平台是否支持可靠隐藏本地系统光标（避免不支持隐藏的平台出现双光标）。
+    fn supports_local_cursor_hiding(&self) -> bool {
+        cfg!(any(windows, target_os = "macos"))
+    }
+
     /// 通知桌面宿主在启用自定义 0ms 远端硬件光标叠加时隐藏/恢复本地系统光标，彻底杜绝双光标。
     fn set_local_cursor_hidden(&self, _hidden: bool) {}
 
