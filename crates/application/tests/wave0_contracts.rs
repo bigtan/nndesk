@@ -355,26 +355,50 @@ async fn host_info_propagates_to_viewer_snapshot_and_enforces_generation_guard()
 
     assert_eq!(snap.remote_os, Some(DeviceOs::MacOs));
     assert_eq!(snap.remote_capabilities, Some(expected_caps));
-    host_task.await.expect("join").expect("host");
+    let host_record = host_task.await.expect("join").expect("host");
+    assert_eq!(host_record.client_os, DeviceOs::Windows);
+    assert!(!host_record.client_name.is_empty());
 
     // 过期代次更新 HostInfo 必须被拒
     let stale_gen = SessionGeneration(snap.generation.0.saturating_sub(1));
     let stale_err = viewer.update_remote_host_info(
         stale_gen,
         DeviceOs::Windows,
+        Some("stale-host".to_owned()),
         HostPlatformCapabilities::default(),
     );
     assert!(matches!(stale_err, Err(AppError::Cancelled(_))));
 
-    // 当前代次增量刷新 HostInfo 应立即体现在 snapshot 中
+    // 当前代次增量刷新 HostInfo 应立即体现在 snapshot 中（含真实主机名且拒绝 NNDesk-Host 占位名）
     let updated_caps = HostPlatformCapabilities {
         supports_clipboard: true,
         supports_system_audio: true,
         ..HostPlatformCapabilities::default()
     };
     viewer
-        .update_remote_host_info(snap.generation, DeviceOs::MacOs, updated_caps.clone())
+        .update_remote_host_info(
+            snap.generation,
+            DeviceOs::MacOs,
+            Some("studio-mac-pro".to_owned()),
+            updated_caps.clone(),
+        )
         .expect("current generation update");
+    assert_eq!(
+        viewer.snapshot().remote_host_name.as_deref(),
+        Some("studio-mac-pro")
+    );
+    viewer
+        .update_remote_host_info(
+            snap.generation,
+            DeviceOs::MacOs,
+            Some("NNDesk-Host".to_owned()),
+            updated_caps.clone(),
+        )
+        .expect("placeholder should not clobber real host_name");
+    assert_eq!(
+        viewer.snapshot().remote_host_name.as_deref(),
+        Some("studio-mac-pro")
+    );
     assert_eq!(viewer.snapshot().remote_capabilities, Some(updated_caps));
 }
 

@@ -19,8 +19,9 @@ use nndesk_domain::{
 use uuid::Uuid;
 
 use super::{
-    AccountSessionSnapshot, InMemoryUiBridge, InstalledAppDescriptor, LocalNodeStatus,
-    PortForwardRuleView, SessionLaunchRequest, TransferProgressItem, UiExtraPreferences, ext,
+    AccountSessionSnapshot, InMemoryUiBridge, IncomingControllerSession, InstalledAppDescriptor,
+    LocalNodeStatus, PortForwardRuleView, SessionLaunchRequest, TransferProgressItem,
+    UiExtraPreferences, ext,
 };
 use crate::bridge::RemoteFsEntry;
 
@@ -31,6 +32,7 @@ pub(crate) struct InMemoryBridgeState {
     pub(crate) pin_counter: u32,
     pub(crate) devices: Vec<Device>,
     pub(crate) lan_peers: Vec<DiscoveredLanPeer>,
+    pub(crate) incoming_controllers: Vec<IncomingControllerSession>,
     pub(crate) transfers: Vec<TransferProgressItem>,
     pub(crate) port_forward_rules: Vec<PortForwardRuleView>,
     pub(crate) port_forward_owners: HashMap<Uuid, DeviceId>,
@@ -69,6 +71,7 @@ impl InMemoryUiBridge {
                 pin_counter: 1,
                 devices,
                 lan_peers,
+                incoming_controllers: Vec::new(),
                 transfers: Vec::new(),
                 port_forward_rules: Vec::new(),
                 port_forward_owners: HashMap::new(),
@@ -108,6 +111,14 @@ impl InMemoryUiBridge {
             .lock()
             .map_err(|_| "内部状态锁不可用".to_owned())?;
         f(&mut guard)
+    }
+
+    /// 获取只读状态锁并读取快照，锁异常时安全回退 `Default`。
+    pub(super) fn read_or_default<T: Default>(
+        &self,
+        f: impl FnOnce(&InMemoryBridgeState) -> T,
+    ) -> T {
+        self.state.lock().map(|g| f(&g)).unwrap_or_default()
     }
 
     /// 获取只读状态锁并执行闭包，统一收敛互斥锁异常。
@@ -221,6 +232,13 @@ impl InMemoryUiBridge {
     pub fn set_remote_installed_apps(&self, apps: Vec<InstalledAppDescriptor>) {
         if let Ok(mut guard) = self.state.lock() {
             guard.remote_installed_apps = apps;
+        }
+    }
+
+    /// 注入模拟的当前入站被控会话列表，供测试验证「本机被控中」展开/折叠与踢出闭环。
+    pub fn set_incoming_controllers(&self, controllers: Vec<IncomingControllerSession>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.incoming_controllers = controllers;
         }
     }
 

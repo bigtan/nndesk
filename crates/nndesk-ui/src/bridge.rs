@@ -18,159 +18,23 @@ use nndesk_application::{
         transport::DiscoveredLanPeer,
     },
 };
-use nndesk_domain::{
-    AccessMode, Device, DeviceId, EndpointIdentity, PortMappingRule, QuickLaunchApp,
-    QuickLaunchPreset, StreamProfile, TransferId, TransferTask, TransportPathKind,
-};
+use nndesk_domain::{Device, DeviceId, QuickLaunchApp, QuickLaunchPreset, SessionId, TransferId};
 use uuid::Uuid;
 
 #[path = "bridge_memory.rs"]
 mod memory;
 #[path = "bridge_session.rs"]
 mod session;
+#[path = "bridge_types.rs"]
+mod types;
 
 pub use memory::InMemoryUiBridge;
 pub use session::{AudioDeviceItem, SessionCommandBridge};
-
-/// 发起远程桌面连接时的目标描述（支持已保存设备、mDNS 局域网节点或协助票据/EndpointId）。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SessionLaunchRequest {
-    pub device_id: Option<DeviceId>,
-    pub target_input: String,
-    pub credential: Option<String>,
-    pub access_mode: AccessMode,
-    pub profile: StreamProfile,
-    pub preferred_display_id: Option<u16>,
-}
-
-/// 顶栏本机 P2P 节点可达态摘要，严格如实反映底层节点状态，禁止伪造就绪态。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LocalNodeStatus {
-    pub ready: bool,
-    pub path_summary: String,
-    pub detail_tooltip: String,
-    pub endpoint_id: EndpointIdentity,
-}
-
-impl LocalNodeStatus {
-    /// 构造默认 P2P 就绪摘要，便于组合根按实际 Iroh 节点状态填充或覆盖。
-    pub fn ready_direct(endpoint_id: EndpointIdentity) -> Self {
-        Self {
-            ready: true,
-            path_summary: "P2P 就绪 · 直连优先".to_owned(),
-            detail_tooltip: format!(
-                "点击复制本机 EndpointId：{}（优先 UDP 直连，失败回退加密中继）",
-                endpoint_id.as_str()
-            ),
-            endpoint_id,
-        }
-    }
-}
-
-/// 文件浏览器目录快照（同时服务于本机窗格与远端窗格，保持双栏行为一致）。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct FsDirectoryListing {
-    pub path: String,
-    pub parent: Option<String>,
-    pub entries: Vec<RemoteFsEntry>,
-}
-
-/// 文件传输展示快照，附带实时吞吐率与传输路径标签，避免 UI 伪造速率。
-#[derive(Clone, Debug, PartialEq)]
-pub struct TransferProgressItem {
-    pub task: TransferTask,
-    pub throughput_bytes_per_sec: u64,
-    pub path_kind: TransportPathKind,
-}
-
-/// 端口映射规则及当前本地监听状态快照，用于控制台抽屉如实展示活跃隧道地址。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PortForwardRuleView {
-    pub rule: PortMappingRule,
-    pub active_local_addr: Option<String>,
-}
-
-/// 自建服务器账号登录态与设备同步快照（供组合根接入 `nndesk-server` HTTP 客户端）。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AccountSessionSnapshot {
-    pub signed_in: bool,
-    pub username: Option<String>,
-    pub server_url: String,
-    pub sync_summary: String,
-    pub last_synced_at: Option<String>,
-    pub advertised_relay_url: Option<String>,
-    pub relay_quic_port: Option<u16>,
-}
-
-impl Default for AccountSessionSnapshot {
-    /// 构造默认未登录快照，保证纯局域网/P2P 离线使用无需依赖外部账号服务。
-    fn default() -> Self {
-        Self {
-            signed_in: false,
-            username: None,
-            server_url: String::new(),
-            sync_summary: "未登录（纯局域网 / P2P 模式运行）".to_owned(),
-            last_synced_at: None,
-            advertised_relay_url: None,
-            relay_quic_port: None,
-        }
-    }
-}
-
-/// 自建服务器连通性测试结果，包含实测 HTTP 往返延迟、中继状态与通告的自建中继地址/端口。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ServerProbeResult {
-    pub latency_ms: u32,
-    pub relay_status: String,
-    pub relay_url: Option<String>,
-    pub relay_quic_port: Option<u16>,
-}
-
-/// 远程协助验证方式策略：仅临时验证码、仅固定无人值守密码或两者均可。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum AssistAuthMode {
-    #[default]
-    PinOnly,
-    UnattendedOnly,
-    Both,
-}
-
-/// 远程系统控制操作（隐私黑屏、锁输入、宿主机静音、虚拟屏、电源动作）的被控端真实执行回执。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SystemControlAck {
-    pub action: SystemControlKind,
-    pub accepted: bool,
-    pub detail: Option<String>,
-}
-
-/// 扩展界面偏好配置（常规/安全/键盘/网络中暂未纳入 `AppSettings` 的项，经桥接安全持久同步）。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct UiExtraPreferences {
-    pub prevent_sleep: bool,
-    pub clipboard_assist_auto_detect: bool,
-    pub file_receive_dir: String,
-    pub allow_same_account_control: bool,
-    pub assist_auth_mode: AssistAuthMode,
-    pub allow_assist_file_transfer: bool,
-    pub mac_key_mapping: MacKeyMapping,
-    pub server_url: String,
-}
-
-impl Default for UiExtraPreferences {
-    /// 返回开箱即用且遵循最小权限原则的默认扩展界面偏好。
-    fn default() -> Self {
-        Self {
-            prevent_sleep: false,
-            clipboard_assist_auto_detect: true,
-            file_receive_dir: "Downloads/nnDesk".to_owned(),
-            allow_same_account_control: true,
-            assist_auth_mode: AssistAuthMode::PinOnly,
-            allow_assist_file_transfer: true,
-            mac_key_mapping: MacKeyMapping::default(),
-            server_url: String::new(),
-        }
-    }
-}
+pub use types::{
+    AccountSessionSnapshot, AssistAuthMode, FsDirectoryListing, IncomingControllerSession,
+    LocalNodeStatus, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
+    SystemControlAck, TransferProgressItem, UiExtraPreferences,
+};
 
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。
 pub trait UiAppBridge: Send + Sync {
@@ -189,11 +53,26 @@ pub trait UiAppBridge: Send + Sync {
     /// 将指定文本复制到系统剪贴板（由基础设施层适配器执行）。
     fn copy_to_clipboard(&self, text: &str) -> Result<(), String>;
 
-    /// 读取设备簿全部已配对设备快照。
+    /// 读取设备簿全部已配对远端设备快照（不包含本机）。
     fn devices(&self) -> Vec<Device>;
 
     /// 读取局域网 mDNS 自动发现的同网段节点列表。
     fn discovered_lan_peers(&self) -> Vec<DiscoveredLanPeer>;
+
+    /// 读取当前正在远程控制或观看本机的全部入站会话快照。
+    fn incoming_controllers(&self) -> Vec<IncomingControllerSession> {
+        Vec::new()
+    }
+
+    /// 主动断开单个正在远控本机的入站会话。
+    fn disconnect_incoming_controller(&self, _session_id: SessionId) -> Result<(), String> {
+        Err("当前无匹配的入站远控会话可断开".to_owned())
+    }
+
+    /// 主动断开全部正在远控本机的入站会话。
+    fn disconnect_all_incoming_controllers(&self) -> Result<(), String> {
+        Ok(())
+    }
 
     /// 读取当前文件传输任务列表及其实时吞吐快照。
     fn transfers(&self) -> Vec<TransferProgressItem>;
@@ -208,6 +87,18 @@ pub trait UiAppBridge: Send + Sync {
         expected_revision: u64,
     ) -> Result<AppSettings, String>;
 
+    /// 修改本机对外显示的设备名称（同步更新设置、被控编排器、云端注册与 mDNS）。
+    fn rename_local_device(&self, new_name: String) -> Result<AppSettings, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("本机名称不能为空".to_owned());
+        }
+        let mut draft = self.settings();
+        let rev = draft.revision;
+        draft.device_name = trimmed.chars().take(64).collect();
+        self.save_settings(draft, rev)
+    }
+
     /// 启动独立远程桌面会话窗口。
     fn open_session(&self, request: SessionLaunchRequest) -> Result<(), String>;
 
@@ -219,6 +110,11 @@ pub trait UiAppBridge: Send + Sync {
 
     /// 切换设备收藏状态并返回更新后的设备聚合。
     fn toggle_favorite(&self, device_id: DeviceId) -> Result<Device, String>;
+
+    /// 将「最近连接」中的票据或 `EndpointId` 加入或取消收藏设备簿（若尚未在设备簿中则创建持久化设备记录）。
+    fn toggle_recent_target_favorite(&self, _target_input: &str) -> Result<Option<Device>, String> {
+        Ok(None)
+    }
 
     /// 从设备簿移除指定设备。
     fn remove_device(&self, device_id: DeviceId) -> Result<(), String>;
@@ -240,7 +136,7 @@ pub trait UiAppBridge: Send + Sync {
     /// 打开指定设备的独立原生远程终端窗口（尚未建立会话时按需建轻量通道）。
     fn open_terminal(&self, device_id: DeviceId) -> Result<(), String>;
 
-    /// 打开指定设备的端口映射管理面板或激活规则。
+    /// 打开指定设备的端口映射管理弹框。
     fn open_port_forward(&self, device_id: DeviceId) -> Result<(), String>;
 
     /// 触发向目标设备上传本地文件。
@@ -392,6 +288,18 @@ pub trait UiAppBridge: Send + Sync {
         _remote_port: u16,
     ) -> Result<PortForwardRuleView, String> {
         Err("当前尚未接入端口映射隧道服务".to_owned())
+    }
+
+    /// 新增并立即激活一条可选自定义规则名称的本地到远端 TCP 端口映射规则（默认回退 `add_port_forward_rule`）。
+    fn add_port_forward_rule_named(
+        &self,
+        device_id: DeviceId,
+        _name: Option<String>,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<PortForwardRuleView, String> {
+        self.add_port_forward_rule(device_id, local_port, remote_host, remote_port)
     }
 
     /// 启停指定端口映射规则的本地监听隧道并返回最新状态快照。

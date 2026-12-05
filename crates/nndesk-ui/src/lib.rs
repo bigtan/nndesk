@@ -10,6 +10,7 @@ pub use gpui_pre;
 
 pub mod bridge;
 pub mod console;
+pub mod controlled_banner;
 pub mod file_transfer;
 pub mod session;
 pub mod terminal;
@@ -18,15 +19,16 @@ pub mod theme;
 pub use bridge::{
     AccountSessionSnapshot, AssistAuthMode, AudioDeviceItem, CursorShapeUpdate,
     DisplayModeDescriptor, FsDirectoryListing, HostPlatformCapabilities, InMemoryUiBridge,
-    InstalledAppDescriptor, LocalNodeStatus, MacKeyMapping, MacModifierTarget, PortForwardRuleView,
-    RemoteFsEntry, RemoteFsEntryKind, ServerProbeResult, SessionCommandBridge,
-    SessionLaunchRequest, SystemControlAck, SystemControlKind, TransferProgressItem, UiAppBridge,
-    UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot,
+    IncomingControllerSession, InstalledAppDescriptor, LocalNodeStatus, MacKeyMapping,
+    MacModifierTarget, PortForwardRuleView, RemoteFsEntry, RemoteFsEntryKind, ServerProbeResult,
+    SessionCommandBridge, SessionLaunchRequest, SystemControlAck, SystemControlKind,
+    TransferProgressItem, UiAppBridge, UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot,
 };
 pub use console::{
     ConsoleNav, MainConsoleView, quick_assist_local::permission_banner_summary,
     settings_view::SettingsTab,
 };
+pub use controlled_banner::{HostControlledBannerView, format_duration_hms};
 pub use file_transfer::FileTransferView;
 pub use session::{
     RemoteSessionView,

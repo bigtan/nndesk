@@ -12,7 +12,9 @@ use nndesk_protocol::{
 use uuid::Uuid;
 
 use crate::{
-    error::AppError, executor::ShutdownDeadline, ports::transport::PeerTransport,
+    error::AppError,
+    executor::ShutdownDeadline,
+    ports::{storage::is_placeholder_device_name, transport::PeerTransport},
     viewer::session_orchestrator::ViewerConnectRequest,
 };
 
@@ -128,12 +130,13 @@ pub async fn execute_viewer_auth(
     }
 }
 
-/// 主控端流协商阶段收到的初始会话引导数据（含可选 `HostInfo`、显示器拓扑与协商流参数）。
+/// 主控端流协商阶段收到的初始会话引导数据（含可选 `HostInfo`、远端真实主机名、显示器拓扑与协商流参数）。
 #[derive(Clone, Debug)]
 pub struct NegotiatedSessionBootstrap {
     pub displays: Vec<DisplayDescriptor>,
     pub negotiated: StreamNegotiation,
     pub remote_os: Option<DeviceOs>,
+    pub remote_host_name: Option<String>,
     pub remote_capabilities: Option<HostPlatformCapabilities>,
 }
 
@@ -152,15 +155,20 @@ pub async fn execute_viewer_stream_negotiation(
 
     let mut displays = Vec::new();
     let mut remote_os = None;
+    let mut remote_host_name = None;
     let mut remote_capabilities = None;
     let negotiated = loop {
         match recv_control_with_deadline(transport, deadline).await? {
             ControlMessage::HostInfo {
                 host_os,
+                host_name,
                 capabilities,
-                ..
             } => {
                 remote_os = Some(host_os);
+                let trimmed = host_name.trim();
+                if !is_placeholder_device_name(trimmed) {
+                    remote_host_name = Some(trimmed.chars().take(64).collect());
+                }
                 remote_capabilities = Some(capabilities);
             }
             ControlMessage::DisplayTopology(list) => displays = list,
@@ -175,6 +183,7 @@ pub async fn execute_viewer_stream_negotiation(
         displays,
         negotiated,
         remote_os,
+        remote_host_name,
         remote_capabilities,
     })
 }

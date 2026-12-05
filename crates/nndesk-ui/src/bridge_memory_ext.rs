@@ -109,10 +109,11 @@ pub(super) fn save_ui_preferences(state: &mut InMemoryBridgeState, prefs: UiExtr
     state.ui_prefs = prefs;
 }
 
-/// 校验端口范围与绑定冲突，并在内存态新增一条已激活的 TCP 端口映射规则。
+/// 校验端口范围与绑定冲突，并在内存态新增一条已激活的可选命名 TCP 端口映射规则。
 pub(super) fn add_port_forward_rule(
     state: &mut InMemoryBridgeState,
     device_id: DeviceId,
+    custom_name: Option<String>,
     local_port: u16,
     remote_host: String,
     remote_port: u16,
@@ -121,9 +122,15 @@ pub(super) fn add_port_forward_rule(
         return Err("未找到目标设备".to_owned());
     }
     let target_host = remote_host.trim().to_owned();
+    let name = custom_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect())
+        .unwrap_or_else(|| format!("TCP :{local_port} → {target_host}:{remote_port}"));
     let rule = PortMappingRule {
         id: Uuid::new_v4(),
-        name: format!("TCP :{local_port} → {target_host}:{remote_port}"),
+        name,
         protocol: PortProtocol::Tcp,
         direction: PortForwardDirection::LocalToRemote,
         bind_host: "127.0.0.1".to_owned(),
@@ -175,6 +182,63 @@ pub(super) fn toggle_port_forward_rule(
         None
     };
     Ok(entry.clone())
+}
+
+/// 断开内存态单个入站被控连接。
+pub(super) fn disconnect_incoming_controller(
+    state: &mut InMemoryBridgeState,
+    session_id: nndesk_domain::SessionId,
+) -> Result<(), String> {
+    let before = state.incoming_controllers.len();
+    state
+        .incoming_controllers
+        .retain(|item| item.session_id != session_id);
+    if state.incoming_controllers.len() == before {
+        return Err("未找到匹配的入站远控连接".to_owned());
+    }
+    Ok(())
+}
+
+/// 将最近连接目标（`nnd1:...` 票据或裸 `EndpointId`）切换持久化收藏状态。
+pub(super) fn toggle_recent_target_favorite(
+    state: &mut InMemoryBridgeState,
+    target_input: &str,
+) -> Result<Option<Device>, String> {
+    let ticket = if target_input.trim().starts_with("nnd1:") {
+        nndesk_application::ShareTicket::decode(target_input.trim()).map_err(|e| e.to_string())?
+    } else {
+        let ep = nndesk_domain::EndpointIdentity::parse(target_input.trim())
+            .map_err(|e| e.to_string())?;
+        nndesk_application::ShareTicket {
+            address: nndesk_application::ports::transport::PeerAddress::from_endpoint(ep),
+            device_name: None,
+            os: None,
+        }
+    };
+    if let Some(existing) = state
+        .devices
+        .iter_mut()
+        .find(|d| d.endpoint_id == ticket.address.endpoint_id)
+    {
+        existing.favorite = !existing.favorite;
+        return Ok(Some(existing.clone()));
+    }
+    let name = ticket
+        .device_name
+        .as_deref()
+        .filter(|n| !nndesk_application::is_placeholder_device_name(n))
+        .map(str::to_owned)
+        .unwrap_or_else(|| ticket.address.endpoint_id.short_label());
+    let mut created = Device::new(
+        name,
+        ticket.address.endpoint_id,
+        ticket.os.unwrap_or(nndesk_domain::DeviceOs::Unknown),
+        Utc::now(),
+    )
+    .map_err(|e| e.to_string())?;
+    created.favorite = true;
+    state.devices.push(created.clone());
+    Ok(Some(created))
 }
 
 /// 移除指定内存态端口映射规则。

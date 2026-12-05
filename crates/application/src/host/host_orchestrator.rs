@@ -13,7 +13,7 @@ use nndesk_domain::{
     StreamProfile, TemporaryPin,
 };
 use nndesk_protocol::{
-    CodecCapabilities, DisplayDescriptor, HostPlatformCapabilities, StreamNegotiation,
+    AuthMethod, CodecCapabilities, DisplayDescriptor, HostPlatformCapabilities, StreamNegotiation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,9 @@ pub struct HostSessionConfig {
 pub struct HostSessionRecord {
     pub session_id: SessionId,
     pub peer_endpoint: EndpointIdentity,
+    pub client_name: String,
+    pub client_os: DeviceOs,
+    pub auth_method: AuthMethod,
     pub granted_mode: AccessMode,
     pub negotiated: StreamNegotiation,
     pub peer_capabilities: CodecCapabilities,
@@ -239,6 +242,29 @@ impl HostSessionOrchestrator {
             .expect("host state mutex poisoned")
             .config
             .capabilities = capabilities;
+    }
+
+    /// 热更新被控端对外通告的计算机显示名称（用于用户修改本机名称后同步后续 `HostInfo`）。
+    pub fn update_host_name(&self, host_name: impl Into<String>) {
+        let next = host_name.into();
+        let trimmed = next.trim();
+        if !trimmed.is_empty() {
+            self.state
+                .lock()
+                .expect("host state mutex poisoned")
+                .config
+                .host_name = trimmed.chars().take(64).collect();
+        }
+    }
+
+    /// 查询被控端当前对外通告的计算机显示名称。
+    pub fn host_name(&self) -> String {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .config
+            .host_name
+            .clone()
     }
 
     /// 在虚拟显示器增删或物理拓扑恢复后原子刷新被控端显示器清单。

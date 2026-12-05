@@ -36,6 +36,7 @@ pub use nndesk_protocol::{
 };
 pub use ports::{
     audio::AudioEndpointPort,
+    storage::{clean_peer_display_name, is_placeholder_device_name},
     terminal::{PersistentTerminalPort, TerminalOutputChunk},
     update::{UpdatePhase, UpdateStatusSnapshot},
 };

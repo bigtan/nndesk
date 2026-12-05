@@ -82,12 +82,13 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                 }
                 ControlMessage::HostInfo {
                     host_os,
+                    host_name,
                     capabilities,
-                    ..
                 } => {
                     let _ = args.session.orchestrator.update_remote_host_info(
                         args.generation,
                         host_os,
+                        Some(host_name),
                         capabilities,
                     );
                     args.session.notify_all_session_windows();

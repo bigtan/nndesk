@@ -20,7 +20,10 @@ use nndesk_protocol::{
 use crate::{
     error::AppError,
     executor::ShutdownDeadline,
-    ports::transport::{PeerAddress, PeerTransport, TransportEndpoint},
+    ports::{
+        storage::is_placeholder_device_name,
+        transport::{PeerAddress, PeerTransport, TransportEndpoint},
+    },
     viewer::handshake::{execute_viewer_auth, execute_viewer_stream_negotiation},
 };
 
@@ -53,6 +56,7 @@ pub struct ViewerSessionSnapshot {
     pub subscribed_displays: Vec<u16>,
     pub force_relay: bool,
     pub remote_os: Option<DeviceOs>,
+    pub remote_host_name: Option<String>,
     pub remote_capabilities: Option<HostPlatformCapabilities>,
     pub telemetry: TelemetrySnapshot,
     pub last_error: Option<String>,
@@ -67,6 +71,7 @@ pub(crate) struct ViewerRuntimeState {
     pub subscribed_displays: BTreeSet<u16>,
     pub force_relay: bool,
     pub remote_os: Option<DeviceOs>,
+    pub remote_host_name: Option<String>,
     pub remote_capabilities: Option<HostPlatformCapabilities>,
 }
 
@@ -99,6 +104,7 @@ impl ViewerSessionOrchestrator {
                 subscribed_displays: BTreeSet::new(),
                 force_relay: false,
                 remote_os: None,
+                remote_host_name: None,
                 remote_capabilities: None,
             }),
             mouse_seq: AtomicU32::new(1),
@@ -159,6 +165,7 @@ impl ViewerSessionOrchestrator {
             guard.negotiated = None;
             guard.subscribed_displays.clear();
             guard.remote_os = None;
+            guard.remote_host_name = None;
             guard.remote_capabilities = None;
             (guard.transport.take(), can_input, transition.generation)
         };
@@ -240,16 +247,23 @@ impl ViewerSessionOrchestrator {
         Ok(())
     }
 
-    /// 按会话代次更新远端宿主机操作系统与平台能力矩阵。
+    /// 按会话代次更新远端宿主机操作系统、可选真实计算机名与平台能力矩阵。
     pub fn update_remote_host_info(
         &self,
         generation: SessionGeneration,
         host_os: DeviceOs,
+        host_name: Option<String>,
         capabilities: HostPlatformCapabilities,
     ) -> Result<(), AppError> {
         let mut guard = self.state.lock().expect("viewer state mutex poisoned");
         self.ensure_generation(&guard.session, generation)?;
         guard.remote_os = Some(host_os);
+        if let Some(raw_name) = host_name {
+            let trimmed = raw_name.trim();
+            if !is_placeholder_device_name(trimmed) {
+                guard.remote_host_name = Some(trimmed.chars().take(64).collect());
+            }
+        }
         guard.remote_capabilities = Some(capabilities);
         Ok(())
     }
@@ -364,6 +378,7 @@ impl ViewerSessionOrchestrator {
                                 guard.displays = bootstrap.displays;
                                 guard.negotiated = Some(bootstrap.negotiated);
                                 guard.remote_os = bootstrap.remote_os;
+                                guard.remote_host_name = bootstrap.remote_host_name;
                                 guard.remote_capabilities = bootstrap.remote_capabilities;
                                 guard.transport = Some(Arc::clone(&transport));
                                 self.snapshot_locked(&guard)
@@ -458,6 +473,7 @@ impl ViewerSessionOrchestrator {
             subscribed_displays: guard.subscribed_displays.iter().copied().collect(),
             force_relay: guard.force_relay,
             remote_os: guard.remote_os,
+            remote_host_name: guard.remote_host_name.clone(),
             remote_capabilities: guard.remote_capabilities.clone(),
             telemetry: guard.session.telemetry().clone(),
             last_error: guard.session.last_error().map(str::to_owned),

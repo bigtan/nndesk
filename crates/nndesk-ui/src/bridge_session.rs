@@ -10,8 +10,9 @@ use nndesk_application::{
     ports::media::VirtualDisplaySpec,
 };
 use nndesk_domain::{PrivacyScreenMode, StreamProfile};
+use uuid::Uuid;
 
-use super::SystemControlAck;
+use super::{PortForwardRuleView, SystemControlAck};
 
 /// 控制中心「声音 / 外设」子菜单展示的音频输出（扬声器）或输入（麦克风）设备摘要。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -102,6 +103,68 @@ pub trait SessionCommandBridge: Send + Sync {
     /// 返回当前设备/会话正在运行的活跃端口映射隧道数量，供顶栏展示 `🔗 N` 胶囊角标。
     fn active_port_forward_count(&self) -> usize {
         0
+    }
+
+    /// 读取当前会话归属设备的端口映射规则列表（供会话窗居中端口映射弹框原地展示与管理）。
+    fn port_forward_rules(&self) -> Vec<PortForwardRuleView> {
+        Vec::new()
+    }
+
+    /// 检查本地 `127.0.0.1:<local_port>` 是否空闲可绑定。
+    fn is_local_port_available(&self, local_port: u16) -> bool {
+        if local_port < 1024 {
+            return false;
+        }
+        !self
+            .port_forward_rules()
+            .iter()
+            .any(|item| item.rule.bind_port == local_port && item.rule.enabled)
+    }
+
+    /// 基于偏好端口推荐一个当前未冲突的本地非特权端口。
+    fn recommend_available_local_port(&self, preferred: u16) -> u16 {
+        let base = if preferred < 1024 {
+            preferred.saturating_add(10_000)
+        } else {
+            preferred
+        };
+        for offset in 0..=200u16 {
+            let candidate = base.saturating_add(offset);
+            if candidate >= 1024 && self.is_local_port_available(candidate) {
+                return candidate;
+            }
+        }
+        18080
+    }
+
+    /// 在当前远控会话内新增并立即启用一条 TCP 端口映射规则。
+    fn add_port_forward_rule(
+        &self,
+        _name: Option<String>,
+        _local_port: u16,
+        _remote_host: String,
+        _remote_port: u16,
+    ) -> Result<PortForwardRuleView, String> {
+        Err("当前会话尚未接入内嵌端口映射管理服务".to_owned())
+    }
+
+    /// 在当前远控会话内启停指定端口映射规则。
+    fn toggle_port_forward_rule(
+        &self,
+        _rule_id: Uuid,
+        _enabled: bool,
+    ) -> Result<PortForwardRuleView, String> {
+        Err("当前会话尚未接入内嵌端口映射管理服务".to_owned())
+    }
+
+    /// 在当前远控会话内停止并删除指定端口映射规则。
+    fn remove_port_forward_rule(&self, _rule_id: Uuid) -> Result<(), String> {
+        Err("当前会话尚未接入内嵌端口映射管理服务".to_owned())
+    }
+
+    /// 将文本复制到本地系统剪贴板（供会话内端口映射弹框一键复制本地入口地址）。
+    fn copy_to_clipboard(&self, _text: &str) -> Result<(), String> {
+        Ok(())
     }
 
     /// 在推流中热更新串流画质、帧率、编码器与外设策略。

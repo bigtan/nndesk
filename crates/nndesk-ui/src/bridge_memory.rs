@@ -11,15 +11,15 @@ use nndesk_application::{
     ports::{storage::AppSettings, system::PlatformPermissionState, transport::DiscoveredLanPeer},
 };
 use nndesk_domain::{
-    Device, DeviceId, EndpointIdentity, QuickLaunchApp, QuickLaunchPreset, TransferDirection,
-    TransferId, TransferState,
+    Device, DeviceId, EndpointIdentity, QuickLaunchApp, QuickLaunchPreset, SessionId,
+    TransferDirection, TransferId, TransferState,
 };
 use uuid::Uuid;
 
 use super::{
-    AccountSessionSnapshot, FsDirectoryListing, InstalledAppDescriptor, LocalNodeStatus,
-    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, TransferProgressItem,
-    UiAppBridge, UiExtraPreferences,
+    AccountSessionSnapshot, FsDirectoryListing, IncomingControllerSession, InstalledAppDescriptor,
+    LocalNodeStatus, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
+    TransferProgressItem, UiAppBridge, UiExtraPreferences,
 };
 
 #[path = "bridge_memory_ext.rs"]
@@ -46,17 +46,11 @@ impl UiAppBridge for InMemoryUiBridge {
     }
 
     fn local_share_ticket(&self) -> String {
-        self.state
-            .lock()
-            .map(|g| g.share_ticket.clone())
-            .unwrap_or_default()
+        self.read_or_default(|g| g.share_ticket.clone())
     }
 
     fn local_temporary_pin(&self) -> String {
-        self.state
-            .lock()
-            .map(|g| g.temporary_pin.clone())
-            .unwrap_or_default()
+        self.read_or_default(|g| g.temporary_pin.clone())
     }
 
     fn refresh_temporary_pin(&self) -> Result<String, String> {
@@ -78,31 +72,34 @@ impl UiAppBridge for InMemoryUiBridge {
     }
 
     fn devices(&self) -> Vec<Device> {
-        self.state
-            .lock()
-            .map(|g| g.devices.clone())
-            .unwrap_or_default()
+        self.read_or_default(|g| g.devices.clone())
     }
 
     fn discovered_lan_peers(&self) -> Vec<DiscoveredLanPeer> {
-        self.state
-            .lock()
-            .map(|g| g.lan_peers.clone())
-            .unwrap_or_default()
+        self.read_or_default(|g| g.lan_peers.clone())
+    }
+
+    fn incoming_controllers(&self) -> Vec<IncomingControllerSession> {
+        self.read_or_default(|g| g.incoming_controllers.clone())
+    }
+
+    fn disconnect_incoming_controller(&self, session_id: SessionId) -> Result<(), String> {
+        self.with_mut(|g| ext::disconnect_incoming_controller(g, session_id))
+    }
+
+    fn disconnect_all_incoming_controllers(&self) -> Result<(), String> {
+        self.with_mut(|g| {
+            g.incoming_controllers.clear();
+            Ok(())
+        })
     }
 
     fn transfers(&self) -> Vec<TransferProgressItem> {
-        self.state
-            .lock()
-            .map(|g| g.transfers.clone())
-            .unwrap_or_default()
+        self.read_or_default(|g| g.transfers.clone())
     }
 
     fn settings(&self) -> AppSettings {
-        self.state
-            .lock()
-            .map(|g| g.settings.clone())
-            .unwrap_or_default()
+        self.read_or_default(|g| g.settings.clone())
     }
 
     fn save_settings(
@@ -136,6 +133,10 @@ impl UiAppBridge for InMemoryUiBridge {
 
     fn toggle_favorite(&self, device_id: DeviceId) -> Result<Device, String> {
         self.with_mut(|guard| ext::toggle_favorite(guard, device_id))
+    }
+
+    fn toggle_recent_target_favorite(&self, target_input: &str) -> Result<Option<Device>, String> {
+        self.with_mut(|g| ext::toggle_recent_target_favorite(g, target_input))
     }
 
     fn remove_device(&self, device_id: DeviceId) -> Result<(), String> {
@@ -225,10 +226,7 @@ impl UiAppBridge for InMemoryUiBridge {
     }
 
     fn recent_assist_targets(&self) -> Vec<String> {
-        self.state
-            .lock()
-            .map(|g| g.recent_assist_targets.clone())
-            .unwrap_or_default()
+        self.read_or_default(|g| g.recent_assist_targets.clone())
     }
 
     fn save_recent_assist_targets(&self, targets: Vec<String>) -> Result<(), String> {
@@ -239,10 +237,7 @@ impl UiAppBridge for InMemoryUiBridge {
     }
 
     fn account_snapshot(&self) -> AccountSessionSnapshot {
-        self.state
-            .lock()
-            .map(|g| g.account.clone())
-            .unwrap_or_default()
+        self.read_or_default(|g| g.account.clone())
     }
 
     fn login_account(
@@ -282,10 +277,7 @@ impl UiAppBridge for InMemoryUiBridge {
     }
 
     fn ui_preferences(&self) -> UiExtraPreferences {
-        self.state
-            .lock()
-            .map(|g| g.ui_prefs.clone())
-            .unwrap_or_default()
+        self.read_or_default(|g| g.ui_prefs.clone())
     }
 
     fn save_ui_preferences(&self, prefs: UiExtraPreferences) -> Result<(), String> {
@@ -306,10 +298,7 @@ impl UiAppBridge for InMemoryUiBridge {
     }
 
     fn port_forward_rules(&self) -> Vec<PortForwardRuleView> {
-        self.state
-            .lock()
-            .map(|g| g.port_forward_rules.clone())
-            .unwrap_or_default()
+        self.read_or_default(|g| g.port_forward_rules.clone())
     }
 
     fn port_forward_rules_for(&self, device_id: DeviceId) -> Vec<PortForwardRuleView> {
@@ -323,8 +312,19 @@ impl UiAppBridge for InMemoryUiBridge {
         remote_host: String,
         remote_port: u16,
     ) -> Result<PortForwardRuleView, String> {
-        self.with_mut(|guard| {
-            ext::add_port_forward_rule(guard, device_id, local_port, remote_host, remote_port)
+        self.add_port_forward_rule_named(device_id, None, local_port, remote_host, remote_port)
+    }
+
+    fn add_port_forward_rule_named(
+        &self,
+        device_id: DeviceId,
+        name: Option<String>,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<PortForwardRuleView, String> {
+        self.with_mut(|g| {
+            ext::add_port_forward_rule(g, device_id, name, local_port, remote_host, remote_port)
         })
     }
 
@@ -346,10 +346,7 @@ impl UiAppBridge for InMemoryUiBridge {
     }
 
     fn platform_permission_state(&self) -> PlatformPermissionState {
-        self.state
-            .lock()
-            .map(|g| g.permission_state.clone())
-            .unwrap_or_default()
+        self.read_or_default(|g| g.permission_state.clone())
     }
 
     fn open_permission_settings(&self, permission: &str) -> Result<(), String> {

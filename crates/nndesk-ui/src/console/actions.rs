@@ -86,6 +86,13 @@ impl MainConsoleView {
         self.select_nav(ConsoleNav::Settings, cx);
     }
 
+    /// 供桌面被控置顶胶囊点击「详情」时跨窗直达主控台「本机被控中」展开视图。
+    pub fn open_being_controlled_view(&mut self, cx: &mut Context<Self>) {
+        self.active_modal = None;
+        self.pending_root_focus = true;
+        self.refresh_snapshots(cx);
+    }
+
     /// 顶部账号图标切换：非账号页时进入「账号与同步」，已在账号页时切回先前页面。
     pub(crate) fn toggle_account_nav(&mut self, cx: &mut Context<Self>) {
         if self.active_nav == ConsoleNav::Account {

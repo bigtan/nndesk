@@ -46,6 +46,41 @@ impl Default for AppSettings {
     }
 }
 
+/// 判断给定设备名称是否为空白、默认未自定义占位值（`"NNDesk-Host"` / `"nnDesk"`）或截断哈希短码（如 `xxxx…xxxx`）。
+///
+/// 用于启动配置自迁移、`HostInfo` 远端真实主机名自愈及云同步防占位名倒退覆盖，绝不误判用户主动设置的真实备注名。
+pub fn is_placeholder_device_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("NNDesk-Host")
+        || trimmed.eq_ignore_ascii_case("nnDesk")
+    {
+        return true;
+    }
+    // 识别 EndpointIdentity::short_label() 生成的形如 `75181fff…0ac4` 的截断短码占位名。
+    if let Some((head, tail)) = trimmed.split_once('…')
+        && !head.is_empty()
+        && !tail.is_empty()
+        && head.chars().count() <= 16
+        && tail.chars().count() <= 8
+        && head.chars().all(|c| c.is_ascii_alphanumeric())
+        && tail.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    false
+}
+
+/// 清洗入站或远端通告的对端展示名称：有效真实主机名裁剪空白并限长 64 字符，占位名回退为对端短节点标识。
+pub fn clean_peer_display_name(raw: &str, fallback_endpoint: &EndpointIdentity) -> String {
+    let trimmed = raw.trim();
+    if is_placeholder_device_name(trimmed) {
+        fallback_endpoint.short_label()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
 /// 设备簿持久化仓储端口（SQLite 实现位于 `nndesk-infrastructure`）。
 #[async_trait::async_trait]
 pub trait DeviceRepository: Send + Sync {

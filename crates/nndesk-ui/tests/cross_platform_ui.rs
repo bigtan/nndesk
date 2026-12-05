@@ -958,6 +958,7 @@ fn make_streaming_snapshot(remote_os: Option<DeviceOs>) -> ViewerSessionSnapshot
         subscribed_displays: Vec::new(),
         force_relay: false,
         remote_os,
+        remote_host_name: None,
         remote_capabilities: None,
         telemetry: TelemetrySnapshot::default(),
         last_error: None,

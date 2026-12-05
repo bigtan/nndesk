@@ -150,6 +150,14 @@ impl RemoteSessionView {
             self.reconnect_in_flight = false;
         }
         self.force_relay_enabled = next.force_relay;
+        if let Some(host_name) = next.remote_host_name.as_deref()
+            && !host_name.is_empty()
+            && self.device_name != host_name
+            && (nndesk_application::is_placeholder_device_name(&self.device_name)
+                || self.device_name == self.snapshot.target_endpoint.short_label())
+        {
+            self.device_name = host_name.to_owned();
+        }
         let adjustment_toast = next
             .negotiated
             .as_ref()

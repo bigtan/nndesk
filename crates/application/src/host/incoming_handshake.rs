@@ -24,7 +24,7 @@ use crate::{
             HostSessionRecord,
         },
     },
-    ports::transport::PeerTransport,
+    ports::{storage::clean_peer_display_name, transport::PeerTransport},
     viewer::handshake::{recv_control_with_deadline, send_control_with_deadline},
 };
 
@@ -197,9 +197,13 @@ impl HostSessionOrchestrator {
             negotiated.display_id,
             requested_profile.clone(),
         );
+        let client_name = clean_peer_display_name(&hello.client_name, &peer_id);
         let record = HostSessionRecord {
             session_id: SessionId::new(),
             peer_endpoint: peer_id,
+            client_name,
+            client_os: hello.os,
+            auth_method: proof.method,
             granted_mode,
             active_display_id: negotiated.display_id,
             negotiated,
