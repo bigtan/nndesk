@@ -9,7 +9,7 @@ use nndesk_application::{
     DefaultHostAuthVerifier, FileTransferService, HostSessionConfig, HostSessionOrchestrator,
     ShutdownDeadline,
     ports::{
-        media::VirtualDisplayPort,
+        media::{DisplayInfo, VirtualDisplayPort},
         storage::{DeviceRepository, ThemePreference},
         system::ClipboardPort,
         transport::{PeerAddress, TransportEndpoint as _},
@@ -186,12 +186,64 @@ pub(super) fn resolve_isolated_acceptance_mode() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+impl DesktopRuntime {
+    /// 严格仅当 `NNDESK_CONFIG_ROOT` 非空且 `NNDESK_ACCEPTANCE_MODE` 为 `"e2e-host"` 或 `"session-loopback"` 时，
+    /// 探测本机 `CaptureFactory::create(Some(0), ...)` 是否受沙箱会话 `0x80070005` 限制；
+    /// 若报错则回退填充 `1920×1080` 拟真显示器描述并返回 `true`，未开启双环境变量时零行为变化。
+    pub(crate) fn probe_acceptance_host_capture_fallback(
+        displays: Vec<DisplayInfo>,
+    ) -> (Vec<DisplayInfo>, bool) {
+        let allow_fallback = matches!(
+            resolve_isolated_acceptance_mode().as_deref(),
+            Some("e2e-host" | "session-loopback")
+        );
+        if !allow_fallback {
+            return (displays, false);
+        }
+        let pool = FrameBufferPool::new(1, 16 * 1024 * 1024);
+        match CaptureFactory::create(Some(0), pool) {
+            Ok(_) => (displays, false),
+            Err(err) => {
+                warn!(
+                    "隔离验收模式 DXGI 桌面采集受限，主被控服务切换至 1920×1080 拟真桌面动态帧源：{err}"
+                );
+                (
+                    vec![AcceptanceDesktopCapturer::display_info(1920, 1080)],
+                    true,
+                )
+            }
+        }
+    }
+}
+
+impl HostRuntimeDeps {
+    /// 当隔离验收模式检测到 DXGI 采集受限时，将主被控采集源切至 `AcceptanceDesktopCapturer(1920, 1080)`，
+    /// 100% 保留真实 `IrohTransportEndpoint`、`AccountSyncManager`、硬/软编码器、快速启动、ConPTY 与端口映射。
+    pub(crate) fn apply_acceptance_capturer_fallback(&mut self, enabled: bool) {
+        if !enabled {
+            return;
+        }
+        self.prefer_vram_zero_copy = false;
+        self.enable_audio_capture = false;
+        self.use_paired_capture_and_input = false;
+        self.capturer_builder =
+            Arc::new(|_, _| Ok(Box::new(AcceptanceDesktopCapturer::new(1920, 1080))));
+    }
+}
+
 /// 在显式隔离验收目录下预置浅/深主题偏好与示例设备条目（绝不将示例设备指向本机自身 `EndpointId`）。
 pub(super) fn prepare_acceptance_fixture(
     desktop_runtime: &Arc<DesktopRuntime>,
     mode: &str,
     loopback_host: Option<&AcceptanceLoopbackHost>,
 ) {
+    if mode == "e2e-host" {
+        info!(
+            acceptance_mode = mode,
+            "隔离 E2E 真实被控主机模式已就绪（跳过演示设备预置）"
+        );
+        return;
+    }
     let target_theme = match mode {
         "console-light" => Some(ThemePreference::Light),
         "console-dark" => Some(ThemePreference::Dark),

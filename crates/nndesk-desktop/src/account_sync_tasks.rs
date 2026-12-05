@@ -1,18 +1,13 @@
-//! 自建服务器设备注册合并、30s 心跳任务、同账号信任白名单合成与会话清理（`account_sync` 子模块）。
+//! 自建服务器本机设备注册、30s 周期心跳、中继自动切换与本地会话清理（`account_sync` 子模块）。
 //!
 //! @author kongweiguang
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
-use chrono::{Local, Utc};
-use nndesk_application::{
-    clean_peer_display_name, is_placeholder_device_name,
-    ports::{
-        storage::{DeviceRepository, SecretVault, SettingsStore},
-        transport::{PeerAddress, RelayPolicy, TransportEndpoint},
-    },
+use nndesk_application::ports::{
+    storage::{SecretVault, SettingsStore},
+    transport::{RelayPolicy, TransportEndpoint},
 };
-use nndesk_domain::{AccessMode, Device, EndpointIdentity, TrustRecord};
 use nndesk_transport::CustomRelayHint;
 use nndesk_ui::AccountSessionSnapshot;
 use tokio_util::sync::CancellationToken;
@@ -24,8 +19,7 @@ use super::{
 };
 use crate::{
     server_client::{
-        HeartbeatDeviceRequest, PatchDeviceRequest, RegisterDeviceRequest, ServerDeviceView,
-        ServerHealthResponse, api_to_device_os, device_os_to_api,
+        HeartbeatDeviceRequest, RegisterDeviceRequest, ServerHealthResponse, device_os_to_api,
     },
     shared_peer::{current_device_os, resolve_effective_device_name},
 };
@@ -54,8 +48,9 @@ impl AccountSyncManager {
         }
     }
 
-    /// 绑定本机节点并拉取当前账号全部云端设备，合并入本地 SQLite 与同账号免 PIN 信任白名单。
+    /// 绑定本机节点并拉取当前账号受控主机与移动端白名单，合并入本地 SQLite 与同账号免 PIN 信任策略。
     pub(super) async fn register_local_and_sync(&self) -> Result<usize, String> {
+        let _sync_guard = self.sync_lock.lock().await;
         let sess = self
             .state
             .lock()
@@ -97,109 +92,13 @@ impl AccountSyncManager {
             .register_device(&sess.server_url, &sess.token, &reg_req)
             .await?;
 
-        let cloud_devices = self.api.list_devices(&sess.server_url, &sess.token).await?;
-        self.merge_cloud_devices(&cloud_devices).await?;
+        let cloud_resp = self.api.list_devices(&sess.server_url, &sess.token).await?;
+        self.merge_cloud_devices(&cloud_resp).await?;
         self.apply_effective_access_policy()?;
-        Ok(cloud_devices.len())
+        Ok(cloud_resp.devices.len())
     }
 
-    /// 将服务端返回的设备列表合并入本地 SQLite 设备簿并更新直连地址、WoL 信息与在线态缓存。
-    pub(super) async fn merge_cloud_devices(
-        &self,
-        cloud: &[ServerDeviceView],
-    ) -> Result<(), String> {
-        let now = Utc::now();
-        let local_id = self.endpoint.local_endpoint_id();
-        let existing = self
-            .device_repo
-            .list_devices()
-            .await
-            .map_err(|err| format!("读取本地设备簿失败：{err}"))?;
-        let mut by_ep: HashMap<String, Device> = existing
-            .into_iter()
-            .map(|dev| (dev.endpoint_id.as_str().to_owned(), dev))
-            .collect();
-
-        let mut peer_hints = HashMap::new();
-        let mut synced_endpoints = Vec::new();
-        let mut remote_count = 0usize;
-        for item in cloud {
-            let Ok(ep) = EndpointIdentity::parse(&item.endpoint_id) else {
-                continue;
-            };
-            if ep == local_id {
-                continue;
-            }
-            remote_count += 1;
-            synced_endpoints.push(ep.clone());
-            peer_hints.insert(
-                ep.as_str().to_owned(),
-                PeerAddress {
-                    endpoint_id: ep.clone(),
-                    relay_url: item.relay_url.clone(),
-                    direct_addrs: item.direct_addrs.clone(),
-                },
-            );
-
-            let mut dev = match by_ep.remove(ep.as_str()) {
-                Some(mut existing_dev) => {
-                    if is_placeholder_device_name(&item.name) {
-                        if !is_placeholder_device_name(&existing_dev.name) {
-                            self.spawn_cloud_name_repair(
-                                ep.as_str().to_owned(),
-                                existing_dev.name.clone(),
-                            );
-                        } else {
-                            let _ = existing_dev.rename(ep.short_label(), now);
-                        }
-                    } else {
-                        let _ = existing_dev.rename(&item.name, now);
-                    }
-                    existing_dev.favorite = item.favorite;
-                    existing_dev.os = api_to_device_os(&item.os);
-                    existing_dev
-                }
-                None => {
-                    let clean_name = clean_peer_display_name(&item.name, &ep);
-                    match Device::new(clean_name, ep.clone(), api_to_device_os(&item.os), now) {
-                        Ok(mut created) => {
-                            created.favorite = item.favorite;
-                            created
-                        }
-                        Err(_) => continue,
-                    }
-                }
-            };
-            if let Some(mac) = item.wol_mac.as_deref()
-                && let Ok(parsed_mac) = nndesk_domain::MacAddress::parse(mac)
-            {
-                let mut wol = nndesk_domain::WakeOnLanConfig::new(parsed_mac);
-                if let Some(broadcast) = item.wol_broadcast.as_deref().map(str::trim)
-                    && !broadcast.is_empty()
-                {
-                    wol.broadcast_addr = broadcast.to_owned();
-                }
-                dev.wol = Some(wol);
-            }
-            if item.online {
-                dev.mark_online(item.direct_addrs.clone(), now);
-            } else {
-                dev.mark_offline(now);
-            }
-            if let Err(err) = self.device_repo.save_device(&dev).await {
-                warn!(endpoint = %ep.short_label(), "写入云端同步设备至本地 SQLite 失败：{err}");
-            }
-        }
-
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.peer_hints = peer_hints;
-        guard.synced_endpoints = synced_endpoints;
-        guard.last_sync_count = remote_count;
-        guard.last_synced_at = Some(Local::now().format("%H:%M:%S").to_string());
-        Ok(())
-    }
-
-    /// 重启 30s 周期心跳与设备在线态拉取任务，先取消旧任务防重复并发。
+    /// 重启 30s 周期心跳与设备/主控白名单拉取任务，先取消旧任务防重复并发。
     pub(super) async fn restart_heartbeat_task(self: &Arc<Self>) {
         let next_cancel = CancellationToken::new();
         {
@@ -243,90 +142,30 @@ impl AccountSyncManager {
                             .heartbeat_device(&sess.server_url, &sess.token, &hb_req)
                             .await
                         {
+                            if err.contains("unauthorized") {
+                                warn!("30s 心跳检测到账号会话令牌已失效，自动切回未登录态：{err}");
+                                let _ = mgr.clear_local_session().await;
+                                break;
+                            }
+                            if err.contains("not_found") {
+                                let _ = mgr.register_local_and_sync().await;
+                                continue;
+                            }
                             debug!("自建服务器 30s 心跳上报失败：{err}");
                             continue;
                         }
-                        if let Ok(devices) = mgr
+
+                        let _sync_guard = mgr.sync_lock.lock().await;
+                        if let Ok(cloud_resp) = mgr
                             .api
                             .list_devices(&sess.server_url, &sess.token)
                             .await
                         {
-                            let _ = mgr.merge_cloud_devices(&devices).await;
+                            let _ = mgr.merge_cloud_devices(&cloud_resp).await;
                             let _ = mgr.apply_effective_access_policy();
                         }
                     }
                 }
-            }
-        });
-    }
-
-    /// 将基础 `AccessPolicy` 与同账号免 PIN 信任节点（当登录且开启开关时）合成后写入被控端编排器。
-    pub(super) fn apply_effective_access_policy(&self) -> Result<(), String> {
-        let mut policy = self
-            .base_policy
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let allow_same = *self
-            .allow_same_account
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let local_id = self.endpoint.local_endpoint_id();
-        let (signed_in, synced_eps) = {
-            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            (guard.session.is_some(), guard.synced_endpoints.clone())
-        };
-
-        if signed_in && allow_same {
-            let now = Utc::now();
-            for ep in synced_eps {
-                if ep == local_id {
-                    continue;
-                }
-                if !policy
-                    .trusted_peers
-                    .iter()
-                    .any(|tp| tp.peer_endpoint == ep && !tp.revoked)
-                {
-                    policy.trusted_peers.push(TrustRecord {
-                        peer_endpoint: ep,
-                        display_name: "同账号信任设备".to_owned(),
-                        granted_mode: AccessMode::FullControl,
-                        trusted_at: now,
-                        expires_at: None,
-                        revoked: false,
-                    });
-                }
-            }
-        }
-
-        self.host_orchestrator
-            .update_access_policy(policy)
-            .map_err(|err| format!("更新被控端访问策略失败：{err}"))
-    }
-
-    /// 当云端设备名仍为占位值而本地已知真实设备名时，异步将真实设备名回补至云端。
-    fn spawn_cloud_name_repair(&self, endpoint_id: String, known_real_name: String) {
-        let Some(sess) = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session
-            .clone()
-        else {
-            return;
-        };
-        let api = self.api.clone();
-        self.runtime_handle.spawn(async move {
-            let req = PatchDeviceRequest {
-                name: Some(known_real_name),
-                favorite: None,
-            };
-            if let Err(err) = api
-                .patch_device(&sess.server_url, &sess.token, &endpoint_id, &req)
-                .await
-            {
-                debug!(%endpoint_id, "回补云端占位设备名失败：{err}");
             }
         });
     }
@@ -339,9 +178,11 @@ impl AccountSyncManager {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard.session = None;
             guard.last_synced_at = None;
+            guard.last_synced_instant = None;
             guard.last_sync_count = 0;
             guard.peer_hints.clear();
             guard.synced_endpoints.clear();
+            guard.controller_endpoints.clear();
         }
         self.apply_effective_access_policy()
     }

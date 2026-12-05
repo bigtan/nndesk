@@ -199,10 +199,11 @@ impl DesktopRuntime {
         }
         let terminal_port = create_persistent_terminal_port();
 
-        let (codec_report, displays) = tokio::task::spawn_blocking(|| {
+        let (codec_report, displays, use_acceptance_capturer) = tokio::task::spawn_blocking(|| {
             let report = probe_local_codecs();
-            let displays = CaptureFactory::enumerate_displays().unwrap_or_default();
-            (report, displays)
+            let raw_displays = CaptureFactory::enumerate_displays().unwrap_or_default();
+            let (displays, fallback) = Self::probe_acceptance_host_capture_fallback(raw_displays);
+            (report, displays, fallback)
         })
         .await
         .map_err(|err| AppError::Internal(format!("后台探测本机媒体能力失败：{err}")))?;
@@ -351,6 +352,7 @@ impl DesktopRuntime {
         let prefs_for_dir = Arc::clone(&prefs);
         host_deps.download_dir_resolver = Arc::new(move || prefs_for_dir.resolve_download_dir());
         host_deps.allow_file_transfer = Arc::clone(&allow_file_transfer);
+        host_deps.apply_acceptance_capturer_fallback(use_acceptance_capturer);
         let tx_host_state = window_cmd_tx.clone();
         host_deps.on_sessions_changed = Some(Arc::new(move || {
             let _ = tx_host_state.send(WindowCommand::SyncIncomingHostState);
@@ -371,6 +373,14 @@ impl DesktopRuntime {
             device_name: settings.device_name.clone(),
         })
         .map_err(AppError::Internal)?;
+
+        let sync_for_hook = Arc::clone(&account_sync);
+        host_service.set_pre_handshake_hook(Arc::new(move |peer_ep| {
+            let sync = Arc::clone(&sync_for_hook);
+            Box::pin(async move {
+                sync.refresh_trust_for_incoming_peer(&peer_ep).await;
+            })
+        }));
 
         let sync_restore = Arc::clone(&account_sync);
         runtime_handle.spawn(async move {

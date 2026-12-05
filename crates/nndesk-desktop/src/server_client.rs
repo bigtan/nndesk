@@ -62,6 +62,8 @@ pub struct ServerMeResponse {
     pub id: String,
     pub username: String,
     pub device_count: u64,
+    #[serde(default)]
+    pub controller_count: u64,
 }
 
 /// 服务端单条设备视图（`POST /devices/register`、`heartbeat`、`GET /devices`、`PATCH` 共用）。
@@ -70,6 +72,8 @@ pub struct ServerDeviceView {
     pub endpoint_id: String,
     pub name: String,
     pub os: String,
+    #[serde(default)]
+    pub role: Option<String>,
     pub favorite: bool,
     pub wol_mac: Option<String>,
     pub wol_broadcast: Option<String>,
@@ -78,6 +82,18 @@ pub struct ServerDeviceView {
     pub direct_addrs: Vec<String>,
     pub last_seen_at: String,
     pub online: bool,
+}
+
+/// `GET /api/v1/devices` 响应体：
+/// - `devices`：当前账号名下的受控桌面主机列表（`role = "host"`）；
+/// - `controller_endpoint_ids`：当前账号名下已注册的移动端/纯主控节点标识列表，
+///   使用 `#[serde(default)]` 保持对未返回该字段的旧版自建服务器 100% 向后兼容。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ServerDevicesListResponse {
+    #[serde(default)]
+    pub devices: Vec<ServerDeviceView>,
+    #[serde(default)]
+    pub controller_endpoint_ids: Vec<String>,
 }
 
 /// `POST /api/v1/devices/register` 请求体（`favorite` 为 `None` 时省略字段，防止覆盖云端已保存的收藏状态）。
@@ -121,11 +137,6 @@ struct AuthRequest<'a> {
     password: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     invite_code: Option<&'a str>,
-}
-
-#[derive(Deserialize)]
-struct DevicesListEnvelope {
-    devices: Vec<ServerDeviceView>,
 }
 
 #[derive(Deserialize)]
@@ -286,22 +297,20 @@ impl ServerApiClient {
         .await
     }
 
-    /// 调用 `GET /api/v1/devices` 拉取当前账号名下全部设备（含实时 `online` 标志）。
+    /// 调用 `GET /api/v1/devices` 拉取当前账号名下受控主机列表（含实时 `online` 标志）与同账号移动端主控白名单。
     pub async fn list_devices(
         &self,
         server_url: &str,
         token: &str,
-    ) -> Result<Vec<ServerDeviceView>, String> {
+    ) -> Result<ServerDevicesListResponse, String> {
         let base = Self::normalize_base_url(server_url)?;
-        let env: DevicesListEnvelope = self
-            .send_json::<(), _>(
-                Method::GET,
-                &format!("{base}/api/v1/devices"),
-                Some(token),
-                None,
-            )
-            .await?;
-        Ok(env.devices)
+        self.send_json::<(), _>(
+            Method::GET,
+            &format!("{base}/api/v1/devices"),
+            Some(token),
+            None,
+        )
+        .await
     }
 
     /// 调用 `PATCH /api/v1/devices/{endpoint_id}` 同步设备名称或收藏状态。
@@ -406,6 +415,22 @@ pub fn api_to_device_os(raw: &str) -> DeviceOs {
         "linux" => DeviceOs::Linux,
         _ => DeviceOs::Unknown,
     }
+}
+
+/// 判断服务端设备条目是否属于纯主控端（`role == "controller"` 或移动端系统 `android` / `ios`），
+/// 防止异常或全量响应中的不可被控手机记录混入桌面受控主机设备簿。
+pub fn is_controller_device_view(view: &ServerDeviceView) -> bool {
+    if view
+        .role
+        .as_deref()
+        .is_some_and(|role| role.trim().eq_ignore_ascii_case("controller"))
+    {
+        return true;
+    }
+    matches!(
+        view.os.trim().to_ascii_lowercase().as_str(),
+        "android" | "ios"
+    )
 }
 
 /// 解析 `nndesk-server` 统一错误结构，保留防爆破 `retry_after_secs` 与可读中文说明。

@@ -17,9 +17,17 @@ use nndesk_transport::IrohPeerTransport;
 use nndesk_ui::IncomingControllerSession;
 use tracing::warn;
 
-use super::HostRuntimeService;
+use super::{HostRuntimeService, PreHandshakeHook};
 
 impl HostRuntimeService {
+    /// 注册入站握手前置钩子（用于同账号手机刚登录或刚退出吊销时按需即时同步免密信任白名单）。
+    pub fn set_pre_handshake_hook(&self, hook: PreHandshakeHook) {
+        *self
+            .pre_handshake_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
     /// 返回当前仍持有活跃媒体管线与后台泵的入站会话数量。
     pub async fn active_session_count(&self) -> usize {
         self.active_sessions.lock().await.len()

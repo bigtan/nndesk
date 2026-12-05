@@ -6,10 +6,18 @@
 
 #[path = "host_service_controllers.rs"]
 mod controllers;
+#[path = "host_service_media.rs"]
+mod media_bootstrap;
+
+pub(crate) use media_bootstrap::{
+    start_host_media_runner, start_host_media_runner_with_optional_injector,
+};
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex as StdMutex, atomic::AtomicBool},
     time::Duration,
 };
@@ -19,16 +27,16 @@ use nndesk_application::{
     AppError, AudioEndpointPort, ControlMessage, FileTransferService, HostSessionOrchestrator,
     PersistentTerminalPort, ShutdownDeadline,
     ports::{
-        media::{DisplayInfo, EncoderConfig, H264ProfileHint, InputInjector, ScreenCapturer},
+        media::{DisplayInfo, InputInjector, ScreenCapturer},
         system::{ClipboardPort, HostPowerControlPort, SleepInhibitPort},
         transport::PeerTransport,
     },
 };
-use nndesk_domain::{SessionId, VideoCodecKind};
+use nndesk_domain::{EndpointIdentity, SessionId};
 use nndesk_infrastructure::create_host_power_control;
 use nndesk_media::{
-    CaptureFactory, EncoderFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
-    InputInjectorFactory, has_audio_playback_endpoint, probe_virtual_mic_render_device,
+    CaptureFactory, FrameBufferPool, InputInjectorFactory, has_audio_playback_endpoint,
+    probe_virtual_mic_render_device,
 };
 use nndesk_transport::{IrohPeerTransport, IrohTransportEndpoint};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
@@ -49,6 +57,9 @@ pub type CapturerBuilder =
 /// 允许测试注入观测型输入注入器以避免污染开发者桌面真实键鼠，生产默认使用 `InputInjectorFactory`。
 pub type InjectorBuilder =
     Arc<dyn Fn(Vec<DisplayInfo>) -> Result<Box<dyn InputInjector>, AppError> + Send + Sync>;
+/// 入站连接进入 `HostSessionOrchestrator` 鉴权握手前的可选异步预检钩子（如按需刷新同账号免密白名单）。
+pub type PreHandshakeHook =
+    Arc<dyn Fn(EndpointIdentity) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// 被控端宿主运行服务依赖装配参数。
 #[derive(Clone)]
@@ -111,136 +122,6 @@ impl HostRuntimeDeps {
     }
 }
 
-/// 在后台阻塞线程拉起被控端采集与编码运行器（可选同步配对构造 Linux Wayland Portal 联合输入注入器）。
-pub(crate) async fn start_host_media_runner_with_optional_injector(
-    deps: &HostRuntimeDeps,
-    codec: VideoCodecKind,
-    enc_cfg: EncoderConfig,
-    h264_profile_hint: H264ProfileHint,
-    media_config: HostMediaConfig,
-    pool: FrameBufferPool,
-    pair_injector: bool,
-) -> Result<(HostMediaRunner, Option<Box<dyn InputInjector>>), AppError> {
-    let prefer_hw = deps.prefer_hardware_encoder;
-    #[cfg(windows)]
-    let prefer_vram = deps.prefer_vram_zero_copy;
-    let use_paired = pair_injector && deps.use_paired_capture_and_input;
-    let capturer_builder = Arc::clone(&deps.capturer_builder);
-    tokio::task::spawn_blocking(move || {
-        #[cfg(windows)]
-        if prefer_vram && prefer_hw {
-            if nndesk_media::is_native_nvenc_dll_available() {
-                match nndesk_media::NvencNativeEncoder::new_with_profile_hint(
-                    codec,
-                    enc_cfg.clone(),
-                    h264_profile_hint,
-                ) {
-                    Ok(native_encoder) => {
-                        match HostMediaRunner::spawn_native_nvenc_zero_copy(
-                            native_encoder,
-                            media_config.clone(),
-                            pool.clone(),
-                        ) {
-                            Ok(runner) => {
-                                info!(
-                                    ?codec,
-                                    width = enc_cfg.width,
-                                    height = enc_cfg.height,
-                                    fps = enc_cfg.target_fps,
-                                    "被控端已启用原生 NVIDIA NVENC 显存零拷贝采集硬编管线"
-                                );
-                                return Ok((runner, None));
-                            }
-                            Err(err) => {
-                                warn!(
-                                    "原生 NVENC 显存零拷贝管线启动失败，透明回退 MF 硬件 MFT 零拷贝路径：{err}"
-                                );
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        warn!(
-                            "原生 NVENC 编码器初始化失败，透明回退 MF 硬件 MFT 零拷贝路径：{err}"
-                        );
-                    }
-                }
-            }
-
-            match nndesk_media::MfHardwareEncoder::new_with_profile_hint(
-                codec,
-                enc_cfg.clone(),
-                h264_profile_hint,
-            ) {
-                Ok(hw_encoder) => {
-                    match HostMediaRunner::spawn_vram_zero_copy(
-                        hw_encoder,
-                        media_config.clone(),
-                        pool.clone(),
-                    ) {
-                        Ok(runner) => {
-                            info!(
-                                ?codec,
-                                width = enc_cfg.width,
-                                height = enc_cfg.height,
-                                fps = enc_cfg.target_fps,
-                                "被控端已启用 Windows MF 硬件 MFT 显存零拷贝采集硬编管线"
-                            );
-                            return Ok((runner, None));
-                        }
-                        Err(err) => {
-                            warn!(
-                                "MF 硬件 MFT 零拷贝管线启动失败，透明回退标准采集编码路径：{err}"
-                            );
-                        }
-                    }
-                }
-                Err(err) => {
-                    warn!("Media Foundation 硬件编码器初始化失败，回退标准编码工厂路径：{err}");
-                }
-            }
-        }
-
-        let (capturer, paired_injector) = if use_paired {
-            let paired = CaptureFactory::create_host_capture_and_input(
-                Some(media_config.initial_display_id),
-                pool.clone(),
-            )?;
-            (paired.capturer, Some(paired.injector))
-        } else {
-            let cap = (capturer_builder)(media_config.initial_display_id, pool.clone())?;
-            (cap, None)
-        };
-        let (_, mut encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
-        encoder.set_h264_profile_hint(h264_profile_hint);
-        let runner = HostMediaRunner::spawn(capturer, encoder, media_config, Some(pool))?;
-        Ok((runner, paired_injector))
-    })
-    .await
-    .map_err(|err| AppError::Internal(format!("后台启动被控端媒体管线任务异常终止：{err}")))?
-}
-
-/// 仅启动采集与编码运行器（用于热切编码标准或启动从属副屏编码器时不重复重建输入注入器）。
-pub(crate) async fn start_host_media_runner(
-    deps: &HostRuntimeDeps,
-    codec: VideoCodecKind,
-    enc_cfg: EncoderConfig,
-    h264_profile_hint: H264ProfileHint,
-    media_config: HostMediaConfig,
-    pool: FrameBufferPool,
-) -> Result<HostMediaRunner, AppError> {
-    let (runner, _) = start_host_media_runner_with_optional_injector(
-        deps,
-        codec,
-        enc_cfg,
-        h264_profile_hint,
-        media_config,
-        pool,
-        false,
-    )
-    .await?;
-    Ok(runner)
-}
-
 /// 后台运行中的被控端监听与多会话媒体服务。
 pub struct HostRuntimeService {
     pub(super) deps: HostRuntimeDeps,
@@ -248,6 +129,7 @@ pub struct HostRuntimeService {
     accept_task: AsyncMutex<Option<JoinHandle<()>>>,
     pub(super) active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
     pub(super) disconnecting_ids: StdMutex<HashSet<SessionId>>,
+    pub(super) pre_handshake_hook: StdMutex<Option<PreHandshakeHook>>,
 }
 
 impl HostRuntimeService {
@@ -268,6 +150,7 @@ impl HostRuntimeService {
             accept_task: AsyncMutex::new(None),
             active_sessions,
             disconnecting_ids: StdMutex::new(HashSet::new()),
+            pre_handshake_hook: StdMutex::new(None),
         });
 
         let svc_for_loop = Arc::clone(&service);
@@ -308,6 +191,15 @@ impl HostRuntimeService {
     /// 对单条已建立的 Iroh 连接执行应用层握手、鉴权、协商，并在成功后拉起受管媒体与四平面任务。
     async fn handle_accepted_peer(self: Arc<Self>, peer: Arc<IrohPeerTransport>) {
         self.reap_stale_sessions().await;
+
+        let maybe_hook = self
+            .pre_handshake_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(hook) = maybe_hook {
+            hook(peer.remote_endpoint_id()).await;
+        }
 
         let handshake_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(10));
         let shared = Box::new(SharedPeerTransport::new(Arc::clone(&peer)));

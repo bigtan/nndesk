@@ -6,11 +6,13 @@
 
 #[path = "account_sync_tasks.rs"]
 mod tasks;
+#[path = "account_sync_trust.rs"]
+mod trust;
 
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nndesk_application::{
@@ -65,9 +67,11 @@ pub(crate) struct AccountRuntimeState {
     pub(crate) session: Option<StoredAccountSession>,
     pub(crate) discovered_relay: DiscoveredRelayInfo,
     pub(crate) last_synced_at: Option<String>,
+    pub(crate) last_synced_instant: Option<Instant>,
     pub(crate) last_sync_count: usize,
     pub(crate) peer_hints: HashMap<String, PeerAddress>,
     pub(crate) synced_endpoints: Vec<EndpointIdentity>,
+    pub(crate) controller_endpoints: Vec<EndpointIdentity>,
 }
 
 /// 桌面端自建服务器账号、30s 心跳与同账号免 PIN 信任协调器。
@@ -84,6 +88,7 @@ pub struct AccountSyncManager {
     pub(crate) base_policy: Mutex<AccessPolicy>,
     pub(crate) allow_same_account: Mutex<bool>,
     pub(crate) device_name: Mutex<String>,
+    pub(crate) sync_lock: AsyncMutex<()>,
     pub(crate) heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
 }
 
@@ -119,6 +124,7 @@ impl AccountSyncManager {
             base_policy: Mutex::new(init.initial_policy),
             allow_same_account: Mutex::new(init.allow_same_account),
             device_name: Mutex::new(clean_name),
+            sync_lock: AsyncMutex::new(()),
             heartbeat_cancel: AsyncMutex::new(None),
         }))
     }
@@ -168,20 +174,31 @@ impl AccountSyncManager {
     pub fn snapshot(&self) -> AccountSessionSnapshot {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         match &guard.session {
-            Some(sess) => AccountSessionSnapshot {
-                signed_in: true,
-                username: Some(sess.username.clone()),
-                server_url: sess.server_url.clone(),
-                sync_summary: format!("已同步 {} 台账号设备 · 30s 在线心跳", guard.last_sync_count),
-                last_synced_at: guard.last_synced_at.clone(),
-                advertised_relay_url: sess
-                    .relay_url
-                    .clone()
-                    .or_else(|| guard.discovered_relay.relay_url.clone()),
-                relay_quic_port: sess
-                    .relay_quic_port
-                    .or(guard.discovered_relay.relay_quic_port),
-            },
+            Some(sess) => {
+                let sync_summary = if guard.controller_endpoints.is_empty() {
+                    format!("已同步 {} 台账号设备 · 30s 在线心跳", guard.last_sync_count)
+                } else {
+                    format!(
+                        "已同步 {} 台账号设备（含 {} 台移动端免密主控）· 30s 在线心跳",
+                        guard.last_sync_count,
+                        guard.controller_endpoints.len()
+                    )
+                };
+                AccountSessionSnapshot {
+                    signed_in: true,
+                    username: Some(sess.username.clone()),
+                    server_url: sess.server_url.clone(),
+                    sync_summary,
+                    last_synced_at: guard.last_synced_at.clone(),
+                    advertised_relay_url: sess
+                        .relay_url
+                        .clone()
+                        .or_else(|| guard.discovered_relay.relay_url.clone()),
+                    relay_quic_port: sess
+                        .relay_quic_port
+                        .or(guard.discovered_relay.relay_quic_port),
+                }
+            }
             None => AccountSessionSnapshot::default(),
         }
     }
@@ -224,6 +241,15 @@ impl AccountSyncManager {
             .peer_hints
             .get(endpoint_id)
             .cloned()
+    }
+
+    /// 返回当前已同步缓存的同账号移动端主控节点（`controller_endpoint_ids`）只读列表。
+    pub fn controller_endpoints(&self) -> Vec<EndpointIdentity> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .controller_endpoints
+            .clone()
     }
 
     /// 同步用户核心设置变更（设备名与基础 `AccessPolicy`），更新被控编排器主机名并在已登录时后台同步云端。
