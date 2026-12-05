@@ -1,32 +1,40 @@
 //! 一体化 `270px` Hero 桌面预览卡与紧贴 5 格平衡动作条（`文件传输 | 观看模式 | 终端 | 端口映射 | ⊞`）。
 //!
-//! 严格维持单层圆角容器与极简无技术噪点视觉；设备活跃远控时展示柔和蓝色状态条、
-//! `断开所有远控` 与居中 `已建立远程连接 / 显示远控窗口` 聚焦入口，杜绝重复新建会话。
+//! - 在线或已连接时呈现焦点进入/唤醒远控入口；
+//! - 离线且未连接时：已配置 WoL 展示圆形唤醒按钮与 `远程开机 (WoL)`，未配置 WoL 则呈现克制静音的离线状态（无误导亮色大按钮）；
+//! - 底部动作条在离线时对 `文件传输 / 观看模式 / 终端` 降饱和（`opacity(0.45)`）并点击给出清晰提示，`端口映射` 保持可点开预配。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    Anchor, AnyElement, BoxShadow, Context, FontWeight, anchored,
+    Anchor, AnyElement, Context, FontWeight, anchored,
     assets::IconName,
-    component::{
-        Icon, Sizable as _,
-        button::{Button, ButtonVariants as _},
-    },
-    deferred, div, point,
+    component::{Icon, Sizable as _, button::Button},
+    deferred, div,
     prelude::*,
     px,
 };
-use nndesk_domain::{AccessMode, Device, DeviceId, StreamProfile};
+use nndesk_domain::{AccessMode, Device, StreamProfile};
+
+#[path = "device_hero_preview.rs"]
+mod preview;
+use preview::{render_online_orbs, render_preview_center_content};
 
 use crate::{
-    console::{MainConsoleView, NoticeKind, device_detail::render_more_actions_popover},
+    console::{
+        MainConsoleView, NoticeKind, device_detail::render_more_actions_popover,
+        modals::ConsoleModal,
+    },
     theme::ThemeTokens,
 };
 
 /// Hero 底部动作条固定动作枚举，用于测试与审查校验 1:1 对齐 UU 远程的 5 格顺序。
 pub const HERO_ACTION_LABELS: [&str; 5] = ["文件传输", "观看模式", "终端", "端口映射", "⊞"];
 
-/// 渲染一体化 Hero 桌面预览卡（含活跃远控状态条与居中聚焦态）及紧贴 5 格平衡动作条。
+/// 离线且无活跃连接时点击远端实时工具格的统一提示文案。
+pub const OFFLINE_HERO_ACTION_NOTE: &str = "设备当前离线，请待设备上线后再执行该操作";
+
+/// 渲染一体化 Hero 桌面预览卡（含活跃远控状态条与居中聚焦/离线诚实态）及紧贴 5 格平衡动作条。
 pub fn render_hero_card(
     view: &MainConsoleView,
     device: &Device,
@@ -39,18 +47,17 @@ pub fn render_hero_card(
     let device_id = device.id;
     let device_name = device.name.clone();
     let connected = active_sessions > 0;
+    let reachable = online || connected;
     let has_wol = device.wol.is_some();
     let profile_for_hero = default_profile.clone();
     let profile_for_view = default_profile;
-    let preview_interactive = online || connected || has_wol;
-
-    let cta_label = if online {
-        "进入桌面"
-    } else if has_wol {
-        "设备离线 · 发送 WoL 唤醒"
-    } else {
-        "设备离线 · 未配置 WoL"
-    };
+    let preview_interactive = reachable || has_wol;
+    let pf_modal_active = matches!(
+        view.active_modal,
+        Some(ConsoleModal::PortForward {
+            device_id: Some(id)
+        }) if id == device_id
+    );
 
     div()
         .relative()
@@ -124,7 +131,7 @@ pub fn render_hero_card(
                 .flex_shrink_0()
                 .when(!connected, |preview| preview.rounded_t(px(9.0)))
                 .overflow_hidden()
-                .bg(if online || connected {
+                .bg(if reachable {
                     theme.hero_canvas_bg
                 } else {
                     theme.hero_canvas_offline_bg
@@ -133,116 +140,40 @@ pub fn render_hero_card(
                 .items_center()
                 .justify_center()
                 .when(preview_interactive, |preview| {
-                    preview.on_click(cx.listener(move |view, _, _, cx| {
-                        if view.bridge.active_session_count(&device_id) > 0 {
-                            match view.bridge.focus_device_session(&device_id) {
-                                Ok(()) => {
-                                    view.show_notice(NoticeKind::Info, "已前置显示远控窗口", cx)
-                                }
-                                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                            }
-                        } else if online {
-                            view.launch_device_session(
-                                device_id,
-                                AccessMode::FullControl,
-                                profile_for_hero.clone(),
-                                None,
-                                cx,
-                            );
-                        } else if has_wol {
-                            match view.bridge.wake_device(device_id) {
-                                Ok(()) => view.show_notice(
-                                    NoticeKind::Success,
-                                    "已向离线设备发送 Wake-on-LAN 魔术包",
-                                    cx,
-                                ),
-                                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                            }
-                        }
-                    }))
-                })
-                .when(online || connected, |preview| {
                     preview
-                        .child(
-                            div()
-                                .absolute()
-                                .w(px(340.0))
-                                .h(px(340.0))
-                                .rounded_full()
-                                .bg(theme.hero_orb_outer)
-                                .shadow(vec![BoxShadow {
-                                    color: theme.hero_orb_glow,
-                                    offset: point(px(0.0), px(0.0)),
-                                    blur_radius: px(72.0),
-                                    spread_radius: px(12.0),
-                                    inset: false,
-                                }]),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .w(px(236.0))
-                                .h(px(236.0))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(theme.hero_orb_border)
-                                .bg(theme.hero_orb_fill)
-                                .shadow(vec![
-                                    BoxShadow {
-                                        color: theme.hero_orb_glow,
-                                        offset: point(px(0.0), px(0.0)),
-                                        blur_radius: px(42.0),
-                                        spread_radius: px(2.0),
-                                        inset: false,
-                                    },
-                                    BoxShadow {
-                                        color: theme.hero_orb_inner,
-                                        offset: point(px(0.0), px(0.0)),
-                                        blur_radius: px(32.0),
-                                        spread_radius: px(0.0),
-                                        inset: true,
-                                    },
-                                ]),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .w(px(148.0))
-                                .h(px(148.0))
-                                .rounded_full()
-                                .bg(theme.hero_orb_inner),
-                        )
-                })
-                .child(if connected {
-                    render_connected_center_cta(device_id, theme, cx)
-                } else {
-                    div()
-                        .px(px(22.0))
-                        .py(px(10.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(theme.hero_cta_border)
-                        .bg(theme.hero_cta_bg)
-                        .shadow_md()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.primary_foreground)
-                        .hover(move |style| {
-                            if online {
-                                style.bg(theme.accent)
-                            } else {
-                                style
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if view.bridge.active_session_count(&device_id) > 0 {
+                                match view.bridge.focus_device_session(&device_id) {
+                                    Ok(()) => {
+                                        view.show_notice(NoticeKind::Info, "已前置显示远控窗口", cx)
+                                    }
+                                    Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                                }
+                            } else if online {
+                                view.launch_device_session(
+                                    device_id,
+                                    AccessMode::FullControl,
+                                    profile_for_hero.clone(),
+                                    None,
+                                    cx,
+                                );
+                            } else if has_wol {
+                                match view.bridge.wake_device(device_id) {
+                                    Ok(()) => view.show_notice(
+                                        NoticeKind::Success,
+                                        "已向离线设备发送 Wake-on-LAN 魔术包",
+                                        cx,
+                                    ),
+                                    Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                                }
                             }
-                        })
-                        .child(cta_label)
-                        .when(online, |cta| {
-                            cta.child(Icon::new(IconName::ArrowRight).small())
-                        })
-                        .into_any_element()
-                }),
+                        }))
+                })
+                .when(reachable, |preview| render_online_orbs(preview, theme))
+                .child(render_preview_center_content(
+                    device_id, connected, online, has_wol, theme, cx,
+                )),
         )
         .child(
             div()
@@ -263,11 +194,16 @@ pub fn render_hero_card(
                         border_right: true,
                         compact_width: false,
                         active: false,
+                        dimmed: !reachable,
                         tip: None,
                     },
                     theme,
                     cx.listener(move |view, _, _, cx| {
-                        view.open_file_transfer_for(device_id, cx);
+                        if reachable {
+                            view.open_file_transfer_for(device_id, cx);
+                        } else {
+                            view.show_notice(NoticeKind::Info, OFFLINE_HERO_ACTION_NOTE, cx);
+                        }
                     }),
                 ))
                 .child(hero_action_cell(
@@ -278,17 +214,22 @@ pub fn render_hero_card(
                         border_right: true,
                         compact_width: false,
                         active: false,
+                        dimmed: !reachable,
                         tip: None,
                     },
                     theme,
                     cx.listener(move |view, _, _, cx| {
-                        view.launch_device_session(
-                            device_id,
-                            AccessMode::ViewOnly,
-                            profile_for_view.clone(),
-                            None,
-                            cx,
-                        );
+                        if reachable {
+                            view.launch_device_session(
+                                device_id,
+                                AccessMode::ViewOnly,
+                                profile_for_view.clone(),
+                                None,
+                                cx,
+                            );
+                        } else {
+                            view.show_notice(NoticeKind::Info, OFFLINE_HERO_ACTION_NOTE, cx);
+                        }
                     }),
                 ))
                 .child(hero_action_cell(
@@ -298,12 +239,17 @@ pub fn render_hero_card(
                         label: Some("终端"),
                         border_right: true,
                         compact_width: false,
-                        active: view.terminal_opening_for == Some(device_id),
+                        active: reachable && view.terminal_opening_for == Some(device_id),
+                        dimmed: !reachable,
                         tip: Some("打开远程持久化终端"),
                     },
                     theme,
                     cx.listener(move |view, _, _, cx| {
-                        view.open_terminal_for(device_id, cx);
+                        if reachable {
+                            view.open_terminal_for(device_id, cx);
+                        } else {
+                            view.show_notice(NoticeKind::Info, OFFLINE_HERO_ACTION_NOTE, cx);
+                        }
                     }),
                 ))
                 .child(hero_action_cell(
@@ -313,13 +259,13 @@ pub fn render_hero_card(
                         label: Some("端口映射"),
                         border_right: true,
                         compact_width: false,
-                        active: view.port_forward_drawer_open
-                            && view.port_forward_drawer_device_id == Some(device_id),
+                        active: pf_modal_active,
+                        dimmed: false,
                         tip: None,
                     },
                     theme,
                     cx.listener(move |view, _, _, cx| {
-                        view.open_port_forward_drawer_for(Some(device_id), cx);
+                        view.open_port_forward_modal_for(Some(device_id), cx);
                     }),
                 ))
                 .child(hero_action_cell(
@@ -330,6 +276,7 @@ pub fn render_hero_card(
                         border_right: false,
                         compact_width: true,
                         active: view.more_actions_open,
+                        dimmed: false,
                         tip: Some("更多电源与唤醒操作"),
                     },
                     theme,
@@ -356,6 +303,8 @@ pub fn render_hero_card(
                                 .child(render_more_actions_popover(
                                     device_id,
                                     device_name,
+                                    reachable,
+                                    has_wol,
                                     theme,
                                     cx,
                                 )),
@@ -367,53 +316,6 @@ pub fn render_hero_card(
         .into_any_element()
 }
 
-/// 渲染活跃远控连接态的 Hero 居中引导：连接图标 + `已建立远程连接` + 主按钮 `显示远控窗口`。
-fn render_connected_center_cta(
-    device_id: DeviceId,
-    theme: ThemeTokens,
-    cx: &mut Context<MainConsoleView>,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(12.0))
-        .child(
-            div()
-                .w(px(46.0))
-                .h(px(46.0))
-                .rounded_full()
-                .border_1()
-                .border_color(theme.hero_cta_border)
-                .bg(theme.hero_cta_bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(theme.primary_foreground)
-                .child(Icon::new(IconName::MonitorPlay).size(px(22.0))),
-        )
-        .child(
-            div()
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.primary_foreground)
-                .child("已建立远程连接"),
-        )
-        .child(
-            Button::new("hero-focus-session")
-                .primary()
-                .label("显示远控窗口")
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    cx.stop_propagation();
-                    match view.bridge.focus_device_session(&device_id) {
-                        Ok(()) => view.show_notice(NoticeKind::Info, "已前置显示远控窗口", cx),
-                        Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                    }
-                })),
-        )
-        .into_any_element()
-}
-
 /// Hero 下方紧贴动作条单个等分格的布局与语义描述符。
 struct HeroActionCellSpec {
     id: &'static str,
@@ -422,6 +324,7 @@ struct HeroActionCellSpec {
     border_right: bool,
     compact_width: bool,
     active: bool,
+    dimmed: bool,
     tip: Option<&'static str>,
 }
 
@@ -431,16 +334,18 @@ fn hero_action_cell(
     theme: ThemeTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
+    let dimmed = spec.dimmed;
     div()
         .id(spec.id)
         .h_full()
-        .cursor_pointer()
+        .when(!dimmed, |cell| cell.cursor_pointer())
+        .when(dimmed, |cell| cell.opacity(0.45))
         .when(spec.compact_width, |cell| cell.w(px(52.0)).flex_shrink_0())
         .when(!spec.compact_width, |cell| cell.flex_1().min_w_0())
         .when(spec.border_right, |cell| {
             cell.border_r_1().border_color(theme.border)
         })
-        .when(spec.active, |cell| cell.bg(theme.selected))
+        .when(spec.active && !dimmed, |cell| cell.bg(theme.selected))
         .flex()
         .items_center()
         .justify_center()
@@ -449,18 +354,24 @@ fn hero_action_cell(
         .text_size(theme.text_sm)
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.foreground)
-        .hover(move |style| style.bg(theme.hover))
+        .when(!dimmed, |cell| {
+            cell.hover(move |style| style.bg(theme.hover))
+        })
         .when_some(spec.tip, |cell, text| {
             cell.tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
             })
         })
         .on_click(on_click)
-        .child(Icon::new(spec.icon).small().text_color(if spec.active {
-            theme.accent
-        } else {
-            theme.muted
-        }))
+        .child(
+            Icon::new(spec.icon)
+                .small()
+                .text_color(if spec.active && !dimmed {
+                    theme.accent
+                } else {
+                    theme.muted
+                }),
+        )
         .when_some(spec.label, |cell, text| {
             cell.child(div().truncate().child(text))
         })

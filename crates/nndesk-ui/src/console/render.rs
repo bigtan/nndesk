@@ -8,8 +8,8 @@ use gpui_kit::{Context, IntoElement, KeyDownEvent, Render, Window, div, prelude:
 
 use crate::{
     console::{
-        ConsoleNav, MainConsoleView, NoticeKind, account_view, device_detail, file_drawer, modals,
-        port_forward_drawer, quick_assist, settings_view, sidebar, titlebar,
+        ConsoleNav, MainConsoleView, NoticeKind, account_view, controlled_view, device_detail,
+        file_drawer, modals, quick_assist, settings_view, sidebar, titlebar,
     },
     theme::ThemeTokens,
 };
@@ -24,6 +24,7 @@ impl Render for MainConsoleView {
         let theme = ThemeTokens::current(window, cx);
         let main_pane = match self.active_nav {
             ConsoleNav::Device(id) => device_detail::render_device_detail(self, id, theme, cx),
+            ConsoleNav::BeingControlled => controlled_view::render(self, theme, cx),
             ConsoleNav::AllDevices => device_detail::render_device_grid(self, false, theme, cx),
             ConsoleNav::Favorites => device_detail::render_device_grid(self, true, theme, cx),
             ConsoleNav::QuickAssist => quick_assist::render(self, theme, cx),
@@ -54,9 +55,6 @@ impl Render for MainConsoleView {
                     } else if view.file_drawer_open {
                         view.close_file_drawer(cx);
                         handled = true;
-                    } else if view.port_forward_drawer_open {
-                        view.close_port_forward_drawer(cx);
-                        handled = true;
                     } else if view.device_menu_open || view.more_actions_open {
                         view.device_menu_open = false;
                         view.more_actions_open = false;
@@ -83,9 +81,6 @@ impl Render for MainConsoleView {
             )
             .when(self.file_drawer_open, |root| {
                 root.child(file_drawer::render(self, theme, cx))
-            })
-            .when(self.port_forward_drawer_open, |root| {
-                root.child(port_forward_drawer::render(self, theme, cx))
             })
             .when_some(self.active_modal.clone(), |root, modal| {
                 root.child(modals::render_console_modal(

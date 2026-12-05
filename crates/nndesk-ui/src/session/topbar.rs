@@ -196,11 +196,8 @@ pub fn render(
                                 Tooltip::new(pf_tip.clone()).build(window, cx)
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                match view.bridge.open_port_forward() {
-                                    Ok(()) => view.show_banner_note("已打开端口映射面板", cx),
-                                    Err(err) => view.show_error_banner(err, cx),
-                                }
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_session_port_forward_modal(window, cx);
                                 cx.stop_propagation();
                             }))
                             .child(Icon::new(IconName::Link).size(px(11.0)))

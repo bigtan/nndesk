@@ -6,7 +6,7 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, Focusable as _, FontWeight, Hsla, MouseButton, Window,
+    AnyElement, Context, Focusable as _, FontWeight, Hsla, Window,
     assets::IconName,
     component::{
         Icon, Sizable as _,
@@ -21,7 +21,7 @@ use nndesk_application::RemotePowerAction;
 use nndesk_domain::DeviceId;
 
 use crate::{
-    console::{MainConsoleView, NoticeKind, quick_apps_modal},
+    console::{MainConsoleView, NoticeKind, port_forward_drawer, quick_apps_modal},
     theme::{ThemeTokens, ui_popup::popup_surface},
 };
 
@@ -30,6 +30,8 @@ use crate::{
 pub(crate) enum ConsoleModal {
     /// 设备重命名输入框（自动聚焦，回车保存、Esc 取消）。
     RenameDevice { device_id: DeviceId },
+    /// 本机对外显示名称修改弹层（同步更新设置、被控编排器、云端注册与 mDNS）。
+    RenameLocalDevice,
     /// 删除设备二次确认弹层。
     ConfirmDeleteDevice {
         device_id: DeviceId,
@@ -43,6 +45,8 @@ pub(crate) enum ConsoleModal {
     },
     /// 快速启动应用管理弹层（远端已安装列表挑选 + 手动路径录入 + 已添加移除）。
     QuickAppManager { device_id: DeviceId },
+    /// 居中端口映射管理弹层（1:1 对标 UU 远程，支持自定义规则名称与内网跳板）。
+    PortForward { device_id: Option<DeviceId> },
 }
 
 impl MainConsoleView {
@@ -94,8 +98,10 @@ impl MainConsoleView {
     /// 关闭当前模态确认或输入弹层、清理临时错误文案并将键盘焦点交还控制台根节点。
     pub(crate) fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.active_modal = None;
+        self.port_forward_drawer_open = false;
         self.rename_error = None;
         self.quick_app_error = None;
+        self.port_forward_error = None;
         self.pending_root_focus = true;
         cx.notify();
     }
@@ -201,6 +207,59 @@ pub fn render_console_modal(
                                 .label("保存")
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.submit_rename_device(target_id, cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
+        }
+        ConsoleModal::RenameLocalDevice => {
+            let error_note = view.rename_error.clone();
+            popup_surface(theme, px(384.0))
+                .p(px(18.0))
+                .gap(px(12.0))
+                .child(render_modal_header(
+                    theme,
+                    IconName::Pencil,
+                    theme.accent,
+                    "修改本机名称",
+                    "modal-rename-local-close",
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(theme.text_xs)
+                        .text_color(theme.muted)
+                        .child("修改后将同步更新本机协助名片、局域网广播与云端设备列表。"),
+                )
+                .child(Input::new(&view.rename_device_input))
+                .when_some(error_note, |box_el, err| {
+                    box_el.child(
+                        div()
+                            .text_size(theme.text_xs)
+                            .text_color(theme.danger)
+                            .child(err),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(
+                            Button::new("modal-rename-local-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
+                        )
+                        .child(
+                            Button::new("modal-rename-local-save")
+                                .primary()
+                                .small()
+                                .label("保存")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.submit_rename_local_device(cx);
                                 })),
                         ),
                 )
@@ -372,6 +431,9 @@ pub fn render_console_modal(
         ConsoleModal::QuickAppManager { device_id } => {
             quick_apps_modal::render_quick_app_manager_modal(view, *device_id, theme, window, cx)
         }
+        ConsoleModal::PortForward { device_id } => {
+            port_forward_drawer::render_port_forward_modal_card(view, *device_id, theme, window, cx)
+        }
     };
 
     div()
@@ -379,25 +441,11 @@ pub fn render_console_modal(
         .occlude()
         .absolute()
         .inset_0()
+        .p(px(16.0))
         .bg(theme.scrim)
         .flex()
         .items_center()
         .justify_center()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_, _, _, cx| cx.stop_propagation()),
-        )
-        .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-        .child(
-            div()
-                .id("console-modal-card-wrapper")
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                )
-                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                .child(card),
-        )
+        .child(div().id("console-modal-card-wrapper").occlude().child(card))
         .into_any_element()
 }

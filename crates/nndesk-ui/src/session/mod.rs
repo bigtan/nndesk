@@ -7,7 +7,10 @@ use std::{sync::Arc, time::Instant};
 
 use gpui_kit::{
     AnyWindowHandle, Bounds, Context, Entity, FocusHandle, Pixels, Subscription, Window,
-    component::slider::{SliderEvent, SliderScale, SliderState},
+    component::{
+        input::{InputEvent, InputState},
+        slider::{SliderEvent, SliderScale, SliderState},
+    },
     prelude::*,
 };
 use nndesk_application::{
@@ -16,7 +19,7 @@ use nndesk_application::{
 use nndesk_domain::{AccessMode, CursorMode, StreamProfile};
 
 use crate::{
-    bridge::SessionCommandBridge,
+    bridge::{PortForwardRuleView, SessionCommandBridge},
     session::{
         capabilities::{BannerTone, SystemControlAckTracker},
         control_center::ControlCenterState,
@@ -45,6 +48,7 @@ pub mod fullscreen_hud;
 pub mod input_bridge;
 mod lifecycle;
 mod overlays;
+mod port_forward_modal;
 mod render;
 pub mod telemetry_hud;
 pub mod topbar;
@@ -133,6 +137,14 @@ pub struct RemoteSessionView {
     pub(crate) control_ack: SystemControlAckTracker,
     pub(crate) lock_on_disconnect: bool,
     pub(crate) pending_power_confirm: Option<RemotePowerAction>,
+    pub(crate) port_forward_modal_open: bool,
+    pub(crate) port_forward_busy: bool,
+    pub(crate) port_forward_error: Option<String>,
+    pub(crate) port_forward_rules: Vec<PortForwardRuleView>,
+    pub(crate) pf_name_input: Entity<InputState>,
+    pub(crate) pf_local_port_input: Entity<InputState>,
+    pub(crate) pf_remote_host_input: Entity<InputState>,
+    pub(crate) pf_remote_port_input: Entity<InputState>,
     pub(crate) uac_secure_desktop_warning: bool,
     pub(crate) reconnect_in_flight: bool,
     pub(crate) banner_note: Option<(u64, BannerTone, String)>,
@@ -220,6 +232,25 @@ impl RemoteSessionView {
             }
         });
 
+        let pf_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如：MySQL / Web 调试（可选）"));
+        let pf_local_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("15432"));
+        let pf_remote_host_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("127.0.0.1")
+                .default_value("127.0.0.1")
+        });
+        let pf_remote_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("5432"));
+        let pf_enter_sub = cx.subscribe_in(
+            &pf_remote_port_input,
+            window,
+            |view, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) && view.port_forward_modal_open {
+                    view.submit_session_port_forward(window, cx);
+                }
+            },
+        );
+
         let focus_sub = cx.on_focus(&focus_handle, window, |view, window, cx| {
             view.restore_canvas_capture_state(window, cx);
         });
@@ -306,6 +337,14 @@ impl RemoteSessionView {
             control_ack: SystemControlAckTracker::default(),
             lock_on_disconnect: false,
             pending_power_confirm: None,
+            port_forward_modal_open: false,
+            port_forward_busy: false,
+            port_forward_error: None,
+            port_forward_rules: Vec::new(),
+            pf_name_input,
+            pf_local_port_input,
+            pf_remote_host_input,
+            pf_remote_port_input,
             uac_secure_desktop_warning: false,
             reconnect_in_flight: false,
             banner_note: None,
@@ -321,7 +360,7 @@ impl RemoteSessionView {
             _blur_sub: blur_sub,
             _appearance_sub: appearance_sub,
             _release_sub: release_sub,
-            _slider_subs: vec![br_sub, vol_sub],
+            _slider_subs: vec![br_sub, vol_sub, pf_enter_sub],
         }
     }
 }

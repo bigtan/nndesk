@@ -20,8 +20,9 @@ use nndesk_domain::{Device, DeviceId, TransferId};
 
 use crate::{
     bridge::{
-        AccountSessionSnapshot, InstalledAppDescriptor, LocalNodeStatus, PortForwardRuleView,
-        TransferProgressItem, UiAppBridge, UiExtraPreferences, UpdateStatusSnapshot,
+        AccountSessionSnapshot, IncomingControllerSession, InstalledAppDescriptor, LocalNodeStatus,
+        PortForwardRuleView, TransferProgressItem, UiAppBridge, UiExtraPreferences,
+        UpdateStatusSnapshot,
     },
     theme::apply_theme_preference,
 };
@@ -30,6 +31,7 @@ pub mod account_view;
 mod actions;
 mod actions_settings;
 pub use actions_settings::relay_policy_matches_url;
+pub mod controlled_view;
 pub mod device_detail;
 pub mod device_grid;
 pub mod device_hero;
@@ -52,6 +54,7 @@ pub mod titlebar;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsoleNav {
     Device(DeviceId),
+    BeingControlled,
     AllDevices,
     QuickAssist,
     Favorites,
@@ -101,6 +104,8 @@ pub struct MainConsoleView {
     pub(crate) temporary_pin: String,
     pub(crate) devices: Vec<Device>,
     pub(crate) lan_peers: Vec<DiscoveredLanPeer>,
+    pub(crate) incoming_controllers: Vec<IncomingControllerSession>,
+    pub(crate) controlled_view_dismissed: bool,
     pub(crate) transfers: Vec<TransferProgressItem>,
     pub(crate) port_forward_rules: Vec<PortForwardRuleView>,
     pub(crate) account_snapshot: AccountSessionSnapshot,
@@ -152,6 +157,7 @@ pub struct MainConsoleView {
     pub(crate) port_forward_drawer_open: bool,
     pub(crate) port_forward_drawer_device_id: Option<DeviceId>,
     pub(crate) port_forward_busy: bool,
+    pub(crate) pf_rule_name_input: Entity<InputState>,
     pub(crate) pf_local_port_input: Entity<InputState>,
     pub(crate) pf_remote_host_input: Entity<InputState>,
     pub(crate) pf_remote_port_input: Entity<InputState>,
@@ -180,6 +186,7 @@ impl MainConsoleView {
         let temporary_pin = bridge.local_temporary_pin();
         let devices = bridge.devices();
         let lan_peers = bridge.discovered_lan_peers();
+        let incoming_controllers = bridge.incoming_controllers();
         let transfers = bridge.transfers();
         let port_forward_rules = bridge.port_forward_rules();
         let settings = bridge.settings();
@@ -195,10 +202,15 @@ impl MainConsoleView {
             cx,
         );
 
-        let initial_nav = devices
+        let fallback_nav = devices
             .first()
             .map(|device| ConsoleNav::Device(device.id))
             .unwrap_or(ConsoleNav::QuickAssist);
+        let initial_nav = if !incoming_controllers.is_empty() {
+            ConsoleNav::BeingControlled
+        } else {
+            fallback_nav
+        };
 
         let assist_target_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("粘贴对端设备票据 / EndpointId / 完整分享口令")
@@ -310,6 +322,8 @@ impl MainConsoleView {
                 }
             },
         );
+        let pf_rule_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如：MySQL / Web 调试（可选）"));
         let pf_local_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("15432"));
         let pf_remote_host_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -322,8 +336,12 @@ impl MainConsoleView {
             window,
             |view, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    let target = view
-                        .port_forward_drawer_device_id
+                    let modal_target = match view.active_modal {
+                        Some(modals::ConsoleModal::PortForward { device_id }) => device_id,
+                        _ => None,
+                    };
+                    let target = modal_target
+                        .or(view.port_forward_drawer_device_id)
                         .or_else(|| view.selected_device().map(|d| d.id))
                         .or_else(|| view.devices.first().map(|d| d.id));
                     port_forward_drawer::submit_add_port_forward(view, target, window, cx);
@@ -334,11 +352,16 @@ impl MainConsoleView {
             &rename_device_input,
             window,
             |view, _, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. })
-                    && let Some(modals::ConsoleModal::RenameDevice { device_id }) =
-                        view.active_modal
-                {
-                    view.submit_rename_device(device_id, cx);
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    match view.active_modal {
+                        Some(modals::ConsoleModal::RenameDevice { device_id }) => {
+                            view.submit_rename_device(device_id, cx);
+                        }
+                        Some(modals::ConsoleModal::RenameLocalDevice) => {
+                            view.submit_rename_local_device(cx);
+                        }
+                        _ => {}
+                    }
                 }
             },
         );
@@ -366,6 +389,8 @@ impl MainConsoleView {
             temporary_pin,
             devices,
             lan_peers,
+            incoming_controllers,
+            controlled_view_dismissed: false,
             transfers,
             port_forward_rules,
             account_snapshot,
@@ -389,7 +414,7 @@ impl MainConsoleView {
             relay_switch_busy: false,
             unattended_password_input,
             active_nav: initial_nav,
-            last_non_settings_nav: initial_nav,
+            last_non_settings_nav: fallback_nav,
             my_devices_expanded: true,
             assist_group_expanded: true,
             allow_remote_assist,
@@ -417,6 +442,7 @@ impl MainConsoleView {
             port_forward_drawer_open: false,
             port_forward_drawer_device_id: None,
             port_forward_busy: false,
+            pf_rule_name_input,
             pf_local_port_input,
             pf_remote_host_input,
             pf_remote_port_input,

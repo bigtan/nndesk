@@ -152,6 +152,10 @@ impl RemoteSessionView {
             self.restore_canvas_capture_state(window, cx);
             return true;
         }
+        if self.port_forward_modal_open {
+            self.close_session_port_forward_modal(window, cx);
+            return true;
+        }
         if self.control_center.dismiss_top_layer() {
             if !self.control_center.open {
                 self.fullscreen_hud.set_menu_open(false);

@@ -6,12 +6,13 @@
 
 use std::sync::Arc;
 
-use gpui_kit::{Context, Window};
+use gpui_kit::{Context, Focusable as _, Window};
 use nndesk_application::ports::{storage::AppSettings, transport::RelayPolicy};
+use nndesk_domain::{DeviceId, TransferId};
 
 use crate::{
     bridge::UiExtraPreferences,
-    console::{MainConsoleView, NoticeKind},
+    console::{MainConsoleView, NoticeKind, modals::ConsoleModal},
     theme::apply_theme_preference,
 };
 
@@ -147,6 +148,127 @@ impl MainConsoleView {
                         view.show_notice(NoticeKind::Error, err, cx);
                     }
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// 打开修改本机名称弹层，预填当前本机设备名并全选以便直接键入替换。
+    pub(crate) fn open_rename_local_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = self.settings_draft.device_name.clone();
+        self.rename_device_input.update(cx, |state, cx| {
+            state.set_value(initial, window, cx);
+            state.select_all(window, cx);
+        });
+        let input_focus = self.rename_device_input.read(cx).focus_handle(cx);
+        window.focus(&input_focus, cx);
+        self.rename_error = None;
+        self.active_modal = Some(ConsoleModal::RenameLocalDevice);
+        cx.notify();
+    }
+
+    /// 校验并提交修改本机名称请求，成功后同步设置修订号、刷新快照并提示。
+    pub(crate) fn submit_rename_local_device(&mut self, cx: &mut Context<Self>) {
+        let next_name = self.rename_device_input.read(cx).value().trim().to_owned();
+        if next_name.is_empty() {
+            self.rename_error = Some("本机名称不能为空".to_owned());
+            cx.notify();
+            return;
+        }
+        match self.bridge.rename_local_device(next_name) {
+            Ok(updated) => {
+                self.settings_committed_revision = updated.revision;
+                self.settings_draft = updated.clone();
+                self.close_modal(cx);
+                self.refresh_snapshots(cx);
+                self.show_notice(
+                    NoticeKind::Success,
+                    format!("本机名称已修改为「{}」", updated.device_name),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.rename_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    /// 供组合根或控制台内打开居中端口映射管理模态框，按设备严格加载映射规则（保留旧方法名完全兼容）。
+    pub fn open_port_forward_drawer_for(
+        &mut self,
+        device_id: Option<DeviceId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_port_forward_modal_for(device_id, cx);
+    }
+
+    /// 打开指定设备的居中端口映射管理模态框并同步刷新规则列表。
+    pub fn open_port_forward_modal_for(
+        &mut self,
+        device_id: Option<DeviceId>,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = device_id
+            .or_else(|| self.selected_device().map(|device| device.id))
+            .or_else(|| self.devices.first().map(|device| device.id));
+        self.file_drawer_open = false;
+        self.device_menu_open = false;
+        self.more_actions_open = false;
+        self.port_forward_drawer_device_id = resolved;
+        self.port_forward_drawer_open = false;
+        self.active_modal = Some(ConsoleModal::PortForward {
+            device_id: resolved,
+        });
+        self.pending_root_focus = true;
+        self.port_forward_error = None;
+        self.refresh_port_forward_rules_for(resolved);
+        cx.notify();
+    }
+
+    /// 在后台线程取消进行中的文件传输并刷新任务列表。
+    pub(crate) fn cancel_transfer(&mut self, transfer_id: TransferId, cx: &mut Context<Self>) {
+        self.confirming_cancel_transfer = None;
+        let bridge = Arc::clone(&self.bridge);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    bridge
+                        .cancel_transfer(transfer_id)
+                        .map(|()| bridge.transfers())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(transfers) => {
+                    view.transfers = transfers;
+                    view.show_notice(NoticeKind::Info, "已取消文件传输任务", cx);
+                }
+                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// 在后台线程重试失败或取消的文件传输任务并刷新任务列表。
+    pub(crate) fn retry_transfer(&mut self, transfer_id: TransferId, cx: &mut Context<Self>) {
+        self.show_notice(NoticeKind::Info, "正在重试传输…", cx);
+        let bridge = Arc::clone(&self.bridge);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    bridge
+                        .retry_transfer(transfer_id)
+                        .map(|_| bridge.transfers())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(transfers) => {
+                    view.transfers = transfers;
+                    view.show_notice(NoticeKind::Success, "已重新加入传输队列", cx);
+                }
+                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
             });
         })
         .detach();

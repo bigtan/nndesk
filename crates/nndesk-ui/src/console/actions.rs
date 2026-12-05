@@ -7,16 +7,36 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui_kit::Context;
-use nndesk_domain::{AccessMode, Device, DeviceId, StreamProfile, TransferId};
+use nndesk_domain::{AccessMode, Device, DeviceId, StreamProfile};
 
 pub use super::actions_settings::relay_policy_matches_url;
 use crate::{
     bridge::SessionLaunchRequest,
-    console::{ConsoleNav, ConsoleNotice, MainConsoleView, NoticeKind},
+    console::{
+        ConsoleNav, ConsoleNotice, MainConsoleView, NoticeKind,
+        controlled_view::reconcile_controlled_nav_transition, modals::ConsoleModal,
+    },
 };
 
 impl MainConsoleView {
-    /// 静默刷新设备、mDNS 发现、权限状态、协助票据/PIN、设置修订号、账号、更新与文件/端口快照。
+    /// 解析退出「设置 / 账号 / 本机被控中」后的安全回退页面（设备已删除时自动回落首台设备或「开始协助」）。
+    pub(crate) fn resolve_fallback_nav(&self) -> ConsoleNav {
+        match self.last_non_settings_nav {
+            ConsoleNav::Device(id) if self.devices.iter().any(|d| d.id == id) => {
+                ConsoleNav::Device(id)
+            }
+            ConsoleNav::AllDevices | ConsoleNav::QuickAssist | ConsoleNav::Favorites => {
+                self.last_non_settings_nav
+            }
+            _ => self
+                .devices
+                .first()
+                .map(|device| ConsoleNav::Device(device.id))
+                .unwrap_or(ConsoleNav::QuickAssist),
+        }
+    }
+
+    /// 静默刷新设备、mDNS 发现、入站被控会话、权限状态、协助票据/PIN、设置修订号、账号、更新与文件/端口快照。
     pub fn refresh_snapshots(&mut self, cx: &mut Context<Self>) {
         self.node_status = self.bridge.local_node_status();
         self.permission_state = self.bridge.platform_permission_state();
@@ -30,9 +50,17 @@ impl MainConsoleView {
         }
         self.devices = self.bridge.devices();
         self.lan_peers = self.bridge.discovered_lan_peers();
+        let was_controllers_empty = self.incoming_controllers.is_empty();
+        let next_controllers = self.bridge.incoming_controllers();
+        let now_controllers_empty = next_controllers.is_empty();
+        self.incoming_controllers = next_controllers;
         self.transfers = self.bridge.transfers();
-        let pf_target = self
-            .port_forward_drawer_device_id
+        let modal_pf_target = match self.active_modal {
+            Some(ConsoleModal::PortForward { device_id }) => device_id,
+            _ => None,
+        };
+        let pf_target = modal_pf_target
+            .or(self.port_forward_drawer_device_id)
             .or_else(|| self.selected_device().map(|d| d.id));
         self.refresh_port_forward_rules_for(pf_target);
         self.account_snapshot = self.bridge.account_snapshot();
@@ -46,6 +74,26 @@ impl MainConsoleView {
                 .map(|device| ConsoleNav::Device(device.id))
                 .unwrap_or(ConsoleNav::QuickAssist);
         }
+        if was_controllers_empty
+            && !now_controllers_empty
+            && !matches!(
+                self.active_nav,
+                ConsoleNav::Settings | ConsoleNav::Account | ConsoleNav::BeingControlled
+            )
+        {
+            self.last_non_settings_nav = self.active_nav;
+        }
+        let fallback = self.resolve_fallback_nav();
+        let (next_nav, next_dismissed) = reconcile_controlled_nav_transition(
+            was_controllers_empty,
+            now_controllers_empty,
+            self.active_nav,
+            self.active_modal.is_some(),
+            self.controlled_view_dismissed,
+            fallback,
+        );
+        self.active_nav = next_nav;
+        self.controlled_view_dismissed = next_dismissed;
         cx.notify();
     }
 
@@ -57,12 +105,18 @@ impl MainConsoleView {
         };
     }
 
-    /// 切换导航目标并收起残留的设备上下文浮层与右侧抽屉；进入账号或设置前记住原页面便于二次切回。
+    /// 切换导航目标并收起残留的设备上下文浮层与右侧抽屉；进入账号、设置或被控页前记住原页面便于二次切回。
     pub fn select_nav(&mut self, nav: ConsoleNav, cx: &mut Context<Self>) {
-        let is_top_panel = matches!(nav, ConsoleNav::Settings | ConsoleNav::Account);
-        if !is_top_panel {
+        let is_transient = matches!(
+            nav,
+            ConsoleNav::Settings | ConsoleNav::Account | ConsoleNav::BeingControlled
+        );
+        if !is_transient {
             self.last_non_settings_nav = nav;
-        } else if !matches!(self.active_nav, ConsoleNav::Settings | ConsoleNav::Account) {
+        } else if !matches!(
+            self.active_nav,
+            ConsoleNav::Settings | ConsoleNav::Account | ConsoleNav::BeingControlled
+        ) {
             self.last_non_settings_nav = self.active_nav;
         }
         self.active_nav = nav;
@@ -86,17 +140,19 @@ impl MainConsoleView {
         self.select_nav(ConsoleNav::Settings, cx);
     }
 
-    /// 供桌面被控置顶胶囊点击「详情」时跨窗直达主控台「本机被控中」展开视图。
+    /// 供桌面被控置顶胶囊点击「详情」或侧栏折叠卡片点击时直达主控台「本机被控中」展开视图。
     pub fn open_being_controlled_view(&mut self, cx: &mut Context<Self>) {
         self.active_modal = None;
         self.pending_root_focus = true;
-        self.refresh_snapshots(cx);
+        self.incoming_controllers = self.bridge.incoming_controllers();
+        self.controlled_view_dismissed = false;
+        self.select_nav(ConsoleNav::BeingControlled, cx);
     }
 
     /// 顶部账号图标切换：非账号页时进入「账号与同步」，已在账号页时切回先前页面。
     pub(crate) fn toggle_account_nav(&mut self, cx: &mut Context<Self>) {
         if self.active_nav == ConsoleNav::Account {
-            let fallback = self.last_non_settings_nav;
+            let fallback = self.resolve_fallback_nav();
             self.select_nav(fallback, cx);
         } else {
             self.account_snapshot = self.bridge.account_snapshot();
@@ -104,10 +160,10 @@ impl MainConsoleView {
         }
     }
 
-    /// 顶部设置图标切换：非设置页时进入 4 分页设置并同步更新状态快照，已在设置页时切回先前页面。
+    /// 顶部或侧栏底部设置切换：非设置页时进入 4 分页设置并同步更新状态快照，已在设置页时切回先前页面。
     pub(crate) fn toggle_settings_nav(&mut self, cx: &mut Context<Self>) {
         if self.active_nav == ConsoleNav::Settings {
-            let fallback = self.last_non_settings_nav;
+            let fallback = self.resolve_fallback_nav();
             self.select_nav(fallback, cx);
         } else {
             self.update_status = self.bridge.update_status();
@@ -115,14 +171,20 @@ impl MainConsoleView {
         }
     }
 
-    /// 记录最近一次手动发起远程协助的目标并去重截断（最多保留 6 条），同步调用桥接持久化。
+    /// 记录最近一次手动发起远程协助的目标并按对端 `EndpointIdentity` 保序去重（最多保留 6 条），同步持久化。
     pub(crate) fn record_recent_assist_target(&mut self, target: &str) {
         let trimmed = target.trim();
         if trimmed.is_empty() {
             return;
         }
-        self.recent_assist_targets
-            .retain(|item| !item.eq_ignore_ascii_case(trimmed));
+        let target_key = extract_recent_endpoint_key(trimmed);
+        self.recent_assist_targets.retain(|existing| {
+            if let (Some(a), Some(b)) = (&target_key, extract_recent_endpoint_key(existing)) {
+                a != &b
+            } else {
+                !existing.eq_ignore_ascii_case(trimmed)
+            }
+        });
         self.recent_assist_targets.insert(0, trimmed.to_owned());
         self.recent_assist_targets.truncate(6);
         self.persist_recent_assist_targets();
@@ -348,80 +410,18 @@ impl MainConsoleView {
         self.pending_root_focus = true;
         cx.notify();
     }
+}
 
-    /// 供组合根或控制台内打开端口映射管理抽屉，按设备严格加载映射规则。
-    pub fn open_port_forward_drawer_for(
-        &mut self,
-        device_id: Option<DeviceId>,
-        cx: &mut Context<Self>,
-    ) {
-        let resolved = device_id
-            .or_else(|| self.selected_device().map(|device| device.id))
-            .or_else(|| self.devices.first().map(|device| device.id));
-        self.file_drawer_open = false;
-        self.device_menu_open = false;
-        self.more_actions_open = false;
-        self.port_forward_drawer_device_id = resolved;
-        self.port_forward_drawer_open = true;
-        self.pending_root_focus = true;
-        self.port_forward_error = None;
-        self.refresh_port_forward_rules_for(resolved);
-        cx.notify();
-    }
-
-    /// 关闭端口映射管理抽屉并将键盘焦点安全交还控制台根节点。
-    pub(crate) fn close_port_forward_drawer(&mut self, cx: &mut Context<Self>) {
-        self.port_forward_drawer_open = false;
-        self.port_forward_error = None;
-        self.pending_root_focus = true;
-        cx.notify();
-    }
-
-    /// 在后台线程取消进行中的文件传输并刷新任务列表。
-    pub(crate) fn cancel_transfer(&mut self, transfer_id: TransferId, cx: &mut Context<Self>) {
-        self.confirming_cancel_transfer = None;
-        let bridge = Arc::clone(&self.bridge);
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    bridge
-                        .cancel_transfer(transfer_id)
-                        .map(|()| bridge.transfers())
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| match res {
-                Ok(transfers) => {
-                    view.transfers = transfers;
-                    view.show_notice(NoticeKind::Info, "已取消文件传输任务", cx);
-                }
-                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-            });
-        })
-        .detach();
-    }
-
-    /// 在后台线程重试失败或取消的文件传输任务并刷新任务列表。
-    pub(crate) fn retry_transfer(&mut self, transfer_id: TransferId, cx: &mut Context<Self>) {
-        self.show_notice(NoticeKind::Info, "正在重试传输…", cx);
-        let bridge = Arc::clone(&self.bridge);
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    bridge
-                        .retry_transfer(transfer_id)
-                        .map(|_| bridge.transfers())
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| match res {
-                Ok(transfers) => {
-                    view.transfers = transfers;
-                    view.show_notice(NoticeKind::Success, "已重新加入传输队列", cx);
-                }
-                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-            });
-        })
-        .detach();
+/// 从 `nnd1:...` 分享票据或裸 `EndpointId` 提取归一化节点标识键，用于最近连接去重。
+fn extract_recent_endpoint_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("nnd1:") {
+        nndesk_application::ShareTicket::decode(trimmed)
+            .ok()
+            .map(|t| t.address.endpoint_id.as_str().to_ascii_lowercase())
+    } else {
+        nndesk_domain::EndpointIdentity::parse(trimmed)
+            .ok()
+            .map(|ep| ep.as_str().to_ascii_lowercase())
     }
 }

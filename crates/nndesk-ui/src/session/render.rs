@@ -16,6 +16,7 @@ use crate::{
         overlays::{
             self, render_phase_overlay, render_power_confirm_overlay, render_uac_warning_bar,
         },
+        port_forward_modal,
         telemetry_hud::{self, should_render_telemetry_hud},
         topbar,
         video_canvas::{self, ViewportGeometry},
@@ -259,6 +260,12 @@ impl Render for RemoteSessionView {
             })
             .when(self.control_center.open, |win| {
                 win.child(control_center::render(self, theme, window, cx))
+            })
+            .when(self.port_forward_modal_open, |win| {
+                win.child(
+                    deferred(port_forward_modal::render(self, theme, window, cx))
+                        .with_priority(DEFERRED_PRIORITY_MODAL),
+                )
             })
             .when_some(self.pending_power_confirm, |win, action| {
                 win.child(

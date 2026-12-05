@@ -1,6 +1,7 @@
-//! 主控制台 `228px` 极简左侧导航栏：纯粹聚焦`我的设备`与`远程协助`（设置已上移至顶栏右侧）。
-//!
-//! 去除设备行多余 `LAN`/`P2P` 文字杂标；仅当设备处于活跃远控中时于行尾展示精致的会话数小角标 `[N]`。
+//! 主控制台 `228px` 极简左侧导航栏：
+//! - 顶部条件挂载醒目的蓝色折叠卡片 `ControlledMessageCard`（本机被远控且当前未停留在被控详情页时展示）；
+//! - 中部滚动区聚焦`我的设备`与`远程协助`；
+//! - 底部固定分隔常驻`设置`导航项（遵循 GPUI Kit 设计规范：导航选中态采用背景填充+字重，不加单侧竖条）。
 //!
 //! @author kongweiguang
 
@@ -22,7 +23,7 @@ use crate::{
     },
 };
 
-/// 渲染 `228px` 极简左侧导航栏，无底部设置栏，聚焦设备与远程协助两大分组。
+/// 渲染 `228px` 极简左侧导航栏。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -30,6 +31,9 @@ pub fn render(
 ) -> AnyElement {
     let my_devices_expanded = view.my_devices_expanded;
     let assist_expanded = view.assist_group_expanded;
+    let show_controlled_card =
+        !view.incoming_controllers.is_empty() && view.active_nav != ConsoleNav::BeingControlled;
+    let controlled_count = view.incoming_controllers.len();
 
     let mut device_group = div().flex().flex_col().mb(px(16.0)).child(group_header(
         "sidebar-group-devices",
@@ -115,8 +119,77 @@ pub fn render(
                 .overflow_y_scroll()
                 .px(px(10.0))
                 .py(px(12.0))
+                .when(show_controlled_card, |scroll| {
+                    scroll.child(render_controlled_message_card(controlled_count, theme, cx))
+                })
                 .child(device_group)
                 .child(assist_group),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(theme.border)
+                .child(static_nav_item(
+                    "sidebar-nav-settings",
+                    IconName::Settings,
+                    "设置",
+                    view.active_nav == ConsoleNav::Settings,
+                    theme,
+                    cx.listener(|view, _, _, cx| view.toggle_settings_nav(cx)),
+                )),
+        )
+        .into_any_element()
+}
+
+/// 渲染侧栏最顶部的蓝色折叠提示卡片（本机被远控中且详情页已收起时展示，点击展开「本机被控中」主视图）。
+fn render_controlled_message_card(
+    count: usize,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    div()
+        .id("sidebar-controlled-card")
+        .mb(px(12.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(theme.radius_panel)
+        .bg(theme.accent)
+        .text_color(theme.primary_foreground)
+        .cursor_pointer()
+        .hover(move |s| s.opacity(0.92))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .on_click(cx.listener(|view, _, _, cx| {
+            view.open_being_controlled_view(cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(theme.text_sm)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(Icon::new(IconName::Shield).size(px(14.0)))
+                        .child("本机被控中"),
+                )
+                .child(Icon::new(IconName::Maximize2).size(px(13.0))),
+        )
+        .child(
+            div()
+                .text_size(theme.text_xs)
+                .text_color(theme.primary_foreground.opacity(0.9))
+                .truncate()
+                .child(format!("当前有 {count} 台设备正在控制此电脑")),
         )
         .into_any_element()
 }
@@ -162,7 +235,7 @@ fn group_header(
         .into_any_element()
 }
 
-/// 渲染单台设备侧栏导航项：在线/离线点、原创几何 OS 图标、设备名、左侧 3px 强调条，以及仅在远控活跃时出现的连接角标。
+/// 渲染单台设备侧栏导航项：在线/离线点、原创几何 OS 图标、设备名与活跃连接数小角标。
 fn device_nav_item(
     device: &Device,
     selected: bool,
@@ -225,7 +298,7 @@ fn device_nav_item(
         .into_any_element()
 }
 
-/// 渲染固定功能导航项（如`全部设备`、`开始协助`、`收藏设备`）。
+/// 渲染固定功能导航项（如`全部设备`、`开始协助`、`收藏设备`、`设置`）。
 fn static_nav_item(
     id: &'static str,
     icon: IconName,

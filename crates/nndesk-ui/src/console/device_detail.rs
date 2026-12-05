@@ -313,10 +313,12 @@ fn render_device_context_menu(
         .into_any_element()
 }
 
-/// 渲染 Hero 第 4 格 `⊞ 更多` 实用电源与唤醒菜单（去除与前 3 格重复项，重启/关机必经二次确认浮层）。
+/// 渲染 Hero 第 5 格 `⊞ 更多` 实用电源与唤醒菜单（离线时置灰禁用重启/关机，在线时必经二次确认浮层）。
 pub(crate) fn render_more_actions_popover(
     device_id: DeviceId,
     device_name: String,
+    remote_reachable: bool,
+    has_wol: bool,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
@@ -340,8 +342,17 @@ pub(crate) fn render_more_actions_popover(
                         false,
                         false,
                     )
+                    .when(!has_wol, |row| row.opacity(0.45))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.more_actions_open = false;
+                        if !has_wol {
+                            view.show_notice(
+                                NoticeKind::Info,
+                                "该设备尚未配置 Wake-on-LAN MAC 地址",
+                                cx,
+                            );
+                            return;
+                        }
                         match view.bridge.wake_device(device_id) {
                             Ok(()) => {
                                 view.show_notice(NoticeKind::Success, "已发送局域网唤醒魔术包", cx)
@@ -359,10 +370,19 @@ pub(crate) fn render_more_actions_popover(
                         "重启远端设备…",
                         None,
                         false,
-                        true,
+                        remote_reachable,
                     )
+                    .when(!remote_reachable, |row| row.opacity(0.45))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.more_actions_open = false;
+                        if !remote_reachable {
+                            view.show_notice(
+                                NoticeKind::Info,
+                                "设备当前离线，无法下发远程重启指令",
+                                cx,
+                            );
+                            return;
+                        }
                         view.active_modal = Some(ConsoleModal::ConfirmPowerAction {
                             device_id,
                             device_name: restart_name.clone(),
@@ -380,10 +400,19 @@ pub(crate) fn render_more_actions_popover(
                         "关闭远端设备…",
                         None,
                         false,
-                        true,
+                        remote_reachable,
                     )
+                    .when(!remote_reachable, |row| row.opacity(0.45))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.more_actions_open = false;
+                        if !remote_reachable {
+                            view.show_notice(
+                                NoticeKind::Info,
+                                "设备当前离线，无法下发远程关机指令",
+                                cx,
+                            );
+                            return;
+                        }
                         view.active_modal = Some(ConsoleModal::ConfirmPowerAction {
                             device_id,
                             device_name: device_name.clone(),

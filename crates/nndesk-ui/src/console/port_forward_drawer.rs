@@ -1,15 +1,16 @@
-//! `400px` 右侧滑出端口映射管理抽屉：常用服务快捷模板胶囊、本地端口冲突检测与推荐端口、
-//! 远端内网跳板 IP 说明、按设备隔离的本地→远端 TCP 映射规则实时启停与移除。
+//! 主控台居中端口映射模态弹框（`540px` 宽，自适应限高 `500px`）：
+//! 常用服务快捷模板胶囊（一键填充规则名、推荐空闲端口、`127.0.0.1` 与远端端口）、
+//! 本地端口冲突检测与推荐端口、远端内网跳板 IP 说明及按设备隔离的 TCP 规则实时启停、复制与移除。
 //!
-//! 全部新增/启停/删除操作通过后台执行器异步调度，绝不在按需建链期间阻塞 GPUI 主渲染线程。
+//! 保留模块名与公开导出以保证外部引用与集成测试完全向后兼容。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton, SharedString,
+    AnyElement, Context, FontWeight, SharedString, Window,
     assets::IconName,
     component::{
-        Disableable as _, Sizable as _,
+        Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::Input,
     },
@@ -20,10 +21,10 @@ use gpui_kit::{
 use nndesk_domain::DeviceId;
 
 use crate::{
-    bridge::UiAppBridge,
     console::{MainConsoleView, NoticeKind},
     theme::{
         ThemeTokens,
+        ui_popup::popup_surface,
         ui_surface::{empty_state, panel_card, soft_tag},
     },
 };
@@ -32,9 +33,13 @@ use crate::{
 mod submit;
 use submit::render_rule_card;
 pub(crate) use submit::submit_add_port_forward;
-pub use submit::{resolve_port_forward_add_feedback, resolve_port_forward_toggle_feedback};
+pub use submit::{
+    LocalPortConflictAdvice, evaluate_local_port_conflict, evaluate_port_conflict_with,
+    evaluate_session_port_conflict, resolve_port_forward_add_feedback,
+    resolve_port_forward_toggle_feedback,
+};
 
-/// 端口映射抽屉顶部的常用开发与运维服务快捷模板描述符。
+/// 端口映射弹框顶部的常用开发与运维服务快捷模板描述符。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PortForwardQuickTemplate {
     pub id: &'static str,
@@ -83,71 +88,28 @@ pub const PORT_FORWARD_TEMPLATES: [PortForwardQuickTemplate; 6] = [
     },
 ];
 
-/// 本地监听端口可用性评估结果：若存在特权端口受限或已占用冲突，返回可读原因与推荐空闲端口。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LocalPortConflictAdvice {
-    pub reason: String,
-    pub recommended_port: u16,
-}
-
-/// 评估用户填写的本地监听端口字符串是否存在特权受限或占用冲突，并给出智能推荐端口。
-pub fn evaluate_local_port_conflict(
-    raw_local_port: &str,
-    bridge: &dyn UiAppBridge,
-) -> Option<LocalPortConflictAdvice> {
-    let trimmed = raw_local_port.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let Ok(port) = trimmed.parse::<u16>() else {
-        return None;
-    };
-    if port == 0 {
-        return Some(LocalPortConflictAdvice {
-            reason: "端口 0 不可作为固定映射入口".to_owned(),
-            recommended_port: bridge.recommend_available_local_port(18080),
-        });
-    }
-    if port < 1024 {
-        let rec = bridge.recommend_available_local_port(port.saturating_add(10_000));
-        return Some(LocalPortConflictAdvice {
-            reason: format!("本地端口 {port} 为系统特权端口（<1024），普通权限可能无法监听"),
-            recommended_port: rec,
-        });
-    }
-    if !bridge.is_local_port_available(port) {
-        let rec = bridge.recommend_available_local_port(port.saturating_add(1));
-        return Some(LocalPortConflictAdvice {
-            reason: format!("本地端口 {port} 当前已被占用或与现有映射规则冲突"),
-            recommended_port: rec,
-        });
-    }
-    None
-}
-
-/// 渲染覆盖在标题栏下方的非破坏性端口映射右侧抽屉（宽 `400px`）。
-pub fn render(
+/// 渲染主控台居中端口映射模态卡片（宽 `540px`，`max_h` 自适应上限 `500px`）。
+pub(crate) fn render_port_forward_modal_card(
     view: &MainConsoleView,
+    device_id: Option<DeviceId>,
     theme: ThemeTokens,
+    window: &Window,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let target_device_id = view
-        .port_forward_drawer_device_id
+    let target_device_id = device_id
         .or_else(|| view.selected_device().map(|device| device.id))
         .or_else(|| view.devices.first().map(|device| device.id));
     let target_name = target_device_id
         .and_then(|id| view.devices.iter().find(|item| item.id == id))
         .map(|device| device.name.clone())
         .unwrap_or_else(|| "当前设备".to_owned());
+    let max_card_h = (f32::from(window.viewport_size().height) - 32.0).clamp(240.0, 500.0);
 
     let mut list = div()
         .id("port-forward-rule-list")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(10.0));
+        .gap(px(8.0));
 
     if view.port_forward_rules.is_empty() {
         list = list.child(empty_state(
@@ -170,104 +132,92 @@ pub fn render(
         }
     }
 
-    div()
-        .id("console-port-forward-drawer-backdrop")
-        .occlude()
-        .absolute()
-        .top(theme.metrics.titlebar_height)
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .bg(theme.scrim)
-        .flex()
-        .justify_end()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_, _, _, cx| cx.stop_propagation()),
-        )
-        .on_click(cx.listener(|view, _, _, cx| {
-            cx.stop_propagation();
-            view.close_port_forward_drawer(cx);
-        }))
+    popup_surface(theme, px(540.0))
+        .id("console-port-forward-modal")
+        .max_h(px(max_card_h))
+        .p(px(18.0))
+        .gap(px(12.0))
         .child(
             div()
-                .id("console-port-forward-drawer")
-                .occlude()
-                .w(theme.metrics.file_drawer_width)
-                .h_full()
-                .bg(theme.background)
-                .border_l_1()
-                .border_color(theme.border)
-                .shadow_lg()
-                .px(px(20.0))
-                .py(px(16.0))
+                .flex_shrink_0()
                 .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                )
-                .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .items_center()
-                        .justify_between()
                         .gap(px(8.0))
                         .child(
+                            Icon::new(IconName::Network)
+                                .small()
+                                .text_color(theme.accent),
+                        )
+                        .child(
                             div()
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::BOLD)
+                                .text_size(theme.text_heading)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
                                 .truncate()
                                 .child(format!("端口映射 · {target_name}")),
-                        )
-                        .child(
-                            Button::new("pf-drawer-close")
-                                .ghost()
-                                .small()
-                                .icon(IconName::X)
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.close_port_forward_drawer(cx);
-                                })),
                         ),
                 )
-                .child(render_add_rule_form(view, target_device_id, theme, cx))
-                .child(list)
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .pt(px(2.0))
-                        .child(
-                            Button::new("pf-drawer-refresh")
-                                .ghost()
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .label("刷新状态")
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.refresh_port_forward_rules_for(target_device_id);
-                                    view.show_notice(
-                                        NoticeKind::Info,
-                                        "已刷新端口映射运行状态",
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(Button::new("pf-drawer-collapse").label("收起").on_click(
-                            cx.listener(|view, _, _, cx| {
-                                view.close_port_forward_drawer(cx);
-                            }),
-                        )),
+                    Button::new("pf-modal-close")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::X)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.close_modal(cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .id("console-port-forward-modal-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(render_add_rule_form(view, target_device_id, theme, cx))
+                .child(list),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .pt(px(2.0))
+                .child(
+                    Button::new("pf-modal-refresh")
+                        .ghost()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label("刷新状态")
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.refresh_port_forward_rules_for(target_device_id);
+                            view.show_notice(NoticeKind::Info, "已刷新端口映射运行状态", cx);
+                        })),
+                )
+                .child(
+                    Button::new("pf-modal-done")
+                        .small()
+                        .label("完成")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.close_modal(cx);
+                        })),
                 ),
         )
         .into_any_element()
 }
 
-/// 渲染新增端口映射表单：快捷模板胶囊、端口与内网跳板主机输入、冲突推荐条与异步提交按钮。
+/// 渲染新增端口映射表单：快捷模板胶囊、规则名称与端口/内网跳板输入、冲突推荐条与异步提交按钮。
 fn render_add_rule_form(
     view: &MainConsoleView,
     target_device_id: Option<DeviceId>,
@@ -321,14 +271,15 @@ fn render_add_rule_form(
                     let rec_local = view
                         .bridge
                         .recommend_available_local_port(tpl.preferred_local_port);
+                    view.pf_rule_name_input.update(cx, |state, cx| {
+                        state.set_value(tpl.label.to_owned(), window, cx);
+                    });
                     view.pf_local_port_input.update(cx, |state, cx| {
                         state.set_value(rec_local.to_string(), window, cx);
                     });
-                    if view.pf_remote_host_input.read(cx).value().trim().is_empty() {
-                        view.pf_remote_host_input.update(cx, |state, cx| {
-                            state.set_value("127.0.0.1".to_owned(), window, cx);
-                        });
-                    }
+                    view.pf_remote_host_input.update(cx, |state, cx| {
+                        state.set_value("127.0.0.1".to_owned(), window, cx);
+                    });
                     view.pf_remote_port_input.update(cx, |state, cx| {
                         state.set_value(tpl.remote_port.to_string(), window, cx);
                     });
@@ -364,7 +315,17 @@ fn render_add_rule_form(
                 .gap(px(8.0))
                 .child(
                     div()
-                        .w(px(92.0))
+                        .w(px(136.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(field_label(theme, "规则名称"))
+                        .child(Input::new(&view.pf_rule_name_input)),
+                )
+                .child(
+                    div()
+                        .w(px(86.0))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
@@ -384,7 +345,7 @@ fn render_add_rule_form(
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(field_label(theme, "远端主机 / 局域网 IP"))
+                                .child(field_label(theme, "远端主机 / 内网 IP"))
                                 .when(is_lan_jump, |hdr| {
                                     hdr.child(
                                         div()
@@ -406,7 +367,7 @@ fn render_add_rule_form(
                 )
                 .child(
                     div()
-                        .w(px(88.0))
+                        .w(px(84.0))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
@@ -484,7 +445,7 @@ fn render_add_rule_form(
         .into_any_element()
 }
 
-/// 渲染抽屉输入字段的小号辅助标签。
+/// 渲染弹框输入字段的小号辅助标签。
 fn field_label(theme: ThemeTokens, text: &'static str) -> AnyElement {
     div()
         .text_size(px(11.0))

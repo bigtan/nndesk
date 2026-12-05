@@ -99,6 +99,17 @@ pub fn render_lan_discovery_card(
                 DeviceOs::Unknown => "未知系统",
             };
             let endpoint_str = peer.endpoint_id.as_str().to_owned();
+            let target_ticket = nndesk_application::ShareTicket {
+                address: nndesk_application::ports::transport::PeerAddress {
+                    endpoint_id: peer.endpoint_id.clone(),
+                    relay_url: None,
+                    direct_addrs: peer.addresses.clone(),
+                },
+                device_name: Some(peer.device_name.clone()),
+                os: Some(peer.os),
+            }
+            .encode()
+            .unwrap_or_else(|_| endpoint_str.clone());
             let peer_name = peer.device_name.clone();
             let stable_id = SharedString::from(format!("lan-peer-{}", peer.endpoint_id));
 
@@ -162,7 +173,7 @@ pub fn render_lan_discovery_card(
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         let req = SessionLaunchRequest {
                                             device_id: None,
-                                            target_input: endpoint_str.clone(),
+                                            target_input: target_ticket.clone(),
                                             credential: None,
                                             access_mode: AccessMode::FullControl,
                                             profile: view.settings_draft.default_profile.clone(),
@@ -170,7 +181,7 @@ pub fn render_lan_discovery_card(
                                         };
                                         match view.bridge.open_session(req) {
                                             Ok(()) => {
-                                                view.record_recent_assist_target(&endpoint_str);
+                                                view.record_recent_assist_target(&target_ticket);
                                                 view.show_notice(
                                                     NoticeKind::Success,
                                                     format!("正在通过局域网直连 {peer_name}…"),

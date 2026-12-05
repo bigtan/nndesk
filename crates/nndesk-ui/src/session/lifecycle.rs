@@ -212,6 +212,7 @@ impl RemoteSessionView {
             || self.security_popover_open
             || self.tab_context_menu_for.is_some()
             || self.pending_power_confirm.is_some()
+            || self.port_forward_modal_open
     }
 
     /// 判断当前是否应在画布内叠加绘制 0ms 远端硬件光标并隐藏冗余本地系统光标。

@@ -4,13 +4,33 @@
 //!
 //! @author kongweiguang
 
+use std::sync::Arc;
+
 use gpui_kit::{Context, Window};
 use nndesk_domain::{CursorMode, PrivacyScreenMode};
+use uuid::Uuid;
 
-use crate::session::{
-    RemoteSessionView,
-    capabilities::{BannerTone, SessionFeature},
+use crate::{
+    console::{
+        NoticeKind,
+        port_forward_drawer::{
+            resolve_port_forward_add_feedback, resolve_port_forward_toggle_feedback,
+        },
+    },
+    session::{
+        RemoteSessionView,
+        capabilities::{BannerTone, SessionFeature},
+    },
 };
+
+/// 将主控台提示级别转换为会话窗底部轻提示色调。
+const fn notice_to_banner_tone(kind: NoticeKind) -> BannerTone {
+    match kind {
+        NoticeKind::Success => BannerTone::Success,
+        NoticeKind::Error => BannerTone::Error,
+        NoticeKind::Info => BannerTone::Info,
+    }
+}
 
 impl RemoteSessionView {
     /// 同步「远程结束后，被控端自动锁屏」开关。
@@ -179,5 +199,200 @@ impl RemoteSessionView {
         if let Some(window) = window {
             self.sync_os_input_hooks(window);
         }
+    }
+
+    /// 打开远控会话窗口内的居中端口映射模态弹框，立即收起控制中心/顶栏浮层并暂停底层 OS 键鼠钩子。
+    pub(crate) fn open_session_port_forward_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_control_center(cx);
+        self.display_picker_open = false;
+        self.security_popover_open = false;
+        self.tab_context_menu_for = None;
+        self.release_input_guard(cx);
+        self.port_forward_modal_open = true;
+        self.port_forward_error = None;
+        self.port_forward_rules = self.bridge.port_forward_rules();
+        self.sync_local_cursor_visibility();
+        self.sync_os_input_hooks(window);
+        cx.notify();
+    }
+
+    /// 关闭远控会话窗口内的居中端口映射模态弹框，无损恢复画布焦点、键盘捕获与底层 OS 钩子。
+    pub(crate) fn close_session_port_forward_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.port_forward_modal_open = false;
+        self.port_forward_error = None;
+        self.restore_canvas_capture_state(window, cx);
+    }
+
+    /// 校验并在后台线程提交会话内新增端口映射规则，完成后刷新规则快照并弹出诚实 Toast。
+    pub(crate) fn submit_session_port_forward(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.port_forward_busy {
+            return;
+        }
+        let name_raw = self.pf_name_input.read(cx).value().trim().to_owned();
+        let local_raw = self.pf_local_port_input.read(cx).value().trim().to_owned();
+        let host_raw = self.pf_remote_host_input.read(cx).value().trim().to_owned();
+        let remote_raw = self.pf_remote_port_input.read(cx).value().trim().to_owned();
+
+        let Ok(local_port) = local_raw.parse::<u16>() else {
+            self.port_forward_error = Some("请输入有效的本地端口号（1~65535）".to_owned());
+            cx.notify();
+            return;
+        };
+        if local_port == 0 {
+            self.port_forward_error = Some("本地端口不能为 0".to_owned());
+            cx.notify();
+            return;
+        }
+        let remote_host = if host_raw.is_empty() {
+            "127.0.0.1".to_owned()
+        } else {
+            host_raw
+        };
+        let Ok(remote_port) = remote_raw.parse::<u16>() else {
+            self.port_forward_error = Some("请输入有效的远端端口号（1~65535）".to_owned());
+            cx.notify();
+            return;
+        };
+        if remote_port == 0 {
+            self.port_forward_error = Some("远端端口不能为 0".to_owned());
+            cx.notify();
+            return;
+        }
+        let optional_name = (!name_raw.is_empty()).then_some(name_raw);
+
+        self.port_forward_busy = true;
+        self.port_forward_error = None;
+        cx.notify();
+
+        let bridge = Arc::clone(&self.bridge);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let created = bridge.add_port_forward_rule(
+                        optional_name,
+                        local_port,
+                        remote_host,
+                        remote_port,
+                    )?;
+                    let rules = bridge.port_forward_rules();
+                    Ok::<_, String>((created, rules))
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.port_forward_busy = false;
+                match result {
+                    Ok((created, rules)) => {
+                        view.port_forward_rules = rules;
+                        view.port_forward_error = None;
+                        view.pf_name_input
+                            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                        view.pf_local_port_input
+                            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                        view.pf_remote_port_input
+                            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                        let (kind, msg) = resolve_port_forward_add_feedback(&created);
+                        view.show_banner_with_tone(notice_to_banner_tone(kind), msg, cx);
+                    }
+                    Err(err) => {
+                        view.port_forward_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 在后台线程启停会话内端口映射规则。
+    pub(crate) fn toggle_session_port_forward_async(
+        &mut self,
+        rule_id: Uuid,
+        next_enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.port_forward_busy {
+            return;
+        }
+        self.port_forward_busy = true;
+        cx.notify();
+        let bridge = Arc::clone(&self.bridge);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let updated = bridge.toggle_port_forward_rule(rule_id, next_enabled)?;
+                    let rules = bridge.port_forward_rules();
+                    Ok::<_, String>((updated, rules))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.port_forward_busy = false;
+                match res {
+                    Ok((updated, rules)) => {
+                        view.port_forward_rules = rules;
+                        view.port_forward_error = None;
+                        let (kind, msg) =
+                            resolve_port_forward_toggle_feedback(&updated, next_enabled);
+                        view.show_banner_with_tone(notice_to_banner_tone(kind), msg, cx);
+                    }
+                    Err(err) => {
+                        view.port_forward_error = Some(err.clone());
+                        view.show_error_banner(err, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 在后台线程删除会话内端口映射规则。
+    pub(crate) fn remove_session_port_forward_async(
+        &mut self,
+        rule_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        if self.port_forward_busy {
+            return;
+        }
+        self.port_forward_busy = true;
+        cx.notify();
+        let bridge = Arc::clone(&self.bridge);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    bridge.remove_port_forward_rule(rule_id)?;
+                    Ok::<_, String>(bridge.port_forward_rules())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.port_forward_busy = false;
+                match res {
+                    Ok(rules) => {
+                        view.port_forward_rules = rules;
+                        view.port_forward_error = None;
+                        view.show_banner_with_tone(BannerTone::Info, "已移除端口映射规则", cx);
+                    }
+                    Err(err) => {
+                        view.port_forward_error = Some(err.clone());
+                        view.show_error_banner(err, cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 }

@@ -4,7 +4,7 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString, Window,
+    AnyElement, Context, FontWeight, MouseButton, SharedString, Window,
     assets::IconName,
     component::{
         Icon, Sizable as _,
@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use nndesk_domain::AccessMode;
+use nndesk_domain::{AccessMode, Device, DeviceId, EndpointIdentity};
 
 use crate::{
     bridge::SessionLaunchRequest,
@@ -233,7 +233,63 @@ fn render_focus_connect_card(
         .into_any_element()
 }
 
-/// 渲染输入栏下方的紧凑「最近连接」胶囊行，支持点击回填、收藏星标、单条移除与一键清空。
+/// 最近连接条目解析与设备簿关联结果（支持 `nnd1:` 分享票据与裸 `EndpointId`）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecentTargetResolved {
+    pub matched_device_id: Option<DeviceId>,
+    pub display_name: Option<String>,
+    pub chip_label: String,
+    pub favorite_in_devices: Option<bool>,
+}
+
+/// 解析最近连接记录中的 `nnd1:` 票据（提取 `endpoint_id` 与对端真实 `device_name`）并与本地设备簿匹配。
+pub fn resolve_recent_target_info(target: &str, devices: &[Device]) -> RecentTargetResolved {
+    let trimmed = target.trim();
+    let (parsed_ep, ticket_name) = if trimmed.starts_with("nnd1:") {
+        match nndesk_application::ShareTicket::decode(trimmed) {
+            Ok(ticket) => (Some(ticket.address.endpoint_id), ticket.device_name),
+            Err(_) => (None, None),
+        }
+    } else {
+        (EndpointIdentity::parse(trimmed).ok(), None)
+    };
+
+    let matched = devices.iter().find(|dev| {
+        if let Some(ep) = &parsed_ep {
+            &dev.endpoint_id == ep
+        } else {
+            dev.endpoint_id.as_str().eq_ignore_ascii_case(trimmed)
+        }
+    });
+
+    let clean_ticket_name = ticket_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !nndesk_application::is_placeholder_device_name(n))
+        .map(str::to_owned);
+    let display_name = matched
+        .map(|d| d.name.clone())
+        .filter(|n| !nndesk_application::is_placeholder_device_name(n))
+        .or(clean_ticket_name);
+
+    let short_code = parsed_ep
+        .as_ref()
+        .map(EndpointIdentity::short_label)
+        .unwrap_or_else(|| compact_ticket(trimmed));
+    let chip_label = match &display_name {
+        Some(name) => format!("{name} · {short_code}"),
+        None => short_code,
+    };
+
+    RecentTargetResolved {
+        matched_device_id: matched.map(|d| d.id),
+        display_name,
+        chip_label,
+        favorite_in_devices: matched.map(|d| d.favorite),
+    }
+}
+
+/// 渲染输入栏下方的紧凑「最近连接」胶囊行，支持点击回填、收藏星标持久化、单条移除与一键清空。
 fn render_recent_chips_bar(
     view: &MainConsoleView,
     recent_targets: Vec<String>,
@@ -242,31 +298,24 @@ fn render_recent_chips_bar(
 ) -> AnyElement {
     let mut tags_row = div().flex().flex_wrap().items_center().gap(px(6.0));
     for target in recent_targets {
-        let matched_device = view
-            .devices
-            .iter()
-            .find(|dev| dev.endpoint_id.as_str().eq_ignore_ascii_case(&target));
-        let matched_device_id = matched_device.map(|dev| dev.id);
-        let is_starred = matched_device
-            .map(|dev| dev.favorite)
+        let info = resolve_recent_target_info(&target, &view.devices);
+        let is_starred = info
+            .favorite_in_devices
             .unwrap_or_else(|| view.starred_recent_targets.contains(&target));
-        let chip_label = matched_device
-            .map(|dev| format!("{} · {}", dev.name, compact_ticket(&target)))
-            .unwrap_or_else(|| compact_ticket(&target));
+        let chip_label = info.chip_label;
 
         let target_fill = target.clone();
         let target_star = target.clone();
         let target_remove = target.clone();
-        let chip_id = SharedString::from(format!("assist-recent-{target}"));
+        let fill_id = SharedString::from(format!("assist-recent-fill-{target}"));
         let star_id = SharedString::from(format!("assist-recent-star-{target}"));
         let rm_id = SharedString::from(format!("assist-recent-rm-{target}"));
 
         tags_row = tags_row.child(
             div()
-                .id(chip_id)
                 .h(px(26.0))
-                .pl(px(6.0))
-                .pr(px(5.0))
+                .pl(px(4.0))
+                .pr(px(4.0))
                 .rounded_full()
                 .border_1()
                 .border_color(if is_starred {
@@ -281,29 +330,20 @@ fn render_recent_chips_bar(
                 })
                 .flex()
                 .items_center()
-                .gap(px(5.0))
-                .cursor_pointer()
+                .gap(px(2.0))
                 .text_size(px(11.5))
                 .text_color(if is_starred {
                     theme.foreground
                 } else {
                     theme.muted
                 })
-                .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    let val = target_fill.clone();
-                    view.assist_target_input.update(cx, |state, cx| {
-                        state.set_value(val, window, cx);
-                    });
-                    view.assist_error = None;
-                    cx.notify();
-                }))
                 .child(
                     div()
                         .id(star_id)
-                        .w(px(16.0))
-                        .h(px(16.0))
+                        .w(px(20.0))
+                        .h(px(20.0))
                         .rounded_full()
+                        .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -313,50 +353,74 @@ fn render_recent_chips_bar(
                             theme.subtle
                         })
                         .hover(move |style| style.bg(theme.selected).text_color(theme.warning))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.stop_propagation();
-                            if let Some(device_id) = matched_device_id {
-                                match view.bridge.toggle_favorite(device_id) {
-                                    Ok(updated) => {
-                                        view.devices = view.bridge.devices();
-                                        view.show_notice(
-                                            NoticeKind::Info,
-                                            if updated.favorite {
-                                                format!("已收藏设备 {}", updated.name)
-                                            } else {
-                                                format!("已取消收藏 {}", updated.name)
-                                            },
-                                            cx,
-                                        );
+                            match view.bridge.toggle_recent_target_favorite(&target_star) {
+                                Ok(Some(updated)) => {
+                                    view.devices = view.bridge.devices();
+                                    if updated.favorite {
+                                        view.starred_recent_targets.insert(target_star.clone());
+                                    } else {
+                                        view.starred_recent_targets.remove(&target_star);
                                     }
-                                    Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+                                    view.show_notice(
+                                        NoticeKind::Info,
+                                        if updated.favorite {
+                                            format!("已收藏设备「{}」", updated.name)
+                                        } else {
+                                            format!("已取消收藏「{}」", updated.name)
+                                        },
+                                        cx,
+                                    );
                                 }
-                            } else if view.starred_recent_targets.contains(&target_star) {
-                                view.starred_recent_targets.remove(&target_star);
-                                cx.notify();
-                            } else {
-                                view.starred_recent_targets.insert(target_star.clone());
-                                cx.notify();
+                                Ok(None) => {
+                                    if view.starred_recent_targets.contains(&target_star) {
+                                        view.starred_recent_targets.remove(&target_star);
+                                    } else {
+                                        view.starred_recent_targets.insert(target_star.clone());
+                                    }
+                                    cx.notify();
+                                }
+                                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
                             }
                         }))
-                        .child(Icon::new(IconName::Star).size(px(11.0))),
+                        .child(Icon::new(IconName::Star).size(px(11.5))),
                 )
                 .child(
                     div()
+                        .id(fill_id)
+                        .h_full()
+                        .px(px(4.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
                         .font_family(ThemeTokens::mono_font_family())
+                        .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            let val = target_fill.clone();
+                            view.assist_target_input.update(cx, |state, cx| {
+                                state.set_value(val, window, cx);
+                            });
+                            view.assist_error = None;
+                            cx.notify();
+                        }))
                         .child(chip_label),
                 )
                 .child(
                     div()
                         .id(rm_id)
-                        .w(px(16.0))
-                        .h(px(16.0))
+                        .w(px(20.0))
+                        .h(px(20.0))
                         .rounded_full()
+                        .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_color(theme.subtle)
                         .hover(move |style| style.bg(theme.selected).text_color(theme.foreground))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.stop_propagation();
                             view.recent_assist_targets
@@ -365,7 +429,7 @@ fn render_recent_chips_bar(
                             view.persist_recent_assist_targets();
                             cx.notify();
                         }))
-                        .child(Icon::new(IconName::X).size(px(11.0))),
+                        .child(Icon::new(IconName::X).size(px(11.5))),
                 ),
         );
     }
@@ -409,11 +473,9 @@ fn render_recent_chips_bar(
 fn sorted_recent_targets(view: &MainConsoleView) -> Vec<String> {
     let mut items = view.recent_assist_targets.clone();
     items.sort_by_key(|target| {
-        let starred = view
-            .devices
-            .iter()
-            .find(|dev| dev.endpoint_id.as_str().eq_ignore_ascii_case(target))
-            .map(|dev| dev.favorite)
+        let info = resolve_recent_target_info(target, &view.devices);
+        let starred = info
+            .favorite_in_devices
             .unwrap_or_else(|| view.starred_recent_targets.contains(target));
         !starred
     });

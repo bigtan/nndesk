@@ -1,6 +1,6 @@
-//! 端口映射抽屉规则卡片渲染与异步新增表单提交逻辑。
+//! 端口映射居中弹框规则卡片渲染与异步新增/启停/移除提交逻辑。
 //!
-//! 拆离自 `port_forward_drawer.rs` 以保持单文件 `<500` 行高内聚。
+//! 拆离自 `port_forward_drawer.rs` 以保持单文件 `<500` 行高内聚，支持自定义规则名称与一键复制本地入口地址。
 //!
 //! @author kongweiguang
 
@@ -22,7 +22,7 @@ use nndesk_domain::DeviceId;
 use uuid::Uuid;
 
 use crate::{
-    bridge::PortForwardRuleView,
+    bridge::{PortForwardRuleView, SessionCommandBridge, UiAppBridge},
     console::{MainConsoleView, NoticeKind},
     theme::{
         ThemeTokens,
@@ -30,7 +30,74 @@ use crate::{
     },
 };
 
-/// 渲染单条端口映射规则卡片：展示绑定→目标地址、跳板标记、运行态、`Switch` 启停与删除按钮。
+/// 本地监听端口可用性评估结果：若存在特权端口受限或已占用冲突，返回可读原因与推荐空闲端口。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalPortConflictAdvice {
+    pub reason: String,
+    pub recommended_port: u16,
+}
+
+/// 评估本地监听端口冲突与特权限制的通用纯函数（供主控台与远控会话窗弹框共享单一逻辑源）。
+pub fn evaluate_port_conflict_with(
+    raw_local_port: &str,
+    mut is_available: impl FnMut(u16) -> bool,
+    mut recommend: impl FnMut(u16) -> u16,
+) -> Option<LocalPortConflictAdvice> {
+    let trimmed = raw_local_port.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(port) = trimmed.parse::<u16>() else {
+        return None;
+    };
+    if port == 0 {
+        return Some(LocalPortConflictAdvice {
+            reason: "端口 0 不可作为固定映射入口".to_owned(),
+            recommended_port: recommend(18080),
+        });
+    }
+    if port < 1024 {
+        let rec = recommend(port.saturating_add(10_000));
+        return Some(LocalPortConflictAdvice {
+            reason: format!("本地端口 {port} 为系统特权端口（<1024），普通权限可能无法监听"),
+            recommended_port: rec,
+        });
+    }
+    if !is_available(port) {
+        let rec = recommend(port.saturating_add(1));
+        return Some(LocalPortConflictAdvice {
+            reason: format!("本地端口 {port} 当前已被占用或与现有映射规则冲突"),
+            recommended_port: rec,
+        });
+    }
+    None
+}
+
+/// 评估主控台桥接下本地监听端口字符串是否存在特权受限或占用冲突，并给出智能推荐端口。
+pub fn evaluate_local_port_conflict(
+    raw_local_port: &str,
+    bridge: &dyn UiAppBridge,
+) -> Option<LocalPortConflictAdvice> {
+    evaluate_port_conflict_with(
+        raw_local_port,
+        |p| bridge.is_local_port_available(p),
+        |p| bridge.recommend_available_local_port(p),
+    )
+}
+
+/// 评估远控会话桥接下本地监听端口字符串是否存在特权受限或占用冲突，并给出智能推荐端口。
+pub fn evaluate_session_port_conflict(
+    raw_local_port: &str,
+    bridge: &dyn SessionCommandBridge,
+) -> Option<LocalPortConflictAdvice> {
+    evaluate_port_conflict_with(
+        raw_local_port,
+        |p| bridge.is_local_port_available(p),
+        |p| bridge.recommend_available_local_port(p),
+    )
+}
+
+/// 渲染单条端口映射规则卡片：展示状态点、`rule.name`、内网跳板标记、等宽地址、`复制地址` 按钮、`Switch` 启停与删除按钮。
 pub(super) fn render_rule_card(
     item: &PortForwardRuleView,
     target_device_id: Option<DeviceId>,
@@ -45,10 +112,16 @@ pub(super) fn render_rule_card(
         .active_local_addr
         .clone()
         .unwrap_or_else(|| format!("{}:{}", rule.bind_host, rule.bind_port));
+    let local_for_copy = local_display.clone();
     let remote_display = format!("{}:{}", rule.target_host, rule.target_port);
     let is_jump =
         rule.target_host != "127.0.0.1" && !rule.target_host.eq_ignore_ascii_case("localhost");
     let status_text = if active { "运行中" } else { "已停止" };
+    let display_name = if rule.name.trim().is_empty() {
+        format!("TCP :{} → {}", rule.bind_port, remote_display)
+    } else {
+        rule.name.clone()
+    };
 
     panel_card(theme)
         .id(SharedString::from(format!("pf-rule-card-{rule_id}")))
@@ -62,25 +135,49 @@ pub(super) fn render_rule_card(
                 .gap(px(8.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .min_w_0()
                         .child(status_dot(theme, active))
                         .child(
                             div()
-                                .text_size(theme.text_xs)
+                                .text_size(theme.text_sm)
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(display_name),
+                        )
+                        .when(is_jump, |left| left.child(soft_tag(theme, "内网跳板")))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(theme.text_xs)
                                 .text_color(if active { theme.success } else { theme.muted })
                                 .child(status_text),
-                        )
-                        .child(soft_tag(theme, if is_jump { "内网跳板" } else { "TCP" })),
+                        ),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
+                        .child(
+                            Button::new(SharedString::from(format!("pf-rule-copy-{rule_id}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .label("复制地址")
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.copy_text(
+                                        &local_for_copy,
+                                        format!("已复制本地映射地址 {local_for_copy}"),
+                                        cx,
+                                    );
+                                })),
+                        )
                         .child(
                             Switch::new(SharedString::from(format!("pf-rule-switch-{rule_id}")))
                                 .checked(rule.enabled)
@@ -122,7 +219,7 @@ pub(super) fn render_rule_card(
                 .gap(px(6.0))
                 .font_family(ThemeTokens::mono_font_family())
                 .text_size(theme.text_xs)
-                .text_color(theme.foreground)
+                .text_color(theme.muted)
                 .child(local_display)
                 .child(
                     Icon::new(IconName::ArrowRight)
@@ -134,7 +231,7 @@ pub(super) fn render_rule_card(
         .into_any_element()
 }
 
-/// 校验并异步提交新增端口映射表单，避免远端按需建链阻塞 GPUI 主线程。
+/// 校验并异步提交新增命名端口映射表单，避免远端按需建链阻塞 GPUI 主线程。
 pub(crate) fn submit_add_port_forward(
     view: &mut MainConsoleView,
     target_device_id: Option<DeviceId>,
@@ -149,6 +246,7 @@ pub(crate) fn submit_add_port_forward(
         cx.notify();
         return;
     };
+    let name_raw = view.pf_rule_name_input.read(cx).value().trim().to_owned();
     let local_raw = view.pf_local_port_input.read(cx).value().trim().to_owned();
     let host_raw = view.pf_remote_host_input.read(cx).value().trim().to_owned();
     let remote_raw = view.pf_remote_port_input.read(cx).value().trim().to_owned();
@@ -178,6 +276,7 @@ pub(crate) fn submit_add_port_forward(
         cx.notify();
         return;
     }
+    let optional_name = (!name_raw.is_empty()).then_some(name_raw);
 
     view.port_forward_busy = true;
     view.port_forward_error = None;
@@ -188,8 +287,9 @@ pub(crate) fn submit_add_port_forward(
         let result = cx
             .background_executor()
             .spawn(async move {
-                let created = bridge.add_port_forward_rule(
+                let created = bridge.add_port_forward_rule_named(
                     device_id,
+                    optional_name,
                     local_port,
                     remote_host,
                     remote_port,
@@ -204,6 +304,9 @@ pub(crate) fn submit_add_port_forward(
                 Ok((created, rules)) => {
                     view.port_forward_rules = rules;
                     view.port_forward_error = None;
+                    view.pf_rule_name_input.update(cx, |state, cx| {
+                        state.set_value(String::new(), window, cx);
+                    });
                     view.pf_local_port_input.update(cx, |state, cx| {
                         state.set_value(String::new(), window, cx);
                     });
