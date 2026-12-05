@@ -47,6 +47,7 @@ use crate::{
 pub struct RunningHostSession {
     session_id: SessionId,
     granted_mode: AccessMode,
+    peer: Arc<IrohPeerTransport>,
     cancel: CancellationToken,
     media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     subordinate_runners: SubordinateDisplayMap,
@@ -62,6 +63,11 @@ impl RunningHostSession {
     /// 返回该后台媒体会话对应的领域 `SessionId`。
     pub fn session_id(&self) -> SessionId {
         self.session_id
+    }
+
+    /// 返回该入站会话绑定的底层 `Arc<IrohPeerTransport>`，供主动踢出时先发送 `SessionClosing` 通知。
+    pub fn peer(&self) -> &Arc<IrohPeerTransport> {
+        &self.peer
     }
 
     /// 克隆该会话专属取消令牌，供宿主服务监听退出并自动回收资源。
@@ -417,6 +423,7 @@ pub async fn spawn_session_pumps(
     Ok(RunningHostSession {
         session_id: record.session_id,
         granted_mode: record.granted_mode,
+        peer,
         cancel: session_cancel,
         media_runner,
         subordinate_runners,

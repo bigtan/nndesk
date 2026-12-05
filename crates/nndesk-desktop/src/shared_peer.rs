@@ -10,6 +10,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub use crate::device_hygiene::extract_local_physical_unicast_ips;
 use nndesk_application::{
     AppError, BulkChannelKind, ControlMessage, DisplayDescriptor,
     ports::{
@@ -23,7 +24,6 @@ use nndesk_application::{
 use nndesk_domain::{DeviceOs, EndpointIdentity};
 use nndesk_protocol::{DatagramPacket, VideoFrameHeader};
 use nndesk_transport::{EndpointConfig, IrohPeerTransport, IrohTransportEndpoint};
-use tracing::warn;
 
 /// 将 `Arc<IrohPeerTransport>` 适配为 `PeerTransport`，使 `HostSessionOrchestrator` 与
 /// 组合根的音视频/控制/数据报/批量流泵并发共用同一条 QUIC 连接，不漂移任何冻结契约。
@@ -190,10 +190,12 @@ pub fn detect_os_hostname() -> Option<String> {
     None
 }
 
-/// 当配置中的设备名称为空或仍为未自定义的默认占位值 `"NNDesk-Host"` 时，自动替换为本机真实计算机名。
+use tracing::warn;
+
+/// 当配置中的设备名称为空白、默认未自定义占位值（`"NNDesk-Host"` / `"nnDesk"`）或截断短码时，自动替换为本机真实计算机名。
 pub fn resolve_effective_device_name(configured: &str) -> String {
     let trimmed = configured.trim();
-    if !trimmed.is_empty() && trimmed != "NNDesk-Host" {
+    if !nndesk_application::is_placeholder_device_name(trimmed) {
         return trimmed.chars().take(64).collect();
     }
     detect_os_hostname().unwrap_or_else(|| "NNDesk-Host".to_owned())

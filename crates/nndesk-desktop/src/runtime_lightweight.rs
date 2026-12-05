@@ -289,21 +289,26 @@ impl DesktopRuntime {
                     "对端仅授予观看权限，无法开启文件传输、端口映射或远程终端".to_owned(),
                 ));
             }
-            let _ = execute_viewer_stream_negotiation(&transport, &connect_req, deadline).await?;
-            Ok::<_, AppError>(())
+            execute_viewer_stream_negotiation(&transport, &connect_req, deadline).await
         }
         .await;
 
-        if let Err(err) = handshake {
-            let _ = transport
-                .close(
-                    "lightweight session handshake failed",
-                    deadline.as_instant(),
-                )
-                .await;
-            return Err(format!(
-                "轻量会话通道鉴权失败（若尚未配对信任请先建立一次远控连接）：{err}"
-            ));
+        let bootstrap = match handshake {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = transport
+                    .close(
+                        "lightweight session handshake failed",
+                        deadline.as_instant(),
+                    )
+                    .await;
+                return Err(format!(
+                    "轻量会话通道鉴权失败（若尚未配对信任请先建立一次远控连接）：{err}"
+                ));
+            }
+        };
+        if let Some(real_host_name) = bootstrap.remote_host_name {
+            self.heal_peer_device_name(endpoint_id.clone(), bootstrap.remote_os, real_host_name);
         }
 
         self.port_forward_runtime.rebind_transport_for_session(
@@ -370,6 +375,19 @@ impl DesktopRuntime {
                                 .collect();
                             for waiter in waiters {
                                 let _ = waiter.send(apps.clone());
+                            }
+                        }
+                        Ok(Some(ControlMessage::HostInfo {
+                            host_os,
+                            host_name,
+                            ..
+                        })) => {
+                            if let Some(rt) = rt_weak.upgrade() {
+                                rt.heal_peer_device_name(
+                                    ep_for_drain.clone(),
+                                    Some(host_os),
+                                    host_name,
+                                );
                             }
                         }
                         Ok(Some(ControlMessage::Ping { seq, client_ts_us })) => {

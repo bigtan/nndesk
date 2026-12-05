@@ -94,10 +94,23 @@ impl DesktopUiBridge {
         StdTcpListener::bind(("127.0.0.1", local_port)).is_ok()
     }
 
-    /// 新增一条按 `device_id` 隔离的端口映射规则；若已有会话或后台按需轻量 Plane 0+3 建链成功则立即监听，离线时以 `enabled = false` 持久化。
+    /// 新增一条默认命名的按 `device_id` 隔离端口映射规则。
     pub(super) fn add_port_forward_rule_impl(
         &self,
         device_id: DeviceId,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<PortForwardRuleView, String> {
+        self.add_port_forward_rule_named_impl(device_id, None, local_port, remote_host, remote_port)
+    }
+
+    /// 新增一条支持可选自定义名称的按 `device_id` 隔离端口映射规则（名称为空时自动回退 `TCP {local_port}->{remote_port}`）；
+    /// 若已有会话或后台按需轻量 Plane 0+3 建链成功则立即监听，离线时以 `enabled = false` 持久化。
+    pub(super) fn add_port_forward_rule_named_impl(
+        &self,
+        device_id: DeviceId,
+        name: Option<String>,
         local_port: u16,
         remote_host: String,
         remote_port: u16,
@@ -110,10 +123,16 @@ impl DesktopUiBridge {
                 trimmed.to_owned()
             }
         };
+        let rule_name = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(64).collect::<String>())
+            .unwrap_or_else(|| format!("TCP {local_port}->{remote_port}"));
         let active_transport = self.try_resolve_port_forward_transport(device_id, true);
         let rule = PortMappingRule {
             id: Uuid::new_v4(),
-            name: format!("TCP {local_port}->{remote_port}"),
+            name: rule_name,
             protocol: PortProtocol::Tcp,
             direction: PortForwardDirection::LocalToRemote,
             bind_host: "127.0.0.1".to_owned(),

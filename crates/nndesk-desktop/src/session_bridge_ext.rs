@@ -20,7 +20,8 @@ use nndesk_application::{
     BulkChannelKind, ControlMessage, RemotePowerAction, ShutdownDeadline, SystemControlKind,
     ports::media::VirtualDisplaySpec,
 };
-use nndesk_ui::SystemControlAck;
+use nndesk_domain::VirtualDisplayMode;
+use nndesk_ui::{SessionCommandBridge, SystemControlAck};
 use tracing::warn;
 
 use super::DesktopSessionBridge;
@@ -174,7 +175,7 @@ impl DesktopSessionBridge {
         let snap = self.session.snapshot();
         let report = serde_json::json!({
             "exported_at": Utc::now().to_rfc3339(),
-            "device_name": self.session.device_name,
+            "device_name": self.session.device_name(),
             "session_id": snap.session_id.to_string(),
             "secondary_display_id": self.secondary_display_id,
             "detached_displays": self.session.detached_display_ids(),
@@ -318,5 +319,98 @@ impl DesktopSessionBridge {
             }
         });
         Ok(())
+    }
+
+    pub(super) fn request_virtual_display_impl(
+        &self,
+        spec: VirtualDisplaySpec,
+    ) -> Result<(), String> {
+        if spec.mode == VirtualDisplayMode::SuperScreenExclusive || spec.make_primary {
+            let orch = Arc::clone(&self.session.orchestrator);
+            self.session.runtime.spawn(async move {
+                if let Err(err) = orch
+                    .attach_virtual_display(
+                        0,
+                        spec.width,
+                        spec.height,
+                        u32::from(spec.refresh_hz),
+                        VirtualDisplayMode::SuperScreenExclusive,
+                    )
+                    .await
+                {
+                    warn!("挂载远端独占超级屏失败：{err}");
+                }
+            });
+            return Ok(());
+        }
+        self.attach_virtual_display_impl(
+            spec.slot,
+            spec.width,
+            spec.height,
+            u32::from(spec.refresh_hz),
+        )
+    }
+
+    pub(super) fn attach_virtual_display_impl(
+        &self,
+        slot: u8,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> Result<(), String> {
+        let orch = Arc::clone(&self.session.orchestrator);
+        let sess = Arc::clone(&self.session);
+        self.session.runtime.spawn(async move {
+            if let Err(err) = orch
+                .attach_virtual_display(slot, width, height, refresh_hz, VirtualDisplayMode::Extend)
+                .await
+            {
+                sess.push_system_control_ack(SystemControlAck {
+                    action: SystemControlKind::VirtualDisplay,
+                    accepted: false,
+                    detail: Some(err.to_string()),
+                });
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) fn detach_virtual_display_impl(&self, display_id: u16) -> Result<(), String> {
+        let orch = Arc::clone(&self.session.orchestrator);
+        let sess = Arc::clone(&self.session);
+        self.session.runtime.spawn(async move {
+            if let Err(err) = orch.detach_virtual_display(display_id).await {
+                sess.push_system_control_ack(SystemControlAck {
+                    action: SystemControlKind::VirtualDisplay,
+                    accepted: false,
+                    detail: Some(err.to_string()),
+                });
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) fn detach_display_window_impl(&self, display_id: u16) -> Result<(), String> {
+        let tx = self
+            .window_cmd_tx
+            .as_ref()
+            .ok_or_else(|| "当前会话未挂载窗口管理器，无法拆出独立副屏窗口".to_owned())?
+            .clone();
+        let snap = self.session.snapshot();
+        if self.secondary_display_id.is_none()
+            && snap.active_display_id == Some(display_id)
+            && let Some(other) = snap.displays.iter().find(|d| d.id != display_id)
+        {
+            let _ = self.switch_display(other.id);
+        }
+        let session = Arc::clone(&self.session);
+        self.session.runtime.spawn(async move {
+            let _ = session.subscribe_detached_display(display_id).await;
+        });
+        tx.send(WindowCommand::OpenSecondaryDisplayWindow {
+            session: Arc::clone(&self.session),
+            display_id,
+        })
+        .map_err(|err| format!("发送打开独立副屏窗口指令失败：{err}"))
     }
 }

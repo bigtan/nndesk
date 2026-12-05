@@ -95,6 +95,7 @@ async fn streaming_large_file_transfer_and_system_control_ack_roundtrip() {
                 updated_displays: Arc::new(Mutex::new(Vec::new())),
             }))
         }),
+        on_sessions_changed: None,
     };
     let host_svc = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
 

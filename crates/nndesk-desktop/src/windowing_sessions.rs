@@ -196,18 +196,20 @@ pub(super) fn open_remote_session_window(
     if let Some(did) = secondary_display_id {
         initial_snapshot.active_display_id = Some(did);
     }
+    let session_title_name = session.device_name();
     let title = match secondary_display_id {
-        Some(did) => format!("{} · 显示屏 {} · nnDesk 副屏", session.device_name, did + 1),
-        None => format!("{} · nnDesk 远程桌面", session.device_name),
+        Some(did) => format!("{session_title_name} · 显示屏 {} · nnDesk 副屏", did + 1),
+        None => format!("{session_title_name} · nnDesk 远程桌面"),
     };
-    let bridge = DesktopSessionBridge::with_desktop_hooks_for_display(
+    let bridge = DesktopSessionBridge::with_desktop_hooks_and_ui_for_display(
         Arc::clone(&session),
         secondary_display_id,
         desktop_runtime.window_command_sender(),
         Arc::clone(&desktop_runtime.transfer_manager),
         Arc::clone(&desktop_runtime.port_forward_runtime),
+        desktop_runtime.ui_bridge(),
     );
-    let device_name = session.device_name.clone();
+    let device_name = session_title_name;
 
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

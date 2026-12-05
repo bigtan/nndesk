@@ -290,4 +290,20 @@ impl LiveViewerSession {
         }
         self.mic_passthrough.store(false, Ordering::Relaxed);
     }
+
+    /// 设置控制端远端音频播放音量（夹紧至 `0.0..=1.0`）。
+    pub fn set_audio_volume(&self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.audio_volume
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// 读取控制端远端音频播放音量。
+    pub fn audio_volume(&self) -> f32 {
+        f32::from_bits(self.audio_volume.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
 }

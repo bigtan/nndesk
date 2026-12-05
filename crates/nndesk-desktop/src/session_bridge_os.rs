@@ -4,13 +4,17 @@
 
 use std::{
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, ThreadId},
 };
 
-use nndesk_application::{ControlMessage, SystemControlKind};
+use nndesk_application::{ControlMessage, SystemControlKind, ports::system::ClipboardPayload};
+use nndesk_ui::PortForwardRuleView;
+use uuid::Uuid;
+
+use super::DesktopSessionBridge;
 
 /// Windows `ShowCursor` 幂等归零对齐循环上限，防止极端驱动状态导致无限循环。
 #[cfg(windows)]
@@ -135,5 +139,103 @@ fn set_system_cursor_visible(visible: bool) {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = visible;
+    }
+}
+
+impl DesktopSessionBridge {
+    /// 读取当前远控会话关联设备（或一次性协助会话）的端口映射规则列表。
+    pub(super) fn session_port_forward_rules_impl(&self) -> Vec<PortForwardRuleView> {
+        self.ui_bridge
+            .as_ref()
+            .map(|b| b.port_forward_rules_for(self.session.effective_device_id()))
+            .unwrap_or_default()
+    }
+
+    /// 检查本地监听端口是否空闲可绑定。
+    pub(super) fn session_is_local_port_available_impl(&self, local_port: u16) -> bool {
+        if let Some(b) = &self.ui_bridge {
+            return b.is_local_port_available(local_port);
+        }
+        local_port >= 1024 && std::net::TcpListener::bind(("127.0.0.1", local_port)).is_ok()
+    }
+
+    /// 基于偏好端口推荐一个当前未冲突的非特权本地监听端口。
+    pub(super) fn session_recommend_available_local_port_impl(&self, preferred: u16) -> u16 {
+        if let Some(b) = &self.ui_bridge {
+            return b.recommend_available_local_port(preferred);
+        }
+        let base = if preferred < 1024 {
+            preferred.saturating_add(10_000)
+        } else {
+            preferred
+        };
+        for offset in 0..=200u16 {
+            let candidate = base.saturating_add(offset);
+            if candidate >= 1024 && self.session_is_local_port_available_impl(candidate) {
+                return candidate;
+            }
+        }
+        18080
+    }
+
+    /// 在远控会话内新增并立即启用一条支持自定义名称的端口映射规则。
+    pub(super) fn session_add_port_forward_rule_impl(
+        &self,
+        name: Option<String>,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<PortForwardRuleView, String> {
+        let ui = self
+            .ui_bridge
+            .as_ref()
+            .ok_or_else(|| "当前会话尚未接入内嵌端口映射管理服务".to_owned())?;
+        ui.add_port_forward_rule_named(
+            self.session.effective_device_id(),
+            name,
+            local_port,
+            remote_host,
+            remote_port,
+        )
+    }
+
+    /// 在远控会话内启停指定端口映射规则。
+    pub(super) fn session_toggle_port_forward_rule_impl(
+        &self,
+        rule_id: Uuid,
+        enabled: bool,
+    ) -> Result<PortForwardRuleView, String> {
+        let ui = self
+            .ui_bridge
+            .as_ref()
+            .ok_or_else(|| "当前会话尚未接入内嵌端口映射管理服务".to_owned())?;
+        ui.toggle_port_forward_rule(self.session.effective_device_id(), rule_id, enabled)
+    }
+
+    /// 在远控会话内停止并删除指定端口映射规则。
+    pub(super) fn session_remove_port_forward_rule_impl(
+        &self,
+        rule_id: Uuid,
+    ) -> Result<(), String> {
+        let ui = self
+            .ui_bridge
+            .as_ref()
+            .ok_or_else(|| "当前会话尚未接入内嵌端口映射管理服务".to_owned())?;
+        ui.remove_port_forward_rule(rule_id)
+    }
+
+    /// 在远控会话内将本地端口映射入口地址等文本复制到系统剪贴板。
+    pub(super) fn session_copy_to_clipboard_impl(&self, text: &str) -> Result<(), String> {
+        if let Some(b) = &self.ui_bridge {
+            return b.copy_to_clipboard(text);
+        }
+        if let Some(clip) = &self.session.clipboard {
+            let clip = Arc::clone(clip);
+            let payload = ClipboardPayload::Text(text.to_owned());
+            self.session.runtime.spawn(async move {
+                let _ = clip.write(&payload).await;
+            });
+        }
+        Ok(())
     }
 }

@@ -160,35 +160,28 @@ async fn host_capture_access_denied_propagates_failed_phase_and_uac_warning() {
         .to_owned();
 
     let dl_dir = temp.path().join("downloads");
-    let dl_for_resolver = dl_dir.clone();
-    let deps = nndesk_desktop::host_service::HostRuntimeDeps {
-        endpoint: Arc::clone(&host_ep),
-        orchestrator: Arc::clone(&host_orch),
-        file_transfer: Arc::new(FileTransferService::new()),
-        clipboard: None,
-        system_control: Arc::new(nndesk_infrastructure::SystemControlAdapter::with_backend(
-            Arc::new(common::RecordingSystemControl::default()),
-        )),
-        audio_endpoint: None,
-        sleep_inhibitor: None,
-        terminal_port: None,
-        displays: vec![],
-        download_dir: dl_dir,
-        download_dir_resolver: Arc::new(move || dl_for_resolver.clone()),
-        allow_file_transfer: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        prefer_hardware_encoder: false,
-        prefer_vram_zero_copy: false,
-        enable_audio_capture: false,
-        use_paired_capture_and_input: false,
-        capturer_builder: Arc::new(|_, _| {
-            Err(nndesk_application::AppError::Media(
-                "DuplicateOutput 失败：拒绝访问。 (0x80070005)".to_owned(),
-            ))
-        }),
-        injector_builder: Arc::new(|_| {
-            Err(nndesk_application::AppError::Media("unused".to_owned()))
-        }),
-    };
+    let mut deps = nndesk_desktop::host_service::HostRuntimeDeps::production(
+        Arc::clone(&host_ep),
+        Arc::clone(&host_orch),
+        Arc::new(FileTransferService::new()),
+        None,
+        vec![],
+        dl_dir,
+    );
+    deps.system_control = Arc::new(nndesk_infrastructure::SystemControlAdapter::with_backend(
+        Arc::new(common::RecordingSystemControl::default()),
+    ));
+    deps.prefer_hardware_encoder = false;
+    deps.prefer_vram_zero_copy = false;
+    deps.enable_audio_capture = false;
+    deps.use_paired_capture_and_input = false;
+    deps.capturer_builder = Arc::new(|_, _| {
+        Err(nndesk_application::AppError::Media(
+            "DuplicateOutput 失败：拒绝访问。 (0x80070005)".to_owned(),
+        ))
+    });
+    deps.injector_builder =
+        Arc::new(|_| Err(nndesk_application::AppError::Media("unused".to_owned())));
     let host_service = nndesk_desktop::host_service::HostRuntimeService::start(
         &tokio::runtime::Handle::current(),
         deps,

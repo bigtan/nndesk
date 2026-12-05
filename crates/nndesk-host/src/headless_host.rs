@@ -96,7 +96,19 @@ impl HeadlessHostRuntime {
         )?);
         let settings_store = Arc::new(TomlSettingsStore::from_layout(&config.layout));
         let mut settings: AppSettings = settings_store.load().await?;
-        settings.device_name = resolve_effective_device_name(&settings.device_name);
+        let effective_name = resolve_effective_device_name(&settings.device_name);
+        if settings.revision > 0 && settings.device_name != effective_name {
+            let expected_rev = settings.revision;
+            settings.device_name = effective_name.clone();
+            if let Ok(saved) = settings_store
+                .save_if_revision_matches(&settings, expected_rev)
+                .await
+            {
+                settings = saved;
+            }
+        } else {
+            settings.device_name = effective_name;
+        }
 
         let vault = match config.master_key_provider {
             Some(provider) => Arc::new(EncryptedSecretVault::new(

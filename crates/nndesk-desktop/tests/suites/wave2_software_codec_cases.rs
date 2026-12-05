@@ -210,6 +210,7 @@ async fn software_codec_preference_clamps_update_profile_and_syncs_subordinate_d
             }))
         }),
         injector_builder: Arc::new(|_| Ok(Box::new(DummyInjector))),
+        on_sessions_changed: None,
     };
     let host_svc = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
 

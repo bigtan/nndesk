@@ -4,6 +4,9 @@
 //!
 //! @author kongweiguang
 
+#[path = "host_service_controllers.rs"]
+mod controllers;
+
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -68,6 +71,7 @@ pub struct HostRuntimeDeps {
     pub use_paired_capture_and_input: bool,
     pub capturer_builder: CapturerBuilder,
     pub injector_builder: InjectorBuilder,
+    pub on_sessions_changed: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl HostRuntimeDeps {
@@ -102,6 +106,7 @@ impl HostRuntimeDeps {
                 CaptureFactory::create(Some(display_id), pool).map(|(_, cap)| cap)
             }),
             injector_builder: Arc::new(InputInjectorFactory::create),
+            on_sessions_changed: None,
         }
     }
 }
@@ -238,10 +243,10 @@ pub(crate) async fn start_host_media_runner(
 
 /// 后台运行中的被控端监听与多会话媒体服务。
 pub struct HostRuntimeService {
-    deps: HostRuntimeDeps,
+    pub(super) deps: HostRuntimeDeps,
     cancel: CancellationToken,
     accept_task: AsyncMutex<Option<JoinHandle<()>>>,
-    active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
+    pub(super) active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
 }
 
 impl HostRuntimeService {
@@ -362,6 +367,7 @@ impl HostRuntimeService {
                     (prev, guard.len())
                 };
                 self.sync_sleep_inhibition(count);
+                self.notify_sessions_changed();
                 if let Some(old) = previous {
                     old.shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
                         .await;
@@ -395,8 +401,8 @@ impl HostRuntimeService {
         }
     }
 
-    /// 摘除并有界关闭单个已退出入站会话的 `HostMediaRunner` 与全部后台任务（并发幂等）。
-    async fn reclaim_session(&self, session_id: SessionId) {
+    /// 摘除并有界关闭单个已退出入站会话的 `HostMediaRunner` 与全部后台任务（并发幂等），返回是否实际移除。
+    pub(super) async fn reclaim_session(&self, session_id: SessionId) -> bool {
         let (removed, count) = {
             let mut guard = self.active_sessions.lock().await;
             let r = guard.remove(&session_id);
@@ -408,6 +414,10 @@ impl HostRuntimeService {
                 .shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
                 .await;
             debug!(%session_id, "已自动回收退出或被顶替的被控端会话资源");
+            self.notify_sessions_changed();
+            true
+        } else {
+            false
         }
     }
 
@@ -434,10 +444,14 @@ impl HostRuntimeService {
             (drained, guard.len())
         };
         self.sync_sleep_inhibition(count);
+        let had_stale = !stale.is_empty();
         for session in stale {
             session
                 .shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
                 .await;
+        }
+        if had_stale {
+            self.notify_sessions_changed();
         }
     }
 

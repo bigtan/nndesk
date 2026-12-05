@@ -280,6 +280,7 @@ async fn m1_sleep_inhibit_profile_echo_and_m2_single_session_detached_display() 
             injector_builder: Arc::new(|_| {
                 Ok(Box::new(CountingInjector::new(Arc::new(Mutex::new(0)))))
             }),
+            on_sessions_changed: None,
         },
     );
 

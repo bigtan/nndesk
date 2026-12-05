@@ -282,4 +282,17 @@ pub(super) fn refresh_all_window_themes(
             guard.terminal_windows.remove(&did);
         }
     }
+
+    if let Some((banner_handle, weak_banner)) = registry.borrow().controlled_banner.clone()
+        && banner_handle
+            .update(cx, |_, window, cx| {
+                let _ = weak_banner.update(cx, |view, cx| {
+                    view.apply_theme(preference, reduce_motion, window, cx);
+                });
+                window.refresh();
+            })
+            .is_err()
+    {
+        registry.borrow_mut().controlled_banner = None;
+    }
 }

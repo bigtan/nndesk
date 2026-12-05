@@ -11,6 +11,8 @@ mod account_apps;
 mod devices;
 #[path = "ui_bridge_files_ports.rs"]
 mod files_ports;
+#[path = "ui_bridge_incoming.rs"]
+mod incoming;
 #[path = "ui_bridge_ports.rs"]
 mod ports;
 
@@ -22,17 +24,13 @@ use std::{
 
 use nndesk_application::{
     InstalledAppDescriptor, RemotePowerAction,
-    ports::{
-        storage::AppSettings,
-        system::{ClipboardPayload, ClipboardPort, PlatformPermissionState},
-        transport::{DiscoveredLanPeer, TransportEndpoint},
-    },
+    ports::{storage::AppSettings, system::PlatformPermissionState, transport::DiscoveredLanPeer},
 };
-use nndesk_domain::{Device, DeviceId, QuickLaunchApp, QuickLaunchPreset, TransferId};
+use nndesk_domain::{Device, DeviceId, QuickLaunchApp, QuickLaunchPreset, SessionId, TransferId};
 use nndesk_ui::{
-    AccountSessionSnapshot, FsDirectoryListing, LocalNodeStatus, PortForwardRuleView,
-    ServerProbeResult, SessionLaunchRequest, TransferProgressItem, UiAppBridge, UiExtraPreferences,
-    UpdateStatusSnapshot,
+    AccountSessionSnapshot, FsDirectoryListing, IncomingControllerSession, LocalNodeStatus,
+    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, TransferProgressItem,
+    UiAppBridge, UiExtraPreferences, UpdateStatusSnapshot,
 };
 use uuid::Uuid;
 
@@ -40,7 +38,6 @@ use crate::{
     file_browser_client::{create_local_dir, list_local_dir, list_local_roots, local_hostname},
     runtime::{DesktopRuntime, WindowCommand, map_ui_assist_auth_mode},
     session_bridge::is_real_gui_thread,
-    shared_peer::current_device_os,
 };
 
 /// 在非 GPUI 主渲染线程（后台执行器或无头测试线程）有界等待 Tokio 异步任务完成，全模块严禁使用 `block_on`。
@@ -93,15 +90,7 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn local_share_ticket(&self) -> String {
-        let settings = self.runtime.cached_settings();
-        match self.runtime.endpoint.local_peer_address() {
-            Ok(addr) => self
-                .runtime
-                .directory
-                .generate_share_ticket(addr, Some(settings.device_name), Some(current_device_os()))
-                .unwrap_or_else(|_| self.runtime.endpoint.local_endpoint_id().to_string()),
-            Err(_) => self.runtime.endpoint.local_endpoint_id().to_string(),
-        }
+        self.local_share_ticket_impl()
     }
 
     fn local_temporary_pin(&self) -> String {
@@ -113,20 +102,7 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
-        let payload = ClipboardPayload::Text(text.to_owned());
-        if is_real_gui_thread() {
-            let clip = Arc::clone(&self.runtime.clipboard);
-            self.runtime.runtime_handle.spawn(async move {
-                let _ = clip.write(&payload).await;
-            });
-            return Ok(());
-        }
-        let clip = Arc::clone(&self.runtime.clipboard);
-        await_off_gui(
-            &self.runtime.runtime_handle,
-            Duration::from_secs(4),
-            async move { clip.write(&payload).await.map_err(|e| e.to_string()) },
-        )
+        self.copy_to_clipboard_impl(text)
     }
 
     fn devices(&self) -> Vec<Device> {
@@ -135,6 +111,18 @@ impl UiAppBridge for DesktopUiBridge {
 
     fn discovered_lan_peers(&self) -> Vec<DiscoveredLanPeer> {
         self.discovered_lan_peers_impl()
+    }
+
+    fn incoming_controllers(&self) -> Vec<IncomingControllerSession> {
+        self.incoming_controllers_impl()
+    }
+
+    fn disconnect_incoming_controller(&self, session_id: SessionId) -> Result<(), String> {
+        self.disconnect_incoming_controller_impl(session_id)
+    }
+
+    fn disconnect_all_incoming_controllers(&self) -> Result<(), String> {
+        self.disconnect_all_incoming_controllers_impl()
     }
 
     fn transfers(&self) -> Vec<TransferProgressItem> {
@@ -170,6 +158,10 @@ impl UiAppBridge for DesktopUiBridge {
 
     fn toggle_favorite(&self, device_id: DeviceId) -> Result<Device, String> {
         self.toggle_favorite_impl(device_id)
+    }
+
+    fn toggle_recent_target_favorite(&self, target_input: &str) -> Result<Option<Device>, String> {
+        self.toggle_recent_target_favorite_impl(target_input)
     }
 
     fn remove_device(&self, device_id: DeviceId) -> Result<(), String> {
@@ -318,6 +310,17 @@ impl UiAppBridge for DesktopUiBridge {
         remote_port: u16,
     ) -> Result<PortForwardRuleView, String> {
         self.add_port_forward_rule_impl(device_id, local_port, remote_host, remote_port)
+    }
+
+    fn add_port_forward_rule_named(
+        &self,
+        device_id: DeviceId,
+        name: Option<String>,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<PortForwardRuleView, String> {
+        self.add_port_forward_rule_named_impl(device_id, name, local_port, remote_host, remote_port)
     }
 
     fn toggle_port_forward_rule(

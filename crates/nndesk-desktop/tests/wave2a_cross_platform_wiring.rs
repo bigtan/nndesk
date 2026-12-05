@@ -357,6 +357,7 @@ async fn fifo_reliable_input_pump_preserves_strict_order() {
                 updated_displays: Arc::clone(&disp_for_inj),
             }))
         }),
+        on_sessions_changed: None,
     };
     let host_svc = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
 

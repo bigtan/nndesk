@@ -10,12 +10,15 @@ use std::{
 
 use nndesk_application::{
     ControlMessage, DisplayModeDescriptor, IdrReason, ReliableInputEvent, RemotePowerAction,
-    ShutdownDeadline, SystemControlKind, ports::media::VirtualDisplaySpec,
+    ShutdownDeadline, ports::media::VirtualDisplaySpec,
 };
-use nndesk_domain::{PrivacyScreenMode, StreamProfile, VirtualDisplayMode};
-use nndesk_ui::{AudioDeviceItem, MacKeyMapping, SessionCommandBridge, SystemControlAck};
+use nndesk_domain::{PrivacyScreenMode, StreamProfile};
+use nndesk_ui::{
+    AudioDeviceItem, MacKeyMapping, PortForwardRuleView, SessionCommandBridge, SystemControlAck,
+};
 use tokio::sync::mpsc;
 use tracing::warn;
+use uuid::Uuid;
 
 use super::{
     DesktopSessionBridge, MouseMoveQueueItem, ReliableInputQueueItem,
@@ -78,30 +81,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
 
     fn request_virtual_display(&self, spec: VirtualDisplaySpec) -> Result<(), String> {
-        if spec.mode == VirtualDisplayMode::SuperScreenExclusive || spec.make_primary {
-            let orch = Arc::clone(&self.session.orchestrator);
-            self.session.runtime.spawn(async move {
-                if let Err(err) = orch
-                    .attach_virtual_display(
-                        0,
-                        spec.width,
-                        spec.height,
-                        u32::from(spec.refresh_hz),
-                        VirtualDisplayMode::SuperScreenExclusive,
-                    )
-                    .await
-                {
-                    warn!("挂载远端独占超级屏失败：{err}");
-                }
-            });
-            return Ok(());
-        }
-        self.attach_virtual_display(
-            spec.slot,
-            spec.width,
-            spec.height,
-            u32::from(spec.refresh_hz),
-        )
+        self.request_virtual_display_impl(spec)
     }
 
     fn attach_virtual_display(
@@ -111,36 +91,11 @@ impl SessionCommandBridge for DesktopSessionBridge {
         height: u32,
         refresh_hz: u32,
     ) -> Result<(), String> {
-        let orch = Arc::clone(&self.session.orchestrator);
-        let sess = Arc::clone(&self.session);
-        self.session.runtime.spawn(async move {
-            if let Err(err) = orch
-                .attach_virtual_display(slot, width, height, refresh_hz, VirtualDisplayMode::Extend)
-                .await
-            {
-                sess.push_system_control_ack(SystemControlAck {
-                    action: SystemControlKind::VirtualDisplay,
-                    accepted: false,
-                    detail: Some(err.to_string()),
-                });
-            }
-        });
-        Ok(())
+        self.attach_virtual_display_impl(slot, width, height, refresh_hz)
     }
 
     fn detach_virtual_display(&self, display_id: u16) -> Result<(), String> {
-        let orch = Arc::clone(&self.session.orchestrator);
-        let sess = Arc::clone(&self.session);
-        self.session.runtime.spawn(async move {
-            if let Err(err) = orch.detach_virtual_display(display_id).await {
-                sess.push_system_control_ack(SystemControlAck {
-                    action: SystemControlKind::VirtualDisplay,
-                    accepted: false,
-                    detail: Some(err.to_string()),
-                });
-            }
-        });
-        Ok(())
+        self.detach_virtual_display_impl(display_id)
     }
 
     fn restore_physical_displays(&self) -> Result<(), String> {
@@ -148,27 +103,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
 
     fn detach_display_window(&self, display_id: u16) -> Result<(), String> {
-        let tx = self
-            .window_cmd_tx
-            .as_ref()
-            .ok_or_else(|| "当前会话未挂载窗口管理器，无法拆出独立副屏窗口".to_owned())?
-            .clone();
-        let snap = self.session.snapshot();
-        if self.secondary_display_id.is_none()
-            && snap.active_display_id == Some(display_id)
-            && let Some(other) = snap.displays.iter().find(|d| d.id != display_id)
-        {
-            let _ = self.switch_display(other.id);
-        }
-        let session = Arc::clone(&self.session);
-        self.session.runtime.spawn(async move {
-            let _ = session.subscribe_detached_display(display_id).await;
-        });
-        tx.send(WindowCommand::OpenSecondaryDisplayWindow {
-            session: Arc::clone(&self.session),
-            display_id,
-        })
-        .map_err(|err| format!("发送打开独立副屏窗口指令失败：{err}"))
+        self.detach_display_window_impl(display_id)
     }
 
     fn merge_display_window(&self, display_id: u16) -> Result<(), String> {
@@ -190,6 +125,44 @@ impl SessionCommandBridge for DesktopSessionBridge {
                 Some(self.session.effective_device_id()),
             )
         })
+    }
+
+    fn port_forward_rules(&self) -> Vec<PortForwardRuleView> {
+        self.session_port_forward_rules_impl()
+    }
+
+    fn is_local_port_available(&self, local_port: u16) -> bool {
+        self.session_is_local_port_available_impl(local_port)
+    }
+
+    fn recommend_available_local_port(&self, preferred: u16) -> u16 {
+        self.session_recommend_available_local_port_impl(preferred)
+    }
+
+    fn add_port_forward_rule(
+        &self,
+        name: Option<String>,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<PortForwardRuleView, String> {
+        self.session_add_port_forward_rule_impl(name, local_port, remote_host, remote_port)
+    }
+
+    fn toggle_port_forward_rule(
+        &self,
+        rule_id: Uuid,
+        enabled: bool,
+    ) -> Result<PortForwardRuleView, String> {
+        self.session_toggle_port_forward_rule_impl(rule_id, enabled)
+    }
+
+    fn remove_port_forward_rule(&self, rule_id: Uuid) -> Result<(), String> {
+        self.session_remove_port_forward_rule_impl(rule_id)
+    }
+
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
+        self.session_copy_to_clipboard_impl(text)
     }
 
     fn update_profile(&self, profile: StreamProfile) -> Result<(), String> {

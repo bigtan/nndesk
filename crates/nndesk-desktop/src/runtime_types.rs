@@ -9,19 +9,22 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 use nndesk_application::{
-    AssistAuthMode as AppAssistAuthMode, AuthMethod,
+    AssistAuthMode as AppAssistAuthMode, AuthMethod, is_placeholder_device_name,
     ports::{
         media::{DisplayInfo, VirtualDisplaySpec},
-        storage::{AppSettings, ThemePreference},
+        storage::{AppSettings, DeviceRepository, ThemePreference},
         transport::TransportEndpoint,
     },
 };
-use nndesk_domain::{Device, DeviceId, SessionId};
+use nndesk_domain::{Device, DeviceId, DeviceOs, EndpointIdentity, SessionId};
 use nndesk_ui::{AssistAuthMode as UiAssistAuthMode, UiAppBridge};
 
 use super::DesktopRuntime;
 use crate::{
-    shared_peer::current_device_os, ui_bridge::DesktopUiBridge, viewer_session::LiveViewerSession,
+    device_hygiene::{extract_local_physical_unicast_ips, is_ghost_local_device},
+    shared_peer::current_device_os,
+    ui_bridge::DesktopUiBridge,
+    viewer_session::LiveViewerSession,
 };
 
 /// 桌面端组合根发往 GPUI 前台窗口线程的原生窗口动作指令。
@@ -65,6 +68,10 @@ pub enum WindowCommand {
     },
     /// 在 GPUI 主线程同步操作系统光标显隐状态，防止后台线程 Drop 会话桥接时 Windows `ShowCursor` 跨线程失效。
     SyncSystemCursorVisibility,
+    /// 入站远控会话数变化时同步桌面置顶「本机被控中」胶囊窗与主控制台被控视图。
+    SyncIncomingHostState,
+    /// 从桌面被控置顶胶囊点击「详情」唤醒主控制台并展开「本机被控中」面板。
+    OpenBeingControlledConsole,
     QuitApplication,
 }
 
@@ -192,13 +199,115 @@ impl DesktopRuntime {
             .clone()
     }
 
-    /// 过滤掉与本机 `EndpointIdentity` 相同的历史脏记录或网卡自回环广播，严禁本机伪装成远端设备出现在「我的设备」。
+    /// 过滤掉与本机 `EndpointIdentity` 相同的记录以及共享本机物理单播 IP 的历史轮换密钥幽灵记录，
+    /// 并异步从本地 SQLite（及云端账号设备表）彻底清理残留幽灵条目。
     pub(crate) fn filter_out_self_devices(&self, devices: Vec<Device>) -> Vec<Device> {
         let local_id = self.endpoint.local_endpoint_id();
-        devices
-            .into_iter()
-            .filter(|dev| dev.endpoint_id != local_id)
-            .collect()
+        let local_os = current_device_os();
+        let local_name = self.cached_settings().device_name;
+        let local_ips = self
+            .endpoint
+            .local_peer_address()
+            .map(|addr| extract_local_physical_unicast_ips(&addr.direct_addrs))
+            .unwrap_or_default();
+
+        let mut kept = Vec::with_capacity(devices.len());
+        let mut stale_self_ids = Vec::new();
+        let mut ghost_entries = Vec::new();
+        let mut sanitized_legacy = Vec::new();
+        for mut dev in devices {
+            if dev.endpoint_id == local_id {
+                stale_self_ids.push(dev.id);
+                continue;
+            }
+            if is_ghost_local_device(&dev, &local_id, local_os, &local_name, &local_ips) {
+                ghost_entries.push((dev.id, dev.endpoint_id.as_str().to_owned()));
+                continue;
+            }
+            let cleaned = nndesk_application::clean_peer_display_name(&dev.name, &dev.endpoint_id);
+            if dev.name != cleaned {
+                dev.name = cleaned;
+                sanitized_legacy.push(dev.clone());
+            }
+            kept.push(dev);
+        }
+
+        if !stale_self_ids.is_empty() || !ghost_entries.is_empty() || !sanitized_legacy.is_empty() {
+            let repo = Arc::clone(&self.device_repo);
+            let sync = Arc::clone(&self.account_sync);
+            self.runtime_handle.spawn(async move {
+                for id in stale_self_ids {
+                    let _ = repo.delete_device(id).await;
+                }
+                for (id, ep_str) in ghost_entries {
+                    let _ = repo.delete_device(id).await;
+                    sync.sync_device_delete_best_effort(ep_str);
+                }
+                for dev in sanitized_legacy {
+                    let _ = repo.save_device(&dev).await;
+                }
+            });
+        }
+        kept
+    }
+
+    /// 收到远端 `HostInfo.host_name` 后自动自愈会话标题与 SQLite/云端占位设备名（绝不覆盖用户手动设置的自定义名）。
+    pub fn heal_peer_device_name(
+        self: &Arc<Self>,
+        peer_endpoint: EndpointIdentity,
+        peer_os: Option<DeviceOs>,
+        real_host_name: String,
+    ) {
+        let trimmed = real_host_name.trim();
+        if is_placeholder_device_name(trimmed) {
+            return;
+        }
+        let clean: String = trimmed.chars().take(64).collect();
+
+        let matching_sessions: Vec<Arc<LiveViewerSession>> = self
+            .viewer_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|s| {
+                let snap = s.snapshot();
+                !snap.phase.is_terminal() && snap.target_endpoint == peer_endpoint
+            })
+            .cloned()
+            .collect();
+        for session in matching_sessions {
+            let cur = session.device_name();
+            if (is_placeholder_device_name(&cur) || cur == peer_endpoint.short_label())
+                && session.update_device_name(clean.clone())
+            {
+                session.notify_all_session_windows();
+            }
+        }
+
+        let rt = Arc::clone(self);
+        self.runtime_handle.spawn(async move {
+            if let Ok(Some(mut dev)) = rt.device_repo.find_by_endpoint(&peer_endpoint).await
+                && is_placeholder_device_name(&dev.name)
+                && dev.rename(clean.clone(), chrono::Utc::now()).is_ok()
+            {
+                if let Some(os) = peer_os {
+                    dev.os = os;
+                }
+                if rt.device_repo.save_device(&dev).await.is_ok() {
+                    if let Ok(fresh) = rt.directory.list_merged_devices().await {
+                        rt.set_cached_devices(fresh);
+                    }
+                    let _ = rt
+                        .window_cmd_tx
+                        .send(WindowCommand::RefreshConsoleSnapshots);
+                    rt.account_sync.sync_device_patch_best_effort(
+                        peer_endpoint.as_str().to_owned(),
+                        Some(clean),
+                        None,
+                    );
+                }
+            }
+        });
     }
 
     /// 用最新合并设备列表原子刷新内存缓存（自动剔除本机自身节点）并更新时间水位。
@@ -260,7 +369,7 @@ impl DesktopRuntime {
         if let Some(session) = self.find_viewer_session_for_effective_device(device_id) {
             let snap = session.snapshot();
             if let Ok(temp_dev) = Device::new(
-                session.device_name.clone(),
+                session.device_name(),
                 snap.target_endpoint,
                 snap.remote_os.unwrap_or_else(current_device_os),
                 chrono::Utc::now(),
@@ -277,7 +386,7 @@ impl DesktopRuntime {
     /// 按设备主键或一次性远程协助会话解析窗口展示名称。
     pub fn resolve_device_display_name(&self, device_id: DeviceId) -> String {
         if let Some(session) = self.find_viewer_session_for_effective_device(device_id) {
-            return session.device_name.clone();
+            return session.device_name();
         }
         self.resolve_device_record(device_id)
             .map(|dev| dev.name)

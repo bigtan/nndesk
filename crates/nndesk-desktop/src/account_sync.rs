@@ -16,8 +16,8 @@ use std::{
 use nndesk_application::{
     HostSessionOrchestrator,
     ports::{
-        storage::{AppSettings, SecretVault, SettingsStore},
-        transport::{PeerAddress, RelayPolicy},
+        storage::{AppSettings, SecretVault},
+        transport::PeerAddress,
     },
 };
 use nndesk_domain::{AccessPolicy, EndpointIdentity};
@@ -29,8 +29,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::server_client::{
-    PatchDeviceRequest, ServerApiClient, ServerHealthResponse, parse_pem_certs_to_der,
+use crate::{
+    server_client::{PatchDeviceRequest, ServerApiClient, parse_pem_certs_to_der},
+    shared_peer::resolve_effective_device_name,
 };
 use tasks::urls_contain_relay;
 
@@ -103,6 +104,8 @@ pub struct AccountSyncInit {
 impl AccountSyncManager {
     /// 构造账号同步管理器（尚未发起网络请求，随后通过 `restore_saved_session` 按需恢复登录态）。
     pub fn new(init: AccountSyncInit) -> Result<Arc<Self>, String> {
+        let clean_name = resolve_effective_device_name(&init.device_name);
+        init.host_orchestrator.update_host_name(&clean_name);
         Ok(Arc::new(Self {
             api: ServerApiClient::new()?,
             runtime_handle: init.runtime_handle,
@@ -115,7 +118,7 @@ impl AccountSyncManager {
             state: Mutex::new(AccountRuntimeState::default()),
             base_policy: Mutex::new(init.initial_policy),
             allow_same_account: Mutex::new(init.allow_same_account),
-            device_name: Mutex::new(init.device_name),
+            device_name: Mutex::new(clean_name),
             heartbeat_cancel: AsyncMutex::new(None),
         }))
     }
@@ -223,15 +226,30 @@ impl AccountSyncManager {
             .cloned()
     }
 
-    /// 同步用户核心设置变更（设备名与基础 `AccessPolicy`），并重新投影同账号免 PIN 信任列表。
+    /// 同步用户核心设置变更（设备名与基础 `AccessPolicy`），更新被控编排器主机名并在已登录时后台同步云端。
     pub fn update_base_policy_and_name(
-        &self,
+        self: &Arc<Self>,
         policy: AccessPolicy,
         device_name: String,
     ) -> Result<(), String> {
+        let effective = resolve_effective_device_name(&device_name);
         *self.base_policy.lock().unwrap_or_else(|p| p.into_inner()) = policy;
-        *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = device_name;
-        self.apply_effective_access_policy()
+        *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = effective.clone();
+        self.host_orchestrator.update_host_name(&effective);
+        self.apply_effective_access_policy()?;
+        let signed_in = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .is_some();
+        if signed_in {
+            let mgr = Arc::clone(self);
+            self.runtime_handle.spawn(async move {
+                let _ = mgr.register_local_and_sync().await;
+            });
+        }
+        Ok(())
     }
 
     /// 动态开关「允许同账号设备免密直接控制本机」，实时增删被控端信任白名单。
@@ -375,115 +393,6 @@ impl AccountSyncManager {
     pub async fn shutdown(&self) {
         if let Some(cancel) = self.heartbeat_cancel.lock().await.take() {
             cancel.cancel();
-        }
-    }
-
-    /// 登录/注册成功后的公共落盘、中继发现与自动切换、设备同步与心跳启动流程。
-    async fn finish_auth_session(
-        self: &Arc<Self>,
-        server_url: String,
-        username: String,
-        token: String,
-    ) -> Result<AccountSessionSnapshot, String> {
-        let health_opt = self.api.health(&server_url).await.ok().map(|(h, _)| h);
-        if let Some(health) = &health_opt {
-            self.record_discovered_health(health);
-        }
-        let relay_url = health_opt.as_ref().and_then(|h| h.relay_url.clone());
-        let relay_quic_port = health_opt.as_ref().and_then(|h| h.relay_quic_port);
-        let relay_quic_cert_pem = health_opt
-            .as_ref()
-            .and_then(|h| h.relay_quic_cert_pem.clone());
-
-        let stored = StoredAccountSession {
-            server_url,
-            username,
-            token,
-            relay_url: relay_url.clone(),
-            relay_quic_port,
-            relay_quic_cert_pem,
-        };
-        let encoded =
-            serde_json::to_vec(&stored).map_err(|err| format!("编码账号会话失败：{err}"))?;
-        self.vault
-            .store_secret(ACCOUNT_SESSION_VAULT_KEY, &encoded)
-            .await
-            .map_err(|err| format!("写入加密 Vault 账号会话失败：{err}"))?;
-
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.session = Some(stored);
-        }
-
-        if let Some(url) = &relay_url {
-            self.auto_apply_advertised_relay(url).await;
-        }
-
-        let _ = self.register_local_and_sync().await?;
-        self.restart_heartbeat_task().await;
-        Ok(self.snapshot())
-    }
-
-    /// 缓存健康检查通告的中继地址、QAD 端口与固定证书 PEM。
-    fn record_discovered_health(&self, health: &ServerHealthResponse) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.discovered_relay = DiscoveredRelayInfo {
-            relay_url: health.relay_url.clone(),
-            relay_quic_port: health.relay_quic_port,
-            relay_quic_cert_pem: health.relay_quic_cert_pem.clone(),
-        };
-    }
-
-    /// 刷新已登录会话内存快照中的中继元信息。
-    fn update_session_relay_metadata(&self, health: &ServerHealthResponse) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(sess) = guard.session.as_mut() {
-            sess.relay_url = health.relay_url.clone();
-            sess.relay_quic_port = health.relay_quic_port;
-            sess.relay_quic_cert_pem = health.relay_quic_cert_pem.clone();
-        }
-    }
-
-    /// 登录/注册发现自建中继后自动应用或挂载 QAD 提示（尊重用户显式自定义或禁用中继策略）。
-    async fn auto_apply_advertised_relay(&self, relay_url: &str) {
-        let current = match self.settings_store.load().await {
-            Ok(settings) => settings,
-            Err(_) => self
-                .cached_settings
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone(),
-        };
-        let urls = vec![relay_url.to_owned()];
-        let hint = self.custom_relay_hint_for(&urls);
-
-        match &current.relay_policy {
-            RelayPolicy::DefaultN0 => {
-                let mut next = current.clone();
-                next.relay_policy = RelayPolicy::Custom(urls);
-                if let Ok(saved) = self
-                    .settings_store
-                    .save_if_revision_matches(&next, current.revision)
-                    .await
-                {
-                    *self
-                        .cached_settings
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = saved.clone();
-                    let _ = self
-                        .endpoint
-                        .apply_relay_policy_with_hint(saved.relay_policy, hint)
-                        .await;
-                    info!(%relay_url, "已从默认 N0 自动切换并持久化为自建中继");
-                }
-            }
-            RelayPolicy::Custom(existing) if urls_contain_relay(existing, relay_url) => {
-                let _ = self
-                    .endpoint
-                    .apply_relay_policy_with_hint(current.relay_policy.clone(), hint)
-                    .await;
-            }
-            RelayPolicy::Disabled | RelayPolicy::Custom(_) => {}
         }
     }
 }

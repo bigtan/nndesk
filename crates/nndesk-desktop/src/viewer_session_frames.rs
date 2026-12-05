@@ -378,6 +378,65 @@ impl LiveViewerSession {
         tracker.pending.clear();
         self.host_muted.store(false, Ordering::Relaxed);
     }
+
+    /// 读取当前会话对外展示的对端设备名称（线程安全只读快照）。
+    pub fn device_name(&self) -> String {
+        self.device_name
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// 更新当前会话对外展示的设备名称；当名称实际发生变化时返回 `true`。
+    pub fn update_device_name(&self, next: String) -> bool {
+        let cleaned: String = next.trim().chars().take(64).collect();
+        if cleaned.is_empty() {
+            return false;
+        }
+        let mut guard = self.device_name.write().unwrap_or_else(|p| p.into_inner());
+        if *guard == cleaned {
+            return false;
+        }
+        *guard = cleaned;
+        true
+    }
+
+    /// 注册收到远端真实计算机名（`HostInfo.host_name`）时的自愈钩子。
+    pub fn set_on_remote_host_name(&self, hook: super::RemoteHostNameHook) {
+        *self
+            .on_remote_host_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    /// 处理远端下发的 `HostInfo.host_name`：若当前会话标题仍为占位名或短码则即时自愈，并触发外部设备簿自愈钩子。
+    pub(crate) fn notify_remote_host_name(
+        &self,
+        remote_os: Option<nndesk_domain::DeviceOs>,
+        raw_host_name: &str,
+    ) {
+        let trimmed = raw_host_name.trim();
+        if nndesk_application::is_placeholder_device_name(trimmed) {
+            return;
+        }
+        let clean_name: String = trimmed.chars().take(64).collect();
+        let target_endpoint = self.orchestrator.snapshot().target_endpoint;
+        let cur = self.device_name();
+        if (nndesk_application::is_placeholder_device_name(&cur)
+            || cur == target_endpoint.short_label())
+            && self.update_device_name(clean_name.clone())
+        {
+            self.notify_all_session_windows();
+        }
+        let hook = self
+            .on_remote_host_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(cb) = hook {
+            cb(target_endpoint, remote_os, clean_name);
+        }
+    }
 }
 
 /// 从 GPUI `RenderImage` 按需导出 `DecodedFrame` 像素快照。

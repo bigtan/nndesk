@@ -23,16 +23,17 @@ use super::{DesktopUiBridge, await_off_gui};
 use crate::{
     runtime::{UNATTENDED_CHALLENGE_SECRET_VAULT_KEY, WindowCommand},
     session_bridge::is_real_gui_thread,
-    shared_peer::current_device_os,
+    shared_peer::{current_device_os, resolve_effective_device_name},
 };
 
 impl DesktopUiBridge {
     /// 保存设置并应用自定义中继、自启动与主题广播（GPUI 主线程乐观零阻塞，测试线程确定性落盘）。
     pub(super) fn save_settings_impl(
         &self,
-        draft: AppSettings,
+        mut draft: AppSettings,
         expected_revision: u64,
     ) -> Result<AppSettings, String> {
+        draft.device_name = resolve_effective_device_name(&draft.device_name);
         validate_relay_policy(&draft.relay_policy).map_err(|err| err.to_string())?;
         draft
             .access_policy
@@ -54,6 +55,9 @@ impl DesktopUiBridge {
             let mut optimistic = draft.clone();
             optimistic.revision = expected_revision.saturating_add(1);
             self.runtime.update_cached_settings(optimistic.clone());
+            self.runtime
+                .host_orchestrator
+                .update_host_name(&optimistic.device_name);
             self.runtime.account_sync.update_base_policy_and_name(
                 optimistic.access_policy.clone(),
                 optimistic.device_name.clone(),
@@ -73,6 +77,7 @@ impl DesktopUiBridge {
                 {
                     Ok(saved) => {
                         rt.update_cached_settings(saved.clone());
+                        rt.host_orchestrator.update_host_name(&saved.device_name);
                         let relay_hint = match &saved.relay_policy {
                             RelayPolicy::Custom(urls) => {
                                 rt.account_sync.custom_relay_hint_for(urls)
@@ -112,6 +117,7 @@ impl DesktopUiBridge {
                     .await
                     .map_err(|err| err.to_string())?;
                 rt.update_cached_settings(saved.clone());
+                rt.host_orchestrator.update_host_name(&saved.device_name);
                 let relay_hint = match &saved.relay_policy {
                     RelayPolicy::Custom(urls) => rt.account_sync.custom_relay_hint_for(urls),
                     _ => CustomRelayHint::default(),

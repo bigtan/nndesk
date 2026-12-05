@@ -307,6 +307,10 @@ impl DesktopRuntime {
                 s.notify_all_session_windows();
             }
         }));
+        let rt_for_name = Arc::clone(self);
+        session.set_on_remote_host_name(Arc::new(move |ep, os, real_name| {
+            rt_for_name.heal_peer_device_name(ep, os, real_name);
+        }));
 
         {
             let mut guard = self

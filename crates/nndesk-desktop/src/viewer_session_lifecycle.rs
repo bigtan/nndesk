@@ -132,6 +132,9 @@ impl LiveViewerSession {
         if let Some(neg) = &snapshot.negotiated {
             self.sync_profile_from_negotiated(neg);
         }
+        if let Some(ref host_name) = snapshot.remote_host_name {
+            self.notify_remote_host_name(snapshot.remote_os, host_name);
+        }
         self.start_media_and_rx_loops(&snapshot).await?;
         self.notify_transport_ready();
         let final_snapshot = self.apply_preferred_display_if_needed(snapshot).await;
@@ -163,6 +166,9 @@ impl LiveViewerSession {
         };
         if let Some(neg) = &snapshot.negotiated {
             self.sync_profile_from_negotiated(neg);
+        }
+        if let Some(ref host_name) = snapshot.remote_host_name {
+            self.notify_remote_host_name(snapshot.remote_os, host_name);
         }
         self.start_media_and_rx_loops(&snapshot).await?;
         self.notify_transport_ready();

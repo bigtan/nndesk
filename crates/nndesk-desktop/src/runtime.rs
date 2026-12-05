@@ -37,7 +37,7 @@ use nndesk_application::{
         storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore},
         system::{ClipboardPort, HostPowerControlPort, PlatformPermissionPort, WakeOnLanPort},
         terminal::PersistentTerminalPort,
-        transport::{LanDiscovery, PeerTransport, TransportEndpoint},
+        transport::{LanDiscovery, PeerTransport},
     },
 };
 use nndesk_domain::{Device, DeviceId, EndpointIdentity, PortMappingRule};
@@ -147,7 +147,19 @@ impl DesktopRuntime {
         let device_repo = Arc::new(SqliteDeviceRepository::open(layout.devices_db_path())?);
         let settings_store = Arc::new(TomlSettingsStore::from_layout(&layout));
         let mut settings = settings_store.load().await?;
-        settings.device_name = resolve_effective_device_name(&settings.device_name);
+        let effective_name = resolve_effective_device_name(&settings.device_name);
+        if settings.revision > 0 && settings.device_name != effective_name {
+            let expected_rev = settings.revision;
+            settings.device_name = effective_name.clone();
+            if let Ok(saved) = settings_store
+                .save_if_revision_matches(&settings, expected_rev)
+                .await
+            {
+                settings = saved;
+            }
+        } else {
+            settings.device_name = effective_name;
+        }
         let vault = if loopback_only {
             let local_provider = Arc::new(LocalSealedKeyFileProvider::new(
                 layout.local_vault_key_path(),
@@ -238,14 +250,7 @@ impl DesktopRuntime {
         let repo_port: Arc<dyn DeviceRepository> = device_repo.clone();
         let wol_port: Option<Arc<dyn WakeOnLanPort>> = Some(wol.clone());
         let directory = Arc::new(DeviceDirectoryService::new(repo_port, lan_port, wol_port));
-        let local_id = endpoint.local_endpoint_id();
-        let initial_devices: Vec<Device> = directory
-            .list_merged_devices()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|dev| dev.endpoint_id != local_id)
-            .collect();
+        let raw_initial_devices = directory.list_merged_devices().await.unwrap_or_default();
 
         let (window_cmd_tx, window_cmd_rx) = unbounded();
         let file_transfer = Arc::new(FileTransferService::new());
@@ -344,6 +349,10 @@ impl DesktopRuntime {
         let prefs_for_dir = Arc::clone(&prefs);
         host_deps.download_dir_resolver = Arc::new(move || prefs_for_dir.resolve_download_dir());
         host_deps.allow_file_transfer = Arc::clone(&allow_file_transfer);
+        let tx_host_state = window_cmd_tx.clone();
+        host_deps.on_sessions_changed = Some(Arc::new(move || {
+            let _ = tx_host_state.send(WindowCommand::SyncIncomingHostState);
+        }));
         let host_service = HostRuntimeService::start(&runtime_handle, host_deps);
 
         let cached_settings = Arc::new(Mutex::new(settings.clone()));
@@ -398,7 +407,7 @@ impl DesktopRuntime {
         );
         update_manager.run_startup_maintenance(!loopback_only);
 
-        Ok(Arc::new(Self {
+        let rt = Arc::new(Self {
             layout,
             runtime_handle,
             executor,
@@ -432,7 +441,7 @@ impl DesktopRuntime {
             current_pin,
             pin_watchdog_cancel,
             cached_settings,
-            cached_devices: RwLock::new(initial_devices),
+            cached_devices: RwLock::new(Vec::new()),
             devices_refreshed_at: Mutex::new(Instant::now()),
             port_forward_owners: Mutex::new(pf_owners),
             viewer_sessions: Mutex::new(Vec::new()),
@@ -440,6 +449,8 @@ impl DesktopRuntime {
             file_transport_generation: AtomicU64::new(1),
             window_cmd_tx,
             window_cmd_rx: Mutex::new(Some(window_cmd_rx)),
-        }))
+        });
+        rt.set_cached_devices(raw_initial_devices);
+        Ok(rt)
     }
 }

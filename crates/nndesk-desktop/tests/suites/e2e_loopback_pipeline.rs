@@ -104,6 +104,7 @@ async fn real_iroh_and_codec_e2e_loopback_full_pipeline() {
                 state: Arc::clone(&observed_for_builder),
             }))
         }),
+        on_sessions_changed: None,
     };
     let host_service = HostRuntimeService::start(&tokio::runtime::Handle::current(), host_deps);
 

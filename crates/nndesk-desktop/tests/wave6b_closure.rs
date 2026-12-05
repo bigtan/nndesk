@@ -249,6 +249,7 @@ async fn bidirectional_clipboard_poll_pumps_sync_both_ways_without_echo_loop() {
         injector_builder: Arc::new(|_| {
             Ok(Box::new(CountingInjector::new(Arc::new(Mutex::new(0)))))
         }),
+        on_sessions_changed: None,
     };
     let host_service = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
 

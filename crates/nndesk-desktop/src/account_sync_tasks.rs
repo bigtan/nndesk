@@ -5,22 +5,29 @@
 use std::{collections::HashMap, sync::Arc};
 
 use chrono::{Local, Utc};
-use nndesk_application::ports::{
-    storage::{DeviceRepository, SecretVault, SettingsStore},
-    transport::{PeerAddress, RelayPolicy, TransportEndpoint},
+use nndesk_application::{
+    clean_peer_display_name, is_placeholder_device_name,
+    ports::{
+        storage::{DeviceRepository, SecretVault, SettingsStore},
+        transport::{PeerAddress, RelayPolicy, TransportEndpoint},
+    },
 };
 use nndesk_domain::{AccessMode, Device, EndpointIdentity, TrustRecord};
 use nndesk_transport::CustomRelayHint;
+use nndesk_ui::AccountSessionSnapshot;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
-use super::{ACCOUNT_SESSION_VAULT_KEY, AccountSyncManager, HEARTBEAT_INTERVAL};
+use super::{
+    ACCOUNT_SESSION_VAULT_KEY, AccountSyncManager, DiscoveredRelayInfo, HEARTBEAT_INTERVAL,
+    StoredAccountSession,
+};
 use crate::{
     server_client::{
-        HeartbeatDeviceRequest, RegisterDeviceRequest, ServerDeviceView, api_to_device_os,
-        device_os_to_api,
+        HeartbeatDeviceRequest, PatchDeviceRequest, RegisterDeviceRequest, ServerDeviceView,
+        ServerHealthResponse, api_to_device_os, device_os_to_api,
     },
-    shared_peer::current_device_os,
+    shared_peer::{current_device_os, resolve_effective_device_name},
 };
 
 impl AccountSyncManager {
@@ -67,19 +74,18 @@ impl AccountSyncManager {
             .as_ref()
             .and_then(|a| a.relay_url.clone())
             .or_else(|| sess.relay_url.clone());
-        let local_name = self
+        let raw_name = self
             .device_name
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        let effective_name = resolve_effective_device_name(&raw_name);
+        *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = effective_name.clone();
+        self.host_orchestrator.update_host_name(&effective_name);
 
         let reg_req = RegisterDeviceRequest {
             endpoint_id: local_id.as_str().to_owned(),
-            name: if local_name.trim().is_empty() {
-                "nnDesk".to_owned()
-            } else {
-                local_name
-            },
+            name: effective_name,
             os: device_os_to_api(current_device_os()).to_owned(),
             favorite: None,
             wol_mac: None,
@@ -137,13 +143,25 @@ impl AccountSyncManager {
 
             let mut dev = match by_ep.remove(ep.as_str()) {
                 Some(mut existing_dev) => {
-                    let _ = existing_dev.rename(&item.name, now);
+                    if is_placeholder_device_name(&item.name) {
+                        if !is_placeholder_device_name(&existing_dev.name) {
+                            self.spawn_cloud_name_repair(
+                                ep.as_str().to_owned(),
+                                existing_dev.name.clone(),
+                            );
+                        } else {
+                            let _ = existing_dev.rename(ep.short_label(), now);
+                        }
+                    } else {
+                        let _ = existing_dev.rename(&item.name, now);
+                    }
                     existing_dev.favorite = item.favorite;
                     existing_dev.os = api_to_device_os(&item.os);
                     existing_dev
                 }
                 None => {
-                    match Device::new(&item.name, ep.clone(), api_to_device_os(&item.os), now) {
+                    let clean_name = clean_peer_display_name(&item.name, &ep);
+                    match Device::new(clean_name, ep.clone(), api_to_device_os(&item.os), now) {
                         Ok(mut created) => {
                             created.favorite = item.favorite;
                             created
@@ -287,6 +305,32 @@ impl AccountSyncManager {
             .map_err(|err| format!("更新被控端访问策略失败：{err}"))
     }
 
+    /// 当云端设备名仍为占位值而本地已知真实设备名时，异步将真实设备名回补至云端。
+    fn spawn_cloud_name_repair(&self, endpoint_id: String, known_real_name: String) {
+        let Some(sess) = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .clone()
+        else {
+            return;
+        };
+        let api = self.api.clone();
+        self.runtime_handle.spawn(async move {
+            let req = PatchDeviceRequest {
+                name: Some(known_real_name),
+                favorite: None,
+            };
+            if let Err(err) = api
+                .patch_device(&sess.server_url, &sess.token, &endpoint_id, &req)
+                .await
+            {
+                debug!(%endpoint_id, "回补云端占位设备名失败：{err}");
+            }
+        });
+    }
+
     /// 清理本地内存态、加密 Vault 会话、后台心跳与同账号信任白名单。
     pub(super) async fn clear_local_session(&self) -> Result<(), String> {
         self.shutdown().await;
@@ -300,6 +344,119 @@ impl AccountSyncManager {
             guard.synced_endpoints.clear();
         }
         self.apply_effective_access_policy()
+    }
+
+    /// 登录/注册成功后的公共落盘、中继发现与自动切换、设备同步与心跳启动流程。
+    pub(super) async fn finish_auth_session(
+        self: &Arc<Self>,
+        server_url: String,
+        username: String,
+        token: String,
+    ) -> Result<AccountSessionSnapshot, String> {
+        let health_opt = self.api.health(&server_url).await.ok().map(|(h, _)| h);
+        if let Some(health) = &health_opt {
+            self.record_discovered_health(health);
+        }
+        let relay_url = health_opt.as_ref().and_then(|h| h.relay_url.clone());
+        let relay_quic_port = health_opt.as_ref().and_then(|h| h.relay_quic_port);
+        let relay_quic_cert_pem = health_opt
+            .as_ref()
+            .and_then(|h| h.relay_quic_cert_pem.clone());
+
+        let stored = StoredAccountSession {
+            server_url,
+            username,
+            token,
+            relay_url: relay_url.clone(),
+            relay_quic_port,
+            relay_quic_cert_pem,
+        };
+        let encoded =
+            serde_json::to_vec(&stored).map_err(|err| format!("编码账号会话失败：{err}"))?;
+        self.vault
+            .store_secret(ACCOUNT_SESSION_VAULT_KEY, &encoded)
+            .await
+            .map_err(|err| format!("写入加密 Vault 账号会话失败：{err}"))?;
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.session = Some(stored);
+        }
+
+        if let Some(url) = &relay_url {
+            self.auto_apply_advertised_relay(url).await;
+        }
+
+        let _ = self.register_local_and_sync().await?;
+        self.restart_heartbeat_task().await;
+        Ok(self.snapshot())
+    }
+
+    /// 缓存健康检查通告的中继地址、QAD 端口与固定证书 PEM。
+    pub(super) fn record_discovered_health(&self, health: &ServerHealthResponse) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.discovered_relay = DiscoveredRelayInfo {
+            relay_url: health.relay_url.clone(),
+            relay_quic_port: health.relay_quic_port,
+            relay_quic_cert_pem: health.relay_quic_cert_pem.clone(),
+        };
+    }
+
+    /// 刷新已登录会话内存快照中的中继元信息。
+    pub(super) fn update_session_relay_metadata(&self, health: &ServerHealthResponse) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(sess) = guard.session.as_mut() {
+            sess.relay_url = health.relay_url.clone();
+            sess.relay_quic_port = health.relay_quic_port;
+            sess.relay_quic_cert_pem = health.relay_quic_cert_pem.clone();
+        }
+    }
+
+    /// 登录/注册发现自建中继后自动应用或挂载 QAD 提示（尊重用户显式自定义或禁用中继策略）。
+    pub(super) async fn auto_apply_advertised_relay(&self, relay_url: &str) {
+        let current = match self.settings_store.load().await {
+            Ok(settings) => settings,
+            Err(_) => self
+                .cached_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        };
+        let urls = vec![relay_url.to_owned()];
+        let hint = self.custom_relay_hint_for(&urls);
+
+        match &current.relay_policy {
+            RelayPolicy::DefaultN0 => {
+                let mut next = current.clone();
+                next.device_name = resolve_effective_device_name(&next.device_name);
+                next.relay_policy = RelayPolicy::Custom(urls);
+                if let Ok(saved) = self
+                    .settings_store
+                    .save_if_revision_matches(&next, current.revision)
+                    .await
+                {
+                    *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) =
+                        saved.device_name.clone();
+                    self.host_orchestrator.update_host_name(&saved.device_name);
+                    *self
+                        .cached_settings
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = saved.clone();
+                    let _ = self
+                        .endpoint
+                        .apply_relay_policy_with_hint(saved.relay_policy, hint)
+                        .await;
+                    info!(%relay_url, "已从默认 N0 自动切换并持久化为自建中继");
+                }
+            }
+            RelayPolicy::Custom(existing) if urls_contain_relay(existing, relay_url) => {
+                let _ = self
+                    .endpoint
+                    .apply_relay_policy_with_hint(current.relay_policy.clone(), hint)
+                    .await;
+            }
+            RelayPolicy::Disabled | RelayPolicy::Custom(_) => {}
+        }
     }
 }
 

@@ -88,9 +88,11 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     let _ = args.session.orchestrator.update_remote_host_info(
                         args.generation,
                         host_os,
-                        Some(host_name),
+                        Some(host_name.clone()),
                         capabilities,
                     );
+                    args.session
+                        .notify_remote_host_name(Some(host_os), &host_name);
                     args.session.notify_all_session_windows();
                 }
                 ControlMessage::DisplayTopology(displays) => {

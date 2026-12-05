@@ -5,6 +5,8 @@
 
 #[path = "windowing_acceptance.rs"]
 mod acceptance;
+#[path = "windowing_controlled.rs"]
+mod controlled;
 #[path = "windowing_sessions.rs"]
 mod sessions;
 #[path = "windowing_terminals.rs"]
@@ -24,14 +26,15 @@ use gpui_kit::{
 };
 use nndesk_domain::{AccessMode, DeviceId, SessionId, StreamProfile};
 use nndesk_ui::{
-    FileTransferView, MainConsoleView, RemoteSessionView, SessionLaunchRequest, TerminalView,
-    application_title,
+    FileTransferView, HostControlledBannerView, MainConsoleView, RemoteSessionView,
+    SessionLaunchRequest, TerminalView, application_title,
 };
 use tracing::warn;
 
 use acceptance::{
     AcceptanceLoopbackHost, prepare_acceptance_fixture, resolve_isolated_acceptance_mode,
 };
+use controlled::sync_incoming_host_banner;
 use sessions::{
     open_or_focus_file_transfer_window, open_remote_session_window, refresh_all_transfer_windows,
 };
@@ -64,6 +67,7 @@ pub(crate) const TERMINAL_MIN_HEIGHT: f32 = 420.0;
 #[derive(Default)]
 pub(crate) struct WindowRegistry {
     pub(crate) console: Option<(AnyWindowHandle, WeakEntity<MainConsoleView>)>,
+    pub(crate) controlled_banner: Option<(AnyWindowHandle, WeakEntity<HostControlledBannerView>)>,
     pub(crate) sessions: HashMap<SessionId, (AnyWindowHandle, WeakEntity<RemoteSessionView>)>,
     pub(crate) secondary_sessions:
         HashMap<(SessionId, u16), (AnyWindowHandle, WeakEntity<RemoteSessionView>)>,
@@ -118,6 +122,7 @@ pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
             cx.quit();
             return;
         }
+        sync_incoming_host_banner(Arc::clone(&desktop_runtime), &registry, cx);
 
         let cmd_rx = desktop_runtime.take_window_command_receiver();
         let rt_for_windows = Arc::clone(&desktop_runtime);
@@ -427,6 +432,26 @@ fn handle_window_command(
         }
         WindowCommand::SyncSystemCursorVisibility => {
             sync_system_cursor_visibility();
+        }
+        WindowCommand::SyncIncomingHostState => {
+            sync_incoming_host_banner(desktop_runtime, registry, cx);
+        }
+        WindowCommand::OpenBeingControlledConsole => {
+            cx.activate(true);
+            focus_or_reopen_console_window(
+                Arc::clone(&desktop_runtime),
+                registry,
+                quitting,
+                tray_active,
+                cx,
+            );
+            let entry = registry.borrow().console.clone();
+            if let Some((handle, weak_console)) = entry {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _ = weak_console.update(cx, |view, cx| view.open_being_controlled_view(cx));
+                });
+            }
         }
         WindowCommand::QuitApplication => {
             quitting.set(true);

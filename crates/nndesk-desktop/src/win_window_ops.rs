@@ -355,3 +355,55 @@ pub fn set_session_window_mini_mode(
 ) -> Result<(), String> {
     Err("当前平台暂不支持原生紧凑小窗模式".to_owned())
 }
+
+/// 将桌面「本机被控中」悬浮胶囊窗配置为全局无激活置顶（`HWND_TOPMOST`）并启用 `WDA_EXCLUDEFROMCAPTURE`（`0x00000011`），
+/// 确保被控端 DXGI / WGC 屏幕采集绝不会把本地安全提示条录制回传给远控端造成镜中镜干扰。
+pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SetWindowDisplayAffinity, SetWindowPos, WDA_EXCLUDEFROMCAPTURE,
+        };
+
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let raw = win32.hwnd.get();
+        if raw == 0 {
+            return;
+        }
+        let hwnd = raw as windows_sys::Win32::Foundation::HWND;
+
+        // SAFETY: 先通过只读 API 核验 `hwnd` 存活且归属当前进程，随后设置置顶层级与防录屏捕获亲和性。
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 || pid != std::process::id() {
+                return;
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
+                tracing::warn!("为被控悬浮胶囊窗设置 WDA_EXCLUDEFROMCAPTURE 防录屏标志失败");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
+}

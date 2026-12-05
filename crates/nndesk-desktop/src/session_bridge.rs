@@ -20,7 +20,7 @@ use std::sync::{
 use crossbeam_channel::Sender;
 use nndesk_application::{ControlMessage, ReliableInputEvent};
 use nndesk_domain::AccessMode;
-use nndesk_ui::SystemControlAck;
+use nndesk_ui::{SystemControlAck, UiAppBridge};
 use tokio::sync::mpsc;
 use tracing::warn;
 
@@ -67,6 +67,7 @@ pub struct DesktopSessionBridge {
     pub(crate) window_cmd_tx: Option<Sender<WindowCommand>>,
     pub(crate) transfer_manager: Option<Arc<TransferManager>>,
     pub(super) port_forward_runtime: Option<Arc<PortForwardRuntime>>,
+    pub(super) ui_bridge: Option<Arc<dyn UiAppBridge>>,
     pub(super) window_target: Mutex<Option<SessionWindowTarget>>,
     pub(super) reliable_input_tx: mpsc::Sender<ReliableInputQueueItem>,
     pub(super) mouse_move_tx: mpsc::Sender<MouseMoveQueueItem>,
@@ -80,7 +81,7 @@ pub struct DesktopSessionBridge {
 impl DesktopSessionBridge {
     /// 绑定指定 `LiveViewerSession` 创建独立命令桥接句柄（兼容无窗口单元测试）。
     pub fn new(session: Arc<LiveViewerSession>) -> Arc<Self> {
-        Self::build(session, None, None, None, None)
+        Self::build(session, None, None, None, None, None)
     }
 
     /// 绑定桌面组合根窗口命令通道与文件传输追踪器（主会话窗默认构造入口）。
@@ -94,6 +95,7 @@ impl DesktopSessionBridge {
             None,
             Some(window_cmd_tx),
             Some(transfer_manager),
+            None,
             None,
         )
     }
@@ -112,6 +114,26 @@ impl DesktopSessionBridge {
             Some(window_cmd_tx),
             Some(transfer_manager),
             Some(port_forward_runtime),
+            None,
+        )
+    }
+
+    /// 完整绑定主/副屏窗口通道、文件传输、端口映射运行时与 `UiAppBridge`（供远控窗内聚管理端口映射规则与剪贴板）。
+    pub fn with_desktop_hooks_and_ui_for_display(
+        session: Arc<LiveViewerSession>,
+        secondary_display_id: Option<u16>,
+        window_cmd_tx: Sender<WindowCommand>,
+        transfer_manager: Arc<TransferManager>,
+        port_forward_runtime: Arc<PortForwardRuntime>,
+        ui_bridge: Arc<dyn UiAppBridge>,
+    ) -> Arc<Self> {
+        Self::build(
+            session,
+            secondary_display_id,
+            Some(window_cmd_tx),
+            Some(transfer_manager),
+            Some(port_forward_runtime),
+            Some(ui_bridge),
         )
     }
 
@@ -127,6 +149,7 @@ impl DesktopSessionBridge {
         window_cmd_tx: Option<Sender<WindowCommand>>,
         transfer_manager: Option<Arc<TransferManager>>,
         port_forward_runtime: Option<Arc<PortForwardRuntime>>,
+        ui_bridge: Option<Arc<dyn UiAppBridge>>,
     ) -> Arc<Self> {
         let (tx, mut rx) = mpsc::channel::<ReliableInputQueueItem>(RELIABLE_INPUT_QUEUE_CAPACITY);
         let pending_release_all = Arc::new(AtomicBool::new(false));
@@ -200,6 +223,7 @@ impl DesktopSessionBridge {
             window_cmd_tx,
             transfer_manager,
             port_forward_runtime,
+            ui_bridge,
             window_target: Mutex::new(None),
             reliable_input_tx: tx,
             mouse_move_tx: mouse_tx,

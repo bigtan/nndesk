@@ -1,0 +1,167 @@
+//! 本机被远控桌面置顶防录屏胶囊窗生命周期编排（`windowing` 子模块）：
+//! - 当存在入站远控会话时，在主显示器顶部居中偏右按 `388 × 44` 打开无标题栏置顶胶囊窗（Windows 下挂载 `HWND_TOPMOST` + `WDA_EXCLUDEFROMCAPTURE`），并驱动 `1000ms` 读秒刷新同步悬浮窗与主控制台；
+//! - 当全部入站远控会话结束或被主动踢出时，立即销毁关闭悬浮胶囊窗并刷新主控制台返回原导航页。
+//!
+//! @author kongweiguang
+
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+
+use gpui_kit::{
+    App, AppContext as _, Bounds, Pixels, WindowBounds, WindowDecorations, WindowKind,
+    WindowOptions, px, size,
+};
+use nndesk_ui::{ActiveThemePreferences, HostControlledBannerView};
+use tracing::warn;
+
+use super::WindowRegistry;
+use crate::{
+    runtime::{DesktopRuntime, WindowCommand},
+    win_window_ops::configure_host_controlled_banner_window,
+};
+
+const BANNER_WIDTH: f32 = 388.0;
+const BANNER_HEIGHT: f32 = 44.0;
+const BANNER_TOP_MARGIN: f32 = 18.0;
+const BANNER_RIGHT_BIAS: f32 = 120.0;
+const BANNER_EDGE_MARGIN: f32 = 16.0;
+
+/// 同步入站被控状态至主控制台视图与桌面置顶悬浮胶囊窗：非空时打开/刷新胶囊窗，变空时立即关闭。
+pub(super) fn sync_incoming_host_banner(
+    desktop_runtime: Arc<DesktopRuntime>,
+    registry: &Rc<RefCell<WindowRegistry>>,
+    cx: &mut App,
+) {
+    if let Some((console_handle, weak_console)) = registry.borrow().console.clone() {
+        let _ = console_handle.update(cx, |_, _, cx| {
+            let _ = weak_console.update(cx, |view, cx| view.refresh_snapshots(cx));
+        });
+    }
+
+    let controllers = desktop_runtime.host_service.incoming_controller_snapshots();
+    if controllers.is_empty() {
+        let existing = registry.borrow_mut().controlled_banner.take();
+        if let Some((handle, _)) = existing {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        return;
+    }
+
+    if let Some((handle, weak_banner)) = registry.borrow().controlled_banner.clone() {
+        let alive = handle
+            .update(cx, |_, window, cx| {
+                configure_host_controlled_banner_window(window);
+                let _ = weak_banner.update(cx, |view, cx| view.refresh(cx));
+            })
+            .is_ok();
+        if alive {
+            return;
+        }
+        registry.borrow_mut().controlled_banner = None;
+    }
+
+    let bounds = compute_banner_bounds(cx);
+    let settings = desktop_runtime.cached_settings();
+    let theme_prefs = ActiveThemePreferences {
+        preference: settings.theme,
+        reduce_motion: settings.reduce_motion,
+    };
+    let bridge = desktop_runtime.ui_bridge();
+    let expand_tx = desktop_runtime.window_command_sender();
+    let on_expand: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = expand_tx.send(WindowCommand::OpenBeingControlledConsole);
+    });
+
+    let window_options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: true,
+        is_resizable: false,
+        is_minimizable: false,
+        window_min_size: Some(size(px(BANNER_WIDTH), px(BANNER_HEIGHT))),
+        window_decorations: Some(WindowDecorations::Client),
+        ..WindowOptions::default()
+    };
+
+    let rt_tick = Arc::clone(&desktop_runtime);
+    let reg_tick = Rc::clone(registry);
+    let reg_release = Rc::clone(registry);
+
+    match gpui_kit::open_window(window_options, cx, move |window, cx| {
+        let target_handle = window.window_handle();
+        configure_host_controlled_banner_window(window);
+
+        let entity =
+            cx.new(|cx| HostControlledBannerView::new(bridge, on_expand, theme_prefs, window, cx));
+        let weak_banner = entity.downgrade();
+
+        cx.observe_release(&entity, move |_view, _cx| {
+            let mut guard = reg_release.borrow_mut();
+            if guard
+                .controlled_banner
+                .as_ref()
+                .is_some_and(|(h, _)| *h == target_handle)
+            {
+                guard.controlled_banner = None;
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |app| {
+            loop {
+                app.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                if rt_tick
+                    .host_service
+                    .incoming_controller_snapshots()
+                    .is_empty()
+                {
+                    let rt_close = Arc::clone(&rt_tick);
+                    let reg_close = Rc::clone(&reg_tick);
+                    app.update(|cx| sync_incoming_host_banner(rt_close, &reg_close, cx));
+                    break;
+                }
+                let alive = weak_banner.update(app, |view, cx| view.refresh(cx)).is_ok();
+                if !alive {
+                    break;
+                }
+                let reg_console = Rc::clone(&reg_tick);
+                app.update(|cx| {
+                    if let Some((console_h, weak_c)) = reg_console.borrow().console.clone() {
+                        let _ = console_h.update(cx, |_, _, cx| {
+                            let _ = weak_c.update(cx, |view, cx| view.refresh_snapshots(cx));
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
+
+        entity
+    }) {
+        Ok((any_handle, entity)) => {
+            registry.borrow_mut().controlled_banner = Some((any_handle, entity.downgrade()));
+        }
+        Err(err) => {
+            warn!("打开桌面「本机被控中」置顶胶囊窗失败：{err}");
+        }
+    }
+}
+
+fn compute_banner_bounds(cx: &App) -> Bounds<Pixels> {
+    let mut bounds = Bounds::centered(None, size(px(BANNER_WIDTH), px(BANNER_HEIGHT)), cx);
+    if let Some(display) = cx.primary_display() {
+        let db = display.bounds();
+        bounds.origin.y = db.origin.y + px(BANNER_TOP_MARGIN);
+        let min_x = db.origin.x + px(BANNER_EDGE_MARGIN);
+        let max_x =
+            (db.origin.x + db.size.width - px(BANNER_WIDTH + BANNER_EDGE_MARGIN)).max(min_x);
+        bounds.origin.x = (bounds.origin.x + px(BANNER_RIGHT_BIAS)).clamp(min_x, max_x);
+    } else {
+        bounds.origin.y = px(BANNER_TOP_MARGIN);
+    }
+    bounds
+}

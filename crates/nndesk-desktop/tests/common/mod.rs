@@ -318,6 +318,7 @@ pub async fn setup_real_host(download_dir: PathBuf, policy: AccessPolicy) -> Rea
                 &release_for_builder,
             ))))
         }),
+        on_sessions_changed: None,
     };
     let host_service = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
     RealHostHarness {

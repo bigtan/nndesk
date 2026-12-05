@@ -141,6 +141,7 @@ async fn six_digit_unattended_password_and_preferred_display_id_take_effect() {
                 updated_displays: Arc::new(Mutex::new(Vec::new())),
             }))
         }),
+        on_sessions_changed: None,
     };
     let host_svc = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
 

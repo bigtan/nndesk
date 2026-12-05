@@ -224,10 +224,10 @@ pub fn detect_os_hostname() -> Option<String> {
     None
 }
 
-/// 当配置中的设备名称为空或仍为未自定义的默认占位值 `"NNDesk-Host"` 时，自动替换为本机真实计算机名。
+/// 当配置中的设备名称为空白、默认未自定义占位值（`"NNDesk-Host"` / `"nnDesk"`）或截断短码时，自动替换为本机真实计算机名。
 pub fn resolve_effective_device_name(configured: &str) -> String {
     let trimmed = configured.trim();
-    if !trimmed.is_empty() && trimmed != "NNDesk-Host" {
+    if !nndesk_application::is_placeholder_device_name(trimmed) {
         return trimmed.chars().take(64).collect();
     }
     detect_os_hostname().unwrap_or_else(|| "NNDesk-Host".to_owned())

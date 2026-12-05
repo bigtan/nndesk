@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -31,7 +31,8 @@ use nndesk_application::{
     },
 };
 use nndesk_domain::{
-    DeviceId, QuickLaunchApp, SessionGeneration, SessionId, SessionPhase, StreamProfile,
+    DeviceId, DeviceOs, EndpointIdentity, QuickLaunchApp, SessionGeneration, SessionId,
+    SessionPhase, StreamProfile,
 };
 use nndesk_media::{AtomicLatestFrameSlot, audio::AudioRenderReferenceTap};
 use nndesk_transport::IrohPeerTransport;
@@ -63,12 +64,15 @@ pub type MacKeyMappingReader = Arc<dyn Fn() -> MacKeyMapping + Send + Sync>;
 pub type TransportReadyHook =
     Arc<dyn Fn(SessionId, Option<DeviceId>, Arc<dyn PeerTransport>) + Send + Sync>;
 
+/// 收到远端 `HostInfo.host_name` 真实计算机名后的自愈通知钩子。
+pub type RemoteHostNameHook = Arc<dyn Fn(EndpointIdentity, Option<DeviceOs>, String) + Send + Sync>;
+
 pub use lifecycle::ActiveViewerPipelines;
 pub(crate) type SharedIrohTransportSlot = Arc<Mutex<Option<Arc<IrohPeerTransport>>>>;
 
 /// 单个主控端远程桌面连接绑定的实时会话运行时（支持单连接多屏独立拆窗共享同一实例）。
 pub struct LiveViewerSession {
-    pub(crate) device_name: String,
+    pub(crate) device_name: RwLock<String>,
     pub(crate) device_id: Option<DeviceId>,
     pub(crate) runtime: tokio::runtime::Handle,
     pub(crate) orchestrator: Arc<ViewerSessionOrchestrator>,
@@ -114,6 +118,7 @@ pub struct LiveViewerSession {
     pub(crate) mac_key_mapping_reader: Mutex<Option<MacKeyMappingReader>>,
     pub(crate) iroh_transport_slot: Mutex<Option<SharedIrohTransportSlot>>,
     pub(crate) on_transport_ready: Mutex<Option<TransportReadyHook>>,
+    pub(crate) on_remote_host_name: Mutex<Option<RemoteHostNameHook>>,
     pub(crate) latest_slot: Mutex<Arc<AtomicLatestFrameSlot<DecodedFrame>>>,
     pub(crate) ui_wakeup: Arc<Notify>,
     pub(crate) force_ui_refresh: AtomicBool,
@@ -155,7 +160,7 @@ impl LiveViewerSession {
             init.request.profile.clone(),
         )?);
         Ok(Arc::new(Self {
-            device_name: init.device_name,
+            device_name: RwLock::new(init.device_name),
             device_id,
             runtime: init.runtime,
             orchestrator,
@@ -201,6 +206,7 @@ impl LiveViewerSession {
             mac_key_mapping_reader: Mutex::new(None),
             iroh_transport_slot: Mutex::new(None),
             on_transport_ready: Mutex::new(None),
+            on_remote_host_name: Mutex::new(None),
             latest_slot: Mutex::new(Arc::new(AtomicLatestFrameSlot::new())),
             ui_wakeup: Arc::new(Notify::new()),
             force_ui_refresh: AtomicBool::new(false),
@@ -298,22 +304,6 @@ impl LiveViewerSession {
     /// 原子消费一次“断开会话后自动锁屏”标志。
     pub fn take_lock_on_disconnect(&self) -> bool {
         self.lock_on_disconnect.swap(false, Ordering::AcqRel)
-    }
-
-    /// 设置控制端远端音频播放音量（夹紧至 `0.0..=1.0`）。
-    pub fn set_audio_volume(&self, volume: f32) {
-        let clamped = if volume.is_finite() {
-            volume.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        self.audio_volume
-            .store(clamped.to_bits(), Ordering::Relaxed);
-    }
-
-    /// 读取控制端远端音频播放音量。
-    pub fn audio_volume(&self) -> f32 {
-        f32::from_bits(self.audio_volume.load(Ordering::Relaxed)).clamp(0.0, 1.0)
     }
 
     /// 用被控端权威返回的 `StreamNegotiation` 同步本地 `profile` 并解除乐观保护锁。
