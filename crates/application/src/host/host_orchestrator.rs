@@ -21,8 +21,11 @@ use crate::{
     error::AppError,
     executor::ShutdownDeadline,
     host::{
-        auth::HostAuthVerifier, control_router::recompute_session_negotiation,
-        display_slots::SessionVirtualDisplaySlots, incoming_handshake::pin_params_for_policy,
+        auth::HostAuthVerifier,
+        control_router::recompute_session_negotiation,
+        display_slots::SessionVirtualDisplaySlots,
+        incoming_handshake::pin_params_for_policy,
+        slot_ownership::{VirtualDisplaySlotRegistry, extract_physical_displays},
     },
     ports::{
         media::{VirtualDisplayHandle, VirtualDisplayPort},
@@ -85,11 +88,14 @@ pub(crate) struct HostInternalState {
     pub temporary_pin: Option<TemporaryPin>,
     pub unattended_secret: Option<Vec<u8>>,
     pub config: HostSessionConfig,
+    pub last_physical_displays: Vec<DisplayDescriptor>,
+    pub slot_registry: VirtualDisplaySlotRegistry,
     pub sessions: HashMap<SessionId, ActiveHostSession>,
 }
 
-/// 被控端核心编排器：强制执行访问策略、防爆破锁定、能力协商、多槽位虚拟屏与多屏分窗隔离。
+/// 被控端核心编排器：强制执行访问策略、防爆破锁定、能力协商、多槽位虚拟屏归属隔离与同对端重连顶替回收。
 pub struct HostSessionOrchestrator {
+    pub(crate) virtual_display_op_lock: Mutex<()>,
     pub(crate) state: Mutex<HostInternalState>,
     pub(crate) verifier: Arc<dyn HostAuthVerifier>,
     pub(crate) virtual_display_port: Option<Arc<dyn VirtualDisplayPort>>,
@@ -105,7 +111,9 @@ impl HostSessionOrchestrator {
     ) -> Result<Self, AppError> {
         policy.validate()?;
         config.default_profile.validate()?;
+        let last_physical_displays = extract_physical_displays(&config.displays);
         Ok(Self {
+            virtual_display_op_lock: Mutex::new(()),
             state: Mutex::new(HostInternalState {
                 policy,
                 assist_auth_mode: AssistAuthMode::Both,
@@ -114,6 +122,8 @@ impl HostSessionOrchestrator {
                 temporary_pin: None,
                 unattended_secret: None,
                 config,
+                last_physical_displays,
+                slot_registry: VirtualDisplaySlotRegistry::new(),
                 sessions: HashMap::new(),
             }),
             verifier,
@@ -267,13 +277,14 @@ impl HostSessionOrchestrator {
             .clone()
     }
 
-    /// 在虚拟显示器增删或物理拓扑恢复后原子刷新被控端显示器清单。
+    /// 在虚拟显示器增删或物理拓扑恢复后原子刷新被控端显示器清单，并同步更新最近已知物理屏兜底快照。
     pub fn update_displays(&self, displays: Vec<DisplayDescriptor>) {
-        self.state
-            .lock()
-            .expect("host state mutex poisoned")
-            .config
-            .displays = displays;
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let physical = extract_physical_displays(&displays);
+        if !physical.is_empty() {
+            guard.last_physical_displays = physical;
+        }
+        guard.config.displays = displays;
     }
 
     /// 返回当前被控端已缓存的显示器拓扑快照。
@@ -354,7 +365,7 @@ impl HostSessionOrchestrator {
             .map(|entry| entry.prefer_hardware_codec)
     }
 
-    /// 断开并彻底回收单个入站会话：移出活跃表、在截止时间内关闭传输并还原该会话全部虚拟显示器槽位。
+    /// 断开并彻底回收单个入站会话：移出活跃表、优先按归属表还原该会话持有的全部虚拟屏槽位，再有界关闭底层传输。
     pub async fn disconnect_session(
         &self,
         session_id: SessionId,
@@ -368,10 +379,10 @@ impl HostSessionOrchestrator {
         let Some(mut session) = removed else {
             return Ok(false);
         };
+        let restore_res =
+            self.restore_session_owned_displays(session_id, &mut session.display_slots);
         let _ = session.transport.close(reason, deadline.as_instant()).await;
-        if let Some(port) = self.virtual_display_port.as_deref() {
-            session.display_slots.restore_all_for_session(port)?;
-        }
+        restore_res?;
         Ok(true)
     }
 
@@ -379,22 +390,41 @@ impl HostSessionOrchestrator {
     pub async fn shutdown_all(&self, deadline: ShutdownDeadline) -> Result<(), AppError> {
         let drained: Vec<ActiveHostSession> = {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
+            guard.slot_registry.clear_all();
+            if !guard.last_physical_displays.is_empty() {
+                guard.config.displays = guard.last_physical_displays.clone();
+            } else {
+                guard.config.displays.retain(|d| !d.is_virtual);
+            }
             guard.sessions.drain().map(|(_, value)| value).collect()
         };
 
         for mut session in drained {
+            {
+                let _vdd_guard = self
+                    .virtual_display_op_lock
+                    .lock()
+                    .expect("virtual display op mutex poisoned");
+                if let Some(port) = self.virtual_display_port.as_deref() {
+                    let _ = session.display_slots.restore_all_for_session(port);
+                }
+            }
             let _ = session
                 .transport
                 .close("host shutting down", deadline.as_instant())
                 .await;
-            if let Some(port) = self.virtual_display_port.as_deref() {
-                let _ = session.display_slots.restore_all_for_session(port);
-            }
         }
 
-        if let Some(port) = self.virtual_display_port.as_ref() {
-            port.restore_all()?;
-        }
+        let restore_all_res = {
+            let _vdd_guard = self
+                .virtual_display_op_lock
+                .lock()
+                .expect("virtual display op mutex poisoned");
+            self.virtual_display_port
+                .as_ref()
+                .map_or(Ok(()), |port| port.restore_all())
+        };
+        restore_all_res?;
         Ok(())
     }
 }

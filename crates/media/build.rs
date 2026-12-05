@@ -8,10 +8,12 @@ fn main() {
     compile_macos_bridge_if_needed();
 }
 
-/// 在 macOS 宿主构建 macOS 目标时通过 `cc` 以 ARC 模式编译 Objective-C 桥接并声明系统框架链接。
+/// 在启用 `desktop` 特性且以 macOS 为目标构建时，通过 `cc` 以 ARC 模式编译 Objective-C 桥接并声明系统框架链接。
 #[cfg(target_os = "macos")]
 fn compile_macos_bridge_if_needed() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
+        || std::env::var_os("CARGO_FEATURE_DESKTOP").is_none()
+    {
         return;
     }
     cc::Build::new()

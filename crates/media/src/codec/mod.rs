@@ -1,62 +1,73 @@
 //! 视频编解码器策略模块与工厂：优先实例化硬件低延迟编解码器，失败时透明优雅降级至 OpenH264。
+//! 非桌面（`--no-default-features`）模式下仅导出 100% 纯 Rust 的 `annex_b` 比特流与参数集缓存引擎。
 //!
 //! @author kongweiguang
 
 pub mod annex_b;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux_probe;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod mac_vt_dec;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod mac_vt_enc;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod mac_vt_ffi;
+#[cfg(feature = "desktop")]
 pub mod mac_vt_policy;
+#[cfg(feature = "desktop")]
 pub mod probe;
+#[cfg(feature = "desktop")]
 pub mod sw_openh264;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_d3d11_shader;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_d3d11_vp;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_mf_common;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_mf_d3d;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_mf_dec;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_mf_enc;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_mf_enc_vram;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_mf_probe;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_mf_tuning;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_nvenc_config;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_nvenc_ffi;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_nvenc_native;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 mod win_nvenc_surface;
 
+pub use annex_b::{
+    ANNEX_B_START_CODE, AccessUnitSummary, AnnexBNal, ParameterSetCache, ParameterSetUpdate,
+};
+#[cfg(feature = "desktop")]
 use nndesk_application::{
     AppError,
     ports::media::{EncoderConfig, VideoDecoder, VideoEncoder},
 };
+#[cfg(feature = "desktop")]
 use nndesk_domain::VideoCodecKind;
-#[cfg(any(windows, target_os = "macos"))]
-use tracing::{info, warn};
-
+#[cfg(feature = "desktop")]
 pub use probe::{
     CodecBackendKind, CodecDescriptor, CodecProbeReport, build_capabilities_from_descriptors,
     probe_local_codecs,
 };
+#[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
+use tracing::{info, warn};
 
 /// 视频编码器工厂：硬件优先（NVENC / VideoToolbox / AMF / QSV）并支持按需透明回退到 OpenH264 软编。
+#[cfg(feature = "desktop")]
 pub struct EncoderFactory;
 
+#[cfg(feature = "desktop")]
 impl EncoderFactory {
     /// 创建最佳可用编码器；`prefer_hardware` 为 `true` 时优先尝试平台原生硬件编码器，失败则对 H.264 优雅回退软编。
     pub fn create(
@@ -138,8 +149,10 @@ impl EncoderFactory {
 }
 
 /// 视频解码器工厂：平台原生硬件解码优先并支持透明回退到 OpenH264 软解。
+#[cfg(feature = "desktop")]
 pub struct DecoderFactory;
 
+#[cfg(feature = "desktop")]
 impl DecoderFactory {
     /// 创建最佳可用解码器；`prefer_hardware` 为 `true` 时优先尝试平台原生硬件解码器，失败则对 H.264 回退软解。
     pub fn create(
@@ -175,7 +188,7 @@ impl DecoderFactory {
                         name = vt.friendly_name(),
                         "已启用 macOS Apple VideoToolbox 硬件视频解码器"
                     );
-                    return Ok((CodecBackendKind::VideoToolbox, Box::new(vt)));
+                    return Ok((backend, Box::new(vt)));
                 }
                 Err(err) => {
                     warn!(

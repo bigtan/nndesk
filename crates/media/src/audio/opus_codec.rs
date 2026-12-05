@@ -12,10 +12,9 @@ use std::num::NonZeroU32;
 use nndesk_application::AppError;
 use opus1::{Application, Bitrate, Channels, InbandFec, OpusDecoder, OpusEncoder, SampleRate};
 
-use crate::audio::{
-    STREAM_AUDIO_SAMPLE_RATE, decode_pcm16_le_to_f32, jitter_buffer::JitterPacketDecoder,
-    samples_per_frame,
-};
+use crate::audio::jitter_buffer::JitterPacketDecoder;
+#[cfg(feature = "desktop")]
+use crate::audio::{STREAM_AUDIO_SAMPLE_RATE, decode_pcm16_le_to_f32, samples_per_frame};
 
 /// 真 Opus 超低延迟标准帧长（10 ms = 480 samples/ch @ 48kHz）。
 pub const OPUS_AUDIO_FRAME_MS: u8 = 10;
@@ -278,11 +277,13 @@ impl JitterPacketDecoder for OpusAudioDecoder {
 }
 
 /// 播放器自适应载荷解码器：主路径走真 Opus FEC/PLC 解码，同时兼容本地单元测试直接注入的定长裸 PCM16 帧。
+#[cfg(feature = "desktop")]
 pub(crate) struct PlayerPacketDecoder {
     opus: OpusAudioDecoder,
     pcm_mono_scratch: Vec<f32>,
 }
 
+#[cfg(feature = "desktop")]
 impl PlayerPacketDecoder {
     /// 创建输出固定为 48kHz 双声道的播放器解码器（单声道 `MicAudio` Opus 包由 `opus1` 原生扩混至双声道）。
     pub fn new_stereo() -> Result<Self, AppError> {
@@ -293,6 +294,7 @@ impl PlayerPacketDecoder {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl JitterPacketDecoder for PlayerPacketDecoder {
     fn decode_packet(&mut self, payload: &[u8], out: &mut Vec<f32>) -> Result<(), AppError> {
         // 仅当载荷字节数严格等于 5ms 48kHz 裸 PCM16 测试帧（960B 双声道）时按裸 PCM16 解包；

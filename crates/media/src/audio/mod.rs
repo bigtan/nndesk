@@ -1,35 +1,43 @@
 //! 超低延迟音频子系统：
 //! - 真 Opus 10ms（`RestrictedLowDelay` + In-band FEC + 原生 PLC）编解码；
-//! - Windows WASAPI Process Loopback（排除本进程树）+ 静默保活 + 10ms 静音防断流；
-//! - 跨回调有状态相位连续重采样器（`StatefulResampler`）；
+//! - 跨回调有状态相位连续重采样器（`StatefulResampler`）与无锁 SPSC 环形缓冲（`LockFreeAudioRingBuffer`）；
 //! - 自适应抗抖动缓冲（`20ms` 预缓冲 / `60ms` 裁剪）与强制 `5ms`（240 samples/ch）线性交叉淡化防爆音；
-//! - 主控端麦克风纯 Rust WebRTC AEC3（`sonora` + `sonora-aec3`）实时回声消除与音频设备热切换。
+//! - 桌面特性（`desktop`）下进一步启用 Windows WASAPI Process Loopback、CPAL 流管理与纯 Rust WebRTC AEC3。
 //!
 //! @author kongweiguang
 
+#[cfg(feature = "desktop")]
 pub mod aec;
+#[cfg(feature = "desktop")]
 pub mod capture;
+#[cfg(feature = "desktop")]
 pub(crate) mod cpal_stream;
+#[cfg(feature = "desktop")]
 pub mod devices;
 pub mod jitter_buffer;
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux_audio;
+#[cfg(feature = "desktop")]
 pub mod mac_coreaudio_tap;
+#[cfg(feature = "desktop")]
 pub mod mic;
 pub mod opus_codec;
+#[cfg(feature = "desktop")]
 pub mod player;
 pub mod resampler;
 pub mod ring_buffer;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_wasapi_activate;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_wasapi_keepalive;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_wasapi_loopback;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_wasapi_notify;
 
+#[cfg(feature = "desktop")]
 pub use aec::{AudioRenderReferenceTap, MicrophoneAecProcessor, default_playback_reference_tap};
+#[cfg(feature = "desktop")]
 pub use devices::{
     AudioDeviceBrief, AudioDeviceInfo, deduplicate_audio_devices, enumerate_audio_input_devices,
     enumerate_audio_output_devices, is_virtual_mic_render_endpoint_name,
@@ -40,6 +48,7 @@ pub use jitter_buffer::{
     AdaptiveJitterBuffer, DECLICK_CROSSFADE_MS, DEFAULT_MAX_BUFFER_MS, DEFAULT_PREBUFFER_MS,
     DEFAULT_TRIM_TARGET_MS, JitterBufferStats, JitterPacketDecoder,
 };
+#[cfg(feature = "desktop")]
 pub use mic::CpalMicrophoneCapturer;
 pub use opus_codec::{
     MAX_OPUS_PACKET_BYTES, OPUS_AUDIO_FRAME_MS, OPUS_FRAME_SAMPLES_PER_CHANNEL,
@@ -58,6 +67,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "desktop")]
 use cpal::traits::HostTrait;
 use nndesk_application::{AppError, ports::media::AudioFrame};
 
@@ -65,6 +75,7 @@ use nndesk_application::{AppError, ports::media::AudioFrame};
 ///
 /// 安全约束：Windows 下仅检查默认输出设备或已安装的虚拟扬声器输出设备，
 /// **严禁将 `default_input_device()`（物理麦克风）视作系统音频环回端点**，防止无音箱主机误启偷采麦克风。
+#[cfg(feature = "desktop")]
 pub fn has_audio_capture_endpoint() -> bool {
     #[cfg(windows)]
     {
@@ -86,6 +97,7 @@ pub fn has_audio_capture_endpoint() -> bool {
 }
 
 /// 探测本机是否存在可用于远程声音播放的输出音频端点。
+#[cfg(feature = "desktop")]
 pub fn has_audio_playback_endpoint() -> bool {
     let host = cpal::default_host();
     host.default_output_device().is_some() || !enumerate_audio_output_devices().is_empty()
@@ -179,6 +191,7 @@ impl AudioHotRebindTracker {
 }
 
 /// 判断 `cpal::Error` 是否代表底层音频端点失效/拔出（含 `AUDCLNT_E_DEVICE_INVALIDATED`）。
+#[cfg(feature = "desktop")]
 pub fn is_stream_device_invalidated(err: &cpal::Error) -> bool {
     if err.kind() == cpal::ErrorKind::DeviceNotAvailable {
         return true;

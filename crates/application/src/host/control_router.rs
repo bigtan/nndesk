@@ -1,4 +1,4 @@
-//! 被控端已建链会话可靠控制消息路由：执行 `FullControl` 权限门禁、多槽位虚拟屏挂载/单独拔除与单连接多屏订阅。
+//! 被控端已建链会话可靠控制消息路由：执行 `FullControl` 权限门禁、跨会话槽位归属校验的多槽位虚拟屏挂载/拔除与单连接多屏订阅。
 //!
 //! @author kongweiguang
 
@@ -11,49 +11,60 @@ use crate::{
         auth::{apply_software_codec_clamp, negotiate_stream_for_display},
         display_slots::AUTO_VIRTUAL_DISPLAY_SLOT,
         host_orchestrator::{ActiveHostSession, HostSessionOrchestrator},
+        slot_ownership::purge_detached_virtual_displays,
     },
     ports::media::{InputInjector, VirtualDisplaySpec},
 };
 
 impl HostSessionOrchestrator {
-    /// 处理已建链会话的可靠控制消息：严格拦截 `ViewOnly` 修改指令，支持多槽位虚拟屏挂载/单独拔除与多屏订阅。
+    /// 处理已建链会话的可靠控制消息：严格拦截 `ViewOnly` 修改指令，支持受归属表保护的多槽位虚拟屏挂载/单独拔除与多屏订阅。
     pub fn handle_control_message(
         &self,
         session_id: SessionId,
         message: &ControlMessage,
         input_injector: &mut dyn InputInjector,
     ) -> Result<(), AppError> {
-        let mut guard = self.state.lock().expect("host state mutex poisoned");
         if matches!(message, ControlMessage::SessionClosing { .. }) {
-            let Some(mut removed) = guard.sessions.remove(&session_id) else {
+            let removed = {
+                let mut guard = self.state.lock().expect("host state mutex poisoned");
+                guard.sessions.remove(&session_id)
+            };
+            let Some(mut removed) = removed else {
                 return Ok(());
             };
-            drop(guard);
             if removed.record.granted_mode == AccessMode::FullControl {
                 let _ = input_injector.release_all_modifiers();
             }
-            if let Some(port) = self.virtual_display_port.as_deref() {
-                removed.display_slots.restore_all_for_session(port)?;
-            }
+            self.restore_session_owned_displays(session_id, &mut removed.display_slots)?;
             return Ok(());
         }
 
-        let physical_display_count = guard
+        // 涉及虚拟显示器硬件槽位的消息统一先获取 `virtual_display_op_lock`，严格遵守 `virtual_display_op_lock -> state` 单向锁序。
+        let _vdd_guard = matches!(
+            message,
+            ControlMessage::AttachVirtualDisplay { .. }
+                | ControlMessage::DetachVirtualDisplay { .. }
+                | ControlMessage::RequestVirtualDisplay { .. }
+                | ControlMessage::RestoreDisplays
+        )
+        .then(|| {
+            self.virtual_display_op_lock
+                .lock()
+                .expect("virtual display op mutex poisoned")
+        });
+
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let state = &mut *guard;
+        let physical_display_count = state
             .config
             .displays
             .iter()
             .filter(|d| !d.is_virtual)
             .count();
-        let host_caps = guard.config.capabilities.clone();
-        let displays_snapshot = guard.config.displays.clone();
-        let fallback_primary_id = displays_snapshot
-            .iter()
-            .find(|d| d.is_primary && !d.is_virtual)
-            .or_else(|| displays_snapshot.iter().find(|d| !d.is_virtual))
-            .or_else(|| displays_snapshot.first())
-            .map_or(0, |d| d.id);
+        let host_caps = state.config.capabilities.clone();
+        let displays_snapshot = state.config.displays.clone();
 
-        let entry = guard
+        let entry = state
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
@@ -120,12 +131,22 @@ impl HostSessionOrchestrator {
                 let port = self.virtual_display_port.as_deref().ok_or_else(|| {
                     AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned())
                 })?;
+                let resolved_slot = state.slot_registry.resolve_slot_for_session(
+                    &entry.display_slots,
+                    session_id,
+                    *slot,
+                    *mode,
+                )?;
+                let other_virtual_count = state
+                    .slot_registry
+                    .occupied_slots_excluding(session_id)
+                    .len();
                 let hz = u16::try_from((*refresh_hz).clamp(1, u32::from(u16::MAX))).unwrap_or(60);
                 let handle = entry.display_slots.attach_virtual_display(
                     port,
-                    physical_display_count,
+                    physical_display_count.saturating_add(other_virtual_count),
                     VirtualDisplaySpec {
-                        slot: *slot,
+                        slot: resolved_slot,
                         width: *width,
                         height: *height,
                         refresh_hz: hz,
@@ -133,6 +154,7 @@ impl HostSessionOrchestrator {
                         mode: *mode,
                     },
                 )?;
+                state.slot_registry.record_attached(session_id, &handle);
                 entry.record.active_display_id = handle.display_id;
                 recompute_session_negotiation(
                     entry,
@@ -148,9 +170,19 @@ impl HostSessionOrchestrator {
                 let port = self.virtual_display_port.as_deref().ok_or_else(|| {
                     AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned())
                 })?;
-                entry
+                let removed = entry
                     .display_slots
                     .detach_by_display_id(port, *display_id)?;
+                state
+                    .slot_registry
+                    .release_detached_handle(session_id, &removed);
+                purge_detached_virtual_displays(
+                    &mut state.config.displays,
+                    &state.last_physical_displays,
+                    &[*display_id],
+                );
+                let updated_displays = state.config.displays.clone();
+                let fallback_primary_id = resolve_fallback_primary_id(&updated_displays);
                 entry.record.subscribed_displays =
                     entry.display_slots.subscribed_displays().clone();
                 if entry.record.active_display_id == *display_id {
@@ -159,13 +191,7 @@ impl HostSessionOrchestrator {
                         .active_handles()
                         .last()
                         .map_or(fallback_primary_id, |h| h.display_id);
-                    recompute_session_negotiation(
-                        entry,
-                        None,
-                        &host_caps,
-                        &displays_snapshot,
-                        None,
-                    );
+                    recompute_session_negotiation(entry, None, &host_caps, &updated_displays, None);
                 }
                 Ok(())
             }
@@ -179,16 +205,26 @@ impl HostSessionOrchestrator {
                 let port = self.virtual_display_port.as_deref().ok_or_else(|| {
                     AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned())
                 })?;
-                let (slot, mode) = if *make_primary {
+                let (requested_slot, mode) = if *make_primary {
                     (0, VirtualDisplayMode::SuperScreenExclusive)
                 } else {
                     (AUTO_VIRTUAL_DISPLAY_SLOT, VirtualDisplayMode::Extend)
                 };
+                let resolved_slot = state.slot_registry.resolve_slot_for_session(
+                    &entry.display_slots,
+                    session_id,
+                    requested_slot,
+                    mode,
+                )?;
+                let other_virtual_count = state
+                    .slot_registry
+                    .occupied_slots_excluding(session_id)
+                    .len();
                 let handle = entry.display_slots.attach_virtual_display(
                     port,
-                    physical_display_count,
+                    physical_display_count.saturating_add(other_virtual_count),
                     VirtualDisplaySpec {
-                        slot,
+                        slot: resolved_slot,
                         width: *width,
                         height: *height,
                         refresh_hz: *refresh_hz,
@@ -196,6 +232,7 @@ impl HostSessionOrchestrator {
                         mode,
                     },
                 )?;
+                state.slot_registry.record_attached(session_id, &handle);
                 entry.record.active_display_id = handle.display_id;
                 recompute_session_negotiation(
                     entry,
@@ -209,17 +246,33 @@ impl HostSessionOrchestrator {
             ControlMessage::RestoreDisplays => {
                 require_full_control(entry.record.granted_mode, "还原远端显示器拓扑")?;
                 if let Some(port) = self.virtual_display_port.as_deref() {
-                    entry.display_slots.restore_all_for_session(port)?;
+                    let owned_handles = state
+                        .slot_registry
+                        .claim_owned_handles_for_teardown(session_id, &mut entry.display_slots);
+                    let detached_ids: Vec<u16> =
+                        owned_handles.iter().map(|h| h.display_id).collect();
+                    let mut first_error: Option<AppError> = None;
+                    for handle in &owned_handles {
+                        match port.restore_physical_topology(handle) {
+                            Ok(()) | Err(AppError::NotFound(_)) => {}
+                            Err(err) if first_error.is_none() => first_error = Some(err),
+                            Err(_) => {}
+                        }
+                    }
+                    purge_detached_virtual_displays(
+                        &mut state.config.displays,
+                        &state.last_physical_displays,
+                        &detached_ids,
+                    );
+                    let updated_displays = state.config.displays.clone();
+                    let fallback_primary_id = resolve_fallback_primary_id(&updated_displays);
                     entry.record.subscribed_displays =
                         entry.display_slots.subscribed_displays().clone();
                     entry.record.active_display_id = fallback_primary_id;
-                    recompute_session_negotiation(
-                        entry,
-                        None,
-                        &host_caps,
-                        &displays_snapshot,
-                        None,
-                    );
+                    recompute_session_negotiation(entry, None, &host_caps, &updated_displays, None);
+                    if let Some(err) = first_error {
+                        return Err(err);
+                    }
                 }
                 Ok(())
             }
@@ -267,6 +320,16 @@ impl HostSessionOrchestrator {
             _ => Ok(()),
         }
     }
+}
+
+/// 从最新拓扑快照中挑选物理主屏（或首块物理屏）作为卸载虚拟屏后的安全回落目标。
+fn resolve_fallback_primary_id(displays: &[DisplayDescriptor]) -> u16 {
+    displays
+        .iter()
+        .find(|d| d.is_primary && !d.is_virtual)
+        .or_else(|| displays.iter().find(|d| !d.is_virtual))
+        .or_else(|| displays.first())
+        .map_or(0, |d| d.id)
 }
 
 /// 统一重算并写回会话权威 `StreamNegotiation`：保证切屏/挂载虚拟屏后 `negotiated.display_id`

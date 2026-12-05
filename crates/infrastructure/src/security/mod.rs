@@ -4,14 +4,17 @@
 
 pub mod identity;
 pub mod key_provider;
+pub mod passphrase_key;
 pub mod vault;
 
 pub use identity::{
     Argon2Params, NODE_IDENTITY_SEED_KEY, NodeIdentityStore, UNATTENDED_PASSWORD_HASH_KEY,
     UnattendedPasswordStore, hash_password_argon2id, seed_fingerprint, verify_password_argon2id,
 };
+#[cfg(feature = "desktop")]
+pub use key_provider::SystemKeyringMasterKeyProvider;
 pub use key_provider::{
     HybridMasterKeyProvider, LocalSealedKeyFileProvider, MasterKeyProvider,
-    MemoryMasterKeyProvider, PassphraseKeyFileProvider, SystemKeyringMasterKeyProvider,
+    MemoryMasterKeyProvider, PassphraseKeyFileProvider,
 };
 pub use vault::{EncryptedSecretVault, VAULT_SCHEMA_VERSION};

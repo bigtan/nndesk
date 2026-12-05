@@ -5,13 +5,8 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use nndesk_domain::{
-    AccessDecision, AccessMode, EndpointIdentity, PinRotationPolicy, SessionId, StreamProfile,
-};
-use nndesk_protocol::{
-    AuthMethod, CodecCapabilities, ControlMessage, DisplayDescriptor, HostPlatformCapabilities,
-    PROTOCOL_VERSION,
-};
+use nndesk_domain::{AccessDecision, AccessMode, EndpointIdentity, PinRotationPolicy, SessionId};
+use nndesk_protocol::{AuthMethod, ControlMessage, PROTOCOL_VERSION};
 
 use crate::{
     error::AppError,
@@ -133,16 +128,28 @@ impl HostSessionOrchestrator {
             return Err(AppError::AuthFailed("凭据错误或临时 PIN 已过期".to_owned()));
         }
 
-        let AuthBootstrapOutcome {
-            granted_mode,
-            displays,
-            host_caps,
-            default_profile,
-            host_os,
-            host_name,
-            platform_capabilities,
-            ..
-        } = bootstrap;
+        let granted_mode = bootstrap.granted_mode;
+        let is_video_session = !hello.capabilities.supported_codecs.is_empty();
+
+        // 在新连接鉴权通过后、采样拓扑与流协商前，先行顶替同一 `peer_endpoint` 残留的旧视频会话：
+        // 同步还原旧会话持有的虚拟屏槽位并清洗缓存拓扑，随后以 200ms 有界预算关闭黑洞旧连接，
+        // 彻底根治切网重连（QUIC 20s idle timeout 前）虚拟屏泄漏、旧虚拟屏拓扑污染与新握手阻塞。
+        if is_video_session {
+            self.supersede_same_peer_video_sessions(&peer_id, deadline)
+                .await;
+        }
+
+        let (displays, host_caps, default_profile, host_os, host_name, platform_capabilities) = {
+            let guard = self.state.lock().expect("host state mutex poisoned");
+            (
+                guard.config.displays.clone(),
+                guard.config.capabilities.clone(),
+                guard.config.default_profile.clone(),
+                guard.config.host_os,
+                guard.config.host_name.clone(),
+                guard.platform_capabilities.clone(),
+            )
+        };
 
         send_control_with_deadline(
             &transport,
@@ -193,6 +200,11 @@ impl HostSessionOrchestrator {
         )
         .await?;
 
+        if is_video_session {
+            self.supersede_same_peer_video_sessions(&peer_id, deadline)
+                .await;
+        }
+
         let display_slots = SessionVirtualDisplaySlots::with_primary_subscription(
             negotiated.display_id,
             requested_profile.clone(),
@@ -217,51 +229,16 @@ impl HostSessionOrchestrator {
             accepted_at: now,
         };
 
-        let is_desktop_session = !record.peer_capabilities.supported_codecs.is_empty();
-        let evicted_transports: Vec<Arc<dyn PeerTransport>> = {
-            let mut guard = self.state.lock().expect("host state mutex poisoned");
-            let stale_same_peer_ids: Vec<SessionId> = if is_desktop_session {
-                guard
-                    .sessions
-                    .iter()
-                    .filter(|(_, existing)| {
-                        existing.record.peer_endpoint == record.peer_endpoint
-                            && !existing
-                                .record
-                                .peer_capabilities
-                                .supported_codecs
-                                .is_empty()
-                    })
-                    .map(|(sid, _)| *sid)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let mut evicted = Vec::with_capacity(stale_same_peer_ids.len());
-            for sid in stale_same_peer_ids {
-                if let Some(old) = guard.sessions.remove(&sid) {
-                    evicted.push(old.transport);
-                }
-            }
-            guard.sessions.insert(
-                record.session_id,
-                ActiveHostSession {
-                    record: record.clone(),
-                    transport,
-                    display_slots,
-                    prefer_hardware_codec: true,
-                },
-            );
-            evicted
-        };
-        for old_transport in evicted_transports {
-            let _ = old_transport
-                .close(
-                    "superseded by newer desktop session from same peer",
-                    deadline.as_instant(),
-                )
-                .await;
-        }
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        guard.sessions.insert(
+            record.session_id,
+            ActiveHostSession {
+                record: record.clone(),
+                transport,
+                display_slots,
+                prefer_hardware_codec: true,
+            },
+        );
         Ok(record)
     }
 
@@ -289,12 +266,6 @@ impl HostSessionOrchestrator {
             AuthBootstrapOutcome {
                 verified: false,
                 granted_mode: AccessMode::ViewOnly,
-                displays: Vec::new(),
-                host_caps: guard.config.capabilities.clone(),
-                default_profile: guard.config.default_profile.clone(),
-                host_os: guard.config.host_os,
-                host_name: guard.config.host_name.clone(),
-                platform_capabilities: guard.platform_capabilities.clone(),
             }
         } else {
             guard.brute_force.record_success(input.peer_id);
@@ -315,12 +286,6 @@ impl HostSessionOrchestrator {
             AuthBootstrapOutcome {
                 verified: true,
                 granted_mode: granted,
-                displays: guard.config.displays.clone(),
-                host_caps: guard.config.capabilities.clone(),
-                default_profile: guard.config.default_profile.clone(),
-                host_os: guard.config.host_os,
-                host_name: guard.config.host_name.clone(),
-                platform_capabilities: guard.platform_capabilities.clone(),
             }
         }
     }
@@ -339,12 +304,6 @@ struct VerifyBootstrapInput<'a> {
 struct AuthBootstrapOutcome {
     verified: bool,
     granted_mode: AccessMode,
-    displays: Vec<DisplayDescriptor>,
-    host_caps: CodecCapabilities,
-    default_profile: StreamProfile,
-    host_os: nndesk_domain::DeviceOs,
-    host_name: String,
-    platform_capabilities: HostPlatformCapabilities,
 }
 
 /// 在截止时间内尽力向客户端下发可读中文拒绝原因并优雅关闭传输。

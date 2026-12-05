@@ -60,6 +60,33 @@ impl SessionVirtualDisplaySlots {
         self.super_screen.is_some()
     }
 
+    /// 判断本会话是否已占用指定的扩展虚拟屏槽位。
+    pub(crate) fn has_extend_slot(&self, slot: u8) -> bool {
+        self.extend_slots.contains_key(&slot)
+    }
+
+    /// 摘出本会话持有的超级屏与逆序扩展屏句柄并同步清理对应分窗订阅，供编排器按全局归属表执行安全还原。
+    pub(crate) fn take_all_handles_for_teardown(
+        &mut self,
+    ) -> (
+        Option<VirtualDisplayHandle>,
+        Vec<(u8, VirtualDisplayHandle)>,
+    ) {
+        let super_handle = self.super_screen.take();
+        if let Some(ref handle) = super_handle {
+            self.subscribed_displays.remove(&handle.display_id);
+        }
+        let slots_desc: Vec<u8> = self.extend_slots.keys().copied().rev().collect();
+        let mut extend_handles = Vec::with_capacity(slots_desc.len());
+        for slot in slots_desc {
+            if let Some(handle) = self.extend_slots.remove(&slot) {
+                self.subscribed_displays.remove(&handle.display_id);
+                extend_handles.push((slot, handle));
+            }
+        }
+        (super_handle, extend_handles)
+    }
+
     /// 返回当前单会话内所有已订阅的 `(display_id -> StreamProfile)` 映射快照。
     pub fn subscribed_displays(&self) -> &BTreeMap<u16, StreamProfile> {
         &self.subscribed_displays

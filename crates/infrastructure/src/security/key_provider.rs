@@ -1,4 +1,4 @@
-//! 主密钥提供者抽象及多后端实现：系统密钥环优先、口令派生加密文件、本地受限文件与测试内存后端。
+//! 主密钥提供者抽象及多后端实现：系统密钥环优先（`desktop` 特性）、口令派生加密文件、本地受限文件与测试内存后端。
 //!
 //! @author kongweiguang
 
@@ -9,16 +9,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, KeyInit, Payload},
-};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+pub use crate::security::passphrase_key::PassphraseKeyFileProvider;
 use crate::{
     error::InfraError,
     storage::atomic::{atomic_write_secret_file, ensure_regular_or_missing},
@@ -27,19 +23,17 @@ use crate::{
 /// 主密钥固定字节长度（256 bit）。
 pub(crate) const MASTER_KEY_BYTES: usize = 32;
 
-const VAULT_KEY_SCHEMA_VERSION: u32 = 1;
-const VAULT_ALGORITHM: &str = "xchacha20poly1305";
-const KEYRING_SERVICE_NAME: &str = "com.nndesk.secret-vault";
-const KEYRING_ACCOUNT_NAME: &str = "master-key-v1";
-const XNONCE_BYTES: usize = 24;
-const SALT_BYTES: usize = 16;
-const MAX_KEY_FILE_BYTES: u64 = 128 * 1024;
-const MAX_KDF_MEMORY_KIB: u32 = 256 * 1024;
-const MAX_KDF_ITERATIONS: u32 = 32;
-const MAX_KDF_PARALLELISM: u32 = 16;
-const KEY_WRAP_AAD: &[u8] = b"nndesk:master-key-wrap:v1";
+/// 本地主密钥文件当前 schema 版本号。
+pub(crate) const VAULT_KEY_SCHEMA_VERSION: u32 = 1;
 
-/// 主密钥存储后端抽象：支持系统密钥环优先、口令派生加密文件、本地受限文件及测试内存隔离实现。
+const VAULT_ALGORITHM: &str = "xchacha20poly1305";
+#[cfg(feature = "desktop")]
+const KEYRING_SERVICE_NAME: &str = "com.nndesk.secret-vault";
+#[cfg(feature = "desktop")]
+const KEYRING_ACCOUNT_NAME: &str = "master-key-v1";
+const MAX_KEY_FILE_BYTES: u64 = 128 * 1024;
+
+/// 主密钥存储后端抽象：支持系统密钥环优先、移动端硬件 Keystore 封装、口令派生加密文件、本地受限文件及测试内存隔离实现。
 pub trait MasterKeyProvider: Send + Sync {
     /// 读取已持久化的 32 字节主密钥；尚未初始化时返回 `Ok(None)`。
     fn load_master_key(&self) -> Result<Option<Zeroizing<[u8; MASTER_KEY_BYTES]>>, InfraError>;
@@ -54,13 +48,15 @@ pub trait MasterKeyProvider: Send + Sync {
     fn provider_name(&self) -> &'static str;
 }
 
-/// 基于 `keyring 4.2.0` 的操作系统密钥环主密钥后端（Windows Credential Manager / macOS Keychain / Linux Secret Service）。
+/// 基于 `keyring 4.2.0` 的桌面操作系统密钥环主密钥后端（Windows Credential Manager / macOS Keychain / Linux Secret Service）。
+#[cfg(feature = "desktop")]
 #[derive(Clone, Debug)]
 pub struct SystemKeyringMasterKeyProvider {
     service: String,
     account: String,
 }
 
+#[cfg(feature = "desktop")]
 impl SystemKeyringMasterKeyProvider {
     /// 使用 NNDesk 默认服务名与账号标识创建系统密钥环后端。
     pub fn default_nndesk() -> Self {
@@ -83,6 +79,7 @@ impl SystemKeyringMasterKeyProvider {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl MasterKeyProvider for SystemKeyringMasterKeyProvider {
     /// 从系统密钥环读取 32 字节主密钥并立即装入 `Zeroizing` 容器。
     fn load_master_key(&self) -> Result<Option<Zeroizing<[u8; MASTER_KEY_BYTES]>>, InfraError> {
@@ -118,12 +115,13 @@ impl MasterKeyProvider for SystemKeyringMasterKeyProvider {
         }
     }
 
+    /// 返回操作系统密钥环后端的脱敏标识名。
     fn provider_name(&self) -> &'static str {
         "os-keyring"
     }
 }
 
-/// 本地文件主密钥后端（用于无桌面密钥环的纯服务环境降级）；文件以 `0o600` 原子写入。
+/// 本地文件主密钥后端（用于无桌面密钥环的纯服务环境或应用沙箱降级）；文件在 Unix/Android 上以 `0o600` 原子写入。
 #[derive(Clone, Debug)]
 pub struct LocalSealedKeyFileProvider {
     key_path: PathBuf,
@@ -198,210 +196,27 @@ impl MasterKeyProvider for LocalSealedKeyFileProvider {
         }
     }
 
+    /// 返回本地受限主密钥文件后端的脱敏标识名。
     fn provider_name(&self) -> &'static str {
         "local-key-file"
     }
 }
 
-/// 口令派生加密主密钥文件后端：使用 Argon2id 派生包装密钥，再以 XChaCha20-Poly1305 加密封装主密钥落盘。
-pub struct PassphraseKeyFileProvider {
-    key_path: PathBuf,
-    passphrase: Zeroizing<Vec<u8>>,
-    memory_kib: u32,
-    iterations: u32,
-    parallelism: u32,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WrappedKeyFileDto {
-    schema_version: u32,
-    kdf: String,
-    memory_kib: u32,
-    iterations: u32,
-    parallelism: u32,
-    salt_b64: String,
-    nonce_b64: String,
-    wrapped_key_b64: String,
-}
-
-impl PassphraseKeyFileProvider {
-    /// 构造口令保护的加密主密钥文件后端，默认采用 OWASP 推荐 Argon2id 参数。
-    pub fn new(
-        key_path: impl Into<PathBuf>,
-        passphrase: impl AsRef<[u8]>,
-    ) -> Result<Self, InfraError> {
-        Self::with_params(key_path, passphrase, 19_456, 2, 1)
-    }
-
-    /// 允许按场景配置 Argon2id 参数（须满足安全下限）构造口令保护主密钥后端。
-    pub fn with_params(
-        key_path: impl Into<PathBuf>,
-        passphrase: impl AsRef<[u8]>,
-        memory_kib: u32,
-        iterations: u32,
-        parallelism: u32,
-    ) -> Result<Self, InfraError> {
-        if passphrase.as_ref().is_empty() {
-            return Err(InfraError::invalid_input(
-                "passphrase",
-                "加密保险库口令不能为空",
-            ));
-        }
-        validate_kdf_params(memory_kib, iterations, parallelism)?;
-        Ok(Self {
-            key_path: key_path.into(),
-            passphrase: Zeroizing::new(passphrase.as_ref().to_vec()),
-            memory_kib,
-            iterations,
-            parallelism,
-        })
-    }
-}
-
-impl MasterKeyProvider for PassphraseKeyFileProvider {
-    /// 使用 Argon2id 重新派生包装密钥并解封本地加密主密钥文件；口令错误时返回 `VaultKeyMismatch`。
-    fn load_master_key(&self) -> Result<Option<Zeroizing<[u8; MASTER_KEY_BYTES]>>, InfraError> {
-        let Some(raw) = read_bounded_key_file(&self.key_path)? else {
-            return Ok(None);
-        };
-        let dto: WrappedKeyFileDto =
-            toml::from_str(&raw).map_err(|_| InfraError::VaultCorrupt {
-                reason: "口令保护主密钥文件格式损坏".to_owned(),
-            })?;
-        if dto.schema_version != VAULT_KEY_SCHEMA_VERSION || dto.kdf != "argon2id-v19" {
-            return Err(InfraError::VaultCorrupt {
-                reason: "不支持的口令保护主密钥版本或 KDF".to_owned(),
-            });
-        }
-        let salt = BASE64
-            .decode(&dto.salt_b64)
-            .map_err(|_| InfraError::VaultCorrupt {
-                reason: "主密钥盐值 Base64 无效".to_owned(),
-            })?;
-        let nonce_bytes = BASE64
-            .decode(&dto.nonce_b64)
-            .map_err(|_| InfraError::VaultCorrupt {
-                reason: "主密钥 nonce Base64 无效".to_owned(),
-            })?;
-        let nonce: [u8; XNONCE_BYTES] =
-            nonce_bytes
-                .try_into()
-                .map_err(|_| InfraError::VaultCorrupt {
-                    reason: "主密钥 nonce 长度无效".to_owned(),
-                })?;
-        let wrapped =
-            BASE64
-                .decode(&dto.wrapped_key_b64)
-                .map_err(|_| InfraError::VaultCorrupt {
-                    reason: "主密钥密文 Base64 无效".to_owned(),
-                })?;
-
-        let kek = derive_kek_argon2id(
-            &self.passphrase,
-            &salt,
-            dto.memory_kib,
-            dto.iterations,
-            dto.parallelism,
-        )?;
-        let cipher =
-            XChaCha20Poly1305::new_from_slice(kek.as_slice()).map_err(|_| InfraError::Crypto {
-                reason: "初始化主密钥解封密码器失败".to_owned(),
-            })?;
-        let plaintext = Zeroizing::new(
-            cipher
-                .decrypt(
-                    &XNonce::from(nonce),
-                    Payload {
-                        msg: wrapped.as_slice(),
-                        aad: KEY_WRAP_AAD,
-                    },
-                )
-                .map_err(|_| InfraError::VaultKeyMismatch {
-                    reason: "口令错误或主密钥文件已被篡改".to_owned(),
-                })?,
-        );
-        Ok(Some(bytes_to_master_key(&plaintext)?))
-    }
-
-    /// 使用随机盐值与 Argon2id 派生包装密钥，将 32 字节主密钥以 XChaCha20-Poly1305 封装后原子落盘。
-    fn store_master_key(&self, key: &[u8; MASTER_KEY_BYTES]) -> Result<(), InfraError> {
-        let mut salt = [0u8; SALT_BYTES];
-        getrandom::fill(&mut salt).map_err(|err| InfraError::Crypto {
-            reason: format!("生成 KDF 随机盐值失败：{err}"),
-        })?;
-        let mut nonce = [0u8; XNONCE_BYTES];
-        getrandom::fill(&mut nonce).map_err(|err| InfraError::Crypto {
-            reason: format!("生成封装随机 nonce 失败：{err}"),
-        })?;
-        let kek = derive_kek_argon2id(
-            &self.passphrase,
-            &salt,
-            self.memory_kib,
-            self.iterations,
-            self.parallelism,
-        )?;
-        let cipher =
-            XChaCha20Poly1305::new_from_slice(kek.as_slice()).map_err(|_| InfraError::Crypto {
-                reason: "初始化主密钥封装密码器失败".to_owned(),
-            })?;
-        let wrapped = cipher
-            .encrypt(
-                &XNonce::from(nonce),
-                Payload {
-                    msg: key.as_slice(),
-                    aad: KEY_WRAP_AAD,
-                },
-            )
-            .map_err(|_| InfraError::Crypto {
-                reason: "加密封装主密钥失败".to_owned(),
-            })?;
-
-        let dto = WrappedKeyFileDto {
-            schema_version: VAULT_KEY_SCHEMA_VERSION,
-            kdf: "argon2id-v19".to_owned(),
-            memory_kib: self.memory_kib,
-            iterations: self.iterations,
-            parallelism: self.parallelism,
-            salt_b64: BASE64.encode(salt),
-            nonce_b64: BASE64.encode(nonce),
-            wrapped_key_b64: BASE64.encode(wrapped),
-        };
-        let encoded = toml::to_string_pretty(&dto).map_err(|err| InfraError::Crypto {
-            reason: format!("序列化加密主密钥文件失败：{err}"),
-        })?;
-        atomic_write_secret_file(&self.key_path, encoded.as_bytes())
-    }
-
-    /// 删除口令保护的主密钥文件。
-    fn delete_master_key(&self) -> Result<(), InfraError> {
-        match fs::remove_file(&self.key_path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(InfraError::storage_io("删除加密主密钥文件", err)),
-        }
-    }
-
-    fn provider_name(&self) -> &'static str {
-        "passphrase-wrapped-key-file"
-    }
-}
-
-/// 混合主密钥提供者：优先使用系统密钥环，仅在密钥环不可用时安全降级至本地文件后端。
+/// 混合主密钥提供者：优先使用主密钥后端（如系统密钥环或硬件 Keystore），不可用时安全降级至备用后端。
 pub struct HybridMasterKeyProvider {
     primary: Arc<dyn MasterKeyProvider>,
     fallback: Arc<dyn MasterKeyProvider>,
 }
 
 impl HybridMasterKeyProvider {
-    /// 组合主后端（系统密钥环）与降级后端（本地加密或受限密钥文件）。
+    /// 组合主后端与降级后端（如本地加密或受限密钥文件）。
     pub fn new(primary: Arc<dyn MasterKeyProvider>, fallback: Arc<dyn MasterKeyProvider>) -> Self {
         Self { primary, fallback }
     }
 }
 
 impl MasterKeyProvider for HybridMasterKeyProvider {
-    /// 优先从系统密钥环读取主密钥；若密钥环不可用或未命中则回退检查降级后端。
+    /// 优先从主后端读取主密钥；若主后端不可用或未命中则回退检查降级后端。
     fn load_master_key(&self) -> Result<Option<Zeroizing<[u8; MASTER_KEY_BYTES]>>, InfraError> {
         match self.primary.load_master_key() {
             Ok(Some(key)) => Ok(Some(key)),
@@ -411,14 +226,14 @@ impl MasterKeyProvider for HybridMasterKeyProvider {
                     primary = self.primary.provider_name(),
                     fallback = self.fallback.provider_name(),
                     error = %err,
-                    "系统密钥环读取不可用，降级检查本地主密钥后端"
+                    "主密钥主后端读取不可用，降级检查本地主密钥后端"
                 );
                 self.fallback.load_master_key()
             }
         }
     }
 
-    /// 优先写入系统密钥环；仅当密钥环不可用时降级写入本地后端。
+    /// 优先写入主后端；仅当主后端不可用时降级写入备用后端。
     fn store_master_key(&self, key: &[u8; MASTER_KEY_BYTES]) -> Result<(), InfraError> {
         match self.primary.store_master_key(key) {
             Ok(()) => Ok(()),
@@ -427,7 +242,7 @@ impl MasterKeyProvider for HybridMasterKeyProvider {
                     primary = self.primary.provider_name(),
                     fallback = self.fallback.provider_name(),
                     error = %err,
-                    "系统密钥环写入不可用，降级写入本地主密钥后端"
+                    "主密钥主后端写入不可用，降级写入本地主密钥后端"
                 );
                 self.fallback.store_master_key(key)
             }
@@ -445,12 +260,13 @@ impl MasterKeyProvider for HybridMasterKeyProvider {
             tracing::warn!(
                 primary = self.primary.provider_name(),
                 error = %primary_err,
-                "系统密钥环删除跳过（密钥环不可用或无残留条目）"
+                "主密钥主后端删除跳过（后端不可用或无残留条目）"
             );
         }
         Ok(())
     }
 
+    /// 返回混合主密钥后端的脱敏标识名。
     fn provider_name(&self) -> &'static str {
         "hybrid-keyring-with-file-fallback"
     }
@@ -477,6 +293,7 @@ impl MemoryMasterKeyProvider {
 }
 
 impl MasterKeyProvider for MemoryMasterKeyProvider {
+    /// 从内存锁读取预置或已写入的 32 字节主密钥副本。
     fn load_master_key(&self) -> Result<Option<Zeroizing<[u8; MASTER_KEY_BYTES]>>, InfraError> {
         let guard = self.key.lock().map_err(|_| InfraError::Crypto {
             reason: "内存主密钥锁已中毒".to_owned(),
@@ -484,6 +301,7 @@ impl MasterKeyProvider for MemoryMasterKeyProvider {
         Ok(guard.as_ref().map(|item| Zeroizing::new(**item)))
     }
 
+    /// 将 32 字节主密钥写入内存受保护槽位。
     fn store_master_key(&self, key: &[u8; MASTER_KEY_BYTES]) -> Result<(), InfraError> {
         let mut guard = self.key.lock().map_err(|_| InfraError::Crypto {
             reason: "内存主密钥锁已中毒".to_owned(),
@@ -492,6 +310,7 @@ impl MasterKeyProvider for MemoryMasterKeyProvider {
         Ok(())
     }
 
+    /// 清除内存中的主密钥并触发自动零化。
     fn delete_master_key(&self) -> Result<(), InfraError> {
         let mut guard = self.key.lock().map_err(|_| InfraError::Crypto {
             reason: "内存主密钥锁已中毒".to_owned(),
@@ -500,13 +319,16 @@ impl MasterKeyProvider for MemoryMasterKeyProvider {
         Ok(())
     }
 
+    /// 返回纯内存主密钥后端标识名。
     fn provider_name(&self) -> &'static str {
         "memory"
     }
 }
 
 /// 读取并校验大小受限的普通主密钥文件，防止异常超大文件或符号链接触发 OOM。
-fn read_bounded_key_file(path: &std::path::Path) -> Result<Option<Zeroizing<String>>, InfraError> {
+pub(crate) fn read_bounded_key_file(
+    path: &std::path::Path,
+) -> Result<Option<Zeroizing<String>>, InfraError> {
     ensure_regular_or_missing(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.len() > MAX_KEY_FILE_BYTES => {
@@ -528,55 +350,10 @@ fn read_bounded_key_file(path: &std::path::Path) -> Result<Option<Zeroizing<Stri
     }
 }
 
-/// 统一校验 Argon2id KDF 代价上限，防止恶意篡改密钥文件触发巨额内存分配 DoS。
-fn validate_kdf_params(
-    memory_kib: u32,
-    iterations: u32,
-    parallelism: u32,
-) -> Result<Params, InfraError> {
-    if memory_kib > MAX_KDF_MEMORY_KIB
-        || iterations > MAX_KDF_ITERATIONS
-        || parallelism > MAX_KDF_PARALLELISM
-    {
-        return Err(InfraError::VaultCorrupt {
-            reason: format!(
-                "主密钥 Argon2id 代价参数超出安全上限（m={memory_kib}, t={iterations}, p={parallelism}）"
-            ),
-        });
-    }
-    Params::new(memory_kib, iterations, parallelism, Some(MASTER_KEY_BYTES)).map_err(|err| {
-        InfraError::VaultCorrupt {
-            reason: format!("主密钥 Argon2id 参数无效：{err}"),
-        }
-    })
-}
-
-/// 使用 Argon2id v19 从口令与盐值派生 32 字节密钥封装密钥（KEK）。
-fn derive_kek_argon2id(
-    passphrase: &[u8],
-    salt: &[u8],
-    memory_kib: u32,
-    iterations: u32,
-    parallelism: u32,
-) -> Result<Zeroizing<[u8; MASTER_KEY_BYTES]>, InfraError> {
-    if salt.len() < 8 || salt.len() > 64 {
-        return Err(InfraError::VaultCorrupt {
-            reason: format!("主密钥 KDF 盐值长度非法（{} 字节）", salt.len()),
-        });
-    }
-    let params = validate_kdf_params(memory_kib, iterations, parallelism)?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut kek = Zeroizing::new([0u8; MASTER_KEY_BYTES]);
-    argon2
-        .hash_password_into(passphrase, salt, kek.as_mut_slice())
-        .map_err(|err| InfraError::Crypto {
-            reason: format!("Argon2id 密钥派生失败：{err}"),
-        })?;
-    Ok(kek)
-}
-
 /// 将原始字节切片转换为定长 32 字节受 `Zeroizing` 保护的主密钥。
-fn bytes_to_master_key(raw: &[u8]) -> Result<Zeroizing<[u8; MASTER_KEY_BYTES]>, InfraError> {
+pub(crate) fn bytes_to_master_key(
+    raw: &[u8],
+) -> Result<Zeroizing<[u8; MASTER_KEY_BYTES]>, InfraError> {
     let array: [u8; MASTER_KEY_BYTES] = raw.try_into().map_err(|_| InfraError::VaultCorrupt {
         reason: format!(
             "主密钥长度非法：期望 {MASTER_KEY_BYTES} 字节，实际 {} 字节",

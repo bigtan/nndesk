@@ -8,25 +8,41 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["desktop"]
+desktop = [
+    "dep:cpal",
+    "dep:crossbeam-channel",
+    "dep:evdev",
+    "dep:libloading",
+    "dep:openh264",
+    "dep:sonora",
+    "dep:sonora-aec3",
+    "dep:windows",
+    "dep:x11rb",
+    "dep:yuvutils-rs",
+    "dep:zbus",
+]
+
 [dependencies]
 nndesk-domain.workspace = true
 nndesk-protocol.workspace = true
 nndesk-application.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
-cpal.workspace = true
-crossbeam-channel.workspace = true
-openh264.workspace = true
+cpal = { workspace = true, optional = true }
+crossbeam-channel = { workspace = true, optional = true }
+openh264 = { workspace = true, optional = true }
 opus1.workspace = true
-sonora.workspace = true
-sonora-aec3.workspace = true
+sonora = { workspace = true, optional = true }
+sonora-aec3 = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-yuvutils-rs.workspace = true
+yuvutils-rs = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = [
+windows = { workspace = true, optional = true, features = [
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -47,11 +63,11 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-evdev.workspace = true
+evdev = { workspace = true, optional = true }
 libc.workspace = true
-libloading.workspace = true
-x11rb.workspace = true
-zbus.workspace = true
+libloading = { workspace = true, optional = true }
+x11rb = { workspace = true, optional = true }
+zbus = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true

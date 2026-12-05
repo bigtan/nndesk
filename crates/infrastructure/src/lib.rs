@@ -9,6 +9,7 @@ pub mod paths;
 pub mod platform;
 pub mod security;
 pub mod storage;
+#[cfg(feature = "desktop")]
 pub mod updater;
 
 pub use error::InfraError;
@@ -25,12 +26,13 @@ pub use nndesk_application::ports::{
 };
 pub use paths::{CONFIG_ROOT_ENV_VAR, DEV_DATA_DIR_NAME, DataDirLayout, RELEASE_DATA_DIR_NAME};
 pub use platform::*;
+#[cfg(feature = "desktop")]
+pub use security::SystemKeyringMasterKeyProvider;
 pub use security::{
     Argon2Params, EncryptedSecretVault, HybridMasterKeyProvider, LocalSealedKeyFileProvider,
     MasterKeyProvider, MemoryMasterKeyProvider, NODE_IDENTITY_SEED_KEY, NodeIdentityStore,
-    PassphraseKeyFileProvider, SystemKeyringMasterKeyProvider, UNATTENDED_PASSWORD_HASH_KEY,
-    UnattendedPasswordStore, VAULT_SCHEMA_VERSION, hash_password_argon2id, seed_fingerprint,
-    verify_password_argon2id,
+    PassphraseKeyFileProvider, UNATTENDED_PASSWORD_HASH_KEY, UnattendedPasswordStore,
+    VAULT_SCHEMA_VERSION, hash_password_argon2id, seed_fingerprint, verify_password_argon2id,
 };
 pub use storage::{
     CURRENT_DEVICE_DB_SCHEMA_VERSION, SettingsRecoveryState, SqliteDeviceRepository,

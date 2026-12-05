@@ -7,6 +7,7 @@ mod control_router;
 pub mod display_slots;
 pub mod host_orchestrator;
 mod incoming_handshake;
+mod slot_ownership;
 
 pub use auth::{
     ColorFormatArbitration, DefaultHostAuthVerifier, HostAuthVerifier, apply_software_codec_clamp,

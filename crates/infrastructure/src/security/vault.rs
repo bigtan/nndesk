@@ -24,12 +24,15 @@ use zeroize::Zeroizing;
 
 use crate::{
     error::InfraError,
+    security::key_provider::{MASTER_KEY_BYTES, MasterKeyProvider},
+    storage::atomic::{atomic_write_secret_file, ensure_regular_or_missing},
+};
+#[cfg(feature = "desktop")]
+use crate::{
     paths::DataDirLayout,
     security::key_provider::{
-        HybridMasterKeyProvider, LocalSealedKeyFileProvider, MASTER_KEY_BYTES, MasterKeyProvider,
-        SystemKeyringMasterKeyProvider,
+        HybridMasterKeyProvider, LocalSealedKeyFileProvider, SystemKeyringMasterKeyProvider,
     },
-    storage::atomic::{atomic_write_secret_file, ensure_regular_or_missing},
 };
 
 /// 当前本地加密 Vault 文件 schema 版本号。
@@ -71,13 +74,15 @@ pub struct EncryptedSecretVault {
 }
 
 impl EncryptedSecretVault {
-    /// 按默认数据目录构造生产级 Vault：优先使用系统密钥环保存主密钥，密钥环不可用时降级至本地受限密钥文件。
+    /// 按默认数据目录构造桌面生产级 Vault：优先使用系统密钥环保存主密钥，密钥环不可用时降级至本地受限密钥文件。
+    #[cfg(feature = "desktop")]
     pub fn open_default() -> Result<Self, InfraError> {
         let layout = DataDirLayout::resolve_default()?;
         Ok(Self::with_keyring_and_fallback(&layout))
     }
 
-    /// 绑定指定数据目录，采用“系统密钥环优先 + 本地受限密钥文件降级”的混合主密钥策略。
+    /// 绑定指定数据目录，采用“系统密钥环优先 + 本地受限密钥文件降级”的桌面混合主密钥策略。
+    #[cfg(feature = "desktop")]
     pub fn with_keyring_and_fallback(layout: &DataDirLayout) -> Self {
         let primary = Arc::new(SystemKeyringMasterKeyProvider::default_nndesk());
         let fallback = Arc::new(LocalSealedKeyFileProvider::new(

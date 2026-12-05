@@ -1,58 +1,92 @@
 //! 操作系统与局域网外围适配模块：跨平台持久剪贴板（含 >4MiB 大图压缩/分块与文件列表）、Wake-on-LAN、
 //! IddCx 多槽位虚拟显示器与超级屏、分辨率/DPI 记忆联动、防窥保护幕、虚拟麦克风崩溃安全默认端点路由与持久化 PTY 池。
+//! 非桌面目标（如 Android / iOS）或未启用 `desktop` 特性时仅暴露纯网络 `wol` 与诚实 `UnsupportedHostPlatformAdapter`。
 //!
 //! @author kongweiguang
 
 use std::{path::Path, sync::Arc};
 
+#[cfg(feature = "desktop")]
+use nndesk_application::ports::terminal::PersistentTerminalPort;
 use nndesk_application::ports::{
     audio::AudioEndpointPort,
     system::{AutoStartPort, HostPowerControlPort, PlatformPermissionPort, SleepInhibitPort},
-    terminal::PersistentTerminalPort,
 };
 
+#[cfg(feature = "desktop")]
 pub mod clipboard;
+#[cfg(feature = "desktop")]
 pub mod clipboard_codec;
+#[cfg(feature = "desktop")]
 pub mod clipboard_files;
+#[cfg(feature = "desktop")]
 pub mod linux_power;
+#[cfg(feature = "desktop")]
 pub mod linux_service;
+#[cfg(feature = "desktop")]
 pub mod mac_power;
+#[cfg(feature = "desktop")]
 pub mod mac_service;
+#[cfg(feature = "desktop")]
 pub mod pty_buffer;
+#[cfg(feature = "desktop")]
 pub(crate) mod pty_reader;
+#[cfg(feature = "desktop")]
 pub mod pty_session;
+pub mod unsupported;
+#[cfg(feature = "desktop")]
 pub mod virtual_display;
+#[cfg(feature = "desktop")]
 pub(crate) mod virtual_display_ccd;
+#[cfg(feature = "desktop")]
 pub(crate) mod virtual_display_manager;
+#[cfg(feature = "desktop")]
 pub(crate) mod virtual_display_state;
+#[cfg(feature = "desktop")]
 pub(crate) mod virtual_display_topology;
+#[cfg(feature = "desktop")]
 pub(crate) mod virtual_display_win;
+#[cfg(feature = "desktop")]
 pub mod win_apps;
+#[cfg(feature = "desktop")]
 pub mod win_audio_endpoint;
+#[cfg(feature = "desktop")]
 pub(crate) mod win_audio_state;
+#[cfg(feature = "desktop")]
 pub(crate) mod win_autostart_sleep;
+#[cfg(feature = "desktop")]
 pub(crate) mod win_display_ccd_dpi;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_display_ccd_scale;
+#[cfg(feature = "desktop")]
 pub mod win_display_mode;
+#[cfg(feature = "desktop")]
 pub mod win_idd_driver;
+#[cfg(feature = "desktop")]
 pub(crate) mod win_idd_ioctl;
+#[cfg(feature = "desktop")]
 pub mod win_idd_mtt;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_policy_config_com;
+#[cfg(feature = "desktop")]
 pub mod win_power;
+#[cfg(feature = "desktop")]
 pub(crate) mod win_power_backend;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_power_win32;
+#[cfg(feature = "desktop")]
 pub mod win_privacy_curtain;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_privacy_curtain_gui;
-#[cfg(windows)]
+#[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_privacy_curtain_wnd;
+#[cfg(feature = "desktop")]
 pub mod win_service;
+#[cfg(feature = "desktop")]
 pub mod win_session;
 pub mod wol;
 
+#[cfg(feature = "desktop")]
 pub use clipboard::{
     ArboardClipboardBackend, CLIPBOARD_LOOP_SUPPRESSION_WINDOW,
     CLIPBOARD_LOOP_SUPPRESSION_WINDOW_MS, ClipboardBackend, ClipboardChunkAssembler,
@@ -66,11 +100,13 @@ pub use clipboard::{
     normalize_clipboard_payload, read_system_clipboard_files, split_clipboard_image_chunks,
     write_system_clipboard_files,
 };
+#[cfg(feature = "desktop")]
 pub use linux_power::{
     DualLayerInhibitStatus, LinuxPowerControl, LinuxSleepInhibitBackend, LinuxSleepInhibitor,
     SessionInhibitProvider, linux_host_capabilities, parse_pactl_muted_output,
     parse_wpctl_muted_output, sanitize_linux_inhibit_reason,
 };
+#[cfg(feature = "desktop")]
 pub use linux_service::{
     LINUX_AUTOSTART_DESKTOP_FILENAME, LINUX_SYSTEMD_IMPORT_ENV_COMMAND,
     LINUX_SYSTEMD_UNIT_FILENAME, LinuxAutoStart, LinuxDisplayEnvDiagnostic,
@@ -79,22 +115,28 @@ pub use linux_service::{
     escape_systemd_exec_arg, evaluate_linux_permissions, render_systemd_user_unit,
     render_xdg_autostart_desktop, systemd_user_unit_path, xdg_autostart_desktop_path,
 };
+#[cfg(feature = "desktop")]
 pub use mac_power::{
     MAC_ASSERTION_TYPE_DISPLAY_SLEEP, MAC_ASSERTION_TYPE_SYSTEM_SLEEP, MacPowerControl,
     MacSleepInhibitor, mac_host_capabilities, sanitize_mac_assertion_reason,
 };
+#[cfg(feature = "desktop")]
 pub use mac_service::{
     MAC_LAUNCH_AGENT_FILENAME, MAC_LAUNCH_AGENT_LABEL, MAC_SETTINGS_ACCESSIBILITY_URL,
     MAC_SETTINGS_AUDIO_URL, MAC_SETTINGS_PRIVACY_ROOT_URL, MAC_SETTINGS_SCREEN_CAPTURE_URL,
     MacAutoStart, MacPermissionChecker, TccPromptState, TccPromptTracker, escape_plist_xml,
     launch_agent_plist_path, mac_permission_settings_url, render_launch_agent_plist,
 };
+#[cfg(feature = "desktop")]
 pub use pty_buffer::{
     ConhostFilterOutcome, ConhostHandshakeFilter, PTY_REATTACH_REDRAW_DELAY,
     PTY_REPLAY_RING_CAPACITY_BYTES, PtyReplayRingBuffer, ResolvedShellSpec, Utf8ChunkAccumulator,
     decorate_shell_program, resolve_shell_spec,
 };
+#[cfg(feature = "desktop")]
 pub use pty_session::{PersistentPtyManager, PtyTeardownObserver, PtyTeardownPhase};
+pub use unsupported::UnsupportedHostPlatformAdapter;
+#[cfg(feature = "desktop")]
 pub use virtual_display::{
     DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot,
     OsProbeOnlyDisplayBackend, SystemVirtualDisplayPort, TopologyRestoreOp, TopologyRestorePlan,
@@ -106,10 +148,12 @@ pub use virtual_display::{
     probe_from_adapters, rank_usable_virtual_adapters, select_best_display_mode, slot_from_token,
     virtual_display_state_path,
 };
+#[cfg(feature = "desktop")]
 pub use win_apps::{
     MAX_DISCOVERED_APPS, discover_apps_from_dirs, infer_app_icon_key, launch_windows_remote_app,
     list_windows_installed_apps, validate_launch_path,
 };
+#[cfg(feature = "desktop")]
 pub use win_audio_endpoint::{
     AUDIO_ENDPOINT_STATE_FILENAME, AUDIO_ENDPOINT_STATE_SCHEMA_VERSION, AudioEndpointBackend,
     CaptureEndpointInfo, DefaultCaptureSnapshot, PersistedAudioEndpointState, VirtualMicRouteGuard,
@@ -118,6 +162,7 @@ pub use win_audio_endpoint::{
     is_virtual_render_endpoint_name, recover_audio_endpoint_on_startup,
     select_best_virtual_microphone,
 };
+#[cfg(feature = "desktop")]
 pub use win_display_mode::{
     COMMON_WINDOWS_DPI_SCALES, DISPLAY_DPI_MEMORY_FILENAME, DisplayRestoreTracker,
     PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE, ResolutionDpiMemory, WINDOWS_DPI_SCALE_TABLE,
@@ -127,6 +172,7 @@ pub use win_display_mode::{
     restore_windows_display_settings, select_closest_physical_mode, set_windows_display_mode,
     set_windows_display_scale,
 };
+#[cfg(feature = "desktop")]
 pub use win_idd_driver::{
     AMYUNI_IOCTL_PLUG, AMYUNI_USBMMIDD_GUID_U128, IddDriverController, IddDriverProtocol,
     IddDriverTransport, MAX_EXTENDED_VIRTUAL_DISPLAYS, MAX_TOTAL_ACTIVE_DISPLAYS,
@@ -136,17 +182,20 @@ pub use win_idd_driver::{
     WindowsIddDriverTransport, encode_amyuni_plug_packet, encode_parsec_remove_buffer,
     validate_virtual_slot_quota,
 };
+#[cfg(feature = "desktop")]
 pub use win_idd_mtt::{
     HardwareEncodeGpuBinding, MTT_VDD_DEFAULT_XML_PATH, MTT_VDD_PIPE_PATH, MttVddOpError,
     build_mtt_pipe_commands, probe_primary_hardware_encode_gpu, render_mtt_vdd_settings_xml,
     select_preferred_encode_gpu, send_mtt_pipe_commands, write_mtt_vdd_settings_xml,
 };
+#[cfg(feature = "desktop")]
 pub use win_power::{
     InputLockGuard, SessionSystemControlGuard, SystemControlAdapter, SystemControlBackend,
     WINDOWS_AUTOSTART_VALUE_NAME, WINDOWS_RUN_SUBKEY, WindowsAutoStart, WindowsPermissionChecker,
     WindowsSleepInhibitor, WindowsSystemControlBackend, build_windows_autostart_command,
     evaluate_windows_permissions, windows_host_capabilities,
 };
+#[cfg(feature = "desktop")]
 pub use win_privacy_curtain::{
     EmergencyPrivacyExitCallback, LLKHF_INJECTED_FLAG, PRIVACY_CURTAIN_NOTICE_TEXT,
     PRIVACY_EMERGENCY_EXIT_HINT_TEXT, PhysicalEmergencyHotkeyTracker, VK_CONTROL_CODE,
@@ -154,11 +203,13 @@ pub use win_privacy_curtain::{
     current_windows_privacy_mode, register_privacy_emergency_exit_callback,
     set_windows_privacy_mode, shutdown_windows_privacy_curtain,
 };
+#[cfg(feature = "desktop")]
 pub use win_service::{
     NNDESK_SERVICE_DISPLAY_NAME, NNDESK_SERVICE_NAME, ServiceDispatchHooks, WindowsServiceConfig,
     install_windows_service, run_windows_service_dispatcher, uninstall_windows_service,
     validate_service_name,
 };
+#[cfg(feature = "desktop")]
 pub use win_session::{
     DesktopKind, ManagedWorkerProcess, SessionSnapshot, SessionSupervisorBackend,
     SpawnedWorkerHandle, WINDOWS_DEFAULT_DESKTOP, WINDOWS_WINLOGON_DESKTOP,
@@ -168,94 +219,121 @@ pub use win_session::{
 };
 pub use wol::{MAGIC_PACKET_LEN, UdpWakeOnLanPort, build_magic_packet};
 
-/// 按当前目标操作系统构造统一的宿主机电源与安全控制端口适配器。
+/// 按当前目标操作系统与特性门控构造统一的宿主机电源与安全控制端口适配器；非桌面环境返回 `UnsupportedHostPlatformAdapter`。
 pub fn create_host_power_control() -> Arc<dyn HostPowerControlPort> {
-    #[cfg(windows)]
+    #[cfg(all(feature = "desktop", windows))]
     {
         Arc::new(SystemControlAdapter::system())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
     {
         Arc::new(MacPowerControl::new())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
     {
         Arc::new(LinuxPowerControl::new())
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    #[cfg(not(all(
+        feature = "desktop",
+        any(windows, target_os = "macos", target_os = "linux")
+    )))]
     {
-        Arc::new(SystemControlAdapter::system())
+        Arc::new(UnsupportedHostPlatformAdapter::new())
     }
 }
 
-/// 按当前目标操作系统构造统一的开机自启配置端口适配器。
+/// 按当前目标操作系统与特性门控构造统一的开机自启配置端口适配器；非桌面环境返回 `UnsupportedHostPlatformAdapter`。
 pub fn create_auto_start() -> Arc<dyn AutoStartPort> {
-    #[cfg(windows)]
+    #[cfg(all(feature = "desktop", windows))]
     {
         Arc::new(WindowsAutoStart::new())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
     {
         Arc::new(MacAutoStart::new())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
     {
         Arc::new(LinuxAutoStart::new())
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    #[cfg(not(all(
+        feature = "desktop",
+        any(windows, target_os = "macos", target_os = "linux")
+    )))]
     {
-        Arc::new(LinuxAutoStart::new())
+        Arc::new(UnsupportedHostPlatformAdapter::new())
     }
 }
 
-/// 按当前目标操作系统构造统一的防休眠/防息屏抑制端口适配器。
+/// 按当前目标操作系统与特性门控构造统一的防休眠/防息屏抑制端口适配器；非桌面环境返回 `UnsupportedHostPlatformAdapter`。
 pub fn create_sleep_inhibitor() -> Arc<dyn SleepInhibitPort> {
-    #[cfg(windows)]
+    #[cfg(all(feature = "desktop", windows))]
     {
         Arc::new(WindowsSleepInhibitor::new())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
     {
         Arc::new(MacSleepInhibitor::new())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
     {
         Arc::new(LinuxSleepInhibitor::new())
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    #[cfg(not(all(
+        feature = "desktop",
+        any(windows, target_os = "macos", target_os = "linux")
+    )))]
     {
-        Arc::new(LinuxSleepInhibitor::new())
+        Arc::new(UnsupportedHostPlatformAdapter::new())
     }
 }
 
-/// 按当前目标操作系统构造统一的平台系统权限探针端口适配器。
+/// 按当前目标操作系统与特性门控构造统一的平台系统权限探针端口适配器；非桌面环境返回 `UnsupportedHostPlatformAdapter`。
 pub fn create_permission_checker() -> Arc<dyn PlatformPermissionPort> {
-    #[cfg(windows)]
+    #[cfg(all(feature = "desktop", windows))]
     {
         Arc::new(WindowsPermissionChecker::new())
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
     {
         Arc::new(MacPermissionChecker::new())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
     {
         Arc::new(LinuxPermissionChecker::new())
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    #[cfg(not(all(
+        feature = "desktop",
+        any(windows, target_os = "macos", target_os = "linux")
+    )))]
     {
-        Arc::new(LinuxPermissionChecker::new())
+        Arc::new(UnsupportedHostPlatformAdapter::new())
     }
 }
 
-/// 构造绑定 `audio_endpoint_state.json` 崩溃安全持久化的系统音频端点路由适配器。
+/// 构造绑定 `audio_endpoint_state.json` 崩溃安全持久化的桌面系统音频端点路由适配器；非桌面目标返回 `UnsupportedHostPlatformAdapter`。
 pub fn create_audio_endpoint_port(config_root: &Path) -> Arc<dyn AudioEndpointPort> {
-    Arc::new(WindowsAudioEndpointManager::new(audio_endpoint_state_path(
-        config_root,
-    )))
+    #[cfg(all(
+        feature = "desktop",
+        any(windows, target_os = "macos", target_os = "linux")
+    ))]
+    {
+        Arc::new(WindowsAudioEndpointManager::new(audio_endpoint_state_path(
+            config_root,
+        )))
+    }
+    #[cfg(not(all(
+        feature = "desktop",
+        any(windows, target_os = "macos", target_os = "linux")
+    )))]
+    {
+        let _ = config_root;
+        Arc::new(UnsupportedHostPlatformAdapter::new())
+    }
 }
 
-/// 构造基于 `portable-pty` 的命名持久化终端会话池适配器（上限 5 个会话）。
+/// 构造基于 `portable-pty` 的命名持久化终端会话池适配器（上限 5 个会话，仅 `desktop` 特性启用）。
+#[cfg(feature = "desktop")]
 pub fn create_persistent_terminal_port() -> Arc<dyn PersistentTerminalPort> {
     Arc::new(PersistentPtyManager::new())
 }
