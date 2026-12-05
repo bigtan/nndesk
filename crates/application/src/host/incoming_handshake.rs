@@ -217,16 +217,51 @@ impl HostSessionOrchestrator {
             accepted_at: now,
         };
 
-        let mut guard = self.state.lock().expect("host state mutex poisoned");
-        guard.sessions.insert(
-            record.session_id,
-            ActiveHostSession {
-                record: record.clone(),
-                transport,
-                display_slots,
-                prefer_hardware_codec: true,
-            },
-        );
+        let is_desktop_session = !record.peer_capabilities.supported_codecs.is_empty();
+        let evicted_transports: Vec<Arc<dyn PeerTransport>> = {
+            let mut guard = self.state.lock().expect("host state mutex poisoned");
+            let stale_same_peer_ids: Vec<SessionId> = if is_desktop_session {
+                guard
+                    .sessions
+                    .iter()
+                    .filter(|(_, existing)| {
+                        existing.record.peer_endpoint == record.peer_endpoint
+                            && !existing
+                                .record
+                                .peer_capabilities
+                                .supported_codecs
+                                .is_empty()
+                    })
+                    .map(|(sid, _)| *sid)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut evicted = Vec::with_capacity(stale_same_peer_ids.len());
+            for sid in stale_same_peer_ids {
+                if let Some(old) = guard.sessions.remove(&sid) {
+                    evicted.push(old.transport);
+                }
+            }
+            guard.sessions.insert(
+                record.session_id,
+                ActiveHostSession {
+                    record: record.clone(),
+                    transport,
+                    display_slots,
+                    prefer_hardware_codec: true,
+                },
+            );
+            evicted
+        };
+        for old_transport in evicted_transports {
+            let _ = old_transport
+                .close(
+                    "superseded by newer desktop session from same peer",
+                    deadline.as_instant(),
+                )
+                .await;
+        }
         Ok(record)
     }
 

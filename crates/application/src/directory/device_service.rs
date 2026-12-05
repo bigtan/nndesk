@@ -95,10 +95,21 @@ impl DeviceDirectoryService {
 
         if let Some(discovery) = &self.lan_discovery {
             for peer in discovery.discovered_peers().await? {
+                let clean_lan_name = crate::ports::storage::clean_peer_display_name(
+                    &peer.device_name,
+                    &peer.endpoint_id,
+                );
                 if let Some(existing) = by_endpoint.get_mut(&peer.endpoint_id) {
                     existing.mark_online(peer.addresses, peer.discovered_at);
+                    if crate::ports::storage::is_placeholder_device_name(&existing.name)
+                        && !crate::ports::storage::is_placeholder_device_name(&peer.device_name)
+                        && existing.name != clean_lan_name
+                    {
+                        existing.name = clean_lan_name;
+                        let _ = self.repository.save_device(existing).await;
+                    }
                 } else if let Ok(mut discovered) = Device::new(
-                    peer.device_name,
+                    clean_lan_name,
                     peer.endpoint_id.clone(),
                     peer.os,
                     peer.discovered_at,
