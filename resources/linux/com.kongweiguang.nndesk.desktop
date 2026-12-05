@@ -1,0 +1,12 @@
+# @author kongweiguang
+[Desktop Entry]
+Type=Application
+Name=nnDesk
+GenericName=Remote Desktop
+Comment=Native P2P Remote Desktop built with Rust and GPUI
+Exec=nndesk
+Icon=com.kongweiguang.nndesk
+Terminal=false
+Categories=Network;RemoteAccess;Utility;
+StartupNotify=true
+StartupWMClass=com.kongweiguang.nndesk

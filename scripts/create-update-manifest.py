@@ -29,12 +29,18 @@ MAX_ENVELOPE_BYTES = 256 * 1024
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
 
-# 平台键 -> (紧跟在 nnDesk-{release_tag}- 之后的归档后缀, archive_format)
+# 平台键 -> (紧跟在 nnDesk-{release_tag}- 之后的自更新产物后缀, archive_format)
 PLATFORM_ARTIFACTS: dict[str, tuple[str, str]] = {
-    "windows-x86_64": ("windows-x86_64.zip", "zip"),
-    "macos-aarch64": ("macos-aarch64.tar.gz", "tar.gz"),
-    "linux-x86_64": ("linux-x86_64.tar.gz", "tar.gz"),
+    "windows-x86_64": ("windows-x86_64-setup.exe", "windows-setup-exe"),
+    "macos-aarch64": ("macos-aarch64.app.tar.gz", "macos-app-tar-gz"),
+    "linux-x86_64": ("linux-x86_64.AppImage", "linux-app-image"),
 }
+
+# 与自更新产物同步发布的用户安装器（DMG / DEB），发布前统一核验齐全。
+COMPANION_INSTALLER_SUFFIXES: tuple[str, ...] = (
+    "macos-aarch64.dmg",
+    "linux-x86_64.deb",
+)
 
 
 def resolve_openssl() -> str:
@@ -119,11 +125,12 @@ def decode_public_key(encoded: str) -> bytes:
 
 
 def collect_platform_assets(
-    dist: Path, release_tag: str
+    dist: Path, release_tag: str, *, verify_companion_installers: bool = False
 ) -> dict[str, dict[str, object]]:
-    """校验三平台归档全部存在且非空，并构造与 Rust `UpdatePlatformAsset` 一致的元数据。
+    """校验三平台自更新安装产物全部存在且非空，并构造与 Rust `UpdatePlatformAsset` 一致的元数据。
 
-    约束：缺失任一平台、空文件或超过客户端 512 MiB 上限均立即失败，防止发布残缺清单。
+    约束：缺失任一平台、空文件或超过客户端 512 MiB 上限均立即失败，防止发布残缺清单；
+    当 `verify_companion_installers=True` 时同步校验 DMG/DEB 用户安装包存在且非空。
     """
     if not dist.is_dir():
         raise SystemExit(f"dist directory does not exist: {dist}")
@@ -147,6 +154,16 @@ def collect_platform_assets(
             "size": size,
             "archive_format": archive_format,
         }
+
+    if verify_companion_installers:
+        for suffix in COMPANION_INSTALLER_SUFFIXES:
+            filename = f"nnDesk-{release_tag}-{suffix}"
+            path = dist / filename
+            if not path.is_file():
+                raise SystemExit(f"required companion installer is missing: {path}")
+            if path.stat().st_size <= 0:
+                raise SystemExit(f"required companion installer is empty: {path}")
+
     return platforms
 
 
@@ -309,6 +326,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Mark this manifest as paused so clients do not auto-prompt updates",
     )
+    parser.add_argument(
+        "--require-installers",
+        action="store_true",
+        help="Also verify companion user installers (macOS DMG and Linux DEB) exist in --dist",
+    )
     return parser.parse_args()
 
 
@@ -324,7 +346,11 @@ def main() -> None:
         )
 
     public_key = decode_public_key(args.public_key_base64)
-    platforms = collect_platform_assets(args.dist, args.release_tag)
+    platforms = collect_platform_assets(
+        args.dist,
+        args.release_tag,
+        verify_companion_installers=args.require_installers,
+    )
     published_at = (
         datetime.now(timezone.utc)
         .replace(microsecond=0)

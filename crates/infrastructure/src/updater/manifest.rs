@@ -20,17 +20,23 @@ pub const OFFICIAL_RELEASES_PAGE_URL: &str = "https://github.com/kongweiguang/nn
 /// 单个发布归档最大允许字节数（512 MiB）。
 pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// 受支持的便携发布包归档格式。
+/// 受支持的发布包产物格式（涵盖三平台原生安装版自更新包与兼容历史便携归档）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateArchiveFormat {
+    WindowsSetupExe,
+    MacosAppTarGz,
+    LinuxAppImage,
     Zip,
     TarGz,
 }
 
 impl UpdateArchiveFormat {
-    /// 解析清单中的归档格式字符串并校验与目标平台一致。
+    /// 解析清单中的产物格式字符串并强制校验其与目标平台键一致，拒绝跨平台混配。
     fn parse_for_platform(raw: &str, platform_key: &str) -> Result<Self, InfraError> {
         let parsed = match raw {
+            "windows-setup-exe" => Self::WindowsSetupExe,
+            "macos-app-tar-gz" => Self::MacosAppTarGz,
+            "linux-app-image" => Self::LinuxAppImage,
             "zip" => Self::Zip,
             "tar.gz" => Self::TarGz,
             other => {
@@ -39,12 +45,16 @@ impl UpdateArchiveFormat {
                 });
             }
         };
-        let expected = if platform_key.starts_with("windows-") {
-            Self::Zip
+        let allowed = if platform_key.starts_with("windows-") {
+            matches!(parsed, Self::WindowsSetupExe | Self::Zip)
+        } else if platform_key.starts_with("macos-") {
+            matches!(parsed, Self::MacosAppTarGz | Self::TarGz)
+        } else if platform_key.starts_with("linux-") {
+            matches!(parsed, Self::LinuxAppImage | Self::TarGz)
         } else {
-            Self::TarGz
+            false
         };
-        if parsed != expected {
+        if !allowed {
             return Err(InfraError::Update {
                 reason: format!("平台 {platform_key} 的更新包格式不匹配：{raw}"),
             });
@@ -52,11 +62,25 @@ impl UpdateArchiveFormat {
         Ok(parsed)
     }
 
-    /// 返回对应的单段文件扩展名后缀，供暂存落盘使用。
+    /// 返回对应的文件后缀（不含前导点），供暂存文件名构造与日志展示使用。
     pub fn file_extension(self) -> &'static str {
         match self {
+            Self::WindowsSetupExe => "exe",
+            Self::MacosAppTarGz => "app.tar.gz",
+            Self::LinuxAppImage => "AppImage",
             Self::Zip => "zip",
             Self::TarGz => "tar.gz",
+        }
+    }
+
+    /// 构造受控的本地暂存文件名，避免直接使用远端 URL 尾部路径引入目录穿越风险。
+    pub fn staged_filename(self, release_tag: &str, platform_key: &str) -> String {
+        match self {
+            Self::WindowsSetupExe => format!("nnDesk-{release_tag}-{platform_key}-setup.exe"),
+            Self::MacosAppTarGz => format!("nnDesk-{release_tag}-{platform_key}.app.tar.gz"),
+            Self::LinuxAppImage => format!("nnDesk-{release_tag}-{platform_key}.AppImage"),
+            Self::Zip => format!("nnDesk-{release_tag}-{platform_key}.zip"),
+            Self::TarGz => format!("nnDesk-{release_tag}-{platform_key}.tar.gz"),
         }
     }
 }

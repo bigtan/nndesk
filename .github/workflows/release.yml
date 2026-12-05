@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.1.0)"
+        description: "Release tag to build and publish (e.g. v0.1.2)"
         required: true
         type: string
 
@@ -106,10 +106,15 @@ jobs:
           print("Verified NNDESK_UPDATE_PUBLIC_KEY_BASE64 decodes to 32-byte Ed25519 public key")
           PY
 
+      - name: Verify update manifest generator self-tests
+        shell: bash
+        run: python3 scripts/test-create-update-manifest.py
+
   build:
-    name: Build (${{ matrix.platform }} / ${{ matrix.target }})
+    name: Build & Package (${{ matrix.platform }} / ${{ matrix.target }})
     needs: preflight
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -117,15 +122,12 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
-            archive: zip
           - os: macos-latest
             target: aarch64-apple-darwin
             platform: macos-aarch64
-            archive: tar.gz
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             platform: linux-x86_64
-            archive: tar.gz
 
     steps:
       - name: Checkout repository
@@ -133,13 +135,18 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.tag }}
 
-      - name: Install Linux system dependencies
+      - name: Install Linux system and packaging dependencies
         if: runner.os == 'Linux'
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
             nasm \
+            file \
+            patchelf \
+            desktop-file-utils \
+            squashfs-tools \
             libasound2-dev \
             libx11-dev \
             libxcb1-dev \
@@ -156,6 +163,14 @@ jobs:
             libgbm-dev \
             libdrm-dev \
             libssl-dev
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod 0755 "$RUNNER_TEMP/appimagetool"
+
+      - name: Install pinned Inno Setup 6 on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install innosetup --version=6.7.1 -y --no-progress
 
       - name: Install Rust toolchain from rust-toolchain.toml
         shell: bash
@@ -188,37 +203,48 @@ jobs:
         run: |
           cargo build --locked --release --target "${{ matrix.target }}" -p nndesk-desktop -p nndesk-host
 
-      - name: Package Windows release archive
-        if: matrix.archive == 'zip'
+      - name: Package and smoke-test Windows Inno Setup installer
+        if: matrix.platform == 'windows-x86_64'
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
-          $tag = "${{ needs.preflight.outputs.tag }}"
-          $bundleName = "nnDesk-$tag-${{ matrix.platform }}"
-          $stage = Join-Path "staging" $bundleName
-          New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/nndesk-desktop.exe" (Join-Path $stage "nnDesk.exe")
-          Copy-Item "target/${{ matrix.target }}/release/nndesk-host.exe" (Join-Path $stage "nndesk-host.exe")
-          Copy-Item "LICENSE" (Join-Path $stage "LICENSE.txt")
-          Copy-Item "README.md" (Join-Path $stage "README.md")
-          $zipPath = Join-Path "dist" "$bundleName.zip"
-          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+          pwsh -NoProfile -File scripts/package-windows-installer.ps1 `
+            -Version $env:RELEASE_VERSION `
+            -Target ${{ matrix.target }} `
+            -OutputDirectory dist
+          pwsh -NoProfile -File scripts/smoke-windows-installer.ps1 `
+            -Installer "dist/nnDesk-v$env:RELEASE_VERSION-windows-x86_64-setup.exe" `
+            -ExpectedVersion $env:RELEASE_VERSION
 
-      - name: Package Unix release archive
-        if: matrix.archive == 'tar.gz'
+      - name: Package and smoke-test macOS DMG and updater archive
+        if: matrix.platform == 'macos-aarch64'
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
-          TAG="${{ needs.preflight.outputs.tag }}"
-          BUNDLE_NAME="nnDesk-${TAG}-${{ matrix.platform }}"
-          STAGE="staging/${BUNDLE_NAME}"
-          mkdir -p "$STAGE" dist
-          cp "target/${{ matrix.target }}/release/nndesk-desktop" "$STAGE/nndesk-desktop"
-          cp "target/${{ matrix.target }}/release/nndesk-host" "$STAGE/nndesk-host"
-          chmod +x "$STAGE/nndesk-desktop" "$STAGE/nndesk-host"
-          cp LICENSE "$STAGE/LICENSE"
-          cp README.md "$STAGE/README.md"
-          tar -czf "dist/${BUNDLE_NAME}.tar.gz" -C staging "${BUNDLE_NAME}"
+          set -euo pipefail
+          bash scripts/package-macos-dmg.sh "$RELEASE_VERSION" dist "${{ matrix.target }}"
+          bash scripts/smoke-macos-dmg.sh \
+            "dist/nnDesk-v${RELEASE_VERSION}-macos-aarch64.dmg" \
+            "dist/nnDesk-v${RELEASE_VERSION}-macos-aarch64.app.tar.gz" \
+            "$RELEASE_VERSION"
 
-      - name: Upload release archive artifact
+      - name: Package and smoke-test Linux AppImage and DEB
+        if: matrix.platform == 'linux-x86_64'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          APPIMAGETOOL: ${{ runner.temp }}/appimagetool
+        run: |
+          set -euo pipefail
+          bash scripts/package-linux-installers.sh "$RELEASE_VERSION" dist "${{ matrix.target }}"
+          bash scripts/smoke-linux-installers.sh \
+            "dist/nnDesk-v${RELEASE_VERSION}-linux-x86_64.AppImage" \
+            "dist/nnDesk-v${RELEASE_VERSION}-linux-x86_64.deb" \
+            "$RELEASE_VERSION"
+
+      - name: Upload platform installer artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
@@ -266,6 +292,7 @@ jobs:
             --dist release-assets \
             --private-key "$KEY_FILE" \
             --public-key-base64 "$NNDESK_UPDATE_PUBLIC_KEY_BASE64" \
+            --require-installers \
             --output release-assets/nndesk-update-manifest.json
 
       - name: Generate SHA256SUMS.txt

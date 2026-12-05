@@ -44,26 +44,47 @@ pub struct UpdateStatusSnapshot {
     pub current_version: String,
     pub configured: bool,
     pub unavailable_reason: Option<String>,
+    pub can_self_install: bool,
+    pub manual_update_reason: Option<String>,
     pub phase: UpdatePhase,
 }
 
 impl UpdateStatusSnapshot {
-    /// 构造已配置签名更新信任根的初始空闲快照。
+    /// 构造已配置签名更新信任根且支持应用内自动安装的初始空闲快照。
     pub fn configured_idle(current_version: impl Into<String>) -> Self {
         Self {
             current_version: current_version.into(),
             configured: true,
             unavailable_reason: None,
+            can_self_install: true,
+            manual_update_reason: None,
             phase: UpdatePhase::Idle,
         }
     }
 
-    /// 构造未配置公钥或当前安装形态不支持应用内更新的只读快照。
+    /// 构造已配置签名更新信任根、允许检查新版本但需手动升级的空闲快照（如 Linux `.deb` 或只读挂载卷）。
+    pub fn configured_manual_only(
+        current_version: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            current_version: current_version.into(),
+            configured: true,
+            unavailable_reason: None,
+            can_self_install: false,
+            manual_update_reason: Some(reason.into()),
+            phase: UpdatePhase::Idle,
+        }
+    }
+
+    /// 构造未配置公钥或当前运行平台不支持应用内更新的只读快照。
     pub fn unavailable(current_version: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             current_version: current_version.into(),
             configured: false,
             unavailable_reason: Some(reason.into()),
+            can_self_install: false,
+            manual_update_reason: None,
             phase: UpdatePhase::Idle,
         }
     }

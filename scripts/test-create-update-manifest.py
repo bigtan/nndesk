@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+# @author kongweiguang
+
+"""针对 scripts/create-update-manifest.py 的自动化自检：生成临时 Ed25519 密钥对、模拟三平台安装产物、校验签名清单结构与缺件拦截。"""
+
+from __future__ import annotations
+
+import base64
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts" / "create-update-manifest.py"
+sys.path.insert(0, str(ROOT / "scripts"))
+import importlib.util  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("create_update_manifest", SCRIPT)
+assert spec is not None and spec.loader is not None
+manifest_mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(manifest_mod)
+
+
+def generate_ephemeral_ed25519_keypair(temp_dir: Path) -> tuple[Path, str]:
+    """使用系统 OpenSSL 生成测试专用临时 Ed25519 密钥对，返回私钥路径与 Base64 原始公钥。"""
+    openssl_bin = manifest_mod.resolve_openssl()
+    priv_pem = temp_dir / "test-ed25519.pem"
+    pub_der = temp_dir / "test-ed25519.pub.der"
+    manifest_mod.run_openssl(
+        openssl_bin, ["genpkey", "-algorithm", "ED25519", "-out", str(priv_pem)]
+    )
+    manifest_mod.run_openssl(
+        openssl_bin,
+        ["pkey", "-in", str(priv_pem), "-pubout", "-outform", "DER", "-out", str(pub_der)],
+    )
+    raw_pub = pub_der.read_bytes()[-32:]
+    return priv_pem, base64.b64encode(raw_pub).decode("ascii")
+
+
+def main() -> None:
+    """运行正常生成自验签用例及缺少伴随安装包拦截用例。"""
+    with tempfile.TemporaryDirectory(prefix="nndesk-manifest-test-") as tmp:
+        tmp_path = Path(tmp)
+        priv_key, pub_b64 = generate_ephemeral_ed25519_keypair(tmp_path)
+        dist = tmp_path / "dist"
+        dist.mkdir()
+
+        tag = "v0.2.0"
+        (dist / f"nnDesk-{tag}-windows-x86_64-setup.exe").write_bytes(b"MZ-fake-inno-installer")
+        (dist / f"nnDesk-{tag}-macos-aarch64.app.tar.gz").write_bytes(b"fake-macos-app-archive")
+        (dist / f"nnDesk-{tag}-macos-aarch64.dmg").write_bytes(b"fake-macos-dmg")
+        (dist / f"nnDesk-{tag}-linux-x86_64.AppImage").write_bytes(b"\x7fELF-fake-appimage")
+        (dist / f"nnDesk-{tag}-linux-x86_64.deb").write_bytes(b"fake-linux-deb")
+
+        output = tmp_path / "nndesk-update-manifest.json"
+        subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--version",
+                "0.2.0",
+                "--release-tag",
+                tag,
+                "--dist",
+                str(dist),
+                "--private-key",
+                str(priv_key),
+                "--public-key-base64",
+                pub_b64,
+                "--require-installers",
+                "--notes",
+                "原生安装版升级验证",
+                "--output",
+                str(output),
+            ],
+            check=True,
+        )
+
+        envelope = json.loads(output.read_text(encoding="utf-8"))
+        assert envelope["schema_version"] == 1
+        assert envelope["algorithm"] == "Ed25519"
+        payload = json.loads(base64.b64decode(envelope["payload"]).decode("utf-8"))
+        assert payload["app"] == "nndesk"
+        assert payload["version"] == "0.2.0"
+        assert payload["platforms"]["windows-x86_64"]["archive_format"] == "windows-setup-exe"
+        assert payload["platforms"]["windows-x86_64"]["url"].endswith(
+            "/v0.2.0/nnDesk-v0.2.0-windows-x86_64-setup.exe"
+        )
+        assert payload["platforms"]["macos-aarch64"]["archive_format"] == "macos-app-tar-gz"
+        assert payload["platforms"]["macos-aarch64"]["url"].endswith(
+            "/v0.2.0/nnDesk-v0.2.0-macos-aarch64.app.tar.gz"
+        )
+        assert payload["platforms"]["linux-x86_64"]["archive_format"] == "linux-app-image"
+        assert payload["platforms"]["linux-x86_64"]["url"].endswith(
+            "/v0.2.0/nnDesk-v0.2.0-linux-x86_64.AppImage"
+        )
+
+        # 删除伴随用户安装包后，开启 --require-installers 必须拒绝生成。
+        (dist / f"nnDesk-{tag}-linux-x86_64.deb").unlink()
+        failed = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--version",
+                "0.2.0",
+                "--release-tag",
+                tag,
+                "--dist",
+                str(dist),
+                "--private-key",
+                str(priv_key),
+                "--public-key-base64",
+                pub_b64,
+                "--require-installers",
+                "--output",
+                str(tmp_path / "should-fail.json"),
+            ],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert failed.returncode != 0, "missing companion .deb must fail when --require-installers is set"
+
+    print("create-update-manifest.py self-tests passed.")
+
+
+if __name__ == "__main__":
+    main()

@@ -4,7 +4,7 @@
 
 use nndesk_application::{UpdatePhase, UpdateStatusSnapshot};
 use nndesk_infrastructure::updater::{
-    ALLOWED_DOWNLOAD_URL_PREFIX, DEFAULT_MANIFEST_URL, VerifiedUpdateRelease,
+    ALLOWED_DOWNLOAD_URL_PREFIX, CurrentInstallKind, DEFAULT_MANIFEST_URL, VerifiedUpdateRelease,
     build_updater_http_client, fetch_signed_manifest, verifying_key_from_base64,
 };
 
@@ -20,11 +20,14 @@ pub(super) struct UpdateTrustConfig {
     pub(super) platform_key: &'static str,
 }
 
-/// 解析初始信任配置并生成初始 `UpdateStatusSnapshot`，集中收口缺失公钥、无效公钥与非支持平台分支。
+/// 解析初始信任配置并结合运行态安装形态生成初始 `UpdateStatusSnapshot`。
+///
+/// 缺失公钥、公钥无效或非支持平台进入不可用态；Linux `.deb` 或只读挂载卷进入“允许检查、需手动升级”态。
 pub(super) fn build_initial_state(
     current_version: &str,
     raw_public_key: Option<&str>,
     platform_key: Option<&'static str>,
+    install_kind: &CurrentInstallKind,
 ) -> (UpdateStatusSnapshot, Option<UpdateTrustConfig>) {
     let Some(trimmed_key) = raw_public_key.map(str::trim).filter(|val| !val.is_empty()) else {
         return (
@@ -50,8 +53,13 @@ pub(super) fn build_initial_state(
         );
     };
 
+    let snapshot = match install_kind.manual_update_reason() {
+        Some(reason) => UpdateStatusSnapshot::configured_manual_only(current_version, reason),
+        None => UpdateStatusSnapshot::configured_idle(current_version),
+    };
+
     (
-        UpdateStatusSnapshot::configured_idle(current_version),
+        snapshot,
         Some(UpdateTrustConfig {
             public_key_base64: trimmed_key.to_owned(),
             platform_key,

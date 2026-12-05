@@ -50,11 +50,15 @@ pub(crate) fn render_update_card(
                 published_at,
                 size_bytes,
             } => render_available_body(
-                version,
-                release_tag,
-                notes,
-                published_at,
-                *size_bytes,
+                AvailableUpdateView {
+                    version,
+                    release_tag,
+                    notes,
+                    published_at,
+                    size_bytes: *size_bytes,
+                    can_self_install: status.can_self_install,
+                    manual_update_reason: status.manual_update_reason.as_deref(),
+                },
                 theme,
                 cx,
             ),
@@ -252,20 +256,27 @@ fn render_checking_body(theme: ThemeTokens) -> AnyElement {
         .into_any_element()
 }
 
-/// 渲染发现新版本高亮提示区：展示版本号、包体大小、更新说明摘要、`下载更新` 主按钮与 `打开发布页`。
-fn render_available_body(
-    version: &str,
-    release_tag: &str,
-    notes: &str,
-    published_at: &str,
+/// `UpdatePhase::Available` 视图渲染参数集合，收口版本元数据与当前安装形态能力。
+struct AvailableUpdateView<'a> {
+    version: &'a str,
+    release_tag: &'a str,
+    notes: &'a str,
+    published_at: &'a str,
     size_bytes: u64,
+    can_self_install: bool,
+    manual_update_reason: Option<&'a str>,
+}
+
+/// 渲染发现新版本高亮提示区：按 `can_self_install` 决定展示“下载更新”或“前往发布页手动升级”引导。
+fn render_available_body(
+    info: AvailableUpdateView<'_>,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let version_tag = format_version_tag(version);
-    let size_label = format_bytes(size_bytes);
-    let published = published_at.trim();
-    let tag_trimmed = release_tag.trim();
+    let version_tag = format_version_tag(info.version);
+    let size_label = format_bytes(info.size_bytes);
+    let published = info.published_at.trim();
+    let tag_trimmed = info.release_tag.trim();
     let meta_suffix = if !published.is_empty() {
         format!("发布于 {published}")
     } else if !tag_trimmed.is_empty() && tag_trimmed != version_tag {
@@ -274,7 +285,7 @@ fn render_available_body(
         "已通过 Ed25519 签名清单校验".to_owned()
     };
 
-    let note_lines = summarize_release_notes(notes);
+    let note_lines = summarize_release_notes(info.notes);
     let mut notes_box = div().flex().flex_col().gap(px(2.0));
     if note_lines.is_empty() {
         notes_box = notes_box.child(
@@ -293,6 +304,63 @@ fn render_available_body(
             );
         }
     }
+
+    let action_row = if info.can_self_install {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                Button::new("settings-update-download")
+                    .primary()
+                    .small()
+                    .icon(IconName::Download)
+                    .label("下载更新")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        let res = view.bridge.download_update();
+                        run_update_action(view, res, cx);
+                    })),
+            )
+            .child(
+                Button::new("settings-update-open-releases-avail")
+                    .ghost()
+                    .small()
+                    .label("打开发布页")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        let res = view.bridge.open_releases_page();
+                        run_update_action(view, res, cx);
+                    })),
+            )
+    } else {
+        let manual_hint = info
+            .manual_update_reason
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("当前安装形态不支持应用内自动覆盖，请前往 GitHub Releases 手动下载安装");
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(theme.text_xs)
+                    .text_color(theme.muted)
+                    .child(manual_hint.to_owned()),
+            )
+            .child(
+                div().flex().items_center().gap(px(8.0)).child(
+                    Button::new("settings-update-open-releases-manual")
+                        .primary()
+                        .small()
+                        .icon(IconName::ArrowRight)
+                        .label("前往发布页下载更新")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            let res = view.bridge.open_releases_page();
+                            run_update_action(view, res, cx);
+                        })),
+                ),
+            )
+    };
 
     div()
         .flex()
@@ -340,33 +408,7 @@ fn render_available_body(
                 )
                 .child(notes_box),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    Button::new("settings-update-download")
-                        .primary()
-                        .small()
-                        .icon(IconName::Download)
-                        .label("下载更新")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            let res = view.bridge.download_update();
-                            run_update_action(view, res, cx);
-                        })),
-                )
-                .child(
-                    Button::new("settings-update-open-releases-avail")
-                        .ghost()
-                        .small()
-                        .label("打开发布页")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            let res = view.bridge.open_releases_page();
-                            run_update_action(view, res, cx);
-                        })),
-                ),
-        )
+        .child(action_row)
         .into_any_element()
 }
 

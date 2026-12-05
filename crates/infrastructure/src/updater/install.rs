@@ -1,0 +1,347 @@
+//! 运行态安装形态探测模块：识别 Windows 每用户 Inno Setup 安装、macOS `.app` Bundle、
+//! Linux `AppImage`、系统包管理器（`.deb`）与便携运行态，决定应用内是否允许自动安装升级。
+//!
+//! 设计原因：
+//! - Windows 每用户安装必须核验 `HKCU\...\Uninstall\{AppId}_is1\InstallLocation` 与当前运行路径一致，
+//!   防止开发目录或任意副本误触发静默覆盖；便携副本仍允许拉起交互式安装向导平滑迁移至安装版；
+//! - Linux `.deb` 由系统包管理器托管，若应用内强行替换 `/usr/bin/nndesk` 会破坏 `dpkg` 状态，
+//!   因此只允许检查更新并引导至 Release 页面手动升级；
+//! - macOS 只读 DMG 挂载卷内的 `.app` 无法就地替换，提前降级为只读提示，避免下载完才失败。
+//!
+//! @author kongweiguang
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use uuid::Uuid;
+
+/// NNDesk Windows 每用户 Inno Setup 固定 AppId（与 `resources/windows/nndesk.iss` 严格一致）。
+pub const WINDOWS_INNO_APP_ID: &str = "{8374C7FE-C4BB-44CF-B535-1F795EB4A7BE}";
+
+/// NNDesk Windows 每用户 Inno Setup 卸载注册表子键（位于 `HKEY_CURRENT_USER` 下）。
+pub const WINDOWS_INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8374C7FE-C4BB-44CF-B535-1F795EB4A7BE}_is1";
+
+/// 当前运行中的 NNDesk 安装形态，用于选择应用内升级策略或只读手动提示。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CurrentInstallKind {
+    /// Windows 每用户 Inno Setup 正式安装态，支持校验后静默覆盖升级并自动重启。
+    WindowsInnoUser { install_dir: PathBuf },
+    /// macOS 可写目录内的 `.app` Bundle（如 `/Applications/nnDesk.app`），支持原子替换 Bundle 并重启。
+    MacosAppBundle { bundle_path: PathBuf },
+    /// Linux 可写目录内的 `AppImage` 单文件运行态，支持同目录原子替换 `$APPIMAGE` 并重启。
+    LinuxAppImage { appimage_path: PathBuf },
+    /// 本地便携或开发构建目录；Windows 收到安装程序时可交互式引导安装，便携包则原地替换。
+    Portable { install_dir: PathBuf },
+    /// 受系统包管理器或只读挂载卷托管的形态：可检查更新但禁止应用内自替换。
+    ManualOnly { reason: String },
+}
+
+impl CurrentInstallKind {
+    /// 返回当前安装形态是否允许应用内下载并触发安装/升级流程。
+    pub fn can_self_install(&self) -> bool {
+        !matches!(self, Self::ManualOnly { .. })
+    }
+
+    /// 当当前安装形态仅支持手动升级时，返回面向用户的中文说明。
+    pub fn manual_update_reason(&self) -> Option<&str> {
+        match self {
+            Self::ManualOnly { reason } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// 探测当前进程的实际安装形态（读取 `current_exe`、平台安装登记与目录可写性）。
+pub fn detect_current_install_kind() -> CurrentInstallKind {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return CurrentInstallKind::ManualOnly {
+            reason: "无法解析当前程序路径，请前往 GitHub Releases 手动下载新版本".to_owned(),
+        };
+    };
+
+    #[cfg(windows)]
+    {
+        let registered = read_windows_inno_install_dir();
+        detect_windows_install_kind(&current_exe, registered.as_deref())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_install_kind(&current_exe)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let appimage_env = std::env::var_os("APPIMAGE").map(PathBuf::from);
+        detect_linux_install_kind(&current_exe, appimage_env.as_deref())
+    }
+}
+
+/// 测试指定目录是否允许当前用户创建与删除常规文件，避免在只读卷或受保护目录中途失败。
+pub fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".nndesk-write-probe-{}", Uuid::new_v4()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 依据 `current_exe` 与可选 Inno 注册表 `InstallLocation` 判定 Windows 安装形态。
+pub fn detect_windows_install_kind(
+    current_exe: &Path,
+    registered_install_dir: Option<&Path>,
+) -> CurrentInstallKind {
+    let Some(parent) = current_exe.parent() else {
+        return CurrentInstallKind::ManualOnly {
+            reason: "无法解析当前程序所在目录，请前往 GitHub Releases 手动更新".to_owned(),
+        };
+    };
+
+    if let Some(reg_dir) = registered_install_dir
+        && windows_installed_binary_matches(current_exe, reg_dir)
+    {
+        let resolved_dir = fs::canonicalize(reg_dir).unwrap_or_else(|_| reg_dir.to_path_buf());
+        if is_dir_writable(&resolved_dir) {
+            return CurrentInstallKind::WindowsInnoUser {
+                install_dir: strip_windows_verbatim_prefix(resolved_dir),
+            };
+        }
+        return CurrentInstallKind::ManualOnly {
+            reason: "当前安装目录无写入权限，请前往 GitHub Releases 下载最新安装程序手动升级"
+                .to_owned(),
+        };
+    }
+
+    CurrentInstallKind::Portable {
+        install_dir: parent.to_path_buf(),
+    }
+}
+
+/// 依据 `current_exe` 判定 macOS `.app` Bundle 安装态、只读 DMG 卷或裸二进制态。
+pub fn detect_macos_install_kind(current_exe: &Path) -> CurrentInstallKind {
+    if let Some(bundle_path) = resolve_macos_app_bundle_path(current_exe) {
+        let Some(parent) = bundle_path.parent() else {
+            return CurrentInstallKind::ManualOnly {
+                reason: "无法解析应用所在父目录，请前往 GitHub Releases 下载 DMG 手动更新"
+                    .to_owned(),
+            };
+        };
+        if is_dir_writable(parent) {
+            return CurrentInstallKind::MacosAppBundle { bundle_path };
+        }
+        return CurrentInstallKind::ManualOnly {
+            reason:
+                "当前 nnDesk 运行在只读磁盘映像或无写入权限的目录中，请先拖入“应用程序”后再更新，或前往发布页下载 DMG"
+                    .to_owned(),
+        };
+    }
+
+    match current_exe.parent() {
+        Some(parent) if is_dir_writable(parent) => CurrentInstallKind::Portable {
+            install_dir: parent.to_path_buf(),
+        },
+        _ => CurrentInstallKind::ManualOnly {
+            reason: "当前程序目录无写入权限，请前往 GitHub Releases 下载 DMG 手动更新".to_owned(),
+        },
+    }
+}
+
+/// 依据 `current_exe` 与 `APPIMAGE` 环境变量判定 Linux `AppImage`、系统包管理器（`.deb`）或便携态。
+pub fn detect_linux_install_kind(
+    current_exe: &Path,
+    appimage_env: Option<&Path>,
+) -> CurrentInstallKind {
+    if let Some(appimage_path) = appimage_env.filter(|path| !path.as_os_str().is_empty()) {
+        let Ok(meta) = fs::symlink_metadata(appimage_path) else {
+            return CurrentInstallKind::ManualOnly {
+                reason: "当前 AppImage 文件路径无效，请前往 GitHub Releases 手动下载新版本"
+                    .to_owned(),
+            };
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return CurrentInstallKind::ManualOnly {
+                reason: "当前 AppImage 路径不是可替换的常规文件，请前往 GitHub Releases 手动更新"
+                    .to_owned(),
+            };
+        }
+        let Some(parent) = appimage_path.parent() else {
+            return CurrentInstallKind::ManualOnly {
+                reason: "无法解析 AppImage 所在目录，请前往 GitHub Releases 手动更新".to_owned(),
+            };
+        };
+        if is_dir_writable(parent) {
+            return CurrentInstallKind::LinuxAppImage {
+                appimage_path: appimage_path.to_path_buf(),
+            };
+        }
+        return CurrentInstallKind::ManualOnly {
+            reason: "当前 AppImage 所在目录无写入权限，请将其移至用户目录或前往发布页手动更新"
+                .to_owned(),
+        };
+    }
+
+    if is_linux_system_managed_path(current_exe) {
+        return CurrentInstallKind::ManualOnly {
+            reason: "当前版本由系统包管理器（DEB）安装，请前往 GitHub Releases 下载新版安装包升级"
+                .to_owned(),
+        };
+    }
+
+    match current_exe.parent() {
+        Some(parent) if is_dir_writable(parent) => CurrentInstallKind::Portable {
+            install_dir: parent.to_path_buf(),
+        },
+        _ => CurrentInstallKind::ManualOnly {
+            reason: "当前程序目录无写入权限，请前往 GitHub Releases 手动下载新版本".to_owned(),
+        },
+    }
+}
+
+/// 从 `current_exe` 向上解析 macOS `<App>.app` 根目录（匹配 `*.app/Contents/MacOS/<exe>`）。
+pub fn resolve_macos_app_bundle_path(current_exe: &Path) -> Option<PathBuf> {
+    let macos_dir = current_exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    let bundle_name = bundle_dir.file_name()?.to_str()?;
+    bundle_name
+        .to_ascii_lowercase()
+        .ends_with(".app")
+        .then(|| bundle_dir.to_path_buf())
+}
+
+/// 判断 Linux 可执行路径是否位于系统包管理器托管目录（如 `/usr/`、`/bin/`、`/sbin/`、`/opt/`）。
+pub fn is_linux_system_managed_path(executable: &Path) -> bool {
+    const SYSTEM_PREFIXES: &[&str] = &["/usr", "/bin", "/sbin", "/opt", "/lib", "/lib64"];
+    SYSTEM_PREFIXES
+        .iter()
+        .any(|prefix| executable.starts_with(Path::new(prefix)))
+}
+
+/// 解码 Windows 注册表 UTF-16LE `REG_SZ` 目录文本（自动去除 NUL 终止符与成对首尾引号）。
+pub fn decode_windows_registry_dir(utf16_units: &[u16]) -> Option<PathBuf> {
+    let end = utf16_units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(utf16_units.len());
+    let mut slice = &utf16_units[..end];
+    if slice.first() == Some(&u16::from(b'"')) || slice.last() == Some(&u16::from(b'"')) {
+        if slice.len() < 2
+            || slice.first() != Some(&u16::from(b'"'))
+            || slice.last() != Some(&u16::from(b'"'))
+        {
+            return None;
+        }
+        slice = &slice[1..slice.len() - 1];
+    }
+    if slice.is_empty() {
+        return None;
+    }
+    let text = String::from_utf16(slice).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+/// 核验 Windows 可执行文件名为 `nnDesk.exe` 且其真实父目录与 Inno 注册表 `InstallLocation` 一致。
+fn windows_installed_binary_matches(executable: &Path, registered_dir: &Path) -> bool {
+    let is_nndesk_exe = executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("nnDesk.exe"));
+    if !is_nndesk_exe {
+        return false;
+    }
+    let Some(parent) = executable.parent() else {
+        return false;
+    };
+    let Ok(actual_dir) = fs::canonicalize(parent) else {
+        return false;
+    };
+    let Ok(expected_dir) = fs::canonicalize(registered_dir) else {
+        return false;
+    };
+    actual_dir == expected_dir
+}
+
+/// 剥离 Windows `fs::canonicalize` 返回的 `\\?\` 长路径前缀，确保 Inno `/DIR=` 与外部命令行兼容。
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path
+    }
+}
+
+/// 从 `HKEY_CURRENT_USER` 读取 NNDesk Inno Setup 登记的 `InstallLocation`，未安装或读取失败返回 `None`。
+#[cfg(windows)]
+fn read_windows_inno_install_dir() -> Option<PathBuf> {
+    use std::ffi::c_void;
+
+    use windows::{
+        Win32::{
+            Foundation::ERROR_SUCCESS,
+            System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
+        },
+        core::PCWSTR,
+    };
+
+    const MAX_REG_VALUE_BYTES: u32 = 64 * 1024;
+    let subkey: Vec<u16> = WINDOWS_INNO_UNINSTALL_SUBKEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_name: Vec<u16> = "InstallLocation\0".encode_utf16().collect();
+
+    let mut byte_len: u32 = 0;
+    // SAFETY: 指针均指向以 NUL 结尾的只读 UTF-16 缓冲；首次调用仅查询目标字符串长度。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if status != ERROR_SUCCESS
+        || byte_len == 0
+        || byte_len > MAX_REG_VALUE_BYTES
+        || !byte_len.is_multiple_of(2)
+    {
+        return None;
+    }
+
+    let mut buffer = vec![0u16; (byte_len / 2) as usize];
+    // SAFETY: 缓冲区字节容量严格等于首次查询返回的 `byte_len`，写入边界受 Win32 API 校验。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast::<c_void>()),
+            Some(&mut byte_len),
+        )
+    };
+    if status != ERROR_SUCCESS || byte_len == 0 || (byte_len as usize) > buffer.len() * 2 {
+        return None;
+    }
+
+    decode_windows_registry_dir(&buffer)
+}

@@ -4,7 +4,7 @@
 
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -32,7 +32,7 @@ const MANIFEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 解压并通过路径与符号链接安全校验后的待安装二进制载荷。
+/// 解压并通过路径与符号链接安全校验后的便携式二进制载荷（兼容历史便携归档）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExtractedUpdatePayload {
     pub version: String,
@@ -40,6 +40,66 @@ pub struct ExtractedUpdatePayload {
     pub staging_dir: PathBuf,
     pub desktop_binary: PathBuf,
     pub host_binary: Option<PathBuf>,
+}
+
+/// 已通过 SHA-256 与格式/结构安全校验、等待应用安装的更新载荷。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PreparedUpdatePayload {
+    /// Windows 每用户 Inno Setup 安装程序（校验 PE 头部，无需解压）。
+    WindowsInstaller {
+        version: String,
+        release_tag: String,
+        staging_dir: PathBuf,
+        installer_path: PathBuf,
+    },
+    /// macOS 已隔离解压并校验完毕的 `nnDesk.app` Bundle。
+    MacosAppBundle {
+        version: String,
+        release_tag: String,
+        staging_dir: PathBuf,
+        app_bundle_path: PathBuf,
+    },
+    /// Linux 已校验 ELF 头部的单文件 `AppImage`。
+    LinuxAppImage {
+        version: String,
+        release_tag: String,
+        staging_dir: PathBuf,
+        appimage_path: PathBuf,
+    },
+    /// 兼容历史便携压缩包解压出的双二进制载荷。
+    PortableBinaries(ExtractedUpdatePayload),
+}
+
+impl PreparedUpdatePayload {
+    /// 返回本次待安装更新的 SemVer 版本号。
+    pub fn version(&self) -> &str {
+        match self {
+            Self::WindowsInstaller { version, .. }
+            | Self::MacosAppBundle { version, .. }
+            | Self::LinuxAppImage { version, .. } => version,
+            Self::PortableBinaries(inner) => &inner.version,
+        }
+    }
+
+    /// 返回本次待安装更新的 Git Release 标签。
+    pub fn release_tag(&self) -> &str {
+        match self {
+            Self::WindowsInstaller { release_tag, .. }
+            | Self::MacosAppBundle { release_tag, .. }
+            | Self::LinuxAppImage { release_tag, .. } => release_tag,
+            Self::PortableBinaries(inner) => &inner.release_tag,
+        }
+    }
+
+    /// 返回本次更新隔离暂存根目录路径，便于取消或失败时统一清理。
+    pub fn staging_dir(&self) -> &Path {
+        match self {
+            Self::WindowsInstaller { staging_dir, .. }
+            | Self::MacosAppBundle { staging_dir, .. }
+            | Self::LinuxAppImage { staging_dir, .. } => staging_dir,
+            Self::PortableBinaries(inner) => &inner.staging_dir,
+        }
+    }
 }
 
 /// 构造更新器专用 HTTPS 客户端（统一注入 rustls-ring 与明确超时策略）。
@@ -127,12 +187,9 @@ where
     fs::create_dir_all(&staging_dir)
         .map_err(|error| InfraError::storage_io("create_update_staging_dir", error))?;
 
-    let archive_name = format!(
-        "nnDesk-{}-{}.{}",
-        release.release_tag,
-        release.platform_key,
-        release.archive_format.file_extension()
-    );
+    let archive_name = release
+        .archive_format
+        .staged_filename(&release.release_tag, &release.platform_key);
     let archive_path = staging_dir.join(archive_name);
 
     let result = async {
@@ -211,6 +268,152 @@ where
     Ok((staging_dir, archive_path))
 }
 
+/// 按发布产物格式完成最终结构安全校验或隔离解压，产出可直接交付安装器的 `PreparedUpdatePayload`。
+pub fn prepare_update_payload(
+    artifact_path: &Path,
+    release: &VerifiedUpdateRelease,
+    staging_dir: &Path,
+) -> Result<PreparedUpdatePayload, InfraError> {
+    match release.archive_format {
+        UpdateArchiveFormat::WindowsSetupExe => {
+            verify_file_magic(artifact_path, b"MZ", "Windows 安装程序 PE 头")?;
+            Ok(PreparedUpdatePayload::WindowsInstaller {
+                version: release.version.clone(),
+                release_tag: release.release_tag.clone(),
+                staging_dir: staging_dir.to_path_buf(),
+                installer_path: artifact_path.to_path_buf(),
+            })
+        }
+        UpdateArchiveFormat::LinuxAppImage => {
+            verify_file_magic(artifact_path, b"\x7fELF", "Linux AppImage ELF 头")?;
+            Ok(PreparedUpdatePayload::LinuxAppImage {
+                version: release.version.clone(),
+                release_tag: release.release_tag.clone(),
+                staging_dir: staging_dir.to_path_buf(),
+                appimage_path: artifact_path.to_path_buf(),
+            })
+        }
+        UpdateArchiveFormat::MacosAppTarGz => {
+            let app_bundle_path =
+                extract_and_validate_macos_app_bundle(artifact_path, staging_dir)?;
+            Ok(PreparedUpdatePayload::MacosAppBundle {
+                version: release.version.clone(),
+                release_tag: release.release_tag.clone(),
+                staging_dir: staging_dir.to_path_buf(),
+                app_bundle_path,
+            })
+        }
+        UpdateArchiveFormat::Zip | UpdateArchiveFormat::TarGz => {
+            let extracted = extract_and_validate_binaries(artifact_path, release, staging_dir)?;
+            Ok(PreparedUpdatePayload::PortableBinaries(extracted))
+        }
+    }
+}
+
+/// 读取文件起始字节校验魔数（如 Windows PE `MZ` 或 Linux ELF `\x7fELF`），拦截异常产物文件。
+fn verify_file_magic(path: &Path, expected_prefix: &[u8], label: &str) -> Result<(), InfraError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| InfraError::storage_io("stat_staged_artifact", error))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(InfraError::Update {
+            reason: format!("更新包产物不是常规文件：{}", path.display()),
+        });
+    }
+    let mut file = fs::File::open(path)
+        .map_err(|error| InfraError::storage_io("open_staged_artifact", error))?;
+    let mut header = vec![0u8; expected_prefix.len()];
+    file.read_exact(&mut header)
+        .map_err(|_| InfraError::Update {
+            reason: format!("更新包内容过短，缺少合法 {label}"),
+        })?;
+    if header.as_slice() != expected_prefix {
+        return Err(InfraError::Update {
+            reason: format!("更新包文件头与预期 {label} 不匹配，已拒绝安装"),
+        });
+    }
+    Ok(())
+}
+
+/// 将已校验的 macOS `.app.tar.gz` 隔离解压，禁止任何符号链接并核验 `nnDesk.app` 必需入口文件。
+fn extract_and_validate_macos_app_bundle(
+    archive_path: &Path,
+    staging_dir: &Path,
+) -> Result<PathBuf, InfraError> {
+    let extract_dir = staging_dir.join("extracted");
+    if extract_dir.exists() {
+        fs::remove_dir_all(&extract_dir)
+            .map_err(|error| InfraError::storage_io("clean_macos_extract_dir", error))?;
+    }
+    fs::create_dir_all(&extract_dir)
+        .map_err(|error| InfraError::storage_io("create_macos_extract_dir", error))?;
+
+    run_archive_extract(
+        archive_path,
+        UpdateArchiveFormat::MacosAppTarGz,
+        &extract_dir,
+    )?;
+    reject_symlinks_recursive(&extract_dir)?;
+
+    let mut top_apps = Vec::new();
+    for entry in fs::read_dir(&extract_dir)
+        .map_err(|error| InfraError::storage_io("read_macos_extract_dir", error))?
+    {
+        let entry =
+            entry.map_err(|error| InfraError::storage_io("iter_macos_extract_dir", error))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| InfraError::storage_io("stat_macos_top_entry", error))?;
+        if meta.is_dir()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("nnDesk.app"))
+        {
+            top_apps.push(path);
+        }
+    }
+
+    if top_apps.len() != 1 {
+        return Err(InfraError::Update {
+            reason: format!(
+                "macOS 更新包顶层应包含唯一 nnDesk.app 目录，实际发现 {} 个",
+                top_apps.len()
+            ),
+        });
+    }
+    let bundle = top_apps.remove(0);
+    let plist = bundle.join("Contents/Info.plist");
+    let main_bin = bundle.join("Contents/MacOS/nnDesk");
+    if !plist.is_file() || !main_bin.is_file() {
+        return Err(InfraError::Update {
+            reason: "macOS 更新包内的 nnDesk.app 缺少 Contents/Info.plist 或 Contents/MacOS/nnDesk"
+                .to_owned(),
+        });
+    }
+    Ok(bundle)
+}
+
+/// 递归扫描目录树，发现任何符号链接立即拒绝以防路径穿越与越权覆盖。
+fn reject_symlinks_recursive(dir: &Path) -> Result<(), InfraError> {
+    for entry in
+        fs::read_dir(dir).map_err(|error| InfraError::storage_io("read_extracted_dir", error))?
+    {
+        let entry = entry.map_err(|error| InfraError::storage_io("iter_extracted_dir", error))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| InfraError::storage_io("stat_extracted_entry", error))?;
+        if meta.file_type().is_symlink() {
+            return Err(InfraError::Update {
+                reason: format!("更新包包含不允许的符号链接：{}", path.display()),
+            });
+        }
+        if meta.is_dir() {
+            reject_symlinks_recursive(&path)?;
+        }
+    }
+    Ok(())
+}
+
 /// 将已通过 SHA-256 校验的发布归档解压到全新子目录，严禁符号链接并精确定位目标二进制。
 pub fn extract_and_validate_binaries(
     archive_path: &Path,
@@ -285,12 +488,17 @@ fn run_archive_extract(
                     .output()
             }
         }
-        UpdateArchiveFormat::TarGz => Command::new("tar")
+        UpdateArchiveFormat::TarGz | UpdateArchiveFormat::MacosAppTarGz => Command::new("tar")
             .arg("-xzf")
             .arg(archive_path)
             .arg("-C")
             .arg(extract_dir)
             .output(),
+        UpdateArchiveFormat::WindowsSetupExe | UpdateArchiveFormat::LinuxAppImage => {
+            return Err(InfraError::Update {
+                reason: "单文件安装包格式无需归档解压".to_owned(),
+            });
+        }
     }
     .map_err(|error| InfraError::Update {
         reason: format!("启动归档解压工具失败：{error}"),

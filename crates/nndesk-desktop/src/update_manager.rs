@@ -31,10 +31,10 @@ use helpers::{
 };
 use nndesk_application::{UpdatePhase, UpdateStatusSnapshot};
 use nndesk_infrastructure::updater::{
-    ExtractedUpdatePayload, OFFICIAL_RELEASES_PAGE_URL, VerifiedUpdateRelease,
-    apply_extracted_update_and_relaunch, build_updater_http_client, cleanup_stale_update_files,
-    current_platform_key, download_and_verify_archive, extract_and_validate_binaries,
-    open_url_in_browser,
+    CurrentInstallKind, OFFICIAL_RELEASES_PAGE_URL, PreparedUpdatePayload, VerifiedUpdateRelease,
+    apply_prepared_update_and_relaunch, build_updater_http_client, cleanup_stale_update_files,
+    current_platform_key, detect_current_install_kind, download_and_verify_archive,
+    open_url_in_browser, prepare_update_payload,
 };
 use tracing::{info, warn};
 
@@ -49,7 +49,7 @@ const STARTUP_SILENT_CHECK_DELAY: Duration = Duration::from_secs(5);
 struct UpdateManagerState {
     snapshot: UpdateStatusSnapshot,
     available_release: Option<VerifiedUpdateRelease>,
-    extracted_payload: Option<ExtractedUpdatePayload>,
+    prepared_payload: Option<PreparedUpdatePayload>,
     download_cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -59,33 +59,38 @@ pub struct UpdateManager {
     runtime_handle: tokio::runtime::Handle,
     window_cmd_tx: Sender<WindowCommand>,
     current_version: String,
+    install_kind: CurrentInstallKind,
     trust_config: Option<UpdateTrustConfig>,
     state: Mutex<UpdateManagerState>,
 }
 
 impl UpdateManager {
-    /// 构造应用内更新管理器：解析编译期 Ed25519 公钥与当前平台键，校验不通过时自动进入只读不可用态。
+    /// 构造应用内更新管理器：探测运行态安装形态、解析编译期 Ed25519 公钥与平台键，
+    /// 公钥未配置时进入不可用态，系统包管理器或只读挂载态进入只读提示态。
     pub fn new(
         updates_root: PathBuf,
         runtime_handle: tokio::runtime::Handle,
         window_cmd_tx: Sender<WindowCommand>,
     ) -> Arc<Self> {
         let current_version = env!("CARGO_PKG_VERSION").to_owned();
+        let install_kind = detect_current_install_kind();
         let (snapshot, trust_config) = build_initial_state(
             &current_version,
             option_env!("NNDESK_UPDATE_PUBLIC_KEY_BASE64"),
             current_platform_key(),
+            &install_kind,
         );
         Arc::new(Self {
             updates_root,
             runtime_handle,
             window_cmd_tx,
             current_version,
+            install_kind,
             trust_config,
             state: Mutex::new(UpdateManagerState {
                 snapshot,
                 available_release: None,
-                extracted_payload: None,
+                prepared_payload: None,
                 download_cancel: None,
             }),
         })
@@ -161,7 +166,7 @@ impl UpdateManager {
                 _ => {
                     state.snapshot.phase = UpdatePhase::Checking;
                     state.available_release = None;
-                    state.extracted_payload = None;
+                    state.prepared_payload = None;
                 }
             }
         }
@@ -179,12 +184,12 @@ impl UpdateManager {
                     );
                     state.snapshot.phase = phase_available(&release);
                     state.available_release = Some(release);
-                    state.extracted_payload = None;
+                    state.prepared_payload = None;
                 }
                 Ok(None) => {
                     let checked_at = Local::now().format("%H:%M:%S").to_string();
                     state.available_release = None;
-                    state.extracted_payload = None;
+                    state.prepared_payload = None;
                     state.snapshot.phase = UpdatePhase::UpToDate { checked_at };
                 }
                 Err(message) => {
@@ -196,8 +201,12 @@ impl UpdateManager {
         Ok(())
     }
 
-    /// 启动已命中版本的后台流式下载、SHA-256 校验与隔离解压，实时刷新字节进度并支持取消。
+    /// 启动已命中版本的后台流式下载、SHA-256 校验与安装载荷预备，实时刷新字节进度并支持取消。
     pub fn download_update(self: &Arc<Self>) -> Result<(), String> {
+        if let Some(reason) = self.install_kind.manual_update_reason() {
+            return Err(reason.to_owned());
+        }
+
         let (release, cancel_flag) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             match state.snapshot.phase {
@@ -218,7 +227,7 @@ impl UpdateManager {
             };
             let cancel_flag = Arc::new(AtomicBool::new(false));
             state.download_cancel = Some(Arc::clone(&cancel_flag));
-            state.extracted_payload = None;
+            state.prepared_payload = None;
             state.snapshot.phase = UpdatePhase::Downloading {
                 version: release.version.clone(),
                 received_bytes: 0,
@@ -275,37 +284,37 @@ impl UpdateManager {
                 return;
             }
 
-            let release_for_extract = release.clone();
-            let staging_dir_for_extract = staging_dir.clone();
-            let extract_res = tokio::task::spawn_blocking(move || {
-                extract_and_validate_binaries(
+            let release_for_prepare = release.clone();
+            let staging_dir_for_prepare = staging_dir.clone();
+            let prepare_res = tokio::task::spawn_blocking(move || {
+                prepare_update_payload(
                     &archive_path,
-                    &release_for_extract,
-                    &staging_dir_for_extract,
+                    &release_for_prepare,
+                    &staging_dir_for_prepare,
                 )
             })
             .await;
 
-            match extract_res {
+            match prepare_res {
                 Ok(Ok(payload)) => {
                     if cancel_flag.load(Ordering::Acquire) {
-                        let _ = fs::remove_dir_all(&payload.staging_dir);
+                        let _ = fs::remove_dir_all(payload.staging_dir());
                         manager.restore_available_after_cancel(&release);
                         return;
                     }
                     info!(
-                        version = %payload.version,
-                        release_tag = %payload.release_tag,
-                        "更新包下载校验与安全解压完成，等待用户确认重启安装"
+                        version = %payload.version(),
+                        release_tag = %payload.release_tag(),
+                        "更新包下载校验与安装预检完成，等待用户确认重启安装"
                     );
                     let mut state = manager.state.lock().unwrap_or_else(|p| p.into_inner());
                     state.download_cancel = None;
                     state.snapshot.phase = UpdatePhase::ReadyToInstall {
-                        version: payload.version.clone(),
-                        release_tag: payload.release_tag.clone(),
+                        version: payload.version().to_owned(),
+                        release_tag: payload.release_tag().to_owned(),
                         notes: release.notes.clone(),
                     };
-                    state.extracted_payload = Some(payload);
+                    state.prepared_payload = Some(payload);
                 }
                 Ok(Err(err)) => {
                     let _ = fs::remove_dir_all(&staging_dir);
@@ -316,7 +325,7 @@ impl UpdateManager {
                     manager.finish_download_error(
                         &cancel_flag,
                         &release,
-                        format!("解压更新包后台任务异常终止：{join_err}"),
+                        format!("校验更新包后台任务异常终止：{join_err}"),
                     );
                 }
             }
@@ -333,8 +342,12 @@ impl UpdateManager {
         Ok(())
     }
 
-    /// 应用已通过校验与解压的更新载荷并通知主窗口优雅退出；替换失败时立即回滚状态，绝不退出进程。
+    /// 应用已通过校验的更新载荷并通知主窗口优雅退出；安装调度失败时立即回滚状态，绝不退出进程。
     pub fn install_and_restart(&self) -> Result<(), String> {
+        if let Some(reason) = self.install_kind.manual_update_reason() {
+            return Err(reason.to_owned());
+        }
+
         let current_exe = std::env::current_exe().map_err(|err| {
             format!("无法获取当前程序可执行文件路径，请前往发布页手动更新：{err}")
         })?;
@@ -344,7 +357,7 @@ impl UpdateManager {
             if matches!(state.snapshot.phase, UpdatePhase::Installing { .. }) {
                 return Ok(());
             }
-            let Some(payload) = state.extracted_payload.clone() else {
+            let Some(payload) = state.prepared_payload.clone() else {
                 return Err("当前暂无已就绪的更新包，请先完成下载与校验".to_owned());
             };
             let notes = match &state.snapshot.phase {
@@ -356,19 +369,22 @@ impl UpdateManager {
                     .unwrap_or_default(),
             };
             let ready_phase = UpdatePhase::ReadyToInstall {
-                version: payload.version.clone(),
-                release_tag: payload.release_tag.clone(),
+                version: payload.version().to_owned(),
+                release_tag: payload.release_tag().to_owned(),
                 notes,
             };
             state.snapshot.phase = UpdatePhase::Installing {
-                version: payload.version.clone(),
+                version: payload.version().to_owned(),
             };
             (payload, ready_phase)
         };
 
-        if let Err(err) =
-            apply_extracted_update_and_relaunch(&payload, &current_exe, &self.updates_root)
-        {
+        if let Err(err) = apply_prepared_update_and_relaunch(
+            &payload,
+            &current_exe,
+            &self.install_kind,
+            &self.updates_root,
+        ) {
             warn!("应用更新包并拉起新版失败，已恢复待安装态：{err}");
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.snapshot.phase = ready_phase;
@@ -376,7 +392,7 @@ impl UpdateManager {
         }
 
         info!(
-            version = %payload.version,
+            version = %payload.version(),
             "更新替换与新版重启调度成功，正在请求应用主循环优雅退出"
         );
         if let Err(err) = self.window_cmd_tx.send(WindowCommand::QuitApplication) {
@@ -420,7 +436,7 @@ impl UpdateManager {
         warn!(version = %release.version, "更新包下载或校验失败：{message}");
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.download_cancel = None;
-        state.extracted_payload = None;
+        state.prepared_payload = None;
         state.available_release = Some(release.clone());
         state.snapshot.phase = UpdatePhase::Error { message };
     }
@@ -430,7 +446,7 @@ impl UpdateManager {
         info!(version = %release.version, "用户已取消更新包下载，恢复为可下载状态");
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.download_cancel = None;
-        state.extracted_payload = None;
+        state.prepared_payload = None;
         state.available_release = Some(release.clone());
         state.snapshot.phase = phase_available(release);
     }

@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# @author kongweiguang
+# 构建 macOS arm64 标准 nnDesk.app、应用内更新归档 (.app.tar.gz) 与用户安装磁盘映像 (.dmg)。
+
+set -euo pipefail
+
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    echo "Usage: $0 <version> <output-dir> [target-triple]" >&2
+    exit 2
+fi
+
+VERSION="$1"
+OUTPUT_DIR="$2"
+TARGET="${3:-aarch64-apple-darwin}"
+
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+    echo "version must be exact SemVer: $VERSION" >&2
+    exit 1
+}
+[[ "$(uname -s)" == "Darwin" ]] || {
+    echo "macOS packaging must run on macOS" >&2
+    exit 1
+}
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+mkdir -p "$OUTPUT_DIR"
+OUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
+
+RELEASE_DIR="$ROOT/target/$TARGET/release"
+if [[ ! -f "$RELEASE_DIR/nndesk-desktop" && -f "$ROOT/target/release/nndesk-desktop" ]]; then
+    RELEASE_DIR="$ROOT/target/release"
+fi
+
+DESKTOP_BIN="$RELEASE_DIR/nndesk-desktop"
+HOST_BIN="$RELEASE_DIR/nndesk-host"
+INFO_PLIST="$ROOT/resources/macos/Info.plist"
+ICON_PNG="$ROOT/resources/icons/nndesk-256.png"
+
+for required in "$DESKTOP_BIN" "$HOST_BIN" "$INFO_PLIST" "$ICON_PNG" "$ROOT/LICENSE" "$ROOT/README.md"; do
+    [[ -f "$required" ]] || {
+        echo "required packaging input is missing: $required" >&2
+        exit 1
+    }
+done
+
+STAGE="$OUT_DIR/macos-aarch64-stage"
+APP_ROOT="$STAGE/bundle"
+APP_DIR="$APP_ROOT/nnDesk.app"
+ICONSET_DIR="$STAGE/nndesk.iconset"
+VOLUME_DIR="$STAGE/volume"
+APPLE_VERSION="${VERSION%%-*}"
+DMG_OUTPUT="$OUT_DIR/nnDesk-v${VERSION}-macos-aarch64.dmg"
+ARCHIVE_OUTPUT="$OUT_DIR/nnDesk-v${VERSION}-macos-aarch64.app.tar.gz"
+
+rm -rf "$STAGE"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$ICONSET_DIR" "$VOLUME_DIR"
+
+# 由源 PNG 合成标准 macOS 多分辨率 .icns 应用图标，避免手动维护二进制 .icns 失同步。
+for size in 16 32 128 256; do
+    sips -z "$size" "$size" "$ICON_PNG" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" "$ICON_PNG" --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
+done
+sips -z 512 512 "$ICON_PNG" --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
+sips -z 1024 1024 "$ICON_PNG" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
+iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/nndesk.icns"
+
+cp "$DESKTOP_BIN" "$APP_DIR/Contents/MacOS/nnDesk"
+cp "$HOST_BIN" "$APP_DIR/Contents/MacOS/nndesk-host"
+chmod 0755 "$APP_DIR/Contents/MacOS/nnDesk" "$APP_DIR/Contents/MacOS/nndesk-host"
+
+cp "$INFO_PLIST" "$APP_DIR/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APPLE_VERSION" "$APP_DIR/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APPLE_VERSION" "$APP_DIR/Contents/Info.plist"
+cp "$ROOT/LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
+cp "$ROOT/README.md" "$APP_DIR/Contents/Resources/README.md"
+
+# 对独立 bundle 执行 ad-hoc 签名并严格校验，确保 Apple Silicon 原生执行策略通过。
+codesign --force --deep --sign - "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
+
+# 严禁 .app 内部残留任何符号链接，确保与客户端更新器的零符号链接安全边界一致。
+if find "$APP_DIR" -type l -print -quit | grep -q .; then
+    echo "unexpected symlink inside nnDesk.app bundle" >&2
+    exit 1
+fi
+
+rm -f "$ARCHIVE_OUTPUT" "$DMG_OUTPUT"
+COPYFILE_DISABLE=1 tar -czf "$ARCHIVE_OUTPUT" -C "$APP_ROOT" nnDesk.app
+
+cp -R "$APP_DIR" "$VOLUME_DIR/nnDesk.app"
+ln -s /Applications "$VOLUME_DIR/Applications"
+hdiutil create -quiet -fs HFS+ -volname "nnDesk" -srcfolder "$VOLUME_DIR" -format UDZO "$DMG_OUTPUT"
+
+[[ -f "$DMG_OUTPUT" && -f "$ARCHIVE_OUTPUT" ]] || {
+    echo "macOS release artifacts were not created" >&2
+    exit 1
+}
+
+rm -rf "$STAGE"
+echo "macOS DMG and updater archive created: $DMG_OUTPUT, $ARCHIVE_OUTPUT"

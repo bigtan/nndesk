@@ -1,11 +1,12 @@
-//! 应用内签名自更新基础设施外置回归测试：覆盖 Ed25519 信封验签、清单安全策略、
-//! 流式下载 SHA-256 校验、取消与陈旧 `.old` 清理。
+//! 应用内签名自更新基础设施外置回归测试：覆盖 Ed25519 信封验签、三平台安装版清单策略、
+//! 流式下载 SHA-256 校验、安装形态探测、PE/ELF 预检、升级协调脚本与陈旧残留清理。
 //!
 //! @author kongweiguang
 
 use std::{
     collections::BTreeMap,
     fs,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -15,10 +16,12 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
 use nndesk_infrastructure::updater::{
-    ALLOWED_DOWNLOAD_URL_PREFIX, SignedEnvelopeV1, UpdateArchiveFormat, UpdateManifestV1,
-    UpdatePlatformAsset, cleanup_stale_update_files, download_and_verify_archive,
-    fetch_signed_manifest, parse_and_validate_manifest, parse_and_verify_envelope,
-    verifying_key_from_base64,
+    ALLOWED_DOWNLOAD_URL_PREFIX, CurrentInstallKind, PreparedUpdatePayload, SignedEnvelopeV1,
+    UpdateArchiveFormat, UpdateManifestV1, UpdatePlatformAsset, cleanup_stale_update_files,
+    decode_windows_registry_dir, detect_linux_install_kind, detect_macos_install_kind,
+    detect_windows_install_kind, download_and_verify_archive, fetch_signed_manifest,
+    parse_and_validate_manifest, parse_and_verify_envelope, prepare_update_payload,
+    render_windows_installer_script, resolve_macos_app_bundle_path, verifying_key_from_base64,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -54,37 +57,37 @@ fn sha256_hex(data: &[u8]) -> String {
         .collect()
 }
 
-/// 构造合法的三平台测试更新清单。
-fn sample_manifest(version: &str, paused: bool, prefix: &str, archive_bytes: &[u8]) -> Vec<u8> {
+/// 构造合法的三平台原生安装版测试更新清单（Inno setup.exe / macOS .app.tar.gz / Linux .AppImage）。
+fn sample_manifest(version: &str, paused: bool, prefix: &str, artifact_bytes: &[u8]) -> Vec<u8> {
     let tag = format!("v{version}");
-    let digest = sha256_hex(archive_bytes);
-    let size = archive_bytes.len() as u64;
+    let digest = sha256_hex(artifact_bytes);
+    let size = artifact_bytes.len() as u64;
     let mut platforms = BTreeMap::new();
     platforms.insert(
         "windows-x86_64".to_owned(),
         UpdatePlatformAsset {
-            url: format!("{prefix}/{tag}/nnDesk-{tag}-windows-x86_64.zip"),
+            url: format!("{prefix}/{tag}/nnDesk-{tag}-windows-x86_64-setup.exe"),
             sha256: digest.clone(),
             size,
-            archive_format: "zip".to_owned(),
+            archive_format: "windows-setup-exe".to_owned(),
         },
     );
     platforms.insert(
         "macos-aarch64".to_owned(),
         UpdatePlatformAsset {
-            url: format!("{prefix}/{tag}/nnDesk-{tag}-macos-aarch64.tar.gz"),
+            url: format!("{prefix}/{tag}/nnDesk-{tag}-macos-aarch64.app.tar.gz"),
             sha256: digest.clone(),
             size,
-            archive_format: "tar.gz".to_owned(),
+            archive_format: "macos-app-tar-gz".to_owned(),
         },
     );
     platforms.insert(
         "linux-x86_64".to_owned(),
         UpdatePlatformAsset {
-            url: format!("{prefix}/{tag}/nnDesk-{tag}-linux-x86_64.tar.gz"),
+            url: format!("{prefix}/{tag}/nnDesk-{tag}-linux-x86_64.AppImage"),
             sha256: digest,
             size,
-            archive_format: "tar.gz".to_owned(),
+            archive_format: "linux-app-image".to_owned(),
         },
     );
 
@@ -93,8 +96,8 @@ fn sample_manifest(version: &str, paused: bool, prefix: &str, archive_bytes: &[u
         app: "nndesk".to_owned(),
         version: version.to_owned(),
         release_tag: tag,
-        published_at: "2026-12-04T06:00:00Z".to_owned(),
-        notes: "修复远程画质与连接稳定性".to_owned(),
+        published_at: "2026-12-05T10:00:00Z".to_owned(),
+        notes: "升级为三平台原生可升级安装包".to_owned(),
         paused,
         platforms,
     };
@@ -124,17 +127,27 @@ fn signed_envelope_verifies_valid_signature_and_rejects_tampering() {
 }
 
 #[test]
-fn manifest_policy_enforces_semver_pause_and_url_allowlist() {
-    let archive = b"dummy-archive-content";
+fn manifest_policy_enforces_semver_pause_formats_and_url_allowlist() {
+    let artifact = b"MZ-dummy-installer-content";
     let prefix = ALLOWED_DOWNLOAD_URL_PREFIX.trim_end_matches('/');
 
-    // 更高版本通过校验并返回对应平台产物。
-    let newer = sample_manifest("0.2.0", false, prefix, archive);
-    let release = parse_and_validate_manifest(&newer, "0.1.0", "windows-x86_64", prefix)
-        .expect("valid manifest")
+    // 三平台原生安装版格式均通过校验。
+    let newer = sample_manifest("0.2.0", false, prefix, artifact);
+    let win = parse_and_validate_manifest(&newer, "0.1.1", "windows-x86_64", prefix)
+        .expect("valid win manifest")
         .expect("should offer 0.2.0");
-    assert_eq!(release.version, "0.2.0");
-    assert_eq!(release.archive_format, UpdateArchiveFormat::Zip);
+    assert_eq!(win.version, "0.2.0");
+    assert_eq!(win.archive_format, UpdateArchiveFormat::WindowsSetupExe);
+
+    let mac = parse_and_validate_manifest(&newer, "0.1.1", "macos-aarch64", prefix)
+        .expect("valid mac manifest")
+        .expect("should offer 0.2.0");
+    assert_eq!(mac.archive_format, UpdateArchiveFormat::MacosAppTarGz);
+
+    let linux = parse_and_validate_manifest(&newer, "0.1.1", "linux-x86_64", prefix)
+        .expect("valid linux manifest")
+        .expect("should offer 0.2.0");
+    assert_eq!(linux.archive_format, UpdateArchiveFormat::LinuxAppImage);
 
     // 同版本或旧版本返回 None（不触发降级或重复升级）。
     assert!(
@@ -149,23 +162,174 @@ fn manifest_policy_enforces_semver_pause_and_url_allowlist() {
     );
 
     // paused=true 必须静默不推送。
-    let paused = sample_manifest("0.2.0", true, prefix, archive);
+    let paused = sample_manifest("0.2.0", true, prefix, artifact);
     assert!(
-        parse_and_validate_manifest(&paused, "0.1.0", "windows-x86_64", prefix)
+        parse_and_validate_manifest(&paused, "0.1.1", "windows-x86_64", prefix)
             .expect("paused ok")
             .is_none()
     );
 
     // 非官方域名下载地址必须被拒绝。
-    let evil = sample_manifest("0.2.0", false, "https://evil.example.com/dl", archive);
-    assert!(parse_and_validate_manifest(&evil, "0.1.0", "windows-x86_64", prefix).is_err());
+    let evil = sample_manifest("0.2.0", false, "https://evil.example.com/dl", artifact);
+    assert!(parse_and_validate_manifest(&evil, "0.1.1", "windows-x86_64", prefix).is_err());
+
+    // 跨平台错配格式（如 Windows 声明 linux-app-image）必须被拒绝。
+    let mut mismatch: UpdateManifestV1 = serde_json::from_slice(&newer).unwrap();
+    mismatch
+        .platforms
+        .get_mut("windows-x86_64")
+        .unwrap()
+        .archive_format = "linux-app-image".to_owned();
+    let mismatch_bytes = serde_json::to_vec(&mismatch).unwrap();
+    assert!(
+        parse_and_validate_manifest(&mismatch_bytes, "0.1.1", "windows-x86_64", prefix).is_err()
+    );
+}
+
+#[test]
+fn install_kind_detection_handles_windows_inno_macos_bundle_and_linux_deb_vs_appimage() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // 1) Windows 每用户 Inno 注册表路径与实际目录一致时识别为 WindowsInnoUser。
+    let win_dir = temp.path().join("Programs").join("nnDesk");
+    fs::create_dir_all(&win_dir).unwrap();
+    let win_exe = win_dir.join("nnDesk.exe");
+    fs::write(&win_exe, b"MZ").unwrap();
+    let detected_inno = detect_windows_install_kind(&win_exe, Some(&win_dir));
+    assert!(matches!(
+        detected_inno,
+        CurrentInstallKind::WindowsInnoUser { .. }
+    ));
+    assert!(detected_inno.can_self_install());
+
+    // 开发目录即使同名也不会误判为已注册安装目录。
+    let dev_dir = temp.path().join("target").join("debug");
+    fs::create_dir_all(&dev_dir).unwrap();
+    let dev_exe = dev_dir.join("nndesk-desktop.exe");
+    fs::write(&dev_exe, b"MZ").unwrap();
+    let detected_portable = detect_windows_install_kind(&dev_exe, Some(&win_dir));
+    assert!(matches!(
+        detected_portable,
+        CurrentInstallKind::Portable { .. }
+    ));
+
+    // UTF-16LE 注册表字符串解码（带引号与 NUL 终止符）。
+    let quoted: Vec<u16> = "\"C:\\Users\\demo\\AppData\\Local\\Programs\\nnDesk\\\"\0"
+        .encode_utf16()
+        .collect();
+    assert_eq!(
+        decode_windows_registry_dir(&quoted),
+        Some(Path::new(r"C:\Users\demo\AppData\Local\Programs\nnDesk\").to_path_buf())
+    );
+    let broken_quote: Vec<u16> = "\"C:\\broken\0".encode_utf16().collect();
+    assert_eq!(decode_windows_registry_dir(&broken_quote), None);
+
+    // 2) macOS .app Bundle 路径解析与可写目录判定。
+    let mac_bundle = temp.path().join("Apps").join("nnDesk.app");
+    let mac_exe = mac_bundle.join("Contents").join("MacOS").join("nnDesk");
+    fs::create_dir_all(mac_exe.parent().unwrap()).unwrap();
+    fs::write(&mac_exe, b"macho").unwrap();
+    assert_eq!(
+        resolve_macos_app_bundle_path(&mac_exe),
+        Some(mac_bundle.clone())
+    );
+    assert_eq!(
+        detect_macos_install_kind(&mac_exe),
+        CurrentInstallKind::MacosAppBundle {
+            bundle_path: mac_bundle
+        }
+    );
+
+    // 3) Linux AppImage 与系统包管理器（/usr/bin/nndesk）区分。
+    let appimage_file = temp.path().join("nnDesk-v0.1.1-linux-x86_64.AppImage");
+    fs::write(&appimage_file, b"\x7fELF").unwrap();
+    assert_eq!(
+        detect_linux_install_kind(
+            Path::new("/tmp/.mount_nnDesk/usr/bin/nndesk"),
+            Some(&appimage_file)
+        ),
+        CurrentInstallKind::LinuxAppImage {
+            appimage_path: appimage_file
+        }
+    );
+    let deb_kind = detect_linux_install_kind(Path::new("/usr/bin/nndesk"), None);
+    assert!(!deb_kind.can_self_install());
+    assert!(
+        deb_kind
+            .manual_update_reason()
+            .is_some_and(|reason| reason.contains("DEB"))
+    );
+}
+
+#[test]
+fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_script() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let prefix = ALLOWED_DOWNLOAD_URL_PREFIX.trim_end_matches('/');
+
+    // Windows PE 魔数通过，非 PE 内容拒绝。
+    let valid_pe = b"MZ\x90\x00fake-inno-setup";
+    let win_manifest = sample_manifest("0.2.0", false, prefix, valid_pe);
+    let win_release = parse_and_validate_manifest(&win_manifest, "0.1.1", "windows-x86_64", prefix)
+        .unwrap()
+        .unwrap();
+    let win_file = temp.path().join("setup.exe");
+    fs::write(&win_file, valid_pe).unwrap();
+    let prepared = prepare_update_payload(&win_file, &win_release, temp.path()).expect("valid PE");
+    assert!(matches!(
+        prepared,
+        PreparedUpdatePayload::WindowsInstaller { .. }
+    ));
+
+    let bad_pe_file = temp.path().join("bad-setup.exe");
+    fs::write(&bad_pe_file, b"<html>not-an-exe</html>").unwrap();
+    assert!(prepare_update_payload(&bad_pe_file, &win_release, temp.path()).is_err());
+
+    // Linux AppImage ELF 魔数校验。
+    let valid_elf = b"\x7fELF\x02\x01\x01\x00fake-appimage";
+    let linux_manifest = sample_manifest("0.2.0", false, prefix, valid_elf);
+    let linux_release =
+        parse_and_validate_manifest(&linux_manifest, "0.1.1", "linux-x86_64", prefix)
+            .unwrap()
+            .unwrap();
+    let elf_file = temp.path().join("nnDesk.AppImage");
+    fs::write(&elf_file, valid_elf).unwrap();
+    let prepared_linux =
+        prepare_update_payload(&elf_file, &linux_release, temp.path()).expect("valid ELF");
+    assert!(matches!(
+        prepared_linux,
+        PreparedUpdatePayload::LinuxAppImage { .. }
+    ));
+
+    // Windows 静默升级脚本与便携引导脚本差异验证。
+    let silent_script = render_windows_installer_script(
+        4242,
+        Path::new(r"C:\tmp\setup.exe"),
+        Path::new(r"C:\tmp\staging"),
+        Path::new(r"C:\Users\demo\AppData\Local\Programs\nnDesk\nnDesk.exe"),
+        Some(Path::new(r"C:\Users\demo\AppData\Local\Programs\nnDesk")),
+    );
+    assert!(silent_script.contains("'/VERYSILENT'"));
+    assert!(silent_script.contains("'/CLOSEAPPLICATIONS'"));
+    assert!(silent_script.contains("\"/DIR=$installDir\""));
+
+    let guided_script = render_windows_installer_script(
+        4242,
+        Path::new(r"C:\tmp\setup.exe"),
+        Path::new(r"C:\tmp\staging"),
+        Path::new(r"D:\portable\nnDesk.exe"),
+        None,
+    );
+    assert!(!guided_script.contains("'/VERYSILENT'"));
+    assert!(guided_script.contains("Start-Process -FilePath $setupExe -Wait"));
 }
 
 #[tokio::test]
-async fn fetch_and_download_verifies_sha256_progress_and_cancellation() {
+async fn fetch_download_and_cleanup_verifies_sha256_progress_cancellation_and_stale_recovery() {
     let signing_key = test_signing_key(42);
     let verifying_key = signing_key.verifying_key();
-    let archive_payload = vec![0x5Au8; 16 * 1024];
+    let mut installer_payload = vec![0x5Au8; 16 * 1024];
+    installer_payload[0] = b'M';
+    installer_payload[1] = b'Z';
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local");
     let addr = listener.local_addr().unwrap();
@@ -174,12 +338,12 @@ async fn fetch_and_download_verifies_sha256_progress_and_cancellation() {
         "0.2.0",
         false,
         &format!("{base_url}/releases/download"),
-        &archive_payload,
+        &installer_payload,
     );
     let envelope_bytes = sign_payload_envelope(&signing_key, &manifest_payload);
 
     let server_envelope = envelope_bytes.clone();
-    let server_archive = archive_payload.clone();
+    let server_archive = installer_payload.clone();
     let server = tokio::spawn(async move {
         for _ in 0..3 {
             let Ok((mut socket, _)) = listener.accept().await else {
@@ -215,7 +379,7 @@ async fn fetch_and_download_verifies_sha256_progress_and_cancellation() {
         &client,
         &format!("{base_url}/manifest.json"),
         &verifying_key,
-        "0.1.0",
+        "0.1.1",
         "windows-x86_64",
         &format!("{base_url}/releases/download"),
     )
@@ -226,21 +390,34 @@ async fn fetch_and_download_verifies_sha256_progress_and_cancellation() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let cancel = Arc::new(AtomicBool::new(false));
     let mut last_received = 0u64;
-    let (staging_dir, archive_path) = download_and_verify_archive(
+    let (staging_dir, artifact_path) = download_and_verify_archive(
         &client,
         &release,
         temp_dir.path(),
         Arc::clone(&cancel),
         |received, total| {
-            assert_eq!(total, archive_payload.len() as u64);
+            assert_eq!(total, installer_payload.len() as u64);
             last_received = received;
         },
     )
     .await
     .expect("download and verify");
-    assert_eq!(last_received, archive_payload.len() as u64);
-    assert!(archive_path.is_file());
+    assert_eq!(last_received, installer_payload.len() as u64);
+    assert!(artifact_path.is_file());
+    assert!(
+        artifact_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("-windows-x86_64-setup.exe"))
+    );
     assert!(staging_dir.is_dir());
+
+    let prepared = prepare_update_payload(&artifact_path, &release, &staging_dir)
+        .expect("prepare windows installer");
+    assert!(matches!(
+        prepared,
+        PreparedUpdatePayload::WindowsInstaller { .. }
+    ));
 
     // 预置取消标志必须立即中止且不残留暂存目录。
     let canceled = Arc::new(AtomicBool::new(true));
@@ -250,17 +427,35 @@ async fn fetch_and_download_verifies_sha256_progress_and_cancellation() {
             .is_err()
     );
 
-    // 验证陈旧 .old 备份与暂存目录清理。
+    // 验证陈旧 .old 备份、Windows .stale/*.old 热替换残留、macOS .app.old 目录与暂存目录清理。
     let fake_exe = temp_dir.path().join("nnDesk.exe");
     let fake_old = temp_dir.path().join("nnDesk.exe.old");
     fs::write(&fake_exe, b"new").unwrap();
     fs::write(&fake_old, b"old").unwrap();
+    let stale_dir = temp_dir.path().join(".stale");
+    fs::create_dir_all(&stale_dir).unwrap();
+    fs::write(stale_dir.join("nndesk-host-20261205.exe.old"), b"old-host").unwrap();
+
+    let mac_bundle = temp_dir.path().join("mac").join("nnDesk.app");
+    let mac_exe = mac_bundle.join("Contents").join("MacOS").join("nnDesk");
+    fs::create_dir_all(mac_exe.parent().unwrap()).unwrap();
+    fs::write(&mac_exe, b"new-mac").unwrap();
+    let mac_old = temp_dir.path().join("mac").join("nnDesk.app.old");
+    fs::create_dir_all(&mac_old).unwrap();
+    fs::write(mac_old.join("stale.txt"), b"old").unwrap();
+
     let updates_root = temp_dir.path().join("updates");
     fs::create_dir_all(updates_root.join("staging/old-run")).unwrap();
     fs::create_dir_all(updates_root.join("apply")).unwrap();
+
     cleanup_stale_update_files(&updates_root, Some(&fake_exe));
+    cleanup_stale_update_files(&updates_root, Some(&mac_exe));
+
     assert!(fake_exe.exists());
     assert!(!fake_old.exists());
+    assert!(!stale_dir.exists());
+    assert!(mac_bundle.exists());
+    assert!(!mac_old.exists());
     assert!(!updates_root.join("staging").exists());
     assert!(!updates_root.join("apply").exists());
 
