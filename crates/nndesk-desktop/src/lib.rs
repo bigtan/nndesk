@@ -6,6 +6,7 @@
 pub mod acceptance_capturer;
 pub mod account_sync;
 pub mod desktop_prefs;
+pub mod device_hygiene;
 pub mod file_browser_client;
 pub mod host_bulk;
 pub mod host_control;
@@ -40,9 +41,12 @@ use tracing::{error, info};
 
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(6);
 
-/// 初始化结构化日志、启动 Tokio 与六层组合根、运行原生 GPUI 窗口并在退出时执行有界优雅回收。
+/// 初始化结构化日志、持有 Windows 安装器检测互斥体、启动 Tokio 与六层组合根、
+/// 运行原生 GPUI 窗口并在退出时执行有界优雅回收。
 pub fn run() {
     init_tracing();
+    let _installer_mutex_guard =
+        nndesk_infrastructure::updater::acquire_windows_installer_app_mutex();
 
     let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

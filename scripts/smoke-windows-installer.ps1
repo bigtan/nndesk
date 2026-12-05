@@ -26,7 +26,8 @@ if ($hadPreexistingInstall) {
 }
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ("nndesk-installer-smoke-" + [guid]::NewGuid().ToString('N'))
-$installDir = Join-Path $root 'install'
+# 刻意使用含空格的安装目录名，确保 Inno /DIR 参数转义在含空格用户目录下可靠生效。
+$installDir = Join-Path $root 'install dir'
 
 # 在隐藏窗口下同步执行子进程并校验退出码为 0。
 function Invoke-HiddenProcess {
@@ -45,7 +46,7 @@ try {
     New-Item -ItemType Directory -Path $root | Out-Null
     $installArguments = @(
         '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CLOSEAPPLICATIONS',
-        "/DIR=$installDir"
+        "/DIR=""$installDir"""
     )
     Invoke-HiddenProcess -FilePath $installerPath -ArgumentList $installArguments
 

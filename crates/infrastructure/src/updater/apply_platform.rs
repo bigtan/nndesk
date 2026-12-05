@@ -76,6 +76,11 @@ pub(super) fn spawn_windows_installer_helper(
 }
 
 /// 生成 Windows Inno Setup 升级协调 PowerShell 脚本（纯函数，便于跨平台单测验证参数拼装）。
+///
+/// 关键约束：
+/// - PowerShell 5.1 `Start-Process -ArgumentList` 按空格直拼命令行，不自动为含空格元素补引号；
+/// - 同时 Windows `CommandLineToArgvW` 会把路径尾部反斜杠与紧随的 `"` 解析为转义引号，
+///   因此必须先剥离非盘符根的尾部反斜杠，再用 `"/DIR=""$installDir"""` 精确包裹。
 pub fn render_windows_installer_script(
     target_pid: u32,
     installer_path: &Path,
@@ -88,8 +93,13 @@ pub fn render_windows_installer_script(
     let fallback_exe = escape_ps(&current_exe.to_string_lossy());
 
     if let Some(install_dir) = silent_install_dir {
-        let dir_escaped = escape_ps(&install_dir.to_string_lossy());
-        let launched_exe = escape_ps(&install_dir.join("nnDesk.exe").to_string_lossy());
+        let normalized_dir = normalize_windows_dir_for_inno(install_dir);
+        let dir_escaped = escape_ps(&normalized_dir);
+        let launched_exe = escape_ps(
+            &Path::new(&normalized_dir)
+                .join("nnDesk.exe")
+                .to_string_lossy(),
+        );
         format!(
             r#"$ErrorActionPreference = 'Stop'
 $targetPid = {target_pid}
@@ -112,7 +122,7 @@ try {{
         '/NORESTART',
         '/SP-',
         '/CLOSEAPPLICATIONS',
-        "/DIR=$installDir"
+        "/DIR=""$installDir"""
     ) -Wait -PassThru -WindowStyle Hidden
     if ($null -ne $proc) {{
         $exitCode = $proc.ExitCode
@@ -202,13 +212,12 @@ pub(super) fn apply_macos_app_bundle_and_relaunch(
         return Err(InfraError::storage_io("replace_current_app_bundle", error));
     }
 
-    Command::new("open")
-        .arg("-n")
-        .arg(target_bundle)
-        .spawn()
-        .map_err(|error| InfraError::Update {
-            reason: format!("替换应用完成但重启新版失败，请手动重新打开 nnDesk：{error}"),
-        })?;
+    ensure_unix_executable(&target_bundle.join("Contents/MacOS/nnDesk"));
+    ensure_unix_executable(&target_bundle.join("Contents/MacOS/nndesk-host"));
+
+    spawn_unix_relaunch_after_exit(target_bundle, true).map_err(|error| InfraError::Update {
+        reason: format!("替换应用完成但重启新版失败，请手动重新打开 nnDesk：{error}"),
+    })?;
     let _ = fs::remove_dir_all(staging_dir);
     Ok(())
 }
@@ -260,11 +269,9 @@ pub(super) fn apply_linux_appimage_and_relaunch(
         return Err(InfraError::storage_io("replace_current_appimage", error));
     }
 
-    Command::new(target_appimage)
-        .spawn()
-        .map_err(|error| InfraError::Update {
-            reason: format!("替换 AppImage 完成但重启新版失败，请手动重新打开 nnDesk：{error}"),
-        })?;
+    spawn_unix_relaunch_after_exit(target_appimage, false).map_err(|error| InfraError::Update {
+        reason: format!("替换 AppImage 完成但重启新版失败，请手动重新打开 nnDesk：{error}"),
+    })?;
     let _ = fs::remove_dir_all(staging_dir);
     Ok(())
 }
@@ -474,13 +481,70 @@ pub(super) fn apply_unix_portable_in_place_and_relaunch(
         }
     }
 
-    Command::new(current_exe)
-        .spawn()
-        .map_err(|error| InfraError::Update {
-            reason: format!("替换完成但重启新版失败，请手动重新打开 nnDesk：{error}"),
-        })?;
+    spawn_unix_relaunch_after_exit(current_exe, false).map_err(|error| InfraError::Update {
+        reason: format!("替换完成但重启新版失败，请手动重新打开 nnDesk：{error}"),
+    })?;
     let _ = fs::remove_dir_all(&payload.staging_dir);
     Ok(())
+}
+
+/// 返回 Unix 脱离重启脚本（使用 `$1` PID 与 `$2` 目标路径位置参数，严禁字符串拼接以杜绝注入）。
+///
+/// 设计原因：等待当前旧实例彻底退出并释放 SQLite、Iroh 端口与系统托盘后再拉起新版，
+/// 消除新旧实例并发抢占资源竞态。
+pub fn unix_relaunch_wait_script(open_macos_bundle: bool) -> &'static str {
+    if open_macos_bundle {
+        "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 150 ]; do sleep 0.1; i=$((i+1)); done; exec open -n \"$2\""
+    } else {
+        "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 150 ]; do sleep 0.1; i=$((i+1)); done; exec \"$2\""
+    }
+}
+
+/// 通过 `/bin/sh -c` 启动脱离等待子进程：待当前进程退出后再拉起新版，并清理旧 AppImage 挂载环境变量。
+#[cfg(not(windows))]
+fn spawn_unix_relaunch_after_exit(
+    target_path: &Path,
+    open_macos_bundle: bool,
+) -> std::io::Result<()> {
+    let pid = std::process::id().to_string();
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(unix_relaunch_wait_script(open_macos_bundle))
+        .arg("nndesk-relaunch")
+        .arg(pid)
+        .arg(target_path)
+        .env_remove("APPDIR")
+        .env_remove("APPIMAGE")
+        .env_remove("ARGV0")
+        .env_remove("OWD")
+        .spawn()?;
+    Ok(())
+}
+
+/// 确保 Unix 目标常规可执行文件具备 `0755` 权限（文件不存在时静默跳过）。
+#[cfg(target_os = "macos")]
+fn ensure_unix_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+    {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// 规范化 Windows 目录供 Inno `/DIR="..."` 使用：去除尾部多余 `\`，避免与闭合引号组成 `\"` 转义。
+fn normalize_windows_dir_for_inno(dir: &Path) -> String {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{trimmed}\\")
+    } else if trimmed.is_empty() {
+        raw.into_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// 对 PowerShell 单引号字面量中的单引号进行双写转义。

@@ -48,6 +48,7 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
+AppMutex=Local\nnDesk_PerUser_Running_Mutex
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
 VersionInfoVersion={#MyAppFileVersion}
@@ -65,7 +66,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#SourceDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\{#MyHostExeName}"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: StashLockedHostBinary
+Source: "{#SourceDir}\{#MyHostExeName}"; DestDir: "{app}"; Flags: ignoreversion; Check: PrepareHostBinaryForInstall
 Source: "{#SourceDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -86,12 +87,16 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}
 [Code]
 // 若目标 nndesk-host.exe 正被后台无头服务进程占用而无法直接覆盖，利用 Windows 允许同卷重命名
 // 正在运行二进制的特性，将其移入 {app}\.stale\*.old，确保新版无阻碍落盘，由主程序下次启动回收。
-procedure StashLockedHostBinary();
+// 若极端高权限锁死导致重命名也失败，则记录日志并跳过覆盖，避免阻断主客户端 nnDesk.exe 升级。
+function PrepareHostBinaryForInstall(): Boolean;
 var
   TargetPath: String;
   StaleDir: String;
+  Stamp: String;
   StalePath: String;
+  Attempt: Integer;
 begin
+  Result := True;
   TargetPath := ExpandConstant('{app}\{#MyHostExeName}');
   if not FileExists(TargetPath) then
     Exit;
@@ -100,9 +105,26 @@ begin
 
   StaleDir := ExpandConstant('{app}\.stale');
   ForceDirectories(StaleDir);
-  StalePath := StaleDir + '\nndesk-host-' + GetDateTimeString('yyyymmddhhnnss', '', '') + '.exe.old';
-  if FileExists(StalePath) then
-    DeleteFile(StalePath);
-  if not RenameFile(TargetPath, StalePath) then
-    Log('Unable to stash running nndesk-host.exe to ' + StalePath);
+  Stamp := GetDateTimeString('yyyymmddhhnnss', '', '');
+  for Attempt := 0 to 15 do
+  begin
+    StalePath := StaleDir + '\nndesk-host-' + Stamp + '-' + IntToStr(Attempt) + '.exe.old';
+    if not FileExists(StalePath) then
+      Break;
+  end;
+
+  if RenameFile(TargetPath, StalePath) then
+    Exit;
+
+  Log('nndesk-host.exe is locked and cannot be stashed; preserving running host binary while upgrading nnDesk.exe');
+  Result := False;
+end;
+
+// 卸载时同步清理用户开启的登录自启注册表项，防止卸载后留下无效启动项。
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'NNDesk');
+  end;
 end;

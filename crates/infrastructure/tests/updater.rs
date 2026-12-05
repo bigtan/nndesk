@@ -21,7 +21,8 @@ use nndesk_infrastructure::updater::{
     decode_windows_registry_dir, detect_linux_install_kind, detect_macos_install_kind,
     detect_windows_install_kind, download_and_verify_archive, fetch_signed_manifest,
     parse_and_validate_manifest, parse_and_verify_envelope, prepare_update_payload,
-    render_windows_installer_script, resolve_macos_app_bundle_path, verifying_key_from_base64,
+    render_windows_installer_script, resolve_macos_app_bundle_path, unix_relaunch_wait_script,
+    verifying_key_from_base64,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -300,17 +301,23 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         PreparedUpdatePayload::LinuxAppImage { .. }
     ));
 
-    // Windows 静默升级脚本与便携引导脚本差异验证。
+    // Windows 含空格与尾部反斜杠安装目录必须剥离尾斜杠并用双引号包裹 /DIR，防参数分裂与 \" 吃引号。
     let silent_script = render_windows_installer_script(
         4242,
         Path::new(r"C:\tmp\setup.exe"),
         Path::new(r"C:\tmp\staging"),
-        Path::new(r"C:\Users\demo\AppData\Local\Programs\nnDesk\nnDesk.exe"),
-        Some(Path::new(r"C:\Users\demo\AppData\Local\Programs\nnDesk")),
+        Path::new(r"C:\Users\John Doe\AppData\Local\Programs\nnDesk\nnDesk.exe"),
+        Some(Path::new(
+            r"C:\Users\John Doe\AppData\Local\Programs\nnDesk\",
+        )),
     );
     assert!(silent_script.contains("'/VERYSILENT'"));
     assert!(silent_script.contains("'/CLOSEAPPLICATIONS'"));
-    assert!(silent_script.contains("\"/DIR=$installDir\""));
+    assert!(silent_script.contains("\"/DIR=\"\"$installDir\"\"\""));
+    assert!(
+        silent_script.contains(r"$installDir = 'C:\Users\John Doe\AppData\Local\Programs\nnDesk'")
+    );
+    assert!(!silent_script.contains(r"nnDesk\'"));
 
     let guided_script = render_windows_installer_script(
         4242,
@@ -321,6 +328,84 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
     );
     assert!(!guided_script.contains("'/VERYSILENT'"));
     assert!(guided_script.contains("Start-Process -FilePath $setupExe -Wait"));
+
+    // Unix 脱离等待重启脚本必须先等待旧 PID 退出再以位置参数 $2 启动新版，杜绝新旧并发竞态与路径注入。
+    let mac_relaunch = unix_relaunch_wait_script(true);
+    assert!(mac_relaunch.contains("kill -0 \"$1\""));
+    assert!(mac_relaunch.contains("exec open -n \"$2\""));
+    let linux_relaunch = unix_relaunch_wait_script(false);
+    assert!(linux_relaunch.contains("kill -0 \"$1\""));
+    assert!(linux_relaunch.contains("exec \"$2\""));
+}
+
+#[test]
+fn prepare_macos_app_tar_gz_validates_bundle_structure_and_rejects_incomplete_bundle() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let prefix = ALLOWED_DOWNLOAD_URL_PREFIX.trim_end_matches('/');
+
+    // 构造合法的 nnDesk.app 目录并打包为 .app.tar.gz。
+    let good_src = temp.path().join("good-src");
+    let good_app = good_src.join("nnDesk.app");
+    fs::create_dir_all(good_app.join("Contents/MacOS")).unwrap();
+    fs::write(good_app.join("Contents/Info.plist"), b"<plist/>").unwrap();
+    fs::write(good_app.join("Contents/MacOS/nnDesk"), b"macho").unwrap();
+    let good_tar = temp.path().join("good.app.tar.gz");
+    let status = std::process::Command::new("tar")
+        .args(["-czf"])
+        .arg(&good_tar)
+        .args(["-C"])
+        .arg(&good_src)
+        .arg("nnDesk.app")
+        .status()
+        .expect("invoke tar");
+    assert!(status.success(), "tar create good.app.tar.gz must succeed");
+
+    let good_bytes = fs::read(&good_tar).unwrap();
+    let mac_manifest = sample_manifest("0.2.0", false, prefix, &good_bytes);
+    let mac_release = parse_and_validate_manifest(&mac_manifest, "0.1.1", "macos-aarch64", prefix)
+        .unwrap()
+        .unwrap();
+    let staging = temp.path().join("staging-good");
+    fs::create_dir_all(&staging).unwrap();
+    let prepared =
+        prepare_update_payload(&good_tar, &mac_release, &staging).expect("valid macOS app tar.gz");
+    assert!(matches!(
+        prepared,
+        PreparedUpdatePayload::MacosAppBundle { .. }
+    ));
+
+    // 构造缺少 Info.plist 的残缺 nnDesk.app，必须被预检拒绝。
+    let bad_src = temp.path().join("bad-src");
+    let bad_app = bad_src.join("nnDesk.app");
+    fs::create_dir_all(bad_app.join("Contents/MacOS")).unwrap();
+    fs::write(bad_app.join("Contents/MacOS/nnDesk"), b"macho").unwrap();
+    let bad_tar = temp.path().join("bad.app.tar.gz");
+    let bad_status = std::process::Command::new("tar")
+        .args(["-czf"])
+        .arg(&bad_tar)
+        .args(["-C"])
+        .arg(&bad_src)
+        .arg("nnDesk.app")
+        .status()
+        .expect("invoke tar");
+    assert!(bad_status.success());
+
+    let bad_staging = temp.path().join("staging-bad");
+    fs::create_dir_all(&bad_staging).unwrap();
+    assert!(prepare_update_payload(&bad_tar, &mac_release, &bad_staging).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_app_mutex_guard_creates_and_releases_named_kernel_mutex() {
+    use nndesk_infrastructure::updater::acquire_windows_named_mutex;
+
+    let unique_name = format!("Local\\nnDesk_Test_Mutex_{}", uuid::Uuid::new_v4());
+    let guard = acquire_windows_named_mutex(&unique_name).expect("create named mutex");
+    // 同一进程持有期间再次打开同名互斥体应成功返回有效句柄，Drop 后无泄漏。
+    let second = acquire_windows_named_mutex(&unique_name).expect("reopen existing mutex");
+    drop(second);
+    drop(guard);
 }
 
 #[tokio::test]

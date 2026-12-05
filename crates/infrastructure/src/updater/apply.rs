@@ -21,7 +21,7 @@ use crate::{
     },
 };
 
-pub use platform::render_windows_installer_script;
+pub use platform::{render_windows_installer_script, unix_relaunch_wait_script};
 
 /// 启动时清理历史更新遗留的 `.old` 备份、Windows `.stale/*.old` 热替换残留、macOS `.app.old`、
 /// Linux `$APPIMAGE.old` 以及暂存/脚本目录。

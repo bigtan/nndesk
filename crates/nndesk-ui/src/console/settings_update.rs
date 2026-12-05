@@ -340,12 +340,31 @@ fn render_available_body(
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(10.0))
             .child(
                 div()
-                    .text_size(theme.text_xs)
-                    .text_color(theme.muted)
-                    .child(manual_hint.to_owned()),
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(theme.radius_ctrl)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(theme.muted)
+                            .child(Icon::new(IconName::Info).size(px(14.0))),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(theme.text_xs)
+                            .text_color(theme.muted)
+                            .child(manual_hint.to_owned()),
+                    ),
             )
             .child(
                 div().flex().items_center().gap(px(8.0)).child(
@@ -489,7 +508,7 @@ fn render_downloading_body(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.subtle)
-                        .child("下载完成后将自动校验 SHA-256 与目录安全边界"),
+                        .child("下载完成后将自动校验 SHA-256 完整性与安装包格式安全边界"),
                 )
                 .child(
                     Button::new("settings-update-cancel-download")
