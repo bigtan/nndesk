@@ -45,15 +45,61 @@ impl DesktopRuntime {
         }
     }
 
-    /// 按设备主键驱逐对应的独立缓存轻量 Plane 0+3 连接（若该设备仍有活跃端口映射隧道在监听则保留连接不断流）。
-    pub fn evict_file_transport_for_device(&self, device_id: DeviceId) {
-        if self
+    /// 按设备主键检查 4 类消费者（活跃端口映射监听/启用规则、打开态终端窗、打开态文件传输窗、进行中文件传输任务）：
+    /// 当全部消费者均为空时，立即关闭并驱逐该设备缓存的免视频轻量 `CachedFileTransport`。
+    pub fn reclaim_idle_file_transport(&self, device_id: DeviceId) {
+        let has_active_pf_listener = self
             .port_forward_runtime
             .active_count_for_session(nndesk_domain::SessionId(device_id.0), Some(device_id))
-            > 0
+            > 0;
+        if has_active_pf_listener {
+            return;
+        }
+        let has_enabled_pf_rule = {
+            let owners = self
+                .port_forward_owners
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.port_forward
+                .list_rules()
+                .into_iter()
+                .any(|rule| rule.enabled && owners.get(&rule.id) == Some(&device_id))
+        };
+        if has_enabled_pf_rule {
+            return;
+        }
+        if self
+            .active_terminal_devices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&device_id)
         {
             return;
         }
+        if self
+            .active_transfer_devices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&device_id)
+        {
+            return;
+        }
+        if self
+            .transfer_manager
+            .has_active_transfers_for_device(device_id)
+        {
+            return;
+        }
+        let _ = self.force_evict_file_transport_for_device(device_id);
+    }
+
+    /// 兼容入口：委托调用 `reclaim_idle_file_transport` 执行多消费者感知的空闲轻量连接回收。
+    pub fn evict_file_transport_for_device(&self, device_id: DeviceId) {
+        self.reclaim_idle_file_transport(device_id);
+    }
+
+    /// 强制驱逐并关闭指定设备的全部缓存免视频轻量连接，返回实际驱逐条数（供用户显式断开设备连接时使用）。
+    pub fn force_evict_file_transport_for_device(&self, device_id: DeviceId) -> usize {
         let removed: Vec<CachedFileTransport> = {
             let mut guard = self
                 .file_transports
@@ -69,6 +115,7 @@ impl DesktopRuntime {
                 .filter_map(|ep| guard.remove(&ep))
                 .collect()
         };
+        let count = removed.len();
         for entry in removed {
             entry.cancel.cancel();
             let transport = entry.transport;
@@ -79,14 +126,7 @@ impl DesktopRuntime {
                     .await;
             });
         }
-    }
-
-    /// 返回当前缓存的独立轻量 Plane 0+3 连接数量。
-    pub fn cached_file_transport_count(&self) -> usize {
-        self.file_transports
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len()
+        count
     }
 
     /// 零阻塞读取指定设备在轻量 Plane 0+3 缓存连接中已获取的远端已安装应用列表。
@@ -142,38 +182,43 @@ impl DesktopRuntime {
             };
         }
 
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let cache_ref = {
-            let guard = self
-                .file_transports
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let entry = guard
-                .get(&endpoint_id)
-                .filter(|e| !e.cancel.is_cancelled())
-                .ok_or_else(|| "轻量会话连接已断开，请重试或手动填写应用路径".to_owned())?;
-            entry
-                .installed_apps_waiters
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(tx);
-            Arc::clone(&entry.installed_apps_cache)
-        };
-        transport
-            .send_control(&ControlMessage::ListInstalledApps)
-            .await
-            .map_err(|err| format!("请求远端已安装应用列表失败：{err}"))?;
-        match tokio::time::timeout(Duration::from_secs(5), rx).await {
-            Ok(Ok(apps)) => Ok(apps),
-            _ => {
-                let cached = cache_ref.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                if !cached.is_empty() {
-                    Ok(cached)
-                } else {
-                    Err("等待被控端返回已安装应用列表超时，请手动输入应用路径".to_owned())
+        let result = async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let cache_ref = {
+                let guard = self
+                    .file_transports
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let entry = guard
+                    .get(&endpoint_id)
+                    .filter(|e| !e.cancel.is_cancelled())
+                    .ok_or_else(|| "轻量会话连接已断开，请重试或手动填写应用路径".to_owned())?;
+                entry
+                    .installed_apps_waiters
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(tx);
+                Arc::clone(&entry.installed_apps_cache)
+            };
+            transport
+                .send_control(&ControlMessage::ListInstalledApps)
+                .await
+                .map_err(|err| format!("请求远端已安装应用列表失败：{err}"))?;
+            match tokio::time::timeout(Duration::from_secs(5), rx).await {
+                Ok(Ok(apps)) => Ok(apps),
+                _ => {
+                    let cached = cache_ref.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                    if !cached.is_empty() {
+                        Ok(cached)
+                    } else {
+                        Err("等待被控端返回已安装应用列表超时，请手动输入应用路径".to_owned())
+                    }
                 }
             }
         }
+        .await;
+        self.reclaim_idle_file_transport(device_id);
+        result
     }
 
     /// 获取目标设备（或一次性协助会话）的 Plane 3 传输句柄：

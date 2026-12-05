@@ -10,7 +10,7 @@ mod controllers;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex as StdMutex, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -247,6 +247,7 @@ pub struct HostRuntimeService {
     cancel: CancellationToken,
     accept_task: AsyncMutex<Option<JoinHandle<()>>>,
     pub(super) active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
+    pub(super) disconnecting_ids: StdMutex<HashSet<SessionId>>,
 }
 
 impl HostRuntimeService {
@@ -266,6 +267,7 @@ impl HostRuntimeService {
             cancel,
             accept_task: AsyncMutex::new(None),
             active_sessions,
+            disconnecting_ids: StdMutex::new(HashSet::new()),
         });
 
         let svc_for_loop = Arc::clone(&service);
@@ -276,30 +278,6 @@ impl HostRuntimeService {
             *guard = Some(handle);
         }
         service
-    }
-
-    /// 返回当前仍持有活跃媒体管线与后台泵的入站会话数量。
-    pub async fn active_session_count(&self) -> usize {
-        self.active_sessions.lock().await.len()
-    }
-
-    /// 依据当前活跃远控连接数自动开启或释放 `SleepInhibitPort`（防系统休眠与屏幕息屏）。
-    fn sync_sleep_inhibition(&self, active_count: usize) {
-        let Some(ref inhibitor) = self.deps.sleep_inhibitor else {
-            return;
-        };
-        let want_inhibit = active_count > 0;
-        if inhibitor.is_inhibited() == want_inhibit {
-            return;
-        }
-        let reason = if want_inhibit {
-            "nnDesk 活跃远控连接期间保持系统唤醒与屏幕点亮"
-        } else {
-            "nnDesk 全部远控会话已结束，恢复系统正常休眠策略"
-        };
-        if let Err(err) = inhibitor.set_inhibited(want_inhibit, reason) {
-            warn!(want_inhibit, "同步被控端防休眠抑制状态失败：{err}");
-        }
     }
 
     /// 持续接受 Iroh 入站 `nndesk/1` 连接，并在独立任务内执行鉴权与会话媒体泵。
@@ -360,14 +338,18 @@ impl HostRuntimeService {
         {
             Ok(running) => {
                 let sid = running.session_id();
+                let is_video_free = running.is_video_free();
                 let session_cancel = running.cancel_token();
-                let (previous, count) = {
+                let (previous, desktop_count) = {
                     let mut guard = self.active_sessions.lock().await;
                     let prev = guard.insert(sid, running);
-                    (prev, guard.len())
+                    let count = guard.values().filter(|s| !s.is_video_free()).count();
+                    (prev, count)
                 };
-                self.sync_sleep_inhibition(count);
-                self.notify_sessions_changed();
+                self.sync_sleep_inhibition(desktop_count);
+                if !is_video_free {
+                    self.notify_sessions_changed();
+                }
                 if let Some(old) = previous {
                     old.shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
                         .await;
@@ -403,18 +385,35 @@ impl HostRuntimeService {
 
     /// 摘除并有界关闭单个已退出入站会话的 `HostMediaRunner` 与全部后台任务（并发幂等），返回是否实际移除。
     pub(super) async fn reclaim_session(&self, session_id: SessionId) -> bool {
-        let (removed, count) = {
+        let (removed, desktop_count) = {
             let mut guard = self.active_sessions.lock().await;
             let r = guard.remove(&session_id);
-            (r, guard.len())
+            let count = guard.values().filter(|s| !s.is_video_free()).count();
+            (r, count)
         };
-        self.sync_sleep_inhibition(count);
+        self.disconnecting_ids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&session_id);
+        self.sync_sleep_inhibition(desktop_count);
         if let Some(session) = removed {
+            let was_video_free = session.is_video_free();
             session
                 .shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
                 .await;
+            let _ = self
+                .deps
+                .orchestrator
+                .disconnect_session(
+                    session_id,
+                    "session exited",
+                    ShutdownDeadline::from_timeout(Duration::from_secs(1)),
+                )
+                .await;
             debug!(%session_id, "已自动回收退出或被顶替的被控端会话资源");
-            self.notify_sessions_changed();
+            if !was_video_free {
+                self.notify_sessions_changed();
+            }
             true
         } else {
             false
@@ -430,7 +429,7 @@ impl HostRuntimeService {
             .into_iter()
             .map(|rec| rec.session_id)
             .collect();
-        let (stale, count): (Vec<RunningHostSession>, usize) = {
+        let (stale, desktop_count): (Vec<RunningHostSession>, usize) = {
             let mut guard = self.active_sessions.lock().await;
             let stale_ids: Vec<SessionId> = guard
                 .iter()
@@ -441,9 +440,10 @@ impl HostRuntimeService {
                 .into_iter()
                 .filter_map(|sid| guard.remove(&sid))
                 .collect();
-            (drained, guard.len())
+            let count = guard.values().filter(|s| !s.is_video_free()).count();
+            (drained, count)
         };
-        self.sync_sleep_inhibition(count);
+        self.sync_sleep_inhibition(desktop_count);
         let had_stale = !stale.is_empty();
         for session in stale {
             session

@@ -60,21 +60,23 @@ impl DesktopUiBridge {
         self.runtime.host_service.incoming_controller_snapshots()
     }
 
-    /// 主动断开单个正在远控本机的入站会话，并在完成后触发 `SyncIncomingHostState`。
+    /// 主动断开单个正在远控本机的入站会话（GPUI 线程同步写入 `disconnecting_ids` 实现 0ms 乐观移除防连点报错）。
     pub(super) fn disconnect_incoming_controller_impl(
         &self,
         session_id: SessionId,
     ) -> Result<(), String> {
         if is_real_gui_thread() {
-            let exists = self
+            if !self
                 .runtime
                 .host_service
-                .incoming_controller_snapshots()
-                .iter()
-                .any(|s| s.session_id == session_id);
-            if !exists {
+                .mark_session_disconnecting(session_id)
+            {
                 return Err("当前无匹配的入站远控会话可断开".to_owned());
             }
+            let _ = self
+                .runtime
+                .window_cmd_tx
+                .send(WindowCommand::SyncIncomingHostState);
             let rt = Arc::clone(&self.runtime);
             self.runtime.runtime_handle.spawn(async move {
                 let _ = rt
@@ -106,9 +108,14 @@ impl DesktopUiBridge {
         )
     }
 
-    /// 主动断开全部正在远控本机的入站会话，并在完成后触发 `SyncIncomingHostState`。
+    /// 主动断开全部正在远控本机的入站会话（GPUI 线程同步标记全部活跃桌面会话进入断开中状态）。
     pub(super) fn disconnect_all_incoming_controllers_impl(&self) -> Result<(), String> {
         if is_real_gui_thread() {
+            let _ = self.runtime.host_service.mark_all_sessions_disconnecting();
+            let _ = self
+                .runtime
+                .window_cmd_tx
+                .send(WindowCommand::SyncIncomingHostState);
             let rt = Arc::clone(&self.runtime);
             self.runtime.runtime_handle.spawn(async move {
                 let _ = rt

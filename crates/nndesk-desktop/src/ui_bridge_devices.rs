@@ -9,7 +9,7 @@ use std::{
 };
 
 use nndesk_application::{
-    ControlMessage, RemotePowerAction, ShutdownDeadline,
+    ControlMessage, RemotePowerAction, ShutdownDeadline, clean_peer_display_name,
     ports::transport::{DiscoveredLanPeer, RelayPolicy, TransportEndpoint},
 };
 use nndesk_domain::{AccessMode, Device, DeviceId, QuickLaunchPreset};
@@ -43,7 +43,7 @@ impl DesktopUiBridge {
         self.runtime.cached_devices()
     }
 
-    /// 读取局域网 mDNS 发现节点列表，过滤掉与本机 `EndpointIdentity` 相同的网卡反射广播。
+    /// 读取局域网 mDNS 发现节点列表，过滤掉与本机 `EndpointIdentity` 相同的网卡反射广播并清洗占位设备名。
     pub(super) fn discovered_lan_peers_impl(&self) -> Vec<DiscoveredLanPeer> {
         let local_id = self.runtime.endpoint.local_endpoint_id();
         self.runtime
@@ -53,6 +53,10 @@ impl DesktopUiBridge {
                 mdns.discovered_peers_at(Instant::now())
                     .into_iter()
                     .filter(|p| p.endpoint_id != local_id)
+                    .map(|mut p| {
+                        p.device_name = clean_peer_display_name(&p.device_name, &p.endpoint_id);
+                        p
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -426,7 +430,7 @@ impl DesktopUiBridge {
         Ok(())
     }
 
-    /// 断开并关闭目标设备的全部远控窗口。
+    /// 断开并关闭目标设备的全部远控窗口及缓存的免视频轻量 Plane 0+3 连接。
     pub(super) fn disconnect_device_sessions_impl(
         &self,
         device_id: DeviceId,
@@ -435,7 +439,10 @@ impl DesktopUiBridge {
         let sessions = self
             .runtime
             .active_sessions_for_device(device_id, &target_ep);
-        if sessions.is_empty() {
+        let evicted_lightweight = self
+            .runtime
+            .force_evict_file_transport_for_device(device_id);
+        if sessions.is_empty() && evicted_lightweight == 0 {
             return Err("当前无活跃远控会话可断开".to_owned());
         }
         let tx = self.runtime.window_command_sender();

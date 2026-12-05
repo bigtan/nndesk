@@ -46,6 +46,7 @@ pub(super) fn open_or_focus_terminal_window(
     if !registry.borrow_mut().opening_terminals.insert(device_id) {
         return;
     }
+    desktop_runtime.mark_terminal_window_open(device_id);
 
     let (tx, rx) = oneshot::channel();
     let rt_connect = Arc::clone(&desktop_runtime);
@@ -65,6 +66,7 @@ pub(super) fn open_or_focus_terminal_window(
                     mount_terminal_window(rt_async, device_id, bridge, &reg_async, cx);
                 }
                 Ok(Err(err)) => {
+                    rt_async.mark_terminal_window_closed(device_id);
                     warn!(%device_id, "打开持久化远程终端失败：{err}");
                     if let Some(session) =
                         rt_async.find_viewer_session_for_effective_device(device_id)
@@ -76,7 +78,9 @@ pub(super) fn open_or_focus_terminal_window(
                         });
                     }
                 }
-                Err(_) => {}
+                Err(_) => {
+                    rt_async.mark_terminal_window_closed(device_id);
+                }
             }
         });
     })
@@ -112,6 +116,8 @@ fn mount_terminal_window(
 
     let bridge_for_close = Arc::clone(&bridge);
     let bridge_for_release = Arc::clone(&bridge);
+    let rt_for_close = Arc::clone(&desktop_runtime);
+    let rt_for_release = Arc::clone(&desktop_runtime);
     let reg_for_close = Rc::clone(registry);
     let reg_for_release = Rc::clone(registry);
 
@@ -120,13 +126,21 @@ fn mount_terminal_window(
         let appearance = window.appearance();
         window.on_window_should_close(cx, move |_window, _cx| {
             bridge_for_close.shutdown();
-            let mut guard = reg_for_close.borrow_mut();
-            if guard
-                .terminal_windows
-                .get(&device_id)
-                .is_some_and(|(h, _)| *h == target_handle)
-            {
-                guard.terminal_windows.remove(&device_id);
+            let matched = {
+                let mut guard = reg_for_close.borrow_mut();
+                if guard
+                    .terminal_windows
+                    .get(&device_id)
+                    .is_some_and(|(h, _)| *h == target_handle)
+                {
+                    guard.terminal_windows.remove(&device_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if matched {
+                rt_for_close.mark_terminal_window_closed(device_id);
             }
             true
         });
@@ -138,13 +152,21 @@ fn mount_terminal_window(
         });
         cx.observe_release(&entity, move |_view, _cx| {
             bridge_for_release.shutdown();
-            let mut guard = reg_for_release.borrow_mut();
-            if guard
-                .terminal_windows
-                .get(&device_id)
-                .is_some_and(|(h, _)| *h == target_handle)
-            {
-                guard.terminal_windows.remove(&device_id);
+            let matched = {
+                let mut guard = reg_for_release.borrow_mut();
+                if guard
+                    .terminal_windows
+                    .get(&device_id)
+                    .is_some_and(|(h, _)| *h == target_handle)
+                {
+                    guard.terminal_windows.remove(&device_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if matched {
+                rt_for_release.mark_terminal_window_closed(device_id);
             }
         })
         .detach();
@@ -157,6 +179,7 @@ fn mount_terminal_window(
                 .insert(device_id, (any_handle, entity.downgrade()));
         }
         Err(err) => {
+            desktop_runtime.mark_terminal_window_closed(device_id);
             warn!(%device_id, "挂载持久化远程终端窗口失败：{err}");
         }
     }

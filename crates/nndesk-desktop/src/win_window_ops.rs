@@ -191,6 +191,9 @@ pub fn set_session_window_opacity(
 
 /// 切换精确绑定的远程会话窗口紧凑迷你窗模式（按窗口实际 DPI 缩放的 `520×340` + 自动置顶），
 /// 退出时精确还原该窗口进入小窗前的屏幕坐标与宽高。
+///
+/// 若当前位于 GPUI 主线程输入回调（如 `on_click` / 快捷键）栈内，则将 `SetWindowPos` 投递至后台短线程执行，
+/// 避免同步重入 `WndProc(WM_SIZE)` 时因 GPUI `AppCell` 正处于可变借用而静默丢弃 `viewport_size` 更新。
 #[cfg(windows)]
 pub fn set_session_window_mini_mode(
     target: &SessionWindowTarget,
@@ -199,8 +202,9 @@ pub fn set_session_window_mini_mode(
     use windows_sys::Win32::{
         Foundation::RECT,
         UI::WindowsAndMessaging::{
-            GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SetWindowPos,
+            GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsWindow, IsZoomed, SW_RESTORE,
+            SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+            ShowWindowAsync,
         },
     };
 
@@ -208,7 +212,7 @@ pub fn set_session_window_mini_mode(
     let (mini_width, mini_height) = mini_window_physical_size(hwnd);
     let key = (target.session_id, target.secondary_display_id);
 
-    if enabled {
+    let (insert_after, x, y, width, height, flags) = if enabled {
         // SAFETY: `hwnd` 已校验有效且归属本进程，读取当前外框矩形用于退出小窗时还原。
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
@@ -219,58 +223,74 @@ pub fn set_session_window_mini_mode(
                 .entry(key)
                 .or_insert((rect.left, rect.top, rect.right, rect.bottom));
         }
-        // SAFETY: 按窗口实际 DPI 缩放后的物理像素尺寸调整当前会话窗口并置顶，保持左上角锚点不跳动。
-        let ok = unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                rect.left,
-                rect.top,
-                mini_width,
-                mini_height,
-                SWP_NOACTIVATE,
-            )
-        };
-        if ok == 0 {
-            return Err("切换会话迷你窗模式失败（SetWindowPos 返回 0）".to_owned());
-        }
+        (
+            HWND_TOPMOST,
+            rect.left,
+            rect.top,
+            mini_width,
+            mini_height,
+            SWP_NOACTIVATE,
+        )
     } else {
         let saved = saved_mini_rects()
             .lock()
             .ok()
             .and_then(|mut guard| guard.remove(&key));
-        let ok = if let Some((left, top, right, bottom)) = saved {
-            let width = (right - left).max(mini_width);
-            let height = (bottom - top).max(mini_height);
-            // SAFETY: 还原该会话窗口进入迷你窗前记录的屏幕位置与宽高，并取消置顶。
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    HWND_NOTOPMOST,
-                    left,
-                    top,
-                    width,
-                    height,
-                    SWP_NOACTIVATE,
-                )
-            }
+        if let Some((left, top, right, bottom)) = saved {
+            (
+                HWND_NOTOPMOST,
+                left,
+                top,
+                (right - left).max(mini_width),
+                (bottom - top).max(mini_height),
+                SWP_NOACTIVATE,
+            )
         } else {
-            // SAFETY: 未记录原矩形时仅取消该会话窗口置顶，保持当前位置尺寸不变。
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                )
-            }
-        };
-        if ok == 0 {
-            return Err("退出会话迷你窗模式失败（SetWindowPos 返回 0）".to_owned());
+            (
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
         }
+    };
+
+    if crate::session_bridge::is_real_gui_thread() {
+        let raw_hwnd = hwnd as isize;
+        let raw_after = insert_after as isize;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            let h = raw_hwnd as windows_sys::Win32::Foundation::HWND;
+            let after = raw_after as windows_sys::Win32::Foundation::HWND;
+            // SAFETY: 先校验窗口存活；从非拥有线程配 `SWP_ASYNCWINDOWPOS` 投递尺寸变更，确保在 GPUI 输入回调退出后处理 `WM_SIZE`。
+            unsafe {
+                if IsWindow(h) == 0 {
+                    return;
+                }
+                if enabled && IsZoomed(h) != 0 {
+                    let _ = ShowWindowAsync(h, SW_RESTORE);
+                }
+                let _ = SetWindowPos(h, after, x, y, width, height, flags | SWP_ASYNCWINDOWPOS);
+            }
+        });
+        return Ok(());
+    }
+
+    // SAFETY: 非 GUI 线程直接同步调整窗口尺寸与置顶层级。
+    let ok = unsafe {
+        if enabled && IsZoomed(hwnd) != 0 {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        SetWindowPos(hwnd, insert_after, x, y, width, height, flags)
+    };
+    if ok == 0 {
+        return Err(if enabled {
+            "切换会话迷你窗模式失败（SetWindowPos 返回 0）".to_owned()
+        } else {
+            "退出会话迷你窗模式失败（SetWindowPos 返回 0）".to_owned()
+        });
     }
     Ok(())
 }

@@ -7,8 +7,8 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
-    App, AppContext as _, Bounds, Pixels, WindowBounds, WindowDecorations, WindowKind,
-    WindowOptions, px, size,
+    App, AppContext as _, Bounds, Pixels, TitlebarOptions, WindowBounds, WindowDecorations,
+    WindowKind, WindowOptions, px, size,
 };
 use nndesk_ui::{ActiveThemePreferences, HostControlledBannerView};
 use tracing::warn;
@@ -73,7 +73,11 @@ pub(super) fn sync_incoming_host_banner(
 
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: None,
+        titlebar: Some(TitlebarOptions {
+            title: Some("nnDesk · 正在被远控".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
         focus: false,
         show: true,
         kind: WindowKind::PopUp,

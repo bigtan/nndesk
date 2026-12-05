@@ -199,8 +199,8 @@ impl DesktopRuntime {
             .clone()
     }
 
-    /// 过滤掉与本机 `EndpointIdentity` 相同的记录以及共享本机物理单播 IP 的历史轮换密钥幽灵记录，
-    /// 并异步从本地 SQLite（及云端账号设备表）彻底清理残留幽灵条目。
+    /// 过滤掉与本机 `EndpointIdentity` 相同的记录以及高置信度本机旧密钥幽灵记录，
+    /// 并仅从本地 SQLite 异步清理残留条目（绝不向云端发起删除请求，彻底杜绝跨局域网同网段误伤）。
     pub(crate) fn filter_out_self_devices(&self, devices: Vec<Device>) -> Vec<Device> {
         let local_id = self.endpoint.local_endpoint_id();
         let local_os = current_device_os();
@@ -213,7 +213,7 @@ impl DesktopRuntime {
 
         let mut kept = Vec::with_capacity(devices.len());
         let mut stale_self_ids = Vec::new();
-        let mut ghost_entries = Vec::new();
+        let mut ghost_ids = Vec::new();
         let mut sanitized_legacy = Vec::new();
         for mut dev in devices {
             if dev.endpoint_id == local_id {
@@ -221,7 +221,7 @@ impl DesktopRuntime {
                 continue;
             }
             if is_ghost_local_device(&dev, &local_id, local_os, &local_name, &local_ips) {
-                ghost_entries.push((dev.id, dev.endpoint_id.as_str().to_owned()));
+                ghost_ids.push(dev.id);
                 continue;
             }
             let cleaned = nndesk_application::clean_peer_display_name(&dev.name, &dev.endpoint_id);
@@ -232,16 +232,14 @@ impl DesktopRuntime {
             kept.push(dev);
         }
 
-        if !stale_self_ids.is_empty() || !ghost_entries.is_empty() || !sanitized_legacy.is_empty() {
+        if !stale_self_ids.is_empty() || !ghost_ids.is_empty() || !sanitized_legacy.is_empty() {
             let repo = Arc::clone(&self.device_repo);
-            let sync = Arc::clone(&self.account_sync);
             self.runtime_handle.spawn(async move {
                 for id in stale_self_ids {
                     let _ = repo.delete_device(id).await;
                 }
-                for (id, ep_str) in ghost_entries {
+                for id in ghost_ids {
                     let _ = repo.delete_device(id).await;
-                    sync.sync_device_delete_best_effort(ep_str);
                 }
                 for dev in sanitized_legacy {
                     let _ = repo.save_device(&dev).await;
@@ -391,5 +389,47 @@ impl DesktopRuntime {
         self.resolve_device_record(device_id)
             .map(|dev| dev.name)
             .unwrap_or_else(|| "远端设备".to_owned())
+    }
+
+    /// 标记指定设备的独立持久化远程终端窗口已打开（引用计数持有轻量 Plane 0+3 连接）。
+    pub fn mark_terminal_window_open(&self, device_id: DeviceId) {
+        self.active_terminal_devices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(device_id);
+    }
+
+    /// 标记指定设备的独立持久化远程终端窗口已关闭，并在无其余消费者时立即回收空闲轻量连接。
+    pub fn mark_terminal_window_closed(&self, device_id: DeviceId) {
+        self.active_terminal_devices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&device_id);
+        self.reclaim_idle_file_transport(device_id);
+    }
+
+    /// 标记指定设备的独立双栏文件传输窗口已打开（引用计数持有轻量 Plane 0+3 连接）。
+    pub fn mark_transfer_window_open(&self, device_id: DeviceId) {
+        self.active_transfer_devices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(device_id);
+    }
+
+    /// 标记指定设备的独立双栏文件传输窗口已关闭，并在无其余消费者时立即回收空闲轻量连接。
+    pub fn mark_transfer_window_closed(&self, device_id: DeviceId) {
+        self.active_transfer_devices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&device_id);
+        self.reclaim_idle_file_transport(device_id);
+    }
+
+    /// 返回当前缓存的独立轻量 Plane 0+3 连接数量。
+    pub fn cached_file_transport_count(&self) -> usize {
+        self.file_transports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 }

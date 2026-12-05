@@ -12,9 +12,20 @@ use nndesk_ui::PortForwardRuleView;
 use uuid::Uuid;
 
 use super::{DesktopUiBridge, await_off_gui};
-use crate::{port_forward_runtime::ForwardOwnerContext, session_bridge::is_real_gui_thread};
+use crate::{
+    port_forward_runtime::ForwardOwnerContext, runtime::WindowCommand,
+    session_bridge::is_real_gui_thread,
+};
 
 impl DesktopUiBridge {
+    /// 同步唤醒全部远程桌面会话窗口与主控制台快照（保证会话内端口映射弹窗与主控制台抽屉双向实时同步）。
+    fn notify_port_forward_changed(&self) {
+        self.runtime.notify_all_session_windows();
+        let _ = self
+            .runtime
+            .window_cmd_tx
+            .send(WindowCommand::RefreshConsoleSnapshots);
+    }
     /// 构造绑定自动重连刷新器的端口映射归属上下文（闪断时自动热刷新底层传输不断本地监听端口）。
     pub(super) fn build_forward_owner_context(&self, device_id: DeviceId) -> ForwardOwnerContext {
         let session_id = self
@@ -162,7 +173,7 @@ impl DesktopUiBridge {
                     self.runtime
                         .prefs
                         .upsert_port_forward_rule(Some(device_id), rule.clone())?;
-                    self.runtime.notify_all_session_windows();
+                    self.notify_port_forward_changed();
                     Ok(PortForwardRuleView {
                         rule,
                         active_local_addr: Some(addr.to_string()),
@@ -178,6 +189,7 @@ impl DesktopUiBridge {
             self.runtime
                 .prefs
                 .upsert_port_forward_rule(Some(device_id), rule.clone())?;
+            self.notify_port_forward_changed();
             Ok(PortForwardRuleView {
                 rule,
                 active_local_addr: None,
@@ -230,7 +242,7 @@ impl DesktopUiBridge {
                     self.runtime
                         .prefs
                         .upsert_port_forward_rule(Some(device_id), next_rule.clone())?;
-                    self.runtime.notify_all_session_windows();
+                    self.notify_port_forward_changed();
                     Ok(PortForwardRuleView {
                         rule: next_rule,
                         active_local_addr: Some(addr.to_string()),
@@ -257,7 +269,8 @@ impl DesktopUiBridge {
             self.runtime
                 .prefs
                 .upsert_port_forward_rule(Some(device_id), next_rule.clone())?;
-            self.runtime.notify_all_session_windows();
+            self.runtime.reclaim_idle_file_transport(device_id);
+            self.notify_port_forward_changed();
             Ok(PortForwardRuleView {
                 rule: next_rule,
                 active_local_addr: None,
@@ -265,8 +278,9 @@ impl DesktopUiBridge {
         }
     }
 
-    /// 删除指定端口映射规则，停止监听并清理持久化归属记录。
+    /// 删除指定端口映射规则，停止监听并清理持久化归属记录；若无其余消费者则回收空闲轻量连接。
     pub(super) fn remove_port_forward_rule_impl(&self, rule_id: Uuid) -> Result<(), String> {
+        let owner_device = self.runtime.port_forward_rule_owner(rule_id);
         let _ = self
             .runtime
             .port_forward_runtime
@@ -274,7 +288,10 @@ impl DesktopUiBridge {
         self.runtime.remove_port_forward_rule_owner(rule_id);
         if self.runtime.port_forward.remove_rule(rule_id) {
             self.runtime.prefs.remove_port_forward_rule(rule_id)?;
-            self.runtime.notify_all_session_windows();
+            if let Some(dev_id) = owner_device {
+                self.runtime.reclaim_idle_file_transport(dev_id);
+            }
+            self.notify_port_forward_changed();
             Ok(())
         } else {
             Err("未找到指定的端口映射规则".to_owned())

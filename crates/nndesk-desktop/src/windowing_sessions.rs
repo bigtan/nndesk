@@ -82,23 +82,26 @@ pub(super) fn open_or_focus_file_transfer_window(
     let reg_for_close = Rc::clone(registry);
     let rt_for_release = Arc::clone(&desktop_runtime);
     let reg_for_release = Rc::clone(registry);
+    desktop_runtime.mark_transfer_window_open(device_id);
 
     match gpui_kit::open_window(window_options, cx, move |window, cx| {
         let target_handle = window.window_handle();
         window.on_window_should_close(cx, move |_window, _cx| {
-            let mut guard = reg_for_close.borrow_mut();
-            if guard
-                .file_transfer_windows
-                .get(&device_id)
-                .is_some_and(|(handle, _)| *handle == target_handle)
-            {
-                guard.file_transfer_windows.remove(&device_id);
-                if !rt_for_close
-                    .transfer_manager
-                    .has_active_transfers_for_device(device_id)
+            let matched = {
+                let mut guard = reg_for_close.borrow_mut();
+                if guard
+                    .file_transfer_windows
+                    .get(&device_id)
+                    .is_some_and(|(handle, _)| *handle == target_handle)
                 {
-                    rt_for_close.evict_file_transport_for_device(device_id);
+                    guard.file_transfer_windows.remove(&device_id);
+                    true
+                } else {
+                    false
                 }
+            };
+            if matched {
+                rt_for_close.mark_transfer_window_closed(device_id);
             }
             true
         });
@@ -107,19 +110,21 @@ pub(super) fn open_or_focus_file_transfer_window(
             FileTransferView::new(device_id, device_name, bridge, theme_prefs, window, cx)
         });
         cx.observe_release(&entity, move |_view, _cx| {
-            let mut guard = reg_for_release.borrow_mut();
-            if guard
-                .file_transfer_windows
-                .get(&device_id)
-                .is_some_and(|(handle, _)| *handle == target_handle)
-            {
-                guard.file_transfer_windows.remove(&device_id);
-                if !rt_for_release
-                    .transfer_manager
-                    .has_active_transfers_for_device(device_id)
+            let matched = {
+                let mut guard = reg_for_release.borrow_mut();
+                if guard
+                    .file_transfer_windows
+                    .get(&device_id)
+                    .is_some_and(|(handle, _)| *handle == target_handle)
                 {
-                    rt_for_release.evict_file_transport_for_device(device_id);
+                    guard.file_transfer_windows.remove(&device_id);
+                    true
+                } else {
+                    false
                 }
+            };
+            if matched {
+                rt_for_release.mark_transfer_window_closed(device_id);
             }
         })
         .detach();
@@ -132,6 +137,7 @@ pub(super) fn open_or_focus_file_transfer_window(
                 .insert(device_id, (any_handle, entity.downgrade()));
         }
         Err(err) => {
+            desktop_runtime.mark_transfer_window_closed(device_id);
             warn!(%device_id, "打开独立双栏文件传输窗口失败：{err}");
         }
     }
@@ -378,6 +384,8 @@ pub(super) fn open_remote_session_window(
                                 )
                                 .await;
                             rt_cleanup.remove_viewer_session(session_cleanup.session_id());
+                            rt_cleanup
+                                .reclaim_idle_file_transport(session_cleanup.effective_device_id());
                         });
                     }
                     break;

@@ -17,7 +17,7 @@ pub use types::{
 };
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64},
@@ -129,6 +129,8 @@ pub struct DesktopRuntime {
     pub(crate) cached_devices: RwLock<Vec<Device>>,
     pub(crate) devices_refreshed_at: Mutex<Instant>,
     pub(crate) port_forward_owners: Mutex<HashMap<Uuid, DeviceId>>,
+    pub(crate) active_terminal_devices: Mutex<HashSet<DeviceId>>,
+    pub(crate) active_transfer_devices: Mutex<HashSet<DeviceId>>,
     pub(crate) viewer_sessions: Mutex<Vec<Arc<LiveViewerSession>>>,
     pub(crate) file_transports: Mutex<HashMap<EndpointIdentity, CachedFileTransport>>,
     pub(crate) file_transport_generation: AtomicU64,
@@ -444,6 +446,8 @@ impl DesktopRuntime {
             cached_devices: RwLock::new(Vec::new()),
             devices_refreshed_at: Mutex::new(Instant::now()),
             port_forward_owners: Mutex::new(pf_owners),
+            active_terminal_devices: Mutex::new(HashSet::new()),
+            active_transfer_devices: Mutex::new(HashSet::new()),
             viewer_sessions: Mutex::new(Vec::new()),
             file_transports: Mutex::new(HashMap::new()),
             file_transport_generation: AtomicU64::new(1),

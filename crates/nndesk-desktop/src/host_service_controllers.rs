@@ -1,10 +1,11 @@
-//! 被控端入站远控会话快照投影与单/全量主动踢出实现（`host_service` 子模块）：
-//! - `incoming_controller_snapshots` 0ms 只读读取 `HostSessionOrchestrator::active_sessions()`，按接入时间升序排列并计算实时连接秒数；
-//! - `disconnect_incoming_session` / `disconnect_all_incoming_sessions` 先尽力向对端发送 `ControlMessage::SessionClosing`，再断开编排器会话并回收采集编码泵与防休眠句柄。
+//! 被控端入站远控会话快照投影、0ms 乐观踢出与单/全量主动断开实现（`host_service` 子模块）：
+//! - `incoming_controller_snapshots` 严格过滤免视频轻量 Plane 0+3 会话（`!supported_codecs.is_empty()`）与正在踢出的 `disconnecting_ids`，确保后台应用扫描或独立文件通道不误触发「本机被控中」；
+//! - `mark_session_disconnecting` / `mark_all_sessions_disconnecting` 支持 GPUI 主线程 0ms 乐观摘除快照，防连点报错；
+//! - `disconnect_incoming_session` / `disconnect_all_incoming_sessions` 先尽力发 `ControlMessage::SessionClosing`，再断编排器并回收采集编码泵与防休眠句柄。
 //!
 //! @author kongweiguang
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use chrono::Utc;
 use nndesk_application::{
@@ -14,10 +15,35 @@ use nndesk_application::{
 use nndesk_domain::SessionId;
 use nndesk_transport::IrohPeerTransport;
 use nndesk_ui::IncomingControllerSession;
+use tracing::warn;
 
 use super::HostRuntimeService;
 
 impl HostRuntimeService {
+    /// 返回当前仍持有活跃媒体管线与后台泵的入站会话数量。
+    pub async fn active_session_count(&self) -> usize {
+        self.active_sessions.lock().await.len()
+    }
+
+    /// 依据当前非免视频桌面远控连接数自动开启或释放 `SleepInhibitPort`（空闲轻量连接不阻止系统休眠）。
+    pub(super) fn sync_sleep_inhibition(&self, active_desktop_count: usize) {
+        let Some(ref inhibitor) = self.deps.sleep_inhibitor else {
+            return;
+        };
+        let want_inhibit = active_desktop_count > 0;
+        if inhibitor.is_inhibited() == want_inhibit {
+            return;
+        }
+        let reason = if want_inhibit {
+            "nnDesk 活跃远控连接期间保持系统唤醒与屏幕点亮"
+        } else {
+            "nnDesk 全部远控会话已结束，恢复系统正常休眠策略"
+        };
+        if let Err(err) = inhibitor.set_inhibited(want_inhibit, reason) {
+            warn!(want_inhibit, "同步被控端防休眠抑制状态失败：{err}");
+        }
+    }
+
     /// 触发入站远控会话状态变更钩子（驱动桌面置顶胶囊窗显隐与主控制台「本机被控中」切换）。
     pub(super) fn notify_sessions_changed(&self) {
         if let Some(ref cb) = self.deps.on_sessions_changed {
@@ -25,10 +51,65 @@ impl HostRuntimeService {
         }
     }
 
-    /// 读取当前所有活跃入站远控/观看会话只读快照（按 `accepted_at` 升序排列）。
+    /// 在 GPUI 主线程同步将指定桌面入站会话标记为正在断开，使紧随其后的快照读取 0ms 立即将其剔除。
+    pub fn mark_session_disconnecting(&self, session_id: SessionId) -> bool {
+        let is_active_desktop = self
+            .deps
+            .orchestrator
+            .active_sessions()
+            .into_iter()
+            .any(|rec| {
+                rec.session_id == session_id && !rec.peer_capabilities.supported_codecs.is_empty()
+            });
+        if !is_active_desktop {
+            return false;
+        }
+        self.disconnecting_ids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_id)
+    }
+
+    /// 在 GPUI 主线程同步将当前全部活跃桌面入站会话标记为正在断开，返回被标记的会话 ID 列表。
+    pub fn mark_all_sessions_disconnecting(&self) -> Vec<SessionId> {
+        let ids: Vec<SessionId> = self
+            .deps
+            .orchestrator
+            .active_sessions()
+            .into_iter()
+            .filter(|rec| !rec.peer_capabilities.supported_codecs.is_empty())
+            .map(|rec| rec.session_id)
+            .collect();
+        if !ids.is_empty() {
+            let mut guard = self
+                .disconnecting_ids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for &sid in &ids {
+                guard.insert(sid);
+            }
+        }
+        ids
+    }
+
+    /// 读取当前所有活跃桌面远控/观看入站会话只读快照（排除免视频轻量连接与已发起踢出的会话，按 `accepted_at` 升序排列）。
     pub fn incoming_controller_snapshots(&self) -> Vec<IncomingControllerSession> {
         let now = Utc::now();
-        let mut records = self.deps.orchestrator.active_sessions();
+        let disconnecting: HashSet<SessionId> = self
+            .disconnecting_ids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let mut records: Vec<_> = self
+            .deps
+            .orchestrator
+            .active_sessions()
+            .into_iter()
+            .filter(|rec| {
+                !rec.peer_capabilities.supported_codecs.is_empty()
+                    && !disconnecting.contains(&rec.session_id)
+            })
+            .collect();
         records.sort_by_key(|rec| rec.accepted_at);
         records
             .into_iter()
@@ -59,6 +140,10 @@ impl HostRuntimeService {
         session_id: SessionId,
         reason: &str,
     ) -> Result<bool, AppError> {
+        self.disconnecting_ids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_id);
         let peer_opt: Option<Arc<IrohPeerTransport>> = {
             let guard = self.active_sessions.lock().await;
             guard.get(&session_id).map(|s| Arc::clone(s.peer()))
@@ -73,27 +158,42 @@ impl HostRuntimeService {
             .await;
         }
         let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(3));
-        let orch_removed = self
+        let orch_res = self
             .deps
             .orchestrator
             .disconnect_session(session_id, reason, deadline)
-            .await?;
+            .await;
         let pump_removed = self.reclaim_session(session_id).await;
+        self.disconnecting_ids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&session_id);
+        let orch_removed = orch_res?;
         if orch_removed && !pump_removed {
             self.notify_sessions_changed();
         }
         Ok(orch_removed || pump_removed)
     }
 
-    /// 主动断开全部正在远控本机的入站会话，返回成功踢出的会话数量。
+    /// 主动断开全部正在远控本机的桌面入站会话，返回成功踢出的会话数量。
     pub async fn disconnect_all_incoming_sessions(&self, reason: &str) -> Result<usize, AppError> {
         let ids: Vec<SessionId> = self
             .deps
             .orchestrator
             .active_sessions()
             .into_iter()
+            .filter(|r| !r.peer_capabilities.supported_codecs.is_empty())
             .map(|r| r.session_id)
             .collect();
+        {
+            let mut guard = self
+                .disconnecting_ids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for &sid in &ids {
+                guard.insert(sid);
+            }
+        }
         let mut count = 0usize;
         for sid in ids {
             if self.disconnect_incoming_session(sid, reason).await? {

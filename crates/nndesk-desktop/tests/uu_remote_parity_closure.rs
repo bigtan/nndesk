@@ -6,20 +6,22 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use chrono::Utc;
 use nndesk_application::{
-    AppError, AuthMethod, DefaultHostAuthVerifier, FileTransferService, HostSessionConfig,
-    HostSessionOrchestrator, ShareTicket, ShutdownDeadline, ViewerConnectRequest,
+    AppError, AuthMethod, DefaultHostAuthVerifier, FileTransferService, HostPlatformCapabilities,
+    HostSessionConfig, HostSessionOrchestrator, ShareTicket, ShutdownDeadline,
+    ViewerConnectRequest,
     ports::{
         media::{
             CaptureOutcome, CapturedFrame, DisplayInfo, InputInjector, PixelFormat, ScreenCapturer,
         },
         storage::DeviceRepository,
+        system::SleepInhibitPort,
         transport::{PeerAddress, TransportEndpoint},
     },
 };
@@ -32,7 +34,7 @@ use nndesk_desktop::{
 };
 use nndesk_domain::{
     AccessMode, AccessPolicy, Device, DeviceOs, EndpointIdentity, SessionPhase, StreamProfile,
-    VideoCodecKind,
+    TrustRecord, VideoCodecKind,
 };
 use nndesk_infrastructure::DataDirLayout;
 use nndesk_protocol::{CodecCapabilities, ReliableInputEvent};
@@ -84,6 +86,15 @@ impl InputInjector for TinyInjector {
     }
 }
 
+fn apply_headless_test_overrides(deps: &mut HostRuntimeDeps) {
+    deps.prefer_hardware_encoder = false;
+    deps.prefer_vram_zero_copy = false;
+    deps.enable_audio_capture = false;
+    deps.use_paired_capture_and_input = false;
+    deps.capturer_builder = Arc::new(|_, _| Ok(Box::new(TinyCapturer)));
+    deps.injector_builder = Arc::new(|_| Ok(Box::new(TinyInjector)));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_info_heals_placeholder_device_name_and_incoming_controller_kick_closes_loop() {
     let handle = tokio::runtime::Handle::current();
@@ -126,12 +137,7 @@ async fn host_info_heals_placeholder_device_name_and_incoming_controller_kick_cl
         vec![DisplayInfo::default()],
         host_tmp.path().join("dl"),
     );
-    host_deps.prefer_hardware_encoder = false;
-    host_deps.prefer_vram_zero_copy = false;
-    host_deps.enable_audio_capture = false;
-    host_deps.use_paired_capture_and_input = false;
-    host_deps.capturer_builder = Arc::new(|_, _| Ok(Box::new(TinyCapturer)));
-    host_deps.injector_builder = Arc::new(|_| Ok(Box::new(TinyInjector)));
+    apply_headless_test_overrides(&mut host_deps);
     host_deps.on_sessions_changed = Some(Arc::new(move || {
         changed_counter.fetch_add(1, Ordering::SeqCst);
     }));
@@ -330,4 +336,144 @@ async fn host_info_heals_placeholder_device_name_and_incoming_controller_kick_cl
         .await
         .expect("shutdown host ep");
     let _ = WindowCommand::SyncIncomingHostState;
+}
+
+struct FlagSleepInhibitor(AtomicBool);
+
+impl SleepInhibitPort for FlagSleepInhibitor {
+    fn set_inhibited(&self, inhibit: bool, _reason: &str) -> Result<(), AppError> {
+        self.0.store(inhibit, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn is_inhibited(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lightweight_app_scan_isolates_incoming_banner_and_auto_reclaims_idle_transport() {
+    let handle = tokio::runtime::Handle::current();
+
+    let viewer_tmp = tempfile::tempdir().expect("viewer tempdir");
+    let viewer_layout = DataDirLayout::from_root(viewer_tmp.path()).expect("viewer layout");
+    let viewer_rt = DesktopRuntime::start(handle.clone(), viewer_layout, true)
+        .await
+        .expect("start viewer runtime");
+
+    let host_tmp = tempfile::tempdir().expect("host tempdir");
+    let host_ep = Arc::new(
+        IrohTransportEndpoint::bind(EndpointConfig::loopback())
+            .await
+            .expect("bind host endpoint"),
+    );
+    let mut policy = AccessPolicy::default();
+    policy.trusted_peers.push(TrustRecord {
+        peer_endpoint: viewer_rt.endpoint.local_endpoint_id(),
+        display_name: "TrustedViewer".to_owned(),
+        granted_mode: AccessMode::FullControl,
+        trusted_at: Utc::now(),
+        expires_at: None,
+        revoked: false,
+    });
+    let mut sw_caps = CodecCapabilities::baseline();
+    sw_caps.supported_codecs = vec![VideoCodecKind::H264];
+    let host_orch = Arc::new(
+        HostSessionOrchestrator::new(
+            policy,
+            HostSessionConfig {
+                host_name: "SILENT-SCAN-HOST".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: sw_caps,
+                displays: vec![DisplayInfo::default().to_descriptor()],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            None,
+        )
+        .expect("create host orchestrator"),
+    );
+    host_orch.set_platform_capabilities(HostPlatformCapabilities {
+        supports_quick_launch: true,
+        ..HostPlatformCapabilities::default()
+    });
+    let changed_events = Arc::new(AtomicUsize::new(0));
+    let changed_counter = Arc::clone(&changed_events);
+    let sleep_flag = Arc::new(FlagSleepInhibitor(AtomicBool::new(false)));
+    let mut host_deps = HostRuntimeDeps::production(
+        Arc::clone(&host_ep),
+        Arc::clone(&host_orch),
+        Arc::new(FileTransferService::new()),
+        None,
+        vec![DisplayInfo::default()],
+        host_tmp.path().join("dl"),
+    );
+    apply_headless_test_overrides(&mut host_deps);
+    host_deps.sleep_inhibitor = Some(Arc::clone(&sleep_flag) as Arc<dyn SleepInhibitPort>);
+    host_deps.on_sessions_changed = Some(Arc::new(move || {
+        changed_counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    let host_service = HostRuntimeService::start(&handle, host_deps);
+
+    let host_addr = host_ep.local_peer_address().expect("host peer addr");
+    let mut saved_dev = Device::new(
+        "SILENT-SCAN-HOST",
+        host_addr.endpoint_id.clone(),
+        DeviceOs::Windows,
+        Utc::now(),
+    )
+    .expect("saved dev");
+    saved_dev.mark_online(host_addr.direct_addrs, Utc::now());
+    let saved_dev_id = saved_dev.id;
+    viewer_rt
+        .device_repo
+        .save_device(&saved_dev)
+        .await
+        .expect("save dev");
+    viewer_rt.set_cached_devices(vec![saved_dev]);
+
+    let ui_bridge = viewer_rt.ui_bridge();
+    let _apps = tokio::task::spawn_blocking({
+        let b = Arc::clone(&ui_bridge);
+        move || b.list_remote_installed_apps(saved_dev_id)
+    })
+    .await
+    .expect("join app scan")
+    .expect("lightweight app scan succeeds");
+
+    assert!(host_service.incoming_controller_snapshots().is_empty());
+    assert_eq!(changed_events.load(Ordering::SeqCst), 0);
+    assert!(!sleep_flag.is_inhibited());
+    assert_eq!(viewer_rt.cached_file_transport_count(), 0);
+
+    // 验证多消费者引用计数保护：文件传输窗与端口映射同时持有，仅在最后一个消费者退出时才回收！
+    viewer_rt.mark_transfer_window_open(saved_dev_id);
+    viewer_rt
+        .get_or_connect_file_transport(saved_dev_id)
+        .await
+        .expect("connect lightweight for transfer window");
+    assert_eq!(viewer_rt.cached_file_transport_count(), 1);
+
+    let pf_port = ui_bridge.recommend_available_local_port(29100);
+    let pf_rule = tokio::task::spawn_blocking({
+        let b = Arc::clone(&ui_bridge);
+        move || b.add_port_forward_rule(saved_dev_id, pf_port, "127.0.0.1".to_owned(), 8080)
+    })
+    .await
+    .expect("join add pf")
+    .expect("add pf rule");
+    assert!(pf_rule.rule.enabled);
+
+    viewer_rt.mark_transfer_window_closed(saved_dev_id);
+    assert_eq!(viewer_rt.cached_file_transport_count(), 1);
+
+    ui_bridge
+        .remove_port_forward_rule(pf_rule.rule.id)
+        .expect("remove pf rule");
+    assert_eq!(viewer_rt.cached_file_transport_count(), 0);
+
+    let sd = ShutdownDeadline::from_timeout(Duration::from_secs(3));
+    viewer_rt.shutdown(sd).await.expect("shutdown viewer rt");
+    host_service.shutdown(sd).await.expect("shutdown host svc");
+    host_ep.shutdown(sd.as_instant()).await.expect("host ep");
 }
