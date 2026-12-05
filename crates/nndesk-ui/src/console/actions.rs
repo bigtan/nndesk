@@ -55,13 +55,14 @@ impl MainConsoleView {
         let now_controllers_empty = next_controllers.is_empty();
         self.incoming_controllers = next_controllers;
         self.transfers = self.bridge.transfers();
-        let modal_pf_target = match self.active_modal {
-            Some(ConsoleModal::PortForward { device_id }) => device_id,
-            _ => None,
+        let pf_target = match self.active_modal {
+            Some(ConsoleModal::PortForward { device_id }) => device_id
+                .or_else(|| self.selected_device().map(|d| d.id))
+                .or_else(|| self.devices.first().map(|d| d.id)),
+            _ => self
+                .port_forward_drawer_device_id
+                .or_else(|| self.selected_device().map(|d| d.id)),
         };
-        let pf_target = modal_pf_target
-            .or(self.port_forward_drawer_device_id)
-            .or_else(|| self.selected_device().map(|d| d.id));
         self.refresh_port_forward_rules_for(pf_target);
         self.account_snapshot = self.bridge.account_snapshot();
         self.update_status = self.bridge.update_status();

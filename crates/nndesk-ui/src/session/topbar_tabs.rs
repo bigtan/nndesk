@@ -46,6 +46,7 @@ pub fn render_display_tabs_cluster(
         .h_full()
         .min_w_0()
         .flex_shrink(1.0)
+        .overflow_hidden()
         .gap(px(4.0))
         .pt(px(5.0));
 
@@ -88,11 +89,12 @@ pub fn render_display_tabs_cluster(
             div()
                 .relative()
                 .h(px(30.0))
-                .flex_shrink_0()
+                .min_w(px(52.0))
+                .flex_shrink(1.0)
                 .child(
                     div()
                         .id(stable_id)
-                        .min_w(px(72.0))
+                        .min_w(px(52.0))
                         .max_w(px(216.0))
                         .h_full()
                         .px(px(9.0))

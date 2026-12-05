@@ -1,6 +1,8 @@
-//! 主控制台「本机被控中」展开主视图（`< 350` 行，1:1 对标 UU 远程）：顶部主题蓝横幅与同账号/远程协助分组踢出清单。
+//! 主控制台「本机被控中」展开主视图（`< 500` 行，1:1 对标 UU 远程）：顶部主题蓝横幅与同账号/远程协助分组踢出清单。
 //!
 //! @author kongweiguang
+
+use std::collections::HashSet;
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, SharedString,
@@ -8,6 +10,7 @@ use gpui_kit::{
     component::{
         Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
+        tooltip::Tooltip,
     },
     div,
     prelude::*,
@@ -83,6 +86,15 @@ pub fn reconcile_controlled_nav_transition(
     (current_nav, current_dismissed)
 }
 
+/// 按对端 `peer_endpoint` 去重统计当前正在控制本机的独立设备台数（避免同一控制端多路会话虚增台数）。
+pub fn count_unique_controller_devices(items: &[IncomingControllerSession]) -> usize {
+    let mut seen = HashSet::with_capacity(items.len());
+    for item in items {
+        seen.insert(&item.peer_endpoint);
+    }
+    seen.len()
+}
+
 /// 渲染「本机被控中」展开主内容区。
 pub fn render(
     view: &MainConsoleView,
@@ -90,11 +102,12 @@ pub fn render(
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let total_count = view.incoming_controllers.len();
+    let device_count = count_unique_controller_devices(&view.incoming_controllers);
     let (same_account, remote_assist, max_secs) =
         partition_incoming_controllers(&view.incoming_controllers);
 
-    let subtitle_text = if total_count > 0 {
-        format!("当前有 {total_count} 台设备正在控制此电脑")
+    let subtitle_text = if device_count > 0 {
+        format!("当前有 {device_count} 台设备正在控制此电脑")
     } else {
         "当前入站远控会话已全部结束".to_owned()
     };
@@ -176,15 +189,26 @@ pub fn render(
                     )
                 })
                 .child(
-                    Button::new("controlled-collapse-view")
-                        .small()
-                        .icon(IconName::Minimize2)
-                        .tooltip("收起被控详情")
+                    div()
+                        .id("controlled-collapse-view")
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(theme.radius_ctrl)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme.primary_foreground.opacity(0.16))
+                        .text_color(theme.primary_foreground)
+                        .hover(move |s| s.bg(theme.primary_foreground.opacity(0.26)))
+                        .active(move |s| s.bg(theme.primary_foreground.opacity(0.34)))
+                        .tooltip(|window, cx| Tooltip::new("收起被控详情").build(window, cx))
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.controlled_view_dismissed = true;
                             let target = view.resolve_fallback_nav();
                             view.select_nav(target, cx);
-                        })),
+                        }))
+                        .child(Icon::new(IconName::Minimize2).size(px(14.0))),
                 ),
         );
 

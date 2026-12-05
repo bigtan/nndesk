@@ -16,7 +16,7 @@ use gpui_kit::{
 use nndesk_domain::{Device, DeviceStatus};
 
 use crate::{
-    console::{ConsoleNav, MainConsoleView},
+    console::{ConsoleNav, MainConsoleView, controlled_view::count_unique_controller_devices},
     theme::{
         ThemeTokens,
         ui_surface::{os_badge, status_dot},
@@ -33,7 +33,7 @@ pub fn render(
     let assist_expanded = view.assist_group_expanded;
     let show_controlled_card =
         !view.incoming_controllers.is_empty() && view.active_nav != ConsoleNav::BeingControlled;
-    let controlled_count = view.incoming_controllers.len();
+    let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
 
     let mut device_group = div().flex().flex_col().mb(px(16.0)).child(group_header(
         "sidebar-group-devices",

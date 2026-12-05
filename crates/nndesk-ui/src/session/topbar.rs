@@ -69,6 +69,7 @@ pub fn render(
     let security_open = view.security_popover_open;
     let security_protected = view.control_ack.privacy_screen_enabled || view.lock_on_disconnect;
     let view_only = view.snapshot.access_mode == AccessMode::ViewOnly;
+    let compact_bar = f32::from(window.viewport_size().width) < 720.0;
 
     div()
         .id("session-topbar")
@@ -100,7 +101,7 @@ pub fn render(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .truncate()
-                        .max_w(px(120.0))
+                        .max_w(px(if compact_bar { 76.0 } else { 120.0 }))
                         .child(view.device_name.clone()),
                 )
                 .child(
@@ -155,7 +156,7 @@ pub fn render(
                 .child(
                     div()
                         .id("session-net-indicator")
-                        .ml(px(6.0))
+                        .ml(px(if compact_bar { 2.0 } else { 6.0 }))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -167,7 +168,7 @@ pub fn render(
                             Tooltip::new(net_tooltip.clone()).build(window, cx)
                         })
                         .child(render_signal_bars(signal_level, signal_color, theme))
-                        .child(elapsed_text),
+                        .when(!compact_bar, |el| el.child(elapsed_text)),
                 )
                 .when(active_pf_count > 0, |left| {
                     let pf_tip = SharedString::from(format!(
@@ -209,7 +210,7 @@ pub fn render(
                     div()
                         .id("session-topbar-drag-space")
                         .flex_1()
-                        .min_w(px(16.0))
+                        .min_w(px(if compact_bar { 6.0 } else { 16.0 }))
                         .h_full()
                         .window_control_area(WindowControlArea::Drag),
                 ),

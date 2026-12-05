@@ -1,4 +1,4 @@
-//! 远控会话窗口内聚居中端口映射模态弹框（`< 380` 行，1:1 对标 UU 远程）：
+//! 远控会话窗口内聚居中端口映射模态弹框（`< 500` 行，1:1 对标 UU 远程）：
 //! - 在当前远控窗口中央通过 `deferred(...).with_priority(DEFERRED_PRIORITY_MODAL)` 直接弹出，无需跳回主控制台；
 //! - 弹框打开期间纳入 `has_blocking_overlay()` 与 `dismiss_top_overlay_on_escape`，自动暂停 OS 键盘钩子与锁鼠，
 //!   输入框打字、回车提交与 `Esc` 关闭完全归属本地弹框；关闭后无损归还画布焦点与钩子。
@@ -28,7 +28,7 @@ use crate::{
     theme::{
         ThemeTokens,
         ui_popup::popup_surface,
-        ui_surface::{empty_state, panel_card},
+        ui_surface::{empty_state, panel_card, soft_tag},
     },
 };
 
@@ -44,6 +44,13 @@ pub(crate) fn render(
     let card_w = (vw - 24.0).clamp(320.0, 540.0);
     let max_card_h = (vh - 28.0).clamp(220.0, 500.0);
     let local_raw = view.pf_local_port_input.read(cx).value().to_string();
+    let host_raw = view
+        .pf_remote_host_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_string();
+    let is_lan_jump = !host_raw.is_empty() && host_raw != "127.0.0.1";
     let conflict = evaluate_session_port_conflict(&local_raw, view.bridge.as_ref());
 
     let mut templates_row = div()
@@ -184,34 +191,95 @@ pub(crate) fn render(
                             panel_card(theme)
                                 .p(px(10.0))
                                 .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(theme.text_sm)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child("新建本地→远端转发"),
+                                        )
+                                        .child(soft_tag(theme, "TCP · 支持内网跳板")),
+                                )
                                 .child(templates_row)
                                 .child(
                                     div()
                                         .flex()
                                         .flex_row()
-                                        .gap(px(6.0))
+                                        .gap(px(8.0))
                                         .child(labeled_input(
                                             "规则名称",
                                             &view.pf_name_input,
-                                            Some(124.0),
+                                            None,
                                             theme,
                                         ))
                                         .child(labeled_input(
                                             "本地端口",
                                             &view.pf_local_port_input,
-                                            Some(80.0),
+                                            Some(116.0),
                                             theme,
-                                        ))
-                                        .child(labeled_input(
-                                            "远端主机 / 内网 IP",
-                                            &view.pf_remote_host_input,
-                                            None,
-                                            theme,
-                                        ))
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme.muted)
+                                                                .truncate()
+                                                                .child("远端主机 / 内网 IP"),
+                                                        )
+                                                        .when(is_lan_jump, |hdr| {
+                                                            hdr.child(
+                                                                div()
+                                                                    .id("sess-pf-reset-localhost")
+                                                                    .flex_shrink_0()
+                                                                    .cursor_pointer()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(theme.accent)
+                                                                    .child("切回本机")
+                                                                    .on_click(cx.listener(
+                                                                        |view, _, window, cx| {
+                                                                            view.pf_remote_host_input
+                                                                                .update(cx, |s, cx| {
+                                                                                    s.set_value(
+                                                                                        "127.0.0.1".to_owned(),
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                });
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(Input::new(&view.pf_remote_host_input)),
+                                        )
                                         .child(labeled_input(
                                             "远端端口",
                                             &view.pf_remote_port_input,
-                                            Some(80.0),
+                                            Some(116.0),
                                             theme,
                                         )),
                                 )
@@ -332,6 +400,7 @@ fn labeled_input(
             div()
                 .text_size(px(11.0))
                 .text_color(theme.muted)
+                .truncate()
                 .child(label),
         )
         .child(Input::new(state));

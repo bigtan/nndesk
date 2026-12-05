@@ -177,6 +177,9 @@ impl RemoteSessionView {
             self.snapshot.access_mode,
             self.capture_system_combos,
         );
+        if self.port_forward_modal_open {
+            self.port_forward_rules = self.bridge.port_forward_rules();
+        }
         self.sync_local_cursor_visibility();
         if let Some(reasons) = adjustment_toast {
             self.last_negotiation_reasons = reasons.clone();

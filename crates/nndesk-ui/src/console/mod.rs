@@ -323,7 +323,7 @@ impl MainConsoleView {
             },
         );
         let pf_rule_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如：MySQL / Web 调试（可选）"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("选填，如 MySQL"));
         let pf_local_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("15432"));
         let pf_remote_host_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -331,23 +331,6 @@ impl MainConsoleView {
                 .default_value("127.0.0.1")
         });
         let pf_remote_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("5432"));
-        let pf_port_sub = cx.subscribe_in(
-            &pf_remote_port_input,
-            window,
-            |view, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    let modal_target = match view.active_modal {
-                        Some(modals::ConsoleModal::PortForward { device_id }) => device_id,
-                        _ => None,
-                    };
-                    let target = modal_target
-                        .or(view.port_forward_drawer_device_id)
-                        .or_else(|| view.selected_device().map(|d| d.id))
-                        .or_else(|| view.devices.first().map(|d| d.id));
-                    port_forward_drawer::submit_add_port_forward(view, target, window, cx);
-                }
-            },
-        );
         let rename_sub = cx.subscribe_in(
             &rename_device_input,
             window,
@@ -365,6 +348,35 @@ impl MainConsoleView {
                 }
             },
         );
+        let mut input_subs = vec![
+            target_sub,
+            cred_sub,
+            account_pwd_sub,
+            rename_sub,
+            quick_app_sub,
+        ];
+        for pf_input in [
+            &pf_rule_name_input,
+            &pf_local_port_input,
+            &pf_remote_host_input,
+            &pf_remote_port_input,
+        ] {
+            input_subs.push(cx.subscribe_in(
+                pf_input,
+                window,
+                |view, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        && let Some(modals::ConsoleModal::PortForward { device_id }) =
+                            view.active_modal
+                    {
+                        let target = device_id
+                            .or_else(|| view.selected_device().map(|d| d.id))
+                            .or_else(|| view.devices.first().map(|d| d.id));
+                        port_forward_drawer::submit_add_port_forward(view, target, window, cx);
+                    }
+                },
+            ));
+        }
 
         let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
             if view.settings_draft.theme == ThemePreference::System {
@@ -457,14 +469,7 @@ impl MainConsoleView {
             focus_handle,
             pending_root_focus: false,
             _appearance_sub: appearance_sub,
-            _input_subs: vec![
-                target_sub,
-                cred_sub,
-                account_pwd_sub,
-                rename_sub,
-                quick_app_sub,
-                pf_port_sub,
-            ],
+            _input_subs: input_subs,
         }
     }
 }

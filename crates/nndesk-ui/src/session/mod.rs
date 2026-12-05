@@ -232,8 +232,7 @@ impl RemoteSessionView {
             }
         });
 
-        let pf_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如：MySQL / Web 调试（可选）"));
+        let pf_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("选填，如 MySQL"));
         let pf_local_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("15432"));
         let pf_remote_host_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -241,15 +240,25 @@ impl RemoteSessionView {
                 .default_value("127.0.0.1")
         });
         let pf_remote_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("5432"));
-        let pf_enter_sub = cx.subscribe_in(
+        let mut subs = vec![br_sub, vol_sub];
+        for pf_input in [
+            &pf_name_input,
+            &pf_local_port_input,
+            &pf_remote_host_input,
             &pf_remote_port_input,
-            window,
-            |view, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) && view.port_forward_modal_open {
-                    view.submit_session_port_forward(window, cx);
-                }
-            },
-        );
+        ] {
+            subs.push(cx.subscribe_in(
+                pf_input,
+                window,
+                |view, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        && view.port_forward_modal_open
+                    {
+                        view.submit_session_port_forward(window, cx);
+                    }
+                },
+            ));
+        }
 
         let focus_sub = cx.on_focus(&focus_handle, window, |view, window, cx| {
             view.restore_canvas_capture_state(window, cx);
@@ -360,7 +369,7 @@ impl RemoteSessionView {
             _blur_sub: blur_sub,
             _appearance_sub: appearance_sub,
             _release_sub: release_sub,
-            _slider_subs: vec![br_sub, vol_sub, pf_enter_sub],
+            _slider_subs: subs,
         }
     }
 }

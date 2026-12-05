@@ -103,6 +103,7 @@ pub(crate) fn render_port_forward_modal_card(
         .and_then(|id| view.devices.iter().find(|item| item.id == id))
         .map(|device| device.name.clone())
         .unwrap_or_else(|| "当前设备".to_owned());
+    let card_w = (f32::from(window.viewport_size().width) - 32.0).clamp(340.0, 540.0);
     let max_card_h = (f32::from(window.viewport_size().height) - 32.0).clamp(240.0, 500.0);
 
     let mut list = div()
@@ -132,7 +133,7 @@ pub(crate) fn render_port_forward_modal_card(
         }
     }
 
-    popup_surface(theme, px(540.0))
+    popup_surface(theme, px(card_w))
         .id("console-port-forward-modal")
         .max_h(px(max_card_h))
         .p(px(18.0))
@@ -315,8 +316,8 @@ fn render_add_rule_form(
                 .gap(px(8.0))
                 .child(
                     div()
-                        .w(px(136.0))
-                        .flex_shrink_0()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
@@ -325,14 +326,20 @@ fn render_add_rule_form(
                 )
                 .child(
                     div()
-                        .w(px(86.0))
+                        .w(px(116.0))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
                         .child(field_label(theme, "本地端口"))
                         .child(Input::new(&view.pf_local_port_input)),
-                )
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex_1()
@@ -345,11 +352,13 @@ fn render_add_rule_form(
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(6.0))
                                 .child(field_label(theme, "远端主机 / 内网 IP"))
                                 .when(is_lan_jump, |hdr| {
                                     hdr.child(
                                         div()
                                             .id("pf-reset-localhost")
+                                            .flex_shrink_0()
                                             .cursor_pointer()
                                             .text_size(px(10.5))
                                             .text_color(theme.accent)
@@ -367,7 +376,7 @@ fn render_add_rule_form(
                 )
                 .child(
                     div()
-                        .w(px(84.0))
+                        .w(px(116.0))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
@@ -450,6 +459,7 @@ fn field_label(theme: ThemeTokens, text: &'static str) -> AnyElement {
     div()
         .text_size(px(11.0))
         .text_color(theme.muted)
+        .truncate()
         .child(text)
         .into_any_element()
 }

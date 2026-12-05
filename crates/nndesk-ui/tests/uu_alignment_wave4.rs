@@ -16,7 +16,10 @@ use nndesk_ui::{
     ConsoleNav, InMemoryUiBridge, IncomingControllerSession, PortForwardRuleView,
     SessionCommandBridge, UiAppBridge,
     console::{
-        controlled_view::{partition_incoming_controllers, reconcile_controlled_nav_transition},
+        controlled_view::{
+            count_unique_controller_devices, partition_incoming_controllers,
+            reconcile_controlled_nav_transition,
+        },
         device_hero::{HERO_ACTION_LABELS, OFFLINE_HERO_ACTION_NOTE},
         port_forward_drawer::{
             PORT_FORWARD_TEMPLATES, evaluate_local_port_conflict, evaluate_session_port_conflict,
@@ -126,13 +129,13 @@ fn named_port_forward_and_session_port_conflict_advice_work() {
     let named = bridge
         .add_port_forward_rule_named(
             dev_id,
-            Some("MySQL 生产跳板".to_owned()),
+            Some("MySQL".to_owned()),
             13306,
             "192.168.10.25".to_owned(),
             3306,
         )
         .expect("named port forward rule");
-    assert_eq!(named.rule.name, "MySQL 生产跳板");
+    assert_eq!(named.rule.name, "MySQL");
     assert_eq!(named.active_local_addr.as_deref(), Some("127.0.0.1:13306"));
 
     let unnamed = bridge
@@ -145,6 +148,27 @@ fn named_port_forward_and_session_port_conflict_advice_work() {
         )
         .expect("fallback default name");
     assert_eq!(unnamed.rule.name, "TCP :8080 → 127.0.0.1:8080");
+    assert_eq!(bridge.port_forward_rules_for(dev_id).len(), 2);
+    assert_eq!(bridge.port_forward_rules().len(), 2);
+
+    // 双向状态同步验证：切换启停后主控台按设备查询与会话全局查询均同步反映最新监听态
+    let toggled = bridge
+        .toggle_port_forward_rule(dev_id, named.rule.id, false)
+        .expect("toggle off");
+    assert!(!toggled.rule.enabled);
+    assert!(toggled.active_local_addr.is_none());
+    assert!(
+        !bridge
+            .port_forward_rules_for(dev_id)
+            .iter()
+            .find(|r| r.rule.id == named.rule.id)
+            .expect("rule exists")
+            .rule
+            .enabled
+    );
+    let _ = bridge
+        .toggle_port_forward_rule(dev_id, named.rule.id, true)
+        .expect("toggle back on");
 
     bridge
         .copy_to_clipboard("127.0.0.1:13306")
@@ -204,6 +228,21 @@ fn being_controlled_partition_and_dual_state_nav_transitions_work() {
     assert_eq!(assist[0].client_name, "协助访客-PC");
     assert_eq!(max_secs, 3723);
     assert_eq!(format_duration_hms(max_secs), "01:02:03");
+    assert_eq!(count_unique_controller_devices(&list), 2);
+
+    // 同一 peer_endpoint 多路会话不虚增独立控制设备台数
+    let mut dup_list = list.clone();
+    dup_list.push(IncomingControllerSession {
+        session_id: SessionId::new(),
+        peer_endpoint: list[0].peer_endpoint.clone(),
+        client_name: "MacBook-Pro".to_owned(),
+        client_os: DeviceOs::MacOs,
+        access_mode: AccessMode::ViewOnly,
+        same_account: true,
+        connected_secs: 20,
+    });
+    assert_eq!(dup_list.len(), 3);
+    assert_eq!(count_unique_controller_devices(&dup_list), 2);
 
     let fallback = ConsoleNav::Device(dev_id);
     // 空 -> 非空：普通页面自动切入 BeingControlled；设置页或模态框激活时不强抢页面
