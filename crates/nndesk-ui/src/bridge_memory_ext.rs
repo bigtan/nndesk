@@ -223,19 +223,15 @@ pub(super) fn toggle_recent_target_favorite(
         existing.favorite = !existing.favorite;
         return Ok(Some(existing.clone()));
     }
+    let resolved_os = ticket.os.unwrap_or(nndesk_domain::DeviceOs::Unknown);
     let name = ticket
         .device_name
         .as_deref()
         .filter(|n| !nndesk_application::is_placeholder_device_name(n))
         .map(str::to_owned)
-        .unwrap_or_else(|| ticket.address.endpoint_id.short_label());
-    let mut created = Device::new(
-        name,
-        ticket.address.endpoint_id,
-        ticket.os.unwrap_or(nndesk_domain::DeviceOs::Unknown),
-        Utc::now(),
-    )
-    .map_err(|e| e.to_string())?;
+        .unwrap_or_else(|| nndesk_application::default_device_display_name(resolved_os).to_owned());
+    let mut created = Device::new(name, ticket.address.endpoint_id, resolved_os, Utc::now())
+        .map_err(|e| e.to_string())?;
     created.favorite = true;
     state.devices.push(created.clone());
     Ok(Some(created))

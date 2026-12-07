@@ -1,6 +1,6 @@
-//! 主控制台 `40px` 自定义无框极简标题栏：2B 陶瓷白·苹果蓝品牌图标 + `nnDesk`、拖动区、`[账号][设置]` 与原生窗口控制。
+//! 主控制台 `40px` 自定义无框极简标题栏：2B 陶瓷白·苹果蓝品牌图标 + `nnDesk`、拖动区、`[账号]` 与原生窗口控制。
 //!
-//! 左侧彻底去除冗余技术状态胶囊，右侧人物图标直接切换「账号与同步」视图，齿轮图标切换 4 分页设置视图。
+//! 左侧彻底去除冗余技术状态胶囊，右侧仅保留「账号与同步」快捷图标，应用设置统一收敛至左侧导航栏底部入口。
 //!
 //! @author kongweiguang
 
@@ -35,13 +35,6 @@ pub fn render(
 ) -> AnyElement {
     let height = theme.metrics.titlebar_height;
     let account_active = view.active_nav == ConsoleNav::Account;
-    let settings_active = view.active_nav == ConsoleNav::Settings;
-    let has_actionable_update = view.update_status.has_actionable_update();
-    let settings_tooltip = if has_actionable_update {
-        "应用设置（发现新版本）"
-    } else {
-        "应用设置"
-    };
     let budget = console_titlebar_budget(
         current_local_os(),
         f32::from(theme.metrics.window_control_width),
@@ -97,21 +90,9 @@ pub fn render(
                     IconName::User,
                     "账号与设备同步",
                     account_active,
-                    false,
                     theme,
                     cx.listener(|view, _, _, cx| {
                         view.toggle_account_nav(cx);
-                    }),
-                ))
-                .child(titlebar_icon_button(
-                    "titlebar-settings",
-                    IconName::Settings,
-                    settings_tooltip,
-                    settings_active,
-                    has_actionable_update,
-                    theme,
-                    cx.listener(|view, _, _, cx| {
-                        view.toggle_settings_nav(cx);
                     }),
                 ))
                 .when(budget.show_right_window_controls, |right| {
@@ -128,14 +109,12 @@ pub fn render(
         .into_any_element()
 }
 
-/// 渲染标题栏右侧 `32×30` 图标功能按钮，激活态采用选中底色与强调色，悬停保持中性叠层；
-/// 当 `show_badge` 为真时在右上角叠加 `6px` 强调色提示圆点。
+/// 渲染标题栏右侧 `32×30` 图标功能按钮，激活态采用选中底色与强调色，悬停保持中性叠层。
 fn titlebar_icon_button(
     id: &'static str,
     icon: IconName,
     tooltip: &'static str,
     active: bool,
-    show_badge: bool,
     theme: ThemeTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
@@ -157,17 +136,5 @@ fn titlebar_icon_button(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
         .child(Icon::new(icon).small())
-        .when(show_badge, |btn| {
-            btn.child(
-                div()
-                    .absolute()
-                    .top(px(4.0))
-                    .right(px(4.0))
-                    .w(px(6.0))
-                    .h(px(6.0))
-                    .rounded_full()
-                    .bg(theme.accent),
-            )
-        })
         .into_any_element()
 }

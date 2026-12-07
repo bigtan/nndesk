@@ -9,7 +9,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use chrono::Utc;
 use nndesk_application::{
-    AppError, AuthMethod, ControlMessage, ShutdownDeadline, clean_peer_display_name,
+    AppError, AuthMethod, ControlMessage, ShutdownDeadline, clean_peer_display_name_for_os,
     ports::transport::PeerTransport,
 };
 use nndesk_domain::SessionId;
@@ -160,9 +160,9 @@ impl HostRuntimeService {
                 IncomingControllerSession {
                     session_id: record.session_id,
                     peer_endpoint: record.peer_endpoint.clone(),
-                    client_name: clean_peer_display_name(
+                    client_name: clean_peer_display_name_for_os(
                         &record.client_name,
-                        &record.peer_endpoint,
+                        record.client_os,
                     ),
                     client_os: record.client_os,
                     access_mode: record.granted_mode,

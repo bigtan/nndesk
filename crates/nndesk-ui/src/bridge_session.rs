@@ -216,8 +216,18 @@ pub trait SessionCommandBridge: Send + Sync {
     /// 导出本次会话网络与编解码诊断日志，返回导出结果摘要。
     fn export_diagnostics(&self) -> Result<String, String>;
 
-    /// 通过 Plane 3 低优先级通道上传拖拽到画布的本地文件。
+    /// 通过 Plane 3 低优先级通道上传拖拽到画布的本地文件（无显式坐标的兼容入口）。
     fn upload_dropped_files(&self, paths: Vec<String>) -> Result<(), String>;
+
+    /// 通过 Plane 3 低优先级通道上传拖拽到画布指定归一化落点 `(display_id, x_norm, y_norm)` 的本地文件，
+    /// 供被控端探测光标下方桌面/资源管理器文件夹实现“拖到哪放哪”。
+    fn upload_dropped_files_at(
+        &self,
+        paths: Vec<String>,
+        _drop_target: Option<(u16, u16, u16)>,
+    ) -> Result<(), String> {
+        self.upload_dropped_files(paths)
+    }
 
     /// 打开或切换文件传输窗口/抽屉。
     fn open_file_transfer(&self) -> Result<(), String>;

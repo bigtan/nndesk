@@ -335,7 +335,7 @@ impl DesktopRuntime {
         Ok(session)
     }
 
-    /// 依次按内存设备簿缓存、票据名称、短节点 ID 推导会话窗口展示标题（零 `block_on`）。
+    /// 依次按内存设备簿缓存、票据名称、默认友好设备名推导会话窗口展示标题（零 `block_on`）。
     fn resolve_display_name(
         &self,
         device_id: Option<DeviceId>,
@@ -347,7 +347,22 @@ impl DesktopRuntime {
         {
             return dev.name;
         }
-        ticket_name.unwrap_or_else(|| endpoint_id.short_label())
+        if let Some(found) = self
+            .cached_devices()
+            .into_iter()
+            .find(|d| &d.endpoint_id == endpoint_id)
+        {
+            return found.name;
+        }
+        ticket_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !nndesk_application::is_placeholder_device_name(n))
+            .map(|n| n.chars().take(64).collect())
+            .unwrap_or_else(|| {
+                nndesk_application::default_device_display_name(nndesk_domain::DeviceOs::Unknown)
+                    .to_owned()
+            })
     }
 
     /// 记录指定端口映射规则的归属设备 ID。

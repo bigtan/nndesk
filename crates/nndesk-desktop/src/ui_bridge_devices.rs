@@ -9,7 +9,7 @@ use std::{
 };
 
 use nndesk_application::{
-    ControlMessage, RemotePowerAction, ShutdownDeadline, clean_peer_display_name,
+    ControlMessage, RemotePowerAction, ShutdownDeadline, clean_peer_display_name_for_os,
     ports::transport::{DiscoveredLanPeer, RelayPolicy, TransportEndpoint},
 };
 use nndesk_domain::{AccessMode, Device, DeviceId, QuickLaunchPreset};
@@ -54,7 +54,7 @@ impl DesktopUiBridge {
                     .into_iter()
                     .filter(|p| p.endpoint_id != local_id)
                     .map(|mut p| {
-                        p.device_name = clean_peer_display_name(&p.device_name, &p.endpoint_id);
+                        p.device_name = clean_peer_display_name_for_os(&p.device_name, p.os);
                         p
                     })
                     .collect()

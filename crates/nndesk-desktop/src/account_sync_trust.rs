@@ -16,7 +16,7 @@ use std::{
 
 use chrono::{Local, Utc};
 use nndesk_application::{
-    clean_peer_display_name, is_placeholder_device_name,
+    clean_peer_display_name_for_os, is_placeholder_device_name,
     ports::{
         storage::DeviceRepository,
         transport::{PeerAddress, TransportEndpoint},
@@ -94,8 +94,10 @@ impl AccountSyncManager {
                 },
             );
 
+            let item_os = api_to_device_os(&item.os);
             let mut dev = match by_ep.remove(ep.as_str()) {
                 Some(mut existing_dev) => {
+                    existing_dev.os = item_os;
                     if is_placeholder_device_name(&item.name) {
                         if !is_placeholder_device_name(&existing_dev.name) {
                             self.spawn_cloud_name_repair(
@@ -103,18 +105,18 @@ impl AccountSyncManager {
                                 existing_dev.name.clone(),
                             );
                         } else {
-                            let _ = existing_dev.rename(ep.short_label(), now);
+                            let friendly = clean_peer_display_name_for_os(&item.name, item_os);
+                            let _ = existing_dev.rename(friendly, now);
                         }
                     } else {
                         let _ = existing_dev.rename(&item.name, now);
                     }
                     existing_dev.favorite = item.favorite;
-                    existing_dev.os = api_to_device_os(&item.os);
                     existing_dev
                 }
                 None => {
-                    let clean_name = clean_peer_display_name(&item.name, &ep);
-                    match Device::new(clean_name, ep.clone(), api_to_device_os(&item.os), now) {
+                    let clean_name = clean_peer_display_name_for_os(&item.name, item_os);
+                    match Device::new(clean_name, ep.clone(), item_os, now) {
                         Ok(mut created) => {
                             created.favorite = item.favorite;
                             created

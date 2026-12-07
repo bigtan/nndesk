@@ -65,6 +65,8 @@ pub(crate) mod win_driver_pnp;
 #[cfg(feature = "desktop")]
 pub mod win_driver_setup;
 #[cfg(feature = "desktop")]
+pub mod win_drop_target;
+#[cfg(feature = "desktop")]
 pub mod win_idd_driver;
 #[cfg(feature = "desktop")]
 pub(crate) mod win_idd_ioctl;
@@ -193,6 +195,11 @@ pub use win_driver_setup::{
     parse_published_oem_inf, probe_driver_health, resolve_host_exe_path_from,
     setup_bundled_vdd_driver, setup_steam_virtual_audio, summarize_driver_health,
     uninstall_managed_vdd_driver,
+};
+#[cfg(feature = "desktop")]
+pub use win_drop_target::{
+    normalized_drop_to_screen_point, resolve_drop_target_dir_at_point,
+    resolve_system_default_drop_dir,
 };
 #[cfg(feature = "desktop")]
 pub use win_idd_driver::{

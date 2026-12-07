@@ -95,9 +95,9 @@ impl DeviceDirectoryService {
 
         if let Some(discovery) = &self.lan_discovery {
             for peer in discovery.discovered_peers().await? {
-                let clean_lan_name = crate::ports::storage::clean_peer_display_name(
+                let clean_lan_name = crate::ports::storage::clean_peer_display_name_for_os(
                     &peer.device_name,
-                    &peer.endpoint_id,
+                    peer.os,
                 );
                 if let Some(existing) = by_endpoint.get_mut(&peer.endpoint_id) {
                     existing.mark_online(peer.addresses, peer.discovered_at);

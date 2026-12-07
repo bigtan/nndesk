@@ -224,7 +224,7 @@ impl DesktopRuntime {
                 ghost_ids.push(dev.id);
                 continue;
             }
-            let cleaned = nndesk_application::clean_peer_display_name(&dev.name, &dev.endpoint_id);
+            let cleaned = nndesk_application::clean_peer_display_name_for_os(&dev.name, dev.os);
             if dev.name != cleaned {
                 dev.name = cleaned;
                 sanitized_legacy.push(dev.clone());

@@ -44,7 +44,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
-    host_bulk::DownloadDirResolver,
+    host_bulk::{DownloadDirResolver, DropTargetDirResolver},
     host_pumps::{RunningHostSession, spawn_session_pumps},
     shared_peer::{SharedPeerTransport, format_media_start_failure},
 };
@@ -130,6 +130,7 @@ pub struct HostRuntimeService {
     pub(super) active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
     pub(super) disconnecting_ids: StdMutex<HashSet<SessionId>>,
     pub(super) pre_handshake_hook: StdMutex<Option<PreHandshakeHook>>,
+    pub(super) drop_target_resolver: StdMutex<Option<DropTargetDirResolver>>,
 }
 
 impl HostRuntimeService {
@@ -151,6 +152,7 @@ impl HostRuntimeService {
             active_sessions,
             disconnecting_ids: StdMutex::new(HashSet::new()),
             pre_handshake_hook: StdMutex::new(None),
+            drop_target_resolver: StdMutex::new(None),
         });
 
         let svc_for_loop = Arc::clone(&service);
@@ -226,7 +228,20 @@ impl HostRuntimeService {
             "被控端入站会话握手完成，启动受管管线"
         );
 
-        match spawn_session_pumps(&self.deps, &self.cancel, record.clone(), Arc::clone(&peer)).await
+        let drop_target_resolver = self
+            .drop_target_resolver
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        match spawn_session_pumps(
+            &self.deps,
+            &self.cancel,
+            record.clone(),
+            Arc::clone(&peer),
+            drop_target_resolver,
+        )
+        .await
         {
             Ok(running) => {
                 let sid = running.session_id();
@@ -310,6 +325,14 @@ impl HostRuntimeService {
         } else {
             false
         }
+    }
+
+    /// 注册远控画布拖放落点目录探测回调，用于将 `/@drop/...` 精准落盘至资源管理器活动目录或桌面。
+    pub fn set_drop_target_resolver(&self, resolver: DropTargetDirResolver) {
+        *self
+            .drop_target_resolver
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(resolver);
     }
 
     /// 清理已不在编排器活跃表或已触发取消令牌的历史会话句柄。

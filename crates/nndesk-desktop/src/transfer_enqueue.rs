@@ -41,6 +41,26 @@ impl TransferManager {
         endpoint_id: String,
         local_paths: Vec<String>,
     ) {
+        self.spawn_uploads_at(
+            runtime_handle,
+            transport,
+            device_id,
+            endpoint_id,
+            local_paths,
+            None,
+        );
+    }
+
+    /// 异步启动一批拖放本地文件 64 KiB 流式上传，并携带可选的远端画布落点目标标记（如 `/@drop/0/32768/32768`）。
+    pub fn spawn_uploads_at(
+        self: &Arc<Self>,
+        runtime_handle: &tokio::runtime::Handle,
+        transport: Arc<dyn PeerTransport>,
+        device_id: Option<DeviceId>,
+        endpoint_id: String,
+        local_paths: Vec<String>,
+        target_remote_dir: Option<String>,
+    ) {
         let mgr = Arc::clone(self);
         runtime_handle.spawn(async move {
             for local_path in local_paths {
@@ -49,7 +69,7 @@ impl TransferManager {
                     device_id,
                     endpoint_id.clone(),
                     local_path,
-                    None,
+                    target_remote_dir.clone(),
                     None,
                 )
                 .await;

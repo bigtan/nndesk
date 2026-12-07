@@ -1,11 +1,11 @@
-//! 设置视图主框架：顶部紧凑 4 分页下划线 Tab（`常规` | `安全` | `键盘` | `网络`），
-//! 本文件负责分页导航、自动保存状态条与`常规`/`安全`两个分页，`键盘`/`网络`拆离至 `settings_tabs.rs`。
+//! 设置视图主框架：顶部紧凑 5 分页下划线 Tab（`常规` | `安全` | `键盘` | `网络` | `关于`），
+//! 本文件负责分页导航、自动保存状态条与`常规`/`安全`两个分页，`键盘`/`网络`拆离至 `settings_tabs.rs`，
+//! `关于`拆离至 `settings_about.rs`。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, PathPromptOptions, SharedString,
-    assets::IconName,
+    AnyElement, Context, FontWeight, SharedString,
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -21,9 +21,8 @@ use nndesk_application::ports::storage::ThemePreference;
 use crate::{
     bridge::AssistAuthMode,
     console::{
-        MainConsoleView, NoticeKind, settings_drivers,
+        MainConsoleView, NoticeKind, settings_about, settings_drivers,
         settings_tabs::{choice_button, render_keyboard_tab, render_network_tab, setting_row},
-        settings_update,
     },
     theme::{
         ThemeTokens,
@@ -31,7 +30,7 @@ use crate::{
     },
 };
 
-/// 设置页顶部分页枚举：严格收拢为 4 个真实可用分组，零商业假开关。
+/// 设置页顶部分页枚举：5 个职责清晰且全部真实可用的分组（`常规`/`安全`/`键盘`/`网络`/`关于`）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SettingsTab {
     #[default]
@@ -39,21 +38,23 @@ pub enum SettingsTab {
     Security,
     Keyboard,
     Network,
+    About,
 }
 
 impl SettingsTab {
     /// 按顺序返回全部分页定义及其展示名称。
-    pub const fn all() -> [(Self, &'static str, &'static str); 4] {
+    pub const fn all() -> [(Self, &'static str, &'static str); 5] {
         [
             (Self::General, "settings-tab-general", "常规"),
             (Self::Security, "settings-tab-security", "安全"),
             (Self::Keyboard, "settings-tab-keyboard", "键盘"),
             (Self::Network, "settings-tab-network", "网络"),
+            (Self::About, "settings-tab-about", "关于"),
         ]
     }
 }
 
-/// 渲染 4 分页自动保存设置页，所有更改立即生效保存并在固定状态条反馈结果。
+/// 渲染 5 分页自动保存设置页，所有配置更改立即生效保存并在固定状态条反馈结果。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -64,7 +65,9 @@ pub fn render(
         SettingsTab::Security => render_security_tab(view, theme, cx),
         SettingsTab::Keyboard => render_keyboard_tab(view, theme, cx),
         SettingsTab::Network => render_network_tab(view, theme, cx),
+        SettingsTab::About => settings_about::render_about_tab(view, theme, cx),
     };
+    let has_actionable_update = view.update_status.has_actionable_update();
 
     div()
         .id("console-pane-settings")
@@ -97,15 +100,21 @@ pub fn render(
                         )
                         .child(render_save_status_banner(view, theme)),
                 )
-                .child(render_tabs_bar(view.settings_tab, theme, cx)),
+                .child(render_tabs_bar(
+                    view.settings_tab,
+                    has_actionable_update,
+                    theme,
+                    cx,
+                )),
         )
         .child(tab_body)
         .into_any_element()
 }
 
-/// 渲染顶部紧凑下划线分页栏：`常规` | `安全` | `键盘` | `网络`。
+/// 渲染顶部紧凑下划线分页栏：`常规` | `安全` | `键盘` | `网络` | `关于`；有可用更新时在「关于」旁显示强调色提示圆点。
 fn render_tabs_bar(
     active: SettingsTab,
+    has_actionable_update: bool,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
@@ -119,6 +128,7 @@ fn render_tabs_bar(
 
     for (tab, id, label) in SettingsTab::all() {
         let is_active = tab == active;
+        let show_dot = tab == SettingsTab::About && has_actionable_update;
         bar = bar.child(
             div()
                 .id(id)
@@ -126,6 +136,9 @@ fn render_tabs_bar(
                 .pb(px(9.0))
                 .pt(px(4.0))
                 .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
                 .text_size(theme.text_sm)
                 .font_weight(if is_active {
                     FontWeight::SEMIBOLD
@@ -136,9 +149,15 @@ fn render_tabs_bar(
                 .hover(move |style| style.text_color(theme.foreground))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.settings_tab = tab;
+                    if tab == SettingsTab::About {
+                        view.update_status = view.bridge.update_status();
+                    }
                     cx.notify();
                 }))
                 .child(label)
+                .when(show_dot, |el| {
+                    el.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme.accent))
+                })
                 .when(is_active, |el| {
                     el.child(
                         div()
@@ -157,8 +176,11 @@ fn render_tabs_bar(
     bar.into_any_element()
 }
 
-/// 固定高度自动保存状态提示：失败告警并保留草稿，正常显示修订号，绝不引起抖动。
+/// 固定高度自动保存状态提示：失败告警并保留草稿，正常显示修订号，「关于」分页保持同高静默占位防止切换抖动。
 fn render_save_status_banner(view: &MainConsoleView, theme: ThemeTokens) -> AnyElement {
+    if view.settings_tab == SettingsTab::About && view.settings_save_error.is_none() {
+        return div().h(px(20.0)).into_any_element();
+    }
     let (color, text) = if let Some(err) = &view.settings_save_error {
         (theme.danger, format!("自动保存失败（已保留草稿）：{err}"))
     } else if let Some(note) = &view.settings_status_note {
@@ -183,7 +205,7 @@ fn render_save_status_banner(view: &MainConsoleView, theme: ThemeTokens) -> AnyE
         .into_any_element()
 }
 
-/// 渲染「常规」分页：依次展示「常规与系统集成」、「虚拟外设与驱动」与「应用更新」三张同级卡片。
+/// 渲染「常规」分页：聚焦「常规与系统集成」与「虚拟外设与驱动」两张同级卡片。
 fn render_general_tab(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -192,7 +214,6 @@ fn render_general_tab(
     let settings = &view.settings_draft;
     let prefs = &view.ui_prefs;
     let current_theme = settings.theme;
-    let receive_dir = prefs.file_receive_dir.clone();
 
     let general_card = panel_card(theme)
         .child(section_header(theme, "常规与系统集成", None))
@@ -292,7 +313,7 @@ fn render_general_tab(
         .child(setting_row(
             "远程协助剪贴板口令自动识别",
             "粘贴包含票据与验证码的完整分享口令时自动拆填目标与 PIN",
-            true,
+            false,
             theme,
             Switch::new("settings-clipboard-assist")
                 .checked(prefs.clipboard_assist_auto_detect)
@@ -300,62 +321,6 @@ fn render_general_tab(
                     let enabled = *checked;
                     view.commit_ui_prefs_change(|p| p.clipboard_assist_auto_detect = enabled, cx);
                 }))
-                .into_any_element(),
-        ))
-        .child(setting_row(
-            "文件接收保存路径",
-            "远端发送至本机的文件默认保存到该目录",
-            false,
-            theme,
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .max_w(px(220.0))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(theme.radius_ctrl)
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.background)
-                        .font_family(ThemeTokens::mono_font_family())
-                        .text_size(theme.text_xs)
-                        .text_color(theme.muted)
-                        .truncate()
-                        .child(receive_dir),
-                )
-                .child(
-                    Button::new("settings-pick-receive-dir")
-                        .small()
-                        .icon(IconName::FolderOpen)
-                        .label("更改目录")
-                        .on_click(cx.listener(|_view, _, _, cx| {
-                            let prompt = cx.prompt_for_paths(PathPromptOptions {
-                                files: false,
-                                directories: true,
-                                multiple: false,
-                                prompt: Some(SharedString::from("选择文件接收保存目录")),
-                            });
-                            cx.spawn(async move |this, cx| {
-                                let Ok(Ok(Some(paths))) = prompt.await else {
-                                    return;
-                                };
-                                let Some(dir) = paths.into_iter().next() else {
-                                    return;
-                                };
-                                let dir_str = dir.to_string_lossy().into_owned();
-                                let _ = this.update(cx, |view, cx| {
-                                    view.commit_ui_prefs_change(
-                                        |p| p.file_receive_dir = dir_str,
-                                        cx,
-                                    );
-                                });
-                            })
-                            .detach();
-                        })),
-                )
                 .into_any_element(),
         ));
 
@@ -365,7 +330,6 @@ fn render_general_tab(
         .gap(px(14.0))
         .child(general_card)
         .child(settings_drivers::render_drivers_card(view, theme, cx))
-        .child(settings_update::render_update_card(view, theme, cx))
         .into_any_element()
 }
 

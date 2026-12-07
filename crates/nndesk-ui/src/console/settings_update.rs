@@ -1,4 +1,4 @@
-//! 设置页「常规」分页内的应用内签名自更新卡片：展示当前版本、Ed25519 验签与 SHA-256 校验状态、
+//! 设置页「关于」分页内的应用内签名自更新卡片：展示当前版本、Ed25519 验签与 SHA-256 校验状态、
 //! 下载进度条与全部交互动作（检查更新、下载、取消、重启安装、打开发布页）。
 //!
 //! 严禁引入 `tokio`、`std::fs`、`std::process` 或直接网络调用，所有更新动作均通过 `UiAppBridge` 委派。
@@ -26,7 +26,7 @@ use crate::{
     },
 };
 
-/// 渲染「常规」分页底部的应用内签名自更新卡片，依据 `UpdateStatusSnapshot` 状态机展示对应信息与操作。
+/// 渲染「关于」分页内的应用内签名自更新卡片，依据 `UpdateStatusSnapshot` 状态机展示对应信息与操作。
 pub(crate) fn render_update_card(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -251,7 +251,7 @@ fn render_checking_body(theme: ThemeTokens) -> AnyElement {
                 .small()
                 .disabled(true)
                 .icon(IconName::RefreshCw)
-                .label("正在检查..."),
+                .label("正在检查…"),
         )
         .into_any_element()
 }
@@ -647,7 +647,7 @@ fn render_installing_body(version: &str, theme: ThemeTokens) -> AnyElement {
                 .small()
                 .disabled(true)
                 .icon(IconName::RotateCw)
-                .label("正在安装并重启..."),
+                .label("正在安装并重启…"),
         )
         .into_any_element()
 }
@@ -737,7 +737,7 @@ fn run_update_action(
 }
 
 /// 将版本号规范化为单 `v` 前缀标签，避免来源字符串已含 `v` 时出现重复前缀。
-fn format_version_tag(version: &str) -> String {
+pub(crate) fn format_version_tag(version: &str) -> String {
     let trimmed = version.trim();
     if trimmed.is_empty() {
         "v0.0.0".to_owned()

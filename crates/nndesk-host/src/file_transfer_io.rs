@@ -49,6 +49,8 @@ pub fn resolve_upload_target_path(
     if trimmed.is_empty()
         || trimmed.starts_with("/incoming/")
         || trimmed.starts_with("\\incoming\\")
+        || trimmed == "/incoming"
+        || trimmed.starts_with("/@drop/")
     {
         return Ok((download_dir.to_path_buf(), download_dir.join(safe_name)));
     }

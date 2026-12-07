@@ -376,10 +376,15 @@ impl RemoteSessionView {
         }
     }
 
-    /// 处理拖拽到本地画布的文件路径上传请求。
-    pub(crate) fn handle_dropped_files(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+    /// 处理拖拽到本地画布指定归一化落点 `(display_id, x_norm, y_norm)` 的文件上传请求。
+    pub(crate) fn handle_dropped_files_at(
+        &mut self,
+        paths: Vec<String>,
+        drop_target: Option<(u16, u16, u16)>,
+        cx: &mut Context<Self>,
+    ) {
         let count = paths.len();
-        match self.bridge.upload_dropped_files(paths) {
+        match self.bridge.upload_dropped_files_at(paths, drop_target) {
             Ok(()) => self.show_banner_note(format!("已加入 {count} 个拖拽文件至传输队列"), cx),
             Err(err) => self.show_error_banner(err, cx),
         }

@@ -399,6 +399,36 @@ impl DesktopRuntime {
             let _ = tx_host_state.send(WindowCommand::SyncIncomingHostState);
         }));
         let host_service = HostRuntimeService::start(&runtime_handle, host_deps);
+        let isolated_env = loopback_only
+            || std::env::var_os(nndesk_infrastructure::CONFIG_ROOT_ENV_VAR)
+                .is_some_and(|v| !v.is_empty());
+        if !isolated_env {
+            let fallback_displays = displays.clone();
+            host_service.set_drop_target_resolver(Arc::new(
+                move |display_id, x_norm, y_norm, fallback_dir| {
+                    let live_displays = CaptureFactory::enumerate_displays()
+                        .ok()
+                        .filter(|list| !list.is_empty())
+                        .unwrap_or_else(|| fallback_displays.clone());
+                    if let Some((screen_x, screen_y)) =
+                        nndesk_infrastructure::normalized_drop_to_screen_point(
+                            &live_displays,
+                            display_id,
+                            x_norm,
+                            y_norm,
+                        )
+                    {
+                        nndesk_infrastructure::resolve_drop_target_dir_at_point(
+                            screen_x,
+                            screen_y,
+                            fallback_dir,
+                        )
+                    } else {
+                        nndesk_infrastructure::resolve_system_default_drop_dir(fallback_dir)
+                    }
+                },
+            ));
+        }
 
         let cached_settings = Arc::new(Mutex::new(settings.clone()));
         let account_sync = AccountSyncManager::new(AccountSyncInit {

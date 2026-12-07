@@ -177,7 +177,7 @@ impl MainConsoleView {
         }
     }
 
-    /// 顶部或侧栏底部设置切换：非设置页时进入 4 分页设置并同步更新状态快照，已在设置页时切回先前页面。
+    /// 侧栏底部唯一设置入口切换：非设置页时进入 5 分页设置并同步更新状态快照，已在设置页时切回先前页面。
     pub(crate) fn toggle_settings_nav(&mut self, cx: &mut Context<Self>) {
         if self.active_nav == ConsoleNav::Settings {
             let fallback = self.resolve_fallback_nav();

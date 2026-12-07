@@ -24,7 +24,23 @@ use tokio_util::sync::CancellationToken;
 
 pub use download::send_file_for_download_request;
 
-use crate::host_bulk::{STREAMING_FILE_CHUNK_BYTES, sanitize_safe_file_name};
+use crate::host_bulk::{
+    DropTargetDirResolver, STREAMING_FILE_CHUNK_BYTES, sanitize_safe_file_name,
+};
+
+/// 解析由主控端拖放画布生成的向后兼容落点标记 `/@drop/{display_id}/{x_norm}/{y_norm}[/{file_name}]`。
+///
+/// 设计原因：完全复用现有 `Offer.remote_path: String` 线缆字段，老版本被控端收到后自动回落默认接收目录，
+/// 新版本被控端据此定位落点处资源管理器文件夹或桌面，实现零协议破坏的“拖到哪放哪”。
+pub fn parse_drop_target_remote_path(remote_path: &str) -> Option<(u16, u16, u16)> {
+    let trimmed = remote_path.trim();
+    let rest = trimmed.strip_prefix("/@drop/")?;
+    let mut parts = rest.split('/');
+    let display_id = parts.next()?.parse::<u16>().ok()?;
+    let x_norm = parts.next()?.parse::<u16>().ok()?;
+    let y_norm = parts.next()?.parse::<u16>().ok()?;
+    Some((display_id, x_norm, y_norm))
+}
 
 /// 上传 `Offer` 帧解析出的核心传输元数据。
 pub(crate) struct IncomingFileOffer {
@@ -36,7 +52,7 @@ pub(crate) struct IncomingFileOffer {
 }
 
 /// 根据 `Offer.remote_path`、已清洗文件名与默认下载目录解析实际落盘目录与目标路径；
-/// 显式拦截包含 `..` 的路径穿越，传统 `/incoming/` 占位路径自动回落至 `download_dir`。
+/// 显式拦截包含 `..` 的路径穿越，传统 `/incoming/` 与 `/@drop/` 标记自动回落至 `download_dir`。
 pub fn resolve_upload_target_path(
     remote_path: &str,
     safe_name: &str,
@@ -44,8 +60,10 @@ pub fn resolve_upload_target_path(
 ) -> Result<(PathBuf, PathBuf), AppError> {
     let trimmed = remote_path.trim();
     if trimmed.is_empty()
+        || trimmed == "/incoming"
         || trimmed.starts_with("/incoming/")
         || trimmed.starts_with("\\incoming\\")
+        || trimmed.starts_with("/@drop/")
     {
         return Ok((download_dir.to_path_buf(), download_dir.join(safe_name)));
     }
@@ -97,6 +115,7 @@ pub fn resolve_upload_target_path(
 pub(crate) async fn dispatch_file_transfer_stream(
     stream: &dyn BulkStream,
     download_dir: &Path,
+    drop_target_resolver: Option<DropTargetDirResolver>,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
     let first_frame = tokio::select! {
@@ -116,6 +135,7 @@ pub(crate) async fn dispatch_file_transfer_stream(
             receive_file_from_offer(
                 stream,
                 download_dir,
+                drop_target_resolver,
                 IncomingFileOffer {
                     transfer_id,
                     file_name,
@@ -141,10 +161,12 @@ pub(crate) async fn dispatch_file_transfer_stream(
     }
 }
 
-/// 64 KiB 分块流式接收上传文件：尊重 `Offer.remote_path`、支持 `.{transfer_id}.nndesk.part` 断点续传与增量 BLAKE3 校验。
+/// 64 KiB 分块流式接收上传文件：尊重 `Offer.remote_path`（含 `/@drop/...` 窗口落点探测）、
+/// 支持 `.{transfer_id}.nndesk.part` 断点续传与增量 BLAKE3 校验。
 pub(crate) async fn receive_file_from_offer(
     stream: &dyn BulkStream,
     download_dir: &Path,
+    drop_target_resolver: Option<DropTargetDirResolver>,
     offer: IncomingFileOffer,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
@@ -159,8 +181,19 @@ pub(crate) async fn receive_file_from_offer(
             return Err(err);
         }
     };
+    let effective_download_dir = if let (Some((display_id, x_norm, y_norm)), Some(resolver)) = (
+        parse_drop_target_remote_path(&offer.remote_path),
+        drop_target_resolver,
+    ) {
+        let fallback = download_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || resolver(display_id, x_norm, y_norm, &fallback))
+            .await
+            .unwrap_or_else(|_| download_dir.to_path_buf())
+    } else {
+        download_dir.to_path_buf()
+    };
     let (dest_dir, dest_path) =
-        match resolve_upload_target_path(&offer.remote_path, &safe_name, download_dir) {
+        match resolve_upload_target_path(&offer.remote_path, &safe_name, &effective_download_dir) {
             Ok(resolved) => resolved,
             Err(err) => {
                 send_file_reject(stream, transfer_id, err.to_string()).await;

@@ -244,8 +244,15 @@ impl DesktopSessionBridge {
         Ok(format!("诊断日志已导出至 {}", path.display()))
     }
 
-    /// 上传拖拽到当前远控画布上的本地文件列表（按 `effective_device_id` 精确归属）。
-    pub(super) fn upload_dropped_files_impl(&self, paths: Vec<String>) -> Result<(), String> {
+    /// 上传拖拽到当前远控画布上的本地文件列表（按 `effective_device_id` 精确归属，支持可选落点坐标）。
+    ///
+    /// 当提供 `drop_target = Some((display_id, x_norm, y_norm))` 时，通过向后兼容的
+    /// `/@drop/{display_id}/{x_norm}/{y_norm}` 标记交由被控端探测光标下方桌面/资源管理器真实目录。
+    pub(super) fn upload_dropped_files_at_impl(
+        &self,
+        paths: Vec<String>,
+        drop_target: Option<(u16, u16, u16)>,
+    ) -> Result<(), String> {
         if paths.is_empty() {
             return Err("未提供待上传的本地文件路径".to_owned());
         }
@@ -253,14 +260,17 @@ impl DesktopSessionBridge {
             .session
             .active_transport()
             .ok_or_else(|| "会话未连接，无法上传文件".to_owned())?;
+        let target_marker = drop_target
+            .map(|(display_id, x_norm, y_norm)| format!("/@drop/{display_id}/{x_norm}/{y_norm}"));
         if let Some(mgr) = &self.transfer_manager {
             let endpoint_id = self.session.snapshot().target_endpoint.as_str().to_owned();
-            mgr.spawn_uploads(
+            mgr.spawn_uploads_at(
                 &self.session.runtime,
                 transport,
                 Some(self.session.effective_device_id()),
                 endpoint_id,
                 paths,
+                target_marker,
             );
             return Ok(());
         }

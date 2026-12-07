@@ -8,7 +8,7 @@
 use gpui_kit::{
     AnyElement, Context, FontWeight, SharedString,
     assets::IconName,
-    component::{Icon, Sizable as _},
+    component::{Icon, Sizable as _, tooltip::Tooltip},
     div,
     prelude::*,
     px,
@@ -34,6 +34,7 @@ pub fn render(
     let show_controlled_card =
         !view.incoming_controllers.is_empty() && view.active_nav != ConsoleNav::BeingControlled;
     let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
+    let has_actionable_update = view.update_status.has_actionable_update();
 
     let mut device_group = div().flex().flex_col().mb(px(16.0)).child(group_header(
         "sidebar-group-devices",
@@ -132,11 +133,15 @@ pub fn render(
                 .py(px(8.0))
                 .border_t_1()
                 .border_color(theme.border)
-                .child(static_nav_item(
-                    "sidebar-nav-settings",
-                    IconName::Settings,
-                    "设置",
-                    view.active_nav == ConsoleNav::Settings,
+                .child(render_static_nav_item(
+                    StaticNavItemSpec {
+                        id: "sidebar-nav-settings",
+                        icon: IconName::Settings,
+                        title: "设置",
+                        selected: view.active_nav == ConsoleNav::Settings,
+                        show_badge: has_actionable_update,
+                        tooltip: has_actionable_update.then_some("应用设置（发现新版本）"),
+                    },
                     theme,
                     cx.listener(|view, _, _, cx| view.toggle_settings_nav(cx)),
                 )),
@@ -298,7 +303,17 @@ fn device_nav_item(
         .into_any_element()
 }
 
-/// 渲染固定功能导航项（如`全部设备`、`开始协助`、`收藏设备`、`设置`）。
+/// 固定功能导航项配置参数，收口图标、选中态与可选的新版本提示圆点，避免多位置参数。
+struct StaticNavItemSpec {
+    id: &'static str,
+    icon: IconName,
+    title: &'static str,
+    selected: bool,
+    show_badge: bool,
+    tooltip: Option<&'static str>,
+}
+
+/// 渲染固定功能导航项（如`全部设备`、`开始协助`、`收藏设备`）。
 fn static_nav_item(
     id: &'static str,
     icon: IconName,
@@ -307,8 +322,28 @@ fn static_nav_item(
     theme: ThemeTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
+    render_static_nav_item(
+        StaticNavItemSpec {
+            id,
+            icon,
+            title,
+            selected,
+            show_badge: false,
+            tooltip: None,
+        },
+        theme,
+        on_click,
+    )
+}
+
+/// 渲染带可选行尾更新提示圆点与提示气泡的固定导航项（用于承载唯一「设置」入口的新版本提醒闭环）。
+fn render_static_nav_item(
+    spec: StaticNavItemSpec,
+    theme: ThemeTokens,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
     div()
-        .id(id)
+        .id(spec.id)
         .relative()
         .h(theme.metrics.nav_item_height)
         .mb(px(2.0))
@@ -319,14 +354,28 @@ fn static_nav_item(
         .gap(px(9.0))
         .text_size(theme.text_sm)
         .text_color(theme.foreground)
-        .when(selected, |item| {
+        .when(spec.selected, |item| {
             item.bg(theme.selected).font_weight(FontWeight::SEMIBOLD)
         })
-        .when(!selected, |item| {
+        .when(!spec.selected, |item| {
             item.hover(move |style| style.bg(theme.hover))
         })
+        .when_some(spec.tooltip, |item, tip| {
+            let shared = SharedString::from(tip);
+            item.tooltip(move |window, cx| Tooltip::new(shared.clone()).build(window, cx))
+        })
         .on_click(on_click)
-        .child(Icon::new(icon).small().text_color(theme.accent))
-        .child(div().flex_1().min_w_0().truncate().child(title))
+        .child(Icon::new(spec.icon).small().text_color(theme.accent))
+        .child(div().flex_1().min_w_0().truncate().child(spec.title))
+        .when(spec.show_badge, |item| {
+            item.child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(theme.accent),
+            )
+        })
         .into_any_element()
 }

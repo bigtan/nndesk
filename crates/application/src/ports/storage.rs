@@ -2,7 +2,7 @@
 //!
 //! @author kongweiguang
 
-use nndesk_domain::{AccessPolicy, Device, DeviceId, EndpointIdentity, StreamProfile};
+use nndesk_domain::{AccessPolicy, Device, DeviceId, DeviceOs, EndpointIdentity, StreamProfile};
 use serde::{Deserialize, Serialize};
 
 use crate::{error::AppError, ports::transport::RelayPolicy};
@@ -46,7 +46,21 @@ impl Default for AppSettings {
     }
 }
 
-/// 判断给定设备名称是否为空白、默认未自定义占位值（`"NNDesk-Host"` / `"nnDesk"`）或截断哈希短码（如 `xxxx…xxxx`）。
+/// 根据远端设备操作系统返回人类可读的友好占位展示名（绝不把裸 UUID 或截断公钥哈希当设备名）。
+///
+/// 该名称会被 `is_placeholder_device_name` 识别为占位值：一旦设备上线通过云端注册、mDNS
+/// 或 `HostInfo` 握手通告真实计算机名，系统会自动无感自愈替换为真实主机名。
+pub const fn default_device_display_name(os: DeviceOs) -> &'static str {
+    match os {
+        DeviceOs::Windows => "Windows 设备",
+        DeviceOs::MacOs => "macOS 设备",
+        DeviceOs::Linux => "Linux 设备",
+        DeviceOs::Unknown => "未命名设备",
+    }
+}
+
+/// 判断给定设备名称是否为空白、默认未自定义占位值、截断哈希短码、裸长十六进制 ID / UUID
+/// 或按系统生成的友好未命名占位名。
 ///
 /// 用于启动配置自迁移、`HostInfo` 远端真实主机名自愈及云同步防占位名倒退覆盖，绝不误判用户主动设置的真实备注名。
 pub fn is_placeholder_device_name(name: &str) -> bool {
@@ -54,11 +68,18 @@ pub fn is_placeholder_device_name(name: &str) -> bool {
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("NNDesk-Host")
         || trimmed.eq_ignore_ascii_case("nnDesk")
+        || matches!(
+            trimmed,
+            "Windows 设备" | "macOS 设备" | "Linux 设备" | "未命名设备"
+        )
     {
         return true;
     }
-    // 识别 EndpointIdentity::short_label() 生成的形如 `75181fff…0ac4` 的截断短码占位名。
-    if let Some((head, tail)) = trimmed.split_once('…')
+    // 识别 EndpointIdentity::short_label() 生成的形如 `16552b…2ae7` 或 ASCII `16552b...2ae7` 的截断短码占位名。
+    let split_short = trimmed
+        .split_once('…')
+        .or_else(|| trimmed.split_once("..."));
+    if let Some((head, tail)) = split_short
         && !head.is_empty()
         && !tail.is_empty()
         && head.chars().count() <= 16
@@ -68,17 +89,49 @@ pub fn is_placeholder_device_name(name: &str) -> bool {
     {
         return true;
     }
+    // 识别裸 36 位标准 UUID（xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx）或 >=32 位纯十六进制节点 ID。
+    if is_raw_uuid_or_hex_id(trimmed) {
+        return true;
+    }
     false
 }
 
-/// 清洗入站或远端通告的对端展示名称：有效真实主机名裁剪空白并限长 64 字符，占位名回退为对端短节点标识。
-pub fn clean_peer_display_name(raw: &str, fallback_endpoint: &EndpointIdentity) -> String {
+/// 判断文本是否为裸 UUID 或长十六进制公钥/节点 ID，防止技术标识误作可读设备名称。
+fn is_raw_uuid_or_hex_id(trimmed: &str) -> bool {
+    if trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    if trimmed.len() == 36 {
+        let bytes = trimmed.as_bytes();
+        let dashes_ok =
+            bytes[8] == b'-' && bytes[13] == b'-' && bytes[18] == b'-' && bytes[23] == b'-';
+        if dashes_ok
+            && bytes
+                .iter()
+                .enumerate()
+                .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 按操作系统清洗入站或远端通告的对端展示名称：有效真实主机名裁剪空白并限长 64 字符，
+/// 占位名/UUID/哈希短码统一回退为可读的系统友好占位名，彻底杜绝设备列表出现 UUID 乱码。
+pub fn clean_peer_display_name_for_os(raw: &str, os: DeviceOs) -> String {
     let trimmed = raw.trim();
     if is_placeholder_device_name(trimmed) {
-        fallback_endpoint.short_label()
+        default_device_display_name(os).to_owned()
     } else {
         trimmed.chars().take(64).collect()
     }
+}
+
+/// 清洗入站或远端通告的对端展示名称（未知操作系统兼容入口）：有效真实主机名限长 64 字符，
+/// 占位名统一回退为可读默认名称（不再回退为截断十六进制短码）。
+pub fn clean_peer_display_name(raw: &str, _fallback_endpoint: &EndpointIdentity) -> String {
+    clean_peer_display_name_for_os(raw, DeviceOs::Unknown)
 }
 
 /// 设备簿持久化仓储端口（SQLite 实现位于 `nndesk-infrastructure`）。

@@ -416,7 +416,13 @@ fn apply_discovery_event(
             let (device_name, os) = endpoint_info
                 .user_data()
                 .and_then(|ud| decode_mdns_user_data(ud.as_ref()))
-                .unwrap_or_else(|| (peer_id.short_label(), DeviceOs::Unknown));
+                .unwrap_or_else(|| {
+                    (
+                        nndesk_application::default_device_display_name(DeviceOs::Unknown)
+                            .to_owned(),
+                        DeviceOs::Unknown,
+                    )
+                });
             let addresses: Vec<String> =
                 endpoint_info.ip_addrs().map(ToString::to_string).collect();
             let peer = DiscoveredLanPeer {

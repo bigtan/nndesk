@@ -44,7 +44,6 @@ pub struct PersistedPortForwardRule {
 struct PersistedUiPrefs {
     prevent_sleep: bool,
     clipboard_assist_auto_detect: bool,
-    file_receive_dir: String,
     allow_same_account_control: bool,
     assist_auth_mode: String,
     allow_assist_file_transfer: bool,
@@ -59,7 +58,6 @@ impl From<&UiExtraPreferences> for PersistedUiPrefs {
         Self {
             prevent_sleep: prefs.prevent_sleep,
             clipboard_assist_auto_detect: prefs.clipboard_assist_auto_detect,
-            file_receive_dir: prefs.file_receive_dir.clone(),
             allow_same_account_control: prefs.allow_same_account_control,
             assist_auth_mode: match prefs.assist_auth_mode {
                 AssistAuthMode::PinOnly => "pin_only",
@@ -81,7 +79,6 @@ impl From<PersistedUiPrefs> for UiExtraPreferences {
         Self {
             prevent_sleep: raw.prevent_sleep,
             clipboard_assist_auto_detect: raw.clipboard_assist_auto_detect,
-            file_receive_dir: raw.file_receive_dir,
             allow_same_account_control: raw.allow_same_account_control,
             assist_auth_mode: match raw.assist_auth_mode.as_str() {
                 "unattended_only" => AssistAuthMode::UnattendedOnly,
@@ -185,19 +182,15 @@ impl DesktopPrefsManager {
         Ok(())
     }
 
-    /// 解析当前生效的接收文件落盘目录（相对路径基于数据根目录，绝对路径直接使用）。
+    /// 解析未显式指定目录时的默认文件接收落盘目录：
+    /// - 隔离/测试模式落于 `root_dir/downloads`，严禁污染宿主机真实桌面；
+    /// - 正式桌面模式优先用户真实桌面（拖入文件立即可见），其次系统「下载」目录，最后兜底 `root_dir/downloads`。
     pub fn resolve_download_dir(&self) -> PathBuf {
-        let raw = self.ui_preferences().file_receive_dir;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return self.root_dir.join("downloads");
+        let fallback = self.root_dir.join("downloads");
+        if self.skip_os_side_effects || is_isolated_config_root() {
+            return fallback;
         }
-        let path = PathBuf::from(trimmed);
-        if path.is_absolute() {
-            path
-        } else {
-            self.root_dir.join(path)
-        }
+        nndesk_infrastructure::resolve_system_default_drop_dir(&fallback)
     }
 
     /// 读取持久化保存的最近协助目标列表。

@@ -254,7 +254,15 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
 
     fn upload_dropped_files(&self, paths: Vec<String>) -> Result<(), String> {
-        self.upload_dropped_files_impl(paths)
+        self.upload_dropped_files_at_impl(paths, None)
+    }
+
+    fn upload_dropped_files_at(
+        &self,
+        paths: Vec<String>,
+        drop_target: Option<(u16, u16, u16)>,
+    ) -> Result<(), String> {
+        self.upload_dropped_files_at_impl(paths, drop_target)
     }
 
     fn open_file_transfer(&self) -> Result<(), String> {

@@ -141,7 +141,6 @@ pub struct SystemControlAck {
 pub struct UiExtraPreferences {
     pub prevent_sleep: bool,
     pub clipboard_assist_auto_detect: bool,
-    pub file_receive_dir: String,
     pub allow_same_account_control: bool,
     pub assist_auth_mode: AssistAuthMode,
     pub allow_assist_file_transfer: bool,
@@ -155,7 +154,6 @@ impl Default for UiExtraPreferences {
         Self {
             prevent_sleep: false,
             clipboard_assist_auto_detect: true,
-            file_receive_dir: "Downloads/nnDesk".to_owned(),
             allow_same_account_control: true,
             assist_auth_mode: AssistAuthMode::PinOnly,
             allow_assist_file_transfer: true,

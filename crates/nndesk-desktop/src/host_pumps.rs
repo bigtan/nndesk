@@ -38,7 +38,7 @@ use tracing::debug;
 use subordinate::{NoopInputInjector, SubordinateDisplayMap, spawn_audio_tx_task};
 
 use crate::{
-    host_bulk::{BulkRxConfig, spawn_bulk_rx_task},
+    host_bulk::{BulkRxConfig, DropTargetDirResolver, spawn_bulk_rx_task},
     host_control::{
         ControlRxArgs, HostPowerSessionGuard, build_clamped_stream_profile,
         enforce_software_codec_clamp, restore_power_guard_bounded, spawn_control_rx_task,
@@ -157,6 +157,7 @@ pub async fn spawn_session_pumps(
     parent_cancel: &CancellationToken,
     mut record: HostSessionRecord,
     peer: Arc<IrohPeerTransport>,
+    drop_target_resolver: Option<DropTargetDirResolver>,
 ) -> Result<RunningHostSession, AppError> {
     let session_cancel = parent_cancel.child_token();
     let video_free = record.peer_capabilities.supported_codecs.is_empty();
@@ -406,6 +407,7 @@ pub async fn spawn_session_pumps(
         peer: Arc::clone(&peer),
         file_transfer: Arc::clone(&deps.file_transfer),
         download_dir_resolver: Arc::clone(&deps.download_dir_resolver),
+        drop_target_resolver,
         allow_file_transfer: Arc::clone(&deps.allow_file_transfer),
         terminal_port: deps.terminal_port.clone(),
         granted_mode: record.granted_mode,

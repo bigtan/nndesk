@@ -784,14 +784,21 @@ pub fn render(
         .track_focus(&view.focus_handle)
         .when(captured, |el| el.key_context(LOCAL_CAPTURE_KEY_CONTEXT))
         .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_2().border_color(accent))
-        .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, _, cx| {
+        .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, window, cx| {
             let raw_paths: Vec<String> = paths
                 .paths()
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect();
             if !raw_paths.is_empty() {
-                view.handle_dropped_files(raw_paths, cx);
+                let drop_target = map_window_point(view, window.mouse_position()).map(|coord| {
+                    (
+                        view.snapshot.active_display_id.unwrap_or(0),
+                        coord.x,
+                        coord.y,
+                    )
+                });
+                view.handle_dropped_files_at(raw_paths, drop_target, cx);
             }
         }))
         .on_hover(cx.listener(|view, hovered: &bool, _, cx| {

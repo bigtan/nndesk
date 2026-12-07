@@ -8,7 +8,7 @@ use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
 use nndesk_application::{
-    clean_peer_display_name, is_placeholder_device_name,
+    clean_peer_display_name_for_os, default_device_display_name, is_placeholder_device_name,
     ports::{
         storage::DeviceRepository,
         system::{ClipboardPayload, ClipboardPort},
@@ -167,22 +167,22 @@ impl DesktopUiBridge {
             .discovered_lan_peers_impl()
             .into_iter()
             .find(|p| p.endpoint_id == ep);
-        let preferred_name = ticket
-            .device_name
-            .as_deref()
-            .filter(|n| !is_placeholder_device_name(n))
-            .map(|n| clean_peer_display_name(n, &ep))
-            .or_else(|| {
-                lan_match
-                    .as_ref()
-                    .filter(|p| !is_placeholder_device_name(&p.device_name))
-                    .map(|p| clean_peer_display_name(&p.device_name, &ep))
-            })
-            .unwrap_or_else(|| ep.short_label());
         let preferred_os = ticket
             .os
             .or_else(|| lan_match.as_ref().map(|p| p.os))
             .unwrap_or(DeviceOs::Unknown);
+        let preferred_name = ticket
+            .device_name
+            .as_deref()
+            .filter(|n| !is_placeholder_device_name(n))
+            .map(|n| clean_peer_display_name_for_os(n, preferred_os))
+            .or_else(|| {
+                lan_match
+                    .as_ref()
+                    .filter(|p| !is_placeholder_device_name(&p.device_name))
+                    .map(|p| clean_peer_display_name_for_os(&p.device_name, preferred_os))
+            })
+            .unwrap_or_else(|| default_device_display_name(preferred_os).to_owned());
         let direct_addrs = if !ticket.address.direct_addrs.is_empty() {
             ticket.address.direct_addrs.clone()
         } else {

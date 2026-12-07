@@ -46,11 +46,15 @@ const WINDOWS_RESERVED_STEMS: &[&str] = &[
 /// 动态解析接收文件目录的回调类型。
 pub type DownloadDirResolver = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 
+/// 根据远端画布落点 `(display_id, x_norm, y_norm)` 与兜底目录探测真实宿主机文件夹的回调类型。
+pub type DropTargetDirResolver = Arc<dyn Fn(u16, u16, u16, &Path) -> PathBuf + Send + Sync>;
+
 /// Plane 3 批量通道接收任务装配参数。
 pub struct BulkRxConfig {
     pub peer: Arc<IrohPeerTransport>,
     pub file_transfer: Arc<FileTransferService>,
     pub download_dir_resolver: DownloadDirResolver,
+    pub drop_target_resolver: Option<DropTargetDirResolver>,
     pub allow_file_transfer: Arc<AtomicBool>,
     pub terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
     pub granted_mode: AccessMode,
@@ -121,6 +125,7 @@ pub fn spawn_bulk_rx_task(cfg: BulkRxConfig) -> JoinHandle<()> {
             let task_ctx = BulkStreamTaskCtx {
                 file_transfer: Arc::clone(&cfg.file_transfer),
                 download_dir: (cfg.download_dir_resolver)(),
+                drop_target_resolver: cfg.drop_target_resolver.clone(),
                 allow_file_transfer: cfg.allow_file_transfer.load(Ordering::Relaxed),
                 terminal_port: cfg.terminal_port.clone(),
                 granted_mode: cfg.granted_mode,
@@ -136,6 +141,7 @@ pub fn spawn_bulk_rx_task(cfg: BulkRxConfig) -> JoinHandle<()> {
 struct BulkStreamTaskCtx {
     file_transfer: Arc<FileTransferService>,
     download_dir: PathBuf,
+    drop_target_resolver: Option<DropTargetDirResolver>,
     allow_file_transfer: bool,
     terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
     granted_mode: AccessMode,
@@ -166,8 +172,13 @@ async fn handle_bulk_stream(
                 let _ = stream.close().await;
                 return;
             }
-            if let Err(err) =
-                dispatch_file_transfer_stream(&*stream, &ctx.download_dir, ctx.cancel).await
+            if let Err(err) = dispatch_file_transfer_stream(
+                &*stream,
+                &ctx.download_dir,
+                ctx.drop_target_resolver,
+                ctx.cancel,
+            )
+            .await
             {
                 warn!("处理 Plane 3 流式文件传输失败：{err}");
             }
@@ -203,7 +214,7 @@ pub async fn receive_file_streaming(
     download_dir: &Path,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
-    dispatch_file_transfer_stream(stream, download_dir, cancel).await
+    dispatch_file_transfer_stream(stream, download_dir, None, cancel).await
 }
 
 async fn reject_unauthorized_bulk_stream(

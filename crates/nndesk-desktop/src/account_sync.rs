@@ -366,12 +366,26 @@ impl AccountSyncManager {
     }
 
     /// 若当前处于登录态，将本地重命名/收藏变更异步同步到服务端（不阻断本地操作）。
+    ///
+    /// 安全约束：自动过滤占位设备名（如 `NNDesk-Host`、`Windows 设备`、`16552b…2ae7`），
+    /// 绝不将未命名的本地占位名反向 `PATCH` 覆写云端已有的真实主机名。
     pub fn sync_device_patch_best_effort(
         self: &Arc<Self>,
         endpoint_id: String,
         name: Option<String>,
         favorite: Option<bool>,
     ) {
+        let filtered_name = name.and_then(|raw| {
+            let trimmed = raw.trim();
+            if nndesk_application::is_placeholder_device_name(trimmed) {
+                None
+            } else {
+                Some(trimmed.chars().take(64).collect())
+            }
+        });
+        if filtered_name.is_none() && favorite.is_none() {
+            return;
+        }
         let Some(sess) = self
             .state
             .lock()
@@ -383,7 +397,10 @@ impl AccountSyncManager {
         };
         let api = self.api.clone();
         self.runtime_handle.spawn(async move {
-            let req = PatchDeviceRequest { name, favorite };
+            let req = PatchDeviceRequest {
+                name: filtered_name,
+                favorite,
+            };
             if let Err(err) = api
                 .patch_device(&sess.server_url, &sess.token, &endpoint_id, &req)
                 .await
