@@ -45,7 +45,7 @@ pub(crate) enum ConsoleModal {
     },
     /// 快速启动应用管理弹层（远端已安装列表挑选 + 手动路径录入 + 已添加移除）。
     QuickAppManager { device_id: DeviceId },
-    /// 居中端口映射管理弹层（1:1 对标 UU 远程，支持自定义规则名称与内网跳板）。
+    /// 居中端口映射管理弹层（支持自定义规则名称与内网跳板）。
     PortForward { device_id: Option<DeviceId> },
 }
 

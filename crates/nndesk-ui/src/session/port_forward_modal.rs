@@ -1,4 +1,4 @@
-//! 远控会话窗口内聚居中端口映射模态弹框（`< 500` 行，1:1 对标 UU 远程）：
+//! 远控会话窗口内聚居中端口映射模态弹框（`< 500` 行）：
 //! - 在当前远控窗口中央通过 `deferred(...).with_priority(DEFERRED_PRIORITY_MODAL)` 直接弹出，无需跳回主控制台；
 //! - 弹框打开期间纳入 `has_blocking_overlay()` 与 `dismiss_top_overlay_on_escape`，自动暂停 OS 键盘钩子与锁鼠，
 //!   输入框打字、回车提交与 `Esc` 关闭完全归属本地弹框；关闭后无损归还画布焦点与钩子。

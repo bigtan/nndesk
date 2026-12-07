@@ -25,7 +25,7 @@ use crate::{
     },
 };
 
-/// 控制中心 11 项主菜单枚举（1:1 对齐 UU 远程与 `design.md` §2.2）。
+/// 控制中心 11 项主菜单枚举（对齐 `design.md` §2.2）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlCenterEntry {
     VirtualDisplay,
