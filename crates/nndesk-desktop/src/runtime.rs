@@ -52,10 +52,10 @@ use nndesk_media::{
     CaptureFactory, CodecProbeReport, has_audio_capture_endpoint, has_audio_playback_endpoint,
     has_paired_virtual_mic_endpoint, probe_local_codecs,
 };
-use nndesk_ui::PeripheralDriverSnapshot;
 use nndesk_transport::{
     EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
 };
+use nndesk_ui::PeripheralDriverSnapshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -304,20 +304,33 @@ impl DesktopRuntime {
         )?);
         // 冷启动仅探测一次外设驱动健康状态，并复用同一份报告同时构建 UI 快照与宿主能力矩阵，
         // 消除重复探测与 `PermissionRestricted` 场景下的冷启动/刷新能力位漂移。
-        let (initial_peripheral_drivers, initial_driver_report, media_mic_ok, playback_ok, capture_ok) =
-            tokio::task::spawn_blocking(|| {
-                let report = probe_driver_health();
-                let snapshot = crate::ui_bridge::map_driver_health_to_snapshot(&report);
-                (
-                    snapshot,
-                    Some(report),
-                    has_paired_virtual_mic_endpoint(),
-                    has_audio_playback_endpoint(),
-                    has_audio_capture_endpoint(),
-                )
-            })
-            .await
-            .unwrap_or_else(|_| (PeripheralDriverSnapshot::default(), None, false, false, false));
+        let (
+            initial_peripheral_drivers,
+            initial_driver_report,
+            media_mic_ok,
+            playback_ok,
+            capture_ok,
+        ) = tokio::task::spawn_blocking(|| {
+            let report = probe_driver_health();
+            let snapshot = crate::ui_bridge::map_driver_health_to_snapshot(&report);
+            (
+                snapshot,
+                Some(report),
+                has_paired_virtual_mic_endpoint(),
+                has_audio_playback_endpoint(),
+                has_audio_capture_endpoint(),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                PeripheralDriverSnapshot::default(),
+                None,
+                false,
+                false,
+                false,
+            )
+        });
 
         let mut platform_caps = power_control.capabilities();
         if let Some(ref report) = initial_driver_report {

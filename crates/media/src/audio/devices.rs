@@ -133,7 +133,8 @@ pub fn classify_virtual_audio_family(device_name: &str) -> Option<VirtualAudioFa
     if lower.contains("voicemeeter") {
         return Some(VirtualAudioFamily::Voicemeeter);
     }
-    if lower.contains("vb-audio") || lower.contains("cable input") || lower.contains("cable output") {
+    if lower.contains("vb-audio") || lower.contains("cable input") || lower.contains("cable output")
+    {
         return Some(VirtualAudioFamily::VbCable);
     }
     if lower.contains("steam streaming") {
@@ -218,8 +219,9 @@ pub fn resolve_paired_virtual_mic_devices(
             tried_capture_families.push(family);
             if let Some(cap_dev) = pick_best_capture_for_family(&matched_captures, family, None)
                 && let Some(render_dev) =
-                    pick_best_render_for_family(&matched_renders, family, Some(cap_dev))
-                        .or_else(|| pick_best_render_for_family(&virtual_renders, family, Some(cap_dev)))
+                    pick_best_render_for_family(&matched_renders, family, Some(cap_dev)).or_else(
+                        || pick_best_render_for_family(&virtual_renders, family, Some(cap_dev)),
+                    )
             {
                 return Some(build_paired_route(family, render_dev, cap_dev));
             }
@@ -361,7 +363,9 @@ fn pick_best_capture_for_family<'a>(
 fn shared_subchannel_score(render_name: &str, capture_name: &str) -> usize {
     let tokenize = |s: &str| -> Vec<String> {
         s.to_lowercase()
-            .split(|c: char| !c.is_alphanumeric() && c != '-' && !('\u{4e00}'..='\u{9fff}').contains(&c))
+            .split(|c: char| {
+                !c.is_alphanumeric() && c != '-' && !('\u{4e00}'..='\u{9fff}').contains(&c)
+            })
             .filter(|tok| {
                 !tok.is_empty()
                     && !matches!(

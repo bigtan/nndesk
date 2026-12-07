@@ -97,10 +97,14 @@ impl LiveViewerSession {
     /// 将未确认的语音通道请求位对齐至当前实际活跃态：
     /// 供 UI 8 秒 Ack 超时清理时调用，防止迟到回执意外拉起本地麦克风采集，同时绝不误伤已激活通道。
     pub fn clear_pending_voice_requests(&self) {
-        self.mic_requested
-            .store(self.mic_passthrough.load(Ordering::Acquire), Ordering::Release);
-        self.voice_intercom_requested
-            .store(self.voice_intercom.load(Ordering::Acquire), Ordering::Release);
+        self.mic_requested.store(
+            self.mic_passthrough.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        self.voice_intercom_requested.store(
+            self.voice_intercom.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         self.stop_mic_capture_if_idle();
     }
 
@@ -133,7 +137,8 @@ impl LiveViewerSession {
     /// 清空全部语音模式状态并无条件停止本地麦克风采集（供会话建链、重连与断开时调用）。
     pub(crate) fn reset_voice_state(&self) {
         self.mic_requested.store(false, Ordering::Release);
-        self.voice_intercom_requested.store(false, Ordering::Release);
+        self.voice_intercom_requested
+            .store(false, Ordering::Release);
         self.stop_mic_capture_stream();
     }
 
@@ -432,7 +437,8 @@ impl LiveViewerSession {
                 self.mic_passthrough.store(false, Ordering::Release);
             }
             SystemControlKind::VoiceIntercom => {
-                self.voice_intercom_requested.store(false, Ordering::Release);
+                self.voice_intercom_requested
+                    .store(false, Ordering::Release);
                 self.voice_intercom.store(false, Ordering::Release);
             }
             _ => {}

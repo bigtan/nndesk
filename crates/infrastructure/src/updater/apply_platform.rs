@@ -11,9 +11,9 @@ use std::{
 
 use uuid::Uuid;
 
+use crate::error::InfraError;
 #[cfg(not(windows))]
 use crate::updater::{install::is_dir_writable, staging::ExtractedUpdatePayload};
-use crate::error::InfraError;
 
 /// 构造目标文件或目录的同父级 `.old` 备份路径。
 pub(super) fn old_backup_path(target_path: &Path) -> PathBuf {

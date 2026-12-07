@@ -411,6 +411,7 @@ async fn stop_entry(mut entry: SubordinateEntry, deadline: ShutdownDeadline) {
 }
 
 /// 生成单会话 Plane 1 Datagram 接收任务（在 `TelemetryPong` 中回传真实 `host_encode_us`）。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_datagram_rx_task(
     peer: Arc<IrohPeerTransport>,
     injector: Arc<Mutex<Box<dyn InputInjector>>>,

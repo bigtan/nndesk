@@ -374,9 +374,9 @@ impl RemoteSessionView {
             let decision = self.feature_capability(SessionFeature::VoiceIntercom);
             if !decision.enabled {
                 self.show_error_banner(
-                    decision
-                        .disabled_reason
-                        .unwrap_or_else(|| "被控端未检测到可用扬声器输出设备，暂不支持语音对讲".to_owned()),
+                    decision.disabled_reason.unwrap_or_else(|| {
+                        "被控端未检测到可用扬声器输出设备，暂不支持语音对讲".to_owned()
+                    }),
                     cx,
                 );
                 return;

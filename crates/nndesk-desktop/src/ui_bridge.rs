@@ -24,6 +24,10 @@ use std::{
     time::Duration,
 };
 
+pub use drivers::{
+    map_driver_health_to_snapshot, sync_host_capabilities_from_driver_report,
+    validate_external_driver_url,
+};
 use nndesk_application::{
     InstalledAppDescriptor, RemotePowerAction,
     ports::{storage::AppSettings, system::PlatformPermissionState, transport::DiscoveredLanPeer},
@@ -35,10 +39,6 @@ use nndesk_ui::{
     TransferProgressItem, UiAppBridge, UiExtraPreferences, UpdateStatusSnapshot,
 };
 use uuid::Uuid;
-pub use drivers::{
-    map_driver_health_to_snapshot, sync_host_capabilities_from_driver_report,
-    validate_external_driver_url,
-};
 
 use crate::{
     file_browser_client::{create_local_dir, list_local_dir, list_local_roots, local_hostname},

@@ -197,8 +197,9 @@ pub fn apply_extracted_update_and_relaunch(
     {
         let _ = (payload, current_exe, updates_root);
         Err(InfraError::Update {
-            reason: "Windows 平台已统一为管理员安装版，不支持便携压缩包原地替换，请运行官方安装程序"
-                .to_owned(),
+            reason:
+                "Windows 平台已统一为管理员安装版，不支持便携压缩包原地替换，请运行官方安装程序"
+                    .to_owned(),
         })
     }
     #[cfg(not(windows))]

@@ -9,7 +9,9 @@
 
 use std::time::{Duration, Instant};
 
-use nndesk_application::{HostPlatformCapabilities, SystemControlKind, ports::storage::AppSettings};
+use nndesk_application::{
+    HostPlatformCapabilities, SystemControlKind, ports::storage::AppSettings,
+};
 use nndesk_domain::{DeviceOs, EndpointIdentity};
 use nndesk_ui::{
     BannerTone, DriverReadiness, InMemoryUiBridge, PeripheralDriverSnapshot, SessionFeature,

@@ -123,10 +123,9 @@ pub fn sync_host_capabilities_from_driver_report(
         report.virtual_display,
         VirtualDisplayDriverHealth::Ready { .. }
     );
-    caps.supports_mic_passthrough = matches!(
-        report.virtual_audio,
-        VirtualAudioDriverHealth::Ready { .. }
-    ) || media_paired_virtual_mic_ready;
+    caps.supports_mic_passthrough =
+        matches!(report.virtual_audio, VirtualAudioDriverHealth::Ready { .. })
+            || media_paired_virtual_mic_ready;
     caps.supports_voice_intercom = has_playback_endpoint;
     caps.supports_system_audio = has_capture_endpoint;
 }
@@ -157,7 +156,9 @@ impl DesktopUiBridge {
     }
 
     /// 主动探测本机虚拟外设驱动健康状态、更新缓存并实时同步本机 `host_orchestrator` 能力位。
-    pub(super) fn refresh_peripheral_drivers_impl(&self) -> Result<PeripheralDriverSnapshot, String> {
+    pub(super) fn refresh_peripheral_drivers_impl(
+        &self,
+    ) -> Result<PeripheralDriverSnapshot, String> {
         let report = probe_driver_health();
         let snapshot = map_driver_health_to_snapshot(&report);
         *self

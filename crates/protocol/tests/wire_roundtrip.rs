@@ -579,9 +579,8 @@ fn voice_intercom_wire_roundtrip_and_capabilities_missing_field_compat() {
         ("supports_mic_passthrough", FieldVal::Bool(true)),
         ("missing_permissions", FieldVal::StrVec(vec!["Audio"])),
     ];
-    let decoded_caps =
-        HostPlatformCapabilities::deserialize(LegacyCapsMap(&legacy_entries))
-            .expect("legacy HostPlatformCapabilities without supports_voice_intercom must decode");
+    let decoded_caps = HostPlatformCapabilities::deserialize(LegacyCapsMap(&legacy_entries))
+        .expect("legacy HostPlatformCapabilities without supports_voice_intercom must decode");
     assert!(decoded_caps.supports_mic_passthrough);
     assert!(
         !decoded_caps.supports_voice_intercom,

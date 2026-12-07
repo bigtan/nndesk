@@ -513,8 +513,9 @@ fn paired_virtual_mic_resolver_prevents_cross_family_mute_and_single_sided_false
         is_default: false,
         is_virtual: true,
     }];
-    let generic_pair = resolve_paired_virtual_mic_devices(&generic_renders, &generic_captures, None)
-        .expect("通用虚拟声卡应成对匹配");
+    let generic_pair =
+        resolve_paired_virtual_mic_devices(&generic_renders, &generic_captures, None)
+            .expect("通用虚拟声卡应成对匹配");
     assert_eq!(generic_pair.family, VirtualAudioFamily::GenericVirtual);
     assert_eq!(generic_pair.render_device_id, "{generic-mic-render}");
     assert_eq!(generic_pair.capture_device_id, "{generic-mic-cap}");

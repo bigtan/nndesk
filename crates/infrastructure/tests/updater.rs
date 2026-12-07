@@ -219,7 +219,11 @@ fn install_kind_detection_handles_windows_inno_macos_bundle_and_linux_deb_vs_app
     assert!(detected_machine.can_self_install());
 
     // 历史每用户 Inno 安装（HKCU）识别为 WindowsInnoLegacyUser，支持应用内提权迁移至管理员安装版。
-    let legacy_user_dir = temp.path().join("LocalAppData").join("Programs").join("nnDesk");
+    let legacy_user_dir = temp
+        .path()
+        .join("LocalAppData")
+        .join("Programs")
+        .join("nnDesk");
     fs::create_dir_all(&legacy_user_dir).unwrap();
     let legacy_user_exe = legacy_user_dir.join("nnDesk.exe");
     fs::write(&legacy_user_exe, b"MZ").unwrap();
@@ -258,9 +262,7 @@ fn install_kind_detection_handles_windows_inno_macos_bundle_and_linux_deb_vs_app
     );
 
     // UTF-16LE 注册表字符串解码（带引号与 NUL 终止符）。
-    let quoted: Vec<u16> = "\"C:\\Program Files\\nnDesk\\\"\0"
-        .encode_utf16()
-        .collect();
+    let quoted: Vec<u16> = "\"C:\\Program Files\\nnDesk\\\"\0".encode_utf16().collect();
     assert_eq!(
         decode_windows_registry_dir(&quoted),
         Some(Path::new(r"C:\Program Files\nnDesk\").to_path_buf())
@@ -369,7 +371,9 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
     assert!(!machine_script.contains(r"nnDesk\'"));
     // 严禁在成功分支由脚本重启新版（防提权 GUI / 双实例），仅在非 0 退出码时回退重启 fallbackExe。
     assert!(!machine_script.contains("$launchedExe"));
-    assert!(machine_script.contains("if ($exitCode -ne 0 -and (Test-Path -LiteralPath $fallbackExe))"));
+    assert!(
+        machine_script.contains("if ($exitCode -ne 0 -and (Test-Path -LiteralPath $fallbackExe))")
+    );
 
     // 历史每用户安装迁移态：同样不传 -Verb RunAs（交由 Inno 壳自动提权）并带 /RELAUNCH，不传 /DIR 以便迁入默认 Program Files\nnDesk。
     let legacy_migrate_script = render_windows_installer_script(

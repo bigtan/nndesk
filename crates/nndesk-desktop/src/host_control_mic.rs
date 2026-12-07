@@ -11,7 +11,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use nndesk_application::{AppError, AudioEndpointPort, SystemControlKind, ports::media::AudioPlayer};
+use nndesk_application::{
+    AppError, AudioEndpointPort, SystemControlKind, ports::media::AudioPlayer,
+};
 use nndesk_media::{
     CpalAudioPlayer, PairedVirtualMicRoute, classify_virtual_audio_family,
     enumerate_audio_output_devices, probe_paired_virtual_mic,
@@ -149,15 +151,16 @@ pub(crate) fn spawn_mic_passthrough_op(ctx: Arc<ControlRxContext>, enabled: bool
             .clone();
         let audio_ep = ctx.deps.audio_endpoint.clone();
 
-        let open_res = run_blocking_bounded("打开被控端虚拟麦克风注入通道", move || {
-            open_paired_virtual_mic_with(
-                preferred_input.as_deref(),
-                audio_ep.as_ref(),
-                probe_paired_virtual_mic,
-                CpalAudioPlayer::new_for_device_name,
-            )
-        })
-        .await;
+        let open_res =
+            run_blocking_bounded("打开被控端虚拟麦克风注入通道", move || {
+                open_paired_virtual_mic_with(
+                    preferred_input.as_deref(),
+                    audio_ep.as_ref(),
+                    probe_paired_virtual_mic,
+                    CpalAudioPlayer::new_for_device_name,
+                )
+            })
+            .await;
 
         match open_res {
             Ok(Some((player, detail))) => {
@@ -222,35 +225,35 @@ pub(crate) fn spawn_voice_intercom_op(ctx: Arc<ControlRxContext>, enabled: bool)
             if was_intercom || !ctx.mic_passthrough_enabled.load(Ordering::SeqCst) {
                 *ctx.mic_player.lock().unwrap_or_else(|p| p.into_inner()) = None;
             }
-            send_system_control_ack(
-                &ctx.peer_ctrl,
-                SystemControlKind::VoiceIntercom,
-                true,
-                None,
-            )
-            .await;
+            send_system_control_ack(&ctx.peer_ctrl, SystemControlKind::VoiceIntercom, true, None)
+                .await;
             return;
         }
 
         let host_audio_muted = ctx.power_guard.is_host_audio_muted();
-        let open_res = run_blocking_bounded("打开被控端扬声器语音对讲通道", move || {
-            let default_virtual_output = enumerate_audio_output_devices()
-                .into_iter()
-                .find(|dev| {
-                    dev.is_default
-                        && (dev.is_virtual || classify_virtual_audio_family(&dev.name).is_some())
-                })
-                .map(|dev| dev.name);
-            let player = CpalAudioPlayer::new_with_reference_tap(None, None).map_err(|err| {
-                AppError::Media(format!("被控端无可用扬声器播放端点，无法开启语音对讲：{err}"))
-            })?;
-            let detail = format_voice_intercom_opened_detail(
-                host_audio_muted,
-                default_virtual_output.as_deref(),
-            );
-            Ok((player, detail))
-        })
-        .await;
+        let open_res =
+            run_blocking_bounded("打开被控端扬声器语音对讲通道", move || {
+                let default_virtual_output = enumerate_audio_output_devices()
+                    .into_iter()
+                    .find(|dev| {
+                        dev.is_default
+                            && (dev.is_virtual
+                                || classify_virtual_audio_family(&dev.name).is_some())
+                    })
+                    .map(|dev| dev.name);
+                let player =
+                    CpalAudioPlayer::new_with_reference_tap(None, None).map_err(|err| {
+                        AppError::Media(format!(
+                            "被控端无可用扬声器播放端点，无法开启语音对讲：{err}"
+                        ))
+                    })?;
+                let detail = format_voice_intercom_opened_detail(
+                    host_audio_muted,
+                    default_virtual_output.as_deref(),
+                );
+                Ok((player, detail))
+            })
+            .await;
 
         match open_res {
             Ok((player, detail)) => {

@@ -92,7 +92,8 @@ pub fn evaluate_virtual_display_capability<F>(
 where
     F: FnMut(&DisplayAdapterInfo) -> bool,
 {
-    interfaces.has_any_connectable() || !rank_usable_virtual_adapters(adapters, is_usable).is_empty()
+    interfaces.has_any_connectable()
+        || !rank_usable_virtual_adapters(adapters, is_usable).is_empty()
 }
 
 /// 枚举当前宿主操作系统的全部显示适配器；非 Windows 平台返回空切片。

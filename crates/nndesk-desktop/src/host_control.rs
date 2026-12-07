@@ -8,13 +8,13 @@ mod guard_ops;
 pub(crate) mod media_ops;
 
 pub use guard_ops::HostPowerSessionGuard;
-pub use media_ops::{
-    cleanup_voice_state_on_disconnect, format_voice_intercom_opened_detail,
-    open_paired_virtual_mic_with,
-};
 use guard_ops::try_intercept_blocking_display_msg;
 pub(crate) use guard_ops::{
     build_clamped_stream_profile, enforce_software_codec_clamp, restore_power_guard_bounded,
+};
+pub use media_ops::{
+    cleanup_voice_state_on_disconnect, format_voice_intercom_opened_detail,
+    open_paired_virtual_mic_with,
 };
 
 use std::{

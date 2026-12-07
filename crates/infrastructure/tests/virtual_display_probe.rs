@@ -683,7 +683,10 @@ fn virtual_display_capability_never_false_positives_on_stale_xml_without_online_
 -> TestResult {
     let dir = tempfile::tempdir()?;
     let stale_xml = dir.path().join("vdd_settings.xml");
-    std::fs::write(&stale_xml, "<vdd_settings><monitors><count>1</count></monitors></vdd_settings>")?;
+    std::fs::write(
+        &stale_xml,
+        "<vdd_settings><monitors><count>1</count></monitors></vdd_settings>",
+    )?;
     assert!(stale_xml.exists());
 
     let physical_only = vec![DisplayAdapterInfo {

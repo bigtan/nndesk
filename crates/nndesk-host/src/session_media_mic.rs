@@ -231,7 +231,9 @@ pub(crate) fn spawn_voice_intercom_op(ctx: Arc<ControlContext>, enabled: bool) {
                 })
                 .map(|dev| dev.name);
             let player = CpalAudioPlayer::new_with_reference_tap(None, None).map_err(|err| {
-                AppError::Media(format!("被控端无可用扬声器播放端点，无法开启语音对讲：{err}"))
+                AppError::Media(format!(
+                    "被控端无可用扬声器播放端点，无法开启语音对讲：{err}"
+                ))
             })?;
             let detail = format_voice_intercom_opened_detail(
                 host_audio_muted,

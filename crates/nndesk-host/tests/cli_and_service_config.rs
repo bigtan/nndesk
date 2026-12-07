@@ -107,7 +107,8 @@ fn cli_parses_all_supported_host_modes() -> TestResult {
         HostRunMode::SetupVdd { driver_dir: None }
     );
 
-    let setup_vdd_custom = parse_cli_args(["--setup-vdd", "--driver-dir", "C:/nnDesk/drivers/vdd"])?;
+    let setup_vdd_custom =
+        parse_cli_args(["--setup-vdd", "--driver-dir", "C:/nnDesk/drivers/vdd"])?;
     assert_eq!(
         setup_vdd_custom.mode,
         HostRunMode::SetupVdd {

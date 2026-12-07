@@ -20,11 +20,10 @@ pub use bridge::{
     AccountSessionSnapshot, AssistAuthMode, AudioDeviceItem, CursorShapeUpdate,
     DisplayModeDescriptor, DriverReadiness, FsDirectoryListing, HostPlatformCapabilities,
     InMemoryUiBridge, IncomingControllerSession, InstalledAppDescriptor, LocalNodeStatus,
-    MacKeyMapping, MacModifierTarget, PeripheralDriverSnapshot, PortForwardRuleView,
-    RemoteFsEntry, RemoteFsEntryKind, ServerProbeResult, SessionCommandBridge,
-    SessionLaunchRequest, SystemControlAck, SystemControlKind, TransferProgressItem, UiAppBridge,
-    UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot, VirtualAudioDriverSummary,
-    VirtualDisplayDriverSummary,
+    MacKeyMapping, MacModifierTarget, PeripheralDriverSnapshot, PortForwardRuleView, RemoteFsEntry,
+    RemoteFsEntryKind, ServerProbeResult, SessionCommandBridge, SessionLaunchRequest,
+    SystemControlAck, SystemControlKind, TransferProgressItem, UiAppBridge, UiExtraPreferences,
+    UpdatePhase, UpdateStatusSnapshot, VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 pub use console::{
     ConsoleNav, MainConsoleView, quick_assist_local::permission_banner_summary,

@@ -480,8 +480,9 @@ fn paired_virtual_mic_strictly_binds_same_family_and_rejects_unpaired_endpoints(
         is_default: false,
         is_virtual: true,
     }];
-    let generic_pair = resolve_paired_virtual_mic_devices(&generic_renders, &generic_captures, None)
-        .expect("通用虚拟声卡应成对匹配");
+    let generic_pair =
+        resolve_paired_virtual_mic_devices(&generic_renders, &generic_captures, None)
+            .expect("通用虚拟声卡应成对匹配");
     assert_eq!(generic_pair.family, VirtualAudioFamily::GenericVirtual);
     assert_eq!(generic_pair.render_device_id, "{generic-mic-render}");
     assert_eq!(generic_pair.capture_device_id, "{generic-mic-cap}");

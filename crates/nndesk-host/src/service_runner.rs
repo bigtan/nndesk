@@ -90,8 +90,7 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
                 None => find_bundled_vdd_dir().ok_or_else(|| {
                     AppError::from(InfraError::InvalidInput {
                         field: "driver_dir",
-                        reason: "未在安装目录同级 drivers\\vdd 下找到随包虚拟显示器驱动"
-                            .to_owned(),
+                        reason: "未在安装目录同级 drivers\\vdd 下找到随包虚拟显示器驱动".to_owned(),
                     })
                 })?,
             };

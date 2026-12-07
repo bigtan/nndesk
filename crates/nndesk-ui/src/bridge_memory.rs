@@ -510,7 +510,11 @@ impl UiAppBridge for InMemoryUiBridge {
 
     fn enable_steam_virtual_audio(&self) -> Result<String, String> {
         self.with_mut(|guard| {
-            if !guard.peripheral_drivers.virtual_audio.can_enable_steam_audio {
+            if !guard
+                .peripheral_drivers
+                .virtual_audio
+                .can_enable_steam_audio
+            {
                 let err = "本机未检测到可启用的 Steam 虚拟声卡驱动".to_owned();
                 guard.peripheral_drivers.last_error = Some(err.clone());
                 return Err(err);
@@ -518,7 +522,10 @@ impl UiAppBridge for InMemoryUiBridge {
             guard.peripheral_drivers.virtual_audio.readiness = DriverReadiness::Ready;
             guard.peripheral_drivers.virtual_audio.driver_label = "Steam 虚拟声卡".to_owned();
             guard.peripheral_drivers.virtual_audio.detail = "已就绪 · Steam 虚拟声卡".to_owned();
-            guard.peripheral_drivers.virtual_audio.can_enable_steam_audio = false;
+            guard
+                .peripheral_drivers
+                .virtual_audio
+                .can_enable_steam_audio = false;
             guard.peripheral_drivers.last_error = None;
             Ok("Steam 虚拟声卡已启用就绪".to_owned())
         })

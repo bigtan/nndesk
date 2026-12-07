@@ -31,6 +31,7 @@ use tracing::debug;
 use crate::shared_peer::now_unix_us;
 
 /// 生成单会话 Plane 1 Datagram 接收泵（回传真实 `host_encode_us`）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_datagram_rx_task(
     peer_dgram: Arc<IrohPeerTransport>,
     injector_dgram: Arc<Mutex<Box<dyn InputInjector>>>,

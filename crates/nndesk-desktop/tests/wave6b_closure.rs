@@ -556,7 +556,10 @@ async fn voice_intercom_and_virtual_mic_capabilities_are_independent() {
     }
 
     let _ = viewer
-        .disconnect_and_stop("done", ShutdownDeadline::from_timeout(Duration::from_secs(3)))
+        .disconnect_and_stop(
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+        )
         .await;
     let _ = harness
         .host_service

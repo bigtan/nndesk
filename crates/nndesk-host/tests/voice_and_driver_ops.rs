@@ -138,11 +138,10 @@ async fn disconnect_voice_cleanup_cancels_first_and_serializes_with_voice_op_loc
     let voice_op_lock = Arc::new(AsyncMutex::new(()));
     let mic_enabled = Arc::new(AtomicBool::new(false));
     let intercom_enabled = Arc::new(AtomicBool::new(true));
-    let mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>> = Arc::new(Mutex::new(Some(Box::new(
-        StubPlayer {
+    let mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>> =
+        Arc::new(Mutex::new(Some(Box::new(StubPlayer {
             opened_render: "CABLE Input".to_owned(),
-        },
-    ))));
+        }))));
     let ep = Arc::new(RecordingAudioEndpoint::default());
     let ep_port: Arc<dyn AudioEndpointPort> = ep.clone();
 
@@ -200,8 +199,7 @@ fn voice_intercom_detail_warns_when_host_muted_or_virtual_default_output() {
         format_voice_intercom_opened_detail(true, None),
         "语音对讲已开启（提示：当前被控端已静音，如需对方听见请先取消被控静音）"
     );
-    let virtual_only =
-        format_voice_intercom_opened_detail(false, Some("Steam Streaming Speakers"));
+    let virtual_only = format_voice_intercom_opened_detail(false, Some("Steam Streaming Speakers"));
     assert!(virtual_only.contains("Steam Streaming Speakers"));
     assert!(virtual_only.contains("虚拟声卡"));
     let both = format_voice_intercom_opened_detail(true, Some("CABLE Input"));
