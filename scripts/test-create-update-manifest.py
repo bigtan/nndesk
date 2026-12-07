@@ -54,6 +54,9 @@ def main() -> None:
         (dist / f"nnDesk-{tag}-linux-x86_64.AppImage").write_bytes(b"\x7fELF-fake-appimage")
         (dist / f"nnDesk-{tag}-linux-x86_64.deb").write_bytes(b"fake-linux-deb")
 
+        notes_file = tmp_path / "release-summary.txt"
+        notes_file.write_text("[新功能] 原生安装版升级验证\n[修复] 更新摘要透传\n", encoding="utf-8")
+
         output = tmp_path / "nndesk-update-manifest.json"
         subprocess.run(
             [
@@ -70,8 +73,8 @@ def main() -> None:
                 "--public-key-base64",
                 pub_b64,
                 "--require-installers",
-                "--notes",
-                "原生安装版升级验证",
+                "--notes-file",
+                str(notes_file),
                 "--output",
                 str(output),
             ],
@@ -84,6 +87,7 @@ def main() -> None:
         payload = json.loads(base64.b64decode(envelope["payload"]).decode("utf-8"))
         assert payload["app"] == "nndesk"
         assert payload["version"] == "0.2.0"
+        assert payload["notes"] == "[新功能] 原生安装版升级验证\n[修复] 更新摘要透传"
         assert payload["platforms"]["windows-x86_64"]["archive_format"] == "windows-setup-exe"
         assert payload["platforms"]["windows-x86_64"]["url"].endswith(
             "/v0.2.0/nnDesk-v0.2.0-windows-x86_64-setup.exe"

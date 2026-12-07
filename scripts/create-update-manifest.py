@@ -322,6 +322,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--notes", default="", help="Optional release notes summary")
     parser.add_argument(
+        "--notes-file",
+        type=Path,
+        default=None,
+        help="Optional UTF-8 file containing release notes summary (mutually exclusive with --notes)",
+    )
+    parser.add_argument(
         "--paused",
         action="store_true",
         help="Mark this manifest as paused so clients do not auto-prompt updates",
@@ -332,6 +338,21 @@ def parse_args() -> argparse.Namespace:
         help="Also verify companion user installers (macOS DMG and Linux DEB) exist in --dist",
     )
     return parser.parse_args()
+
+
+def resolve_notes(notes: str, notes_file: Path | None) -> str:
+    """解析更新清单发布说明，避免命令行文本与文件参数同时传入产生歧义。
+
+    设计原因：CI 生成的多行中文摘要通过 `--notes-file` 传入可规避 shell 转义问题，
+    同时兼容手工调用直接传 `--notes`。
+    """
+    if notes and notes_file is not None:
+        raise SystemExit("--notes and --notes-file cannot be used together")
+    if notes_file is not None:
+        if not notes_file.is_file():
+            raise SystemExit(f"notes file does not exist: {notes_file}")
+        return notes_file.read_text(encoding="utf-8").strip()
+    return notes.strip()
 
 
 def main() -> None:
@@ -345,6 +366,7 @@ def main() -> None:
             f"release tag ({args.release_tag!r}) must exactly match v{args.version}"
         )
 
+    notes = resolve_notes(args.notes, args.notes_file)
     public_key = decode_public_key(args.public_key_base64)
     platforms = collect_platform_assets(
         args.dist,
@@ -364,7 +386,7 @@ def main() -> None:
         "version": args.version,
         "release_tag": args.release_tag,
         "published_at": published_at,
-        "notes": args.notes,
+        "notes": notes,
         "paused": args.paused,
         "platforms": platforms,
     }
