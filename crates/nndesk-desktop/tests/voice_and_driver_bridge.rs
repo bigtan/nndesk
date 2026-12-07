@@ -517,9 +517,12 @@ fn maps_preferred_drivers_with_fallback_and_persists_driver_preferences() {
         steam_audio_available: true,
     };
 
-    // 1. 选中 Parsec 虚拟屏与 ToDesk 虚拟声卡：当前生效摘要精准反映所选驱动，且仍允许启用本机 Steam 虚拟声卡
-    let chosen =
-        map_driver_health_to_snapshot_with_prefs(&report, Some("parsec_vdd"), Some("{td-c}"));
+    // 1. 选中 Parsec 虚拟屏与带 wasapi: 前缀的 ToDesk 虚拟声卡：当前生效摘要精准反映所选驱动，且仍允许启用本机 Steam 虚拟声卡
+    let chosen = map_driver_health_to_snapshot_with_prefs(
+        &report,
+        Some("parsec_vdd"),
+        Some("wasapi:{td-c}"),
+    );
     assert_eq!(
         chosen.virtual_display.driver_label,
         "Parsec Virtual Display Adapter"
@@ -542,4 +545,32 @@ fn maps_preferred_drivers_with_fallback_and_persists_driver_preferences() {
             .contains("已自动回退")
     );
     assert!(offline_fallback.virtual_audio.detail.contains("已自动回退"));
+
+    // 3. 偏好驱动权限受限时给出精准「权限受限」回退提示，并验证音频下拉短标签清晰无冗余
+    let mut restricted_report = report.clone();
+    restricted_report.available_display_drivers[0].ready = false;
+    restricted_report
+        .available_audio_drivers
+        .push(InfraPairedVirtualMicRoute {
+            family: InfraVirtualAudioFamily::VbCable,
+            render_device_id: "{vb-r}".to_owned(),
+            render_device_name: "CABLE Input (VB-Audio Virtual Cable)".to_owned(),
+            capture_device_id: "{vb-c}".to_owned(),
+            capture_device_name: "CABLE Output (VB-Audio Virtual Cable)".to_owned(),
+        });
+    let restricted_snap =
+        map_driver_health_to_snapshot_with_prefs(&restricted_report, Some("mtt_vdd"), None);
+    assert!(
+        restricted_snap
+            .virtual_display
+            .detail
+            .contains("原选驱动权限受限，已自动回退")
+    );
+    assert!(
+        restricted_snap
+            .virtual_audio
+            .available_drivers
+            .iter()
+            .any(|opt| opt.label == "VB-Cable · CABLE Output")
+    );
 }

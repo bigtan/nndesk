@@ -150,10 +150,11 @@ pub use virtual_display::{
     VirtualDisplayDriverBackend, VirtualDisplayDriverKind, VirtualDisplayProbeReport,
     WindowsDisplayBackend, classify_virtual_driver, compute_primary_switch_shifts,
     device_name_from_token, evaluate_virtual_display_capability, format_disp_change_error,
-    is_device_currently_attached, is_virtual_topology_entry, plan_primary_detach_promotion,
-    plan_topology_restore, probe_from_adapters, probe_online_idd_interfaces,
-    rank_usable_virtual_adapters, rank_usable_virtual_adapters_with_preference,
-    select_best_display_mode, slot_from_token, virtual_display_state_path,
+    is_device_currently_attached, is_virtual_topology_entry, pick_plugged_virtual_adapter,
+    plan_primary_detach_promotion, plan_topology_restore, probe_from_adapters,
+    probe_online_idd_interfaces, rank_usable_virtual_adapters,
+    rank_usable_virtual_adapters_with_preference, select_best_display_mode,
+    should_try_preattached_preferred_first, slot_from_token, virtual_display_state_path,
 };
 #[cfg(feature = "desktop")]
 pub use win_apps::{

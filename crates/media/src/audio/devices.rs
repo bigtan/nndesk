@@ -344,12 +344,39 @@ fn build_paired_route(
     }
 }
 
-/// 判断给定音频设备是否按精确 ID 或非空大小写不敏感名称子串命中选择器。
-fn device_matches_selector(dev: &AudioDeviceBrief, selector: &str) -> bool {
-    let lower_sel = selector.to_lowercase();
-    if !dev.id.trim().is_empty() && dev.id.eq_ignore_ascii_case(selector) {
-        return true;
+/// 剥离 `cpal` 端点 ID 可能携带的宿主前缀（如 `wasapi:` / `coreaudio:` / `alsa:`），与原生 COM Endpoint ID 对齐。
+fn strip_audio_host_prefix(selector: &str) -> &str {
+    for prefix in ["wasapi:", "coreaudio:", "alsa:", "pipewire:", "jack:"] {
+        if let Some(rest) = selector
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .and_then(|_| selector.get(prefix.len()..))
+        {
+            return rest.trim();
+        }
     }
+    selector
+}
+
+/// 判断给定音频设备是否按精确 ID（兼容 `wasapi:` 等宿主前缀双向对齐）或非空大小写不敏感名称子串命中选择器。
+fn device_matches_selector(dev: &AudioDeviceBrief, selector: &str) -> bool {
+    let trimmed_sel = selector.trim();
+    if trimmed_sel.is_empty() {
+        return false;
+    }
+    let stripped_sel = strip_audio_host_prefix(trimmed_sel);
+    let dev_id = dev.id.trim();
+    if !dev_id.is_empty() {
+        let stripped_dev_id = strip_audio_host_prefix(dev_id);
+        if dev_id.eq_ignore_ascii_case(trimmed_sel)
+            || dev_id.eq_ignore_ascii_case(stripped_sel)
+            || stripped_dev_id.eq_ignore_ascii_case(trimmed_sel)
+            || stripped_dev_id.eq_ignore_ascii_case(stripped_sel)
+        {
+            return true;
+        }
+    }
+    let lower_sel = stripped_sel.to_lowercase();
     let dev_name_lower = dev.name.trim().to_lowercase();
     if dev_name_lower.is_empty() {
         return false;
@@ -520,10 +547,13 @@ pub fn probe_virtual_speaker_output_device() -> Option<AudioDeviceInfo> {
         .find(|dev| is_virtual_speaker_endpoint_name(&dev.name))
 }
 
-/// 归一化设备选择器文本：`None`、空串或 `"default"` 均视为跟随系统默认设备。
+/// 归一化设备选择器文本：`None`、空串、`"default"` 或 `"auto"` 均视为自动选择/跟随系统默认设备。
 pub fn normalize_device_selector(selector: Option<&str>) -> Option<String> {
     let trimmed = selector?.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
         None
     } else {
         Some(trimmed.to_owned())
@@ -710,6 +740,7 @@ where
 {
     let devices =
         iter_res.map_err(|err| AppError::Media(format!("枚举{kind_label}失败：{err}")))?;
+    let stripped_target = strip_audio_host_prefix(target);
     let target_name_key = normalize_display_name_key(target);
     let mut name_fallback: Option<Device> = None;
 
@@ -717,6 +748,8 @@ where
         let raw_id = dev.id().ok();
         if let Some(dev_id) = &raw_id
             && (dev_id.id().eq_ignore_ascii_case(target)
+                || dev_id.id().eq_ignore_ascii_case(stripped_target)
+                || strip_audio_host_prefix(dev_id.id()).eq_ignore_ascii_case(stripped_target)
                 || dev_id.to_string().eq_ignore_ascii_case(target))
         {
             return Ok(dev);

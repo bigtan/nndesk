@@ -129,7 +129,9 @@ pub enum AudioDriverAction {
 ///
 /// 闭环规则：
 /// - 若存在任意探测到的虚拟屏驱动（含就绪与受限条目），首项固定为「自动选择（推荐）」，随后列出全部驱动；
-/// - 若用户偏好命中某个已就绪驱动，则精确选中该驱动；若偏好已离线/受限或为空，则回落选中「自动选择（推荐）」；
+/// - 若用户偏好命中某个已就绪驱动，则精确选中该驱动；
+/// - 若用户偏好对应驱动当前权限受限或已离线，则诚实选中该受限/离线占位条目（不假装选中「自动选择」），
+///   让左右文案完全自洽，用户可一步改选「自动选择（推荐）」或其他就绪驱动清除失效偏好；
 /// - 若本机未探测到任何虚拟屏驱动或平台不支持，返回空列表与空选中值（由 `Select` 呈现禁用占位说明）。
 pub fn build_display_driver_select_items(
     summary: &VirtualDisplayDriverSummary,
@@ -139,7 +141,7 @@ pub fn build_display_driver_select_items(
         return (Vec::new(), String::new());
     }
     let has_ready = summary.available_drivers.iter().any(|opt| opt.ready);
-    let mut items = Vec::with_capacity(summary.available_drivers.len() + 1);
+    let mut items = Vec::with_capacity(summary.available_drivers.len() + 2);
     if has_ready {
         items.push(DriverSelectItem::enabled(
             DRIVER_AUTO_VALUE,
@@ -150,29 +152,48 @@ pub fn build_display_driver_select_items(
         if opt.ready {
             items.push(DriverSelectItem::enabled(opt.id.clone(), opt.label.clone()));
         } else {
+            let suffix = if has_ready {
+                "权限受限 · 已回退"
+            } else {
+                "权限受限 · 需修复"
+            };
             items.push(DriverSelectItem::disabled_item(
                 opt.id.clone(),
-                format!("{}（权限受限 · 需修复）", opt.label),
+                format!("{}（{suffix}）", opt.label),
             ));
         }
     }
-    let selected = if !has_ready {
-        String::new()
-    } else if let Some(pref) = preferred
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(DRIVER_AUTO_VALUE))
-        && let Some(matched) = summary.available_drivers.iter().find(|opt| {
-            opt.ready && (opt.id.eq_ignore_ascii_case(pref) || opt.label.eq_ignore_ascii_case(pref))
-        })
-    {
-        matched.id.clone()
-    } else {
-        DRIVER_AUTO_VALUE.to_owned()
-    };
+    let normalized_pref = preferred.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case(DRIVER_AUTO_VALUE)
+            && !s.eq_ignore_ascii_case("default")
+    });
+    let selected =
+        if !has_ready {
+            String::new()
+        } else if let Some(pref) = normalized_pref {
+            if let Some(matched) = summary.available_drivers.iter().find(|opt| {
+                opt.id.eq_ignore_ascii_case(pref) || opt.label.eq_ignore_ascii_case(pref)
+            }) {
+                matched.id.clone()
+            } else {
+                let missing_label = format_offline_display_pref_label(pref);
+                items.push(DriverSelectItem::disabled_item(
+                    pref.to_owned(),
+                    missing_label,
+                ));
+                pref.to_owned()
+            }
+        } else {
+            DRIVER_AUTO_VALUE.to_owned()
+        };
     (items, selected)
 }
 
 /// 纯函数：根据虚拟麦克风摘要与用户偏好构建下拉列表选项与当前应选中的值。
+///
+/// 闭环规则：当已保存的虚拟声卡离线时，追加一条语义清晰的禁用回退占位项并保持选中（绝不暴露裸 COM GUID），
+/// 确保用户一眼看懂回退原因并可通过点击「自动选择（推荐）」或其他声卡一键切换。
 pub fn build_audio_driver_select_items(
     summary: &VirtualAudioDriverSummary,
     preferred: Option<&str>,
@@ -180,7 +201,7 @@ pub fn build_audio_driver_select_items(
     if summary.readiness == DriverReadiness::Unsupported || summary.available_drivers.is_empty() {
         return (Vec::new(), String::new());
     }
-    let mut items = Vec::with_capacity(summary.available_drivers.len() + 1);
+    let mut items = Vec::with_capacity(summary.available_drivers.len() + 2);
     items.push(DriverSelectItem::enabled(
         DRIVER_AUTO_VALUE,
         "自动选择（推荐）",
@@ -195,17 +216,80 @@ pub fn build_audio_driver_select_items(
             ));
         }
     }
-    let selected = if let Some(pref) = preferred
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(DRIVER_AUTO_VALUE))
-        && let Some(matched) = summary.available_drivers.iter().find(|opt| {
-            opt.ready && (opt.id.eq_ignore_ascii_case(pref) || opt.label.eq_ignore_ascii_case(pref))
+    let normalized_pref = preferred.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case(DRIVER_AUTO_VALUE)
+            && !s.eq_ignore_ascii_case("default")
+    });
+    let selected = if let Some(pref) = normalized_pref {
+        let stripped_pref = strip_audio_prefix(pref);
+        if let Some(matched) = summary.available_drivers.iter().find(|opt| {
+            opt.ready
+                && (opt.id.eq_ignore_ascii_case(pref)
+                    || strip_audio_prefix(&opt.id).eq_ignore_ascii_case(stripped_pref)
+                    || opt.label.eq_ignore_ascii_case(pref))
         }) {
-        matched.id.clone()
+            matched.id.clone()
+        } else {
+            let missing_label = format_offline_audio_pref_label(pref);
+            items.push(DriverSelectItem::disabled_item(
+                pref.to_owned(),
+                missing_label,
+            ));
+            pref.to_owned()
+        }
     } else {
         DRIVER_AUTO_VALUE.to_owned()
     };
     (items, selected)
+}
+
+/// 剥离 `cpal` 音频宿主前缀，确保 UI 偏好与底层 COM 端点 ID 匹配一致。
+fn strip_audio_prefix(selector: &str) -> &str {
+    for prefix in ["wasapi:", "coreaudio:", "alsa:", "pipewire:", "jack:"] {
+        if let Some(rest) = selector
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .and_then(|_| selector.get(prefix.len()..))
+        {
+            return rest.trim();
+        }
+    }
+    selector
+}
+
+/// 将已离线/卸载的虚拟屏首选标识翻译为人类可读的下拉回退占位文案。
+fn format_offline_display_pref_label(pref: &str) -> String {
+    let lower = pref.trim().to_ascii_lowercase();
+    let readable = match lower.as_str() {
+        "mtt_vdd" => "Virtual Display Driver (MttVDD)",
+        "parsec_vdd" => "Parsec Virtual Display Adapter",
+        "amyuni_usbmmidd_v2" => "Amyuni Virtual Display (usbmmidd_v2)",
+        "sudo_vda" => "SudoVDA Virtual Display",
+        "gameviewer_vdd" => "GameViewer / UU Remote Virtual Display",
+        "oray_vdd" => "Oray / ToDesk Virtual Display",
+        "nndesk_idd" => "NNDesk Virtual Display (IddCx)",
+        "third_party_vdd" => "第三方虚拟显示器驱动",
+        _ => pref.trim(),
+    };
+    format!("{readable}（已离线 · 已回退）")
+}
+
+/// 将已离线的虚拟声卡首选标识翻译为人类可读的下拉回退占位文案，屏蔽原始 Windows COM GUID。
+fn format_offline_audio_pref_label(pref: &str) -> String {
+    let stripped = strip_audio_prefix(pref.trim());
+    let looks_like_raw_id = stripped.starts_with('{')
+        || stripped.contains("}.{")
+        || stripped.starts_with("\\\\?\\")
+        || stripped.len() > 36
+            && stripped
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, '-' | '{' | '}' | '.' | '_'));
+    if looks_like_raw_id || stripped.is_empty() {
+        "原选虚拟声卡（已离线 · 已回退）".to_owned()
+    } else {
+        format!("{stripped}（已离线 · 已回退）")
+    }
 }
 
 /// 将虚拟显示器驱动摘要格式化为克制、无重复前缀的实时状态说明文案。

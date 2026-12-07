@@ -26,6 +26,10 @@ impl Render for MainConsoleView {
             self.driver_selects_dirty = false;
             settings_drivers_actions::sync_driver_select_states(self, window, cx);
         }
+        if self.pending_driver_silent_refresh {
+            self.pending_driver_silent_refresh = false;
+            settings_drivers_actions::trigger_silent_refresh_peripheral_drivers(self, window, cx);
+        }
         let theme = ThemeTokens::current(window, cx);
         let main_pane = match self.active_nav {
             ConsoleNav::Device(id) => device_detail::render_device_detail(self, id, theme, cx),

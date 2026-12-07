@@ -32,8 +32,8 @@ use crate::platform::virtual_display::{
 use crate::{
     error::InfraError,
     platform::virtual_display::{
-        DisplayAdapterInfo, DisplayTopologySnapshot, rank_usable_virtual_adapters,
-        rank_usable_virtual_adapters_with_preference,
+        DisplayAdapterInfo, DisplayTopologySnapshot, pick_plugged_virtual_adapter,
+        rank_usable_virtual_adapters,
     },
 };
 
@@ -417,19 +417,25 @@ pub(crate) fn wait_for_plugged_virtual_adapter(
     let wait_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok() };
     let res = loop {
         let adapters = enumerate_host_display_adapters()?;
-        let usable = rank_usable_virtual_adapters_with_preference(
+        if let Some(found) = pick_plugged_virtual_adapter(
             &adapters,
             is_windows_virtual_adapter_usable,
+            previously_claimed,
             preferred_selector,
-        );
-        if let Some((_, found)) = usable.into_iter().find(|(_, item)| {
-            !previously_claimed
-                .iter()
-                .any(|claimed| claimed.eq_ignore_ascii_case(&item.device_name))
-        }) {
+            false,
+        ) {
             break Ok(found);
         }
         if Instant::now() >= deadline {
+            if let Some(found) = pick_plugged_virtual_adapter(
+                &adapters,
+                is_windows_virtual_adapter_usable,
+                previously_claimed,
+                preferred_selector,
+                true,
+            ) {
+                break Ok(found);
+            }
             break Err(InfraError::VirtualDisplay {
                 reason: "IddCx 驱动已受理插屏指令，但在超时窗口内 Windows 未枚举出可用虚拟显示输出（若使用旧版 usbmmidd_v2 运行于 Windows 11 24H2+，建议改装 WHQL 签名 MttVDD 驱动）".to_owned(),
             });

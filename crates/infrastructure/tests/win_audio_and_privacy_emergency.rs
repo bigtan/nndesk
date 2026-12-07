@@ -608,4 +608,56 @@ fn virtual_mic_rank_single_source_full_enumeration_and_wasapi_prefix_matching() 
             .expect("应回退到虚拟麦");
     assert!(phys_rejected.is_virtual_mic);
     assert_eq!(phys_rejected.id, "{0.0.1.00000000}.{vb-guid}");
+
+    // 4. `resolve_paired_virtual_mic_devices` 双向剥离 `wasapi:` 前缀匹配且把 `"auto"` 归一化为自动优选
+    let cpal_prefixed_renders = vec![
+        AudioDeviceBrief {
+            id: "wasapi:{0.0.0.00000000}.{vb-r}".to_owned(),
+            name: "CABLE Input (VB-Audio Virtual Cable)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "wasapi:{0.0.0.00000000}.{td-r}".to_owned(),
+            name: "Auto Gain Virtual Audio".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+    ];
+    let cpal_prefixed_captures = vec![
+        AudioDeviceBrief {
+            id: "wasapi:{0.0.1.00000000}.{vb-c}".to_owned(),
+            name: "CABLE Output (VB-Audio Virtual Cable)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "wasapi:{0.0.1.00000000}.{td-c}".to_owned(),
+            name: "Auto Gain Virtual Audio".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+    ];
+    // 裸 COM GUID 作为偏好必须能命中 cpal 带 `wasapi:` 前缀的设备
+    let bare_hits_prefixed = resolve_paired_virtual_mic_devices(
+        &cpal_prefixed_renders,
+        &cpal_prefixed_captures,
+        Some("{0.0.1.00000000}.{td-c}"),
+    )
+    .expect("裸 COM GUID 应匹配 wasapi: 前缀设备");
+    assert_eq!(
+        bare_hits_prefixed.capture_device_id,
+        "wasapi:{0.0.1.00000000}.{td-c}"
+    );
+    // 传入 `"auto"` 必须视为自动优选（按家族优先级选 VB-Cable），绝不能误匹配含 "Auto" 字样的 GenericVirtual 设备
+    let auto_selects_highest_priority = resolve_paired_virtual_mic_devices(
+        &cpal_prefixed_renders,
+        &cpal_prefixed_captures,
+        Some("auto"),
+    )
+    .expect("auto 应自动按家族优先级选 VB-Cable");
+    assert_eq!(
+        auto_selects_highest_priority.family,
+        VirtualAudioFamily::VbCable
+    );
 }

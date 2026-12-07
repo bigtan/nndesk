@@ -1,4 +1,4 @@
-//! nnDesk 主控制台窗口视图：负责左侧导航、极简设备详情、三段式远程协助、账号同步、5 分页设置与文件传输抽屉编排。
+//! nnDesk 主控制台窗口视图：负责左侧导航、极简设备详情、三段式远程协助、账号同步、6 分页设置与文件传输抽屉编排。
 //!
 //! 默认尺寸 `980 × 640`（最小 `780 × 520`），精确对齐 `design.md` §2.1 布局，所有色值仅取自 `ThemeTokens`。
 //!
@@ -122,6 +122,9 @@ pub struct MainConsoleView {
     pub(crate) display_driver_select: Entity<SelectState<Vec<settings_drivers::DriverSelectItem>>>,
     pub(crate) audio_driver_select: Entity<SelectState<Vec<settings_drivers::DriverSelectItem>>>,
     pub(crate) driver_selects_dirty: bool,
+    pub(crate) pending_driver_silent_refresh: bool,
+    pub(crate) driver_silent_refresh_in_flight: bool,
+    pub(crate) driver_snapshot_generation: u64,
     pub(crate) account_register_mode: bool,
     pub(crate) account_busy: AccountBusyState,
     pub(crate) account_error: Option<String>,
@@ -434,6 +437,9 @@ impl MainConsoleView {
             display_driver_select,
             audio_driver_select,
             driver_selects_dirty: false,
+            pending_driver_silent_refresh: false,
+            driver_silent_refresh_in_flight: false,
+            driver_snapshot_generation: 0,
             account_register_mode: false,
             account_busy: AccountBusyState::Idle,
             account_error: None,

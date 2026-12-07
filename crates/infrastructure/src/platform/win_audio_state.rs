@@ -273,9 +273,9 @@ pub fn resolve_paired_virtual_mic_devices(
     capture_devices: &[AudioDeviceBrief],
     preferred: Option<&str>,
 ) -> Option<PairedVirtualMicRoute> {
-    let pref = preferred
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+    let pref = preferred.map(str::trim).filter(|s| {
+        !s.is_empty() && !s.eq_ignore_ascii_case("default") && !s.eq_ignore_ascii_case("auto")
+    });
 
     let virtual_renders: Vec<(&AudioDeviceBrief, VirtualAudioFamily)> = render_devices
         .iter()
@@ -371,10 +371,23 @@ fn build_paired_route(
 }
 
 fn device_matches_selector(dev: &AudioDeviceBrief, selector: &str) -> bool {
-    let lower_sel = selector.to_lowercase();
-    if !dev.id.trim().is_empty() && dev.id.eq_ignore_ascii_case(selector) {
-        return true;
+    let trimmed_sel = selector.trim();
+    if trimmed_sel.is_empty() {
+        return false;
     }
+    let stripped_sel = strip_audio_host_prefix(trimmed_sel);
+    let dev_id = dev.id.trim();
+    if !dev_id.is_empty() {
+        let stripped_dev_id = strip_audio_host_prefix(dev_id);
+        if dev_id.eq_ignore_ascii_case(trimmed_sel)
+            || dev_id.eq_ignore_ascii_case(stripped_sel)
+            || stripped_dev_id.eq_ignore_ascii_case(trimmed_sel)
+            || stripped_dev_id.eq_ignore_ascii_case(stripped_sel)
+        {
+            return true;
+        }
+    }
+    let lower_sel = stripped_sel.to_lowercase();
     let dev_name_lower = dev.name.trim().to_lowercase();
     if dev_name_lower.is_empty() {
         return false;
@@ -511,10 +524,9 @@ pub fn select_best_virtual_microphone<'a>(
     endpoints: &'a [CaptureEndpointInfo],
     preferred_id_or_name: Option<&str>,
 ) -> Option<&'a CaptureEndpointInfo> {
-    if let Some(pref) = preferred_id_or_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(pref) = preferred_id_or_name.map(str::trim).filter(|s| {
+        !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("default")
+    }) {
         let stripped_pref = strip_audio_host_prefix(pref);
         let pref_lower = stripped_pref.to_lowercase();
         if let Some(exact) = endpoints.iter().find(|ep| {

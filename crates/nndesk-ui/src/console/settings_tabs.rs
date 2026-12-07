@@ -543,6 +543,7 @@ pub(crate) fn setting_row(
         .child(
             div()
                 .flex()
+                .flex_1()
                 .flex_col()
                 .gap(px(2.0))
                 .min_w_0()

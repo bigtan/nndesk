@@ -150,7 +150,12 @@ pub(crate) fn spawn_mic_passthrough_op(ctx: Arc<ControlRxContext>, enabled: bool
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
-            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("default"));
+            .filter(|s| {
+                let t = s.trim();
+                !t.is_empty()
+                    && !t.eq_ignore_ascii_case("default")
+                    && !t.eq_ignore_ascii_case("auto")
+            });
         let preferred_input = session_preferred.or_else(|| {
             ctx.preferred_virtual_mic
                 .read()
@@ -316,7 +321,12 @@ pub(crate) fn spawn_rebind_virtual_mic_op(ctx: Arc<ControlRxContext>, preferred:
             return;
         }
         let effective_preferred = preferred
-            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("default"))
+            .filter(|s| {
+                let t = s.trim();
+                !t.is_empty()
+                    && !t.eq_ignore_ascii_case("default")
+                    && !t.eq_ignore_ascii_case("auto")
+            })
             .or_else(|| {
                 ctx.preferred_virtual_mic
                     .read()

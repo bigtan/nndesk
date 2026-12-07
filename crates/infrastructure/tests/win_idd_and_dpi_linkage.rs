@@ -29,10 +29,11 @@ use nndesk_infrastructure::{
     encode_parsec_remove_buffer, find_bundled_vdd_dir_near, find_oem_inf_in_pnputil_enum,
     find_steam_audio_driver_infs_in, find_steam_audio_driver_infs_in_roots, is_valid_inf_filename,
     is_valid_oem_inf_name, parse_inf_catalog_filename, parse_inf_root_hardware_id,
-    parse_published_oem_inf, rank_usable_virtual_adapters_with_preference,
-    recommended_dpi_for_resolution, render_mtt_vdd_settings_xml, requires_virtual_display_fallback,
-    resolve_host_exe_path_from, select_closest_physical_mode, select_preferred_encode_gpu,
-    summarize_driver_health, virtual_display_state_path,
+    parse_published_oem_inf, pick_plugged_virtual_adapter,
+    rank_usable_virtual_adapters_with_preference, recommended_dpi_for_resolution,
+    render_mtt_vdd_settings_xml, requires_virtual_display_fallback, resolve_host_exe_path_from,
+    select_closest_physical_mode, select_preferred_encode_gpu,
+    should_try_preattached_preferred_first, summarize_driver_health, virtual_display_state_path,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -869,5 +870,51 @@ fn idd_controller_honors_preferred_driver_mixed_slot_count_and_full_driver_list(
     assert_eq!(multi.available_display_drivers[2].id, "gameviewer_vdd");
     assert_eq!(multi.available_audio_drivers.len(), 2);
     assert!(multi.steam_audio_available);
+
+    // 6. 根因回归：预挂载型第三方首选驱动（GameViewer/Oray/SudoVDA）必须优先于主动插屏协议尝试激活；
+    //    PnP 等待窗口内（allow_fallback = false）等待 parsec_vdd 时绝不抢走已存在的 gameviewer_vdd。
+    assert!(should_try_preattached_preferred_first(Some(
+        "gameviewer_vdd"
+    )));
+    assert!(should_try_preattached_preferred_first(Some("oray_vdd")));
+    assert!(should_try_preattached_preferred_first(Some("sudo_vda")));
+    assert!(!should_try_preattached_preferred_first(None));
+    assert!(!should_try_preattached_preferred_first(Some("auto")));
+    assert!(!should_try_preattached_preferred_first(Some("mtt_vdd")));
+    assert!(!should_try_preattached_preferred_first(Some("parsec_vdd")));
+
+    let pre_existing_only = vec![DisplayAdapterInfo {
+        device_name: r"\\.\DISPLAY4".to_owned(),
+        device_string: "GameViewer Virtual Display".to_owned(),
+        device_id: r"Root\GameViewerVdd".to_owned(),
+        active: false,
+        primary: false,
+        mirroring_driver: false,
+        detected_virtual_driver: None,
+    }];
+    assert!(
+        pick_plugged_virtual_adapter(&pre_existing_only, |_| true, &[], Some("parsec_vdd"), false)
+            .is_none(),
+        "等待 parsec_vdd PnP 到达期间绝不能误抢已存在的 GameViewer 虚拟适配器"
+    );
+    let fallback_pick =
+        pick_plugged_virtual_adapter(&pre_existing_only, |_| true, &[], Some("parsec_vdd"), true)
+            .expect("超时兜底应回退返回可用未认领虚拟适配器");
+    assert_eq!(fallback_pick.device_name, r"\\.\DISPLAY4");
+
+    let mut after_arrival = pre_existing_only;
+    after_arrival.push(DisplayAdapterInfo {
+        device_name: r"\\.\DISPLAY5".to_owned(),
+        device_string: "Parsec Virtual Display Adapter".to_owned(),
+        device_id: r"Root\ParsecVDA".to_owned(),
+        active: false,
+        primary: false,
+        mirroring_driver: false,
+        detected_virtual_driver: None,
+    });
+    let strict_pick =
+        pick_plugged_virtual_adapter(&after_arrival, |_| true, &[], Some("parsec_vdd"), false)
+            .expect("Parsec 到达后应精准锁定 Parsec 适配器");
+    assert_eq!(strict_pick.device_name, r"\\.\DISPLAY5");
     Ok(())
 }

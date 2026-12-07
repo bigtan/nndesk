@@ -61,21 +61,24 @@ pub fn map_driver_health_to_snapshot_with_prefs(
 
     let virtual_display = match &report.virtual_display {
         VirtualDisplayDriverHealth::Ready { driver_name } => {
-            let selected_ready = pref_display.and_then(|sel| {
+            let matched_option = pref_display.and_then(|sel| {
                 display_options.iter().find(|opt| {
-                    opt.ready
-                        && (opt.id.eq_ignore_ascii_case(sel) || opt.label.eq_ignore_ascii_case(sel))
+                    opt.id.eq_ignore_ascii_case(sel) || opt.label.eq_ignore_ascii_case(sel)
                 })
             });
-            let (effective_label, detail) = if let Some(chosen) = selected_ready {
-                (chosen.label.clone(), format!("当前生效 · {}", chosen.label))
-            } else if pref_display.is_some() {
-                (
+            let (effective_label, detail) = match matched_option {
+                Some(chosen) if chosen.ready => {
+                    (chosen.label.clone(), format!("当前生效 · {}", chosen.label))
+                }
+                Some(_) => (
+                    driver_name.clone(),
+                    format!("原选驱动权限受限，已自动回退 · {driver_name}"),
+                ),
+                None if pref_display.is_some() => (
                     driver_name.clone(),
                     format!("原选驱动不可用，已自动回退 · {driver_name}"),
-                )
-            } else {
-                (driver_name.clone(), format!("已就绪 · {driver_name}"))
+                ),
+                None => (driver_name.clone(), format!("已就绪 · {driver_name}")),
             };
             VirtualDisplayDriverSummary {
                 readiness: DriverReadiness::Ready,
@@ -128,11 +131,7 @@ pub fn map_driver_health_to_snapshot_with_prefs(
         .iter()
         .map(|route| DriverChoiceOption {
             id: route.capture_device_id.clone(),
-            label: format!(
-                "{} · {}",
-                route.family.display_name(),
-                route.capture_device_name
-            ),
+            label: format_audio_driver_option_label(route.family, &route.capture_device_name),
             detail: format!(
                 "注入 {} → 录音 {}",
                 route.render_device_name, route.capture_device_name
@@ -152,10 +151,16 @@ pub fn map_driver_health_to_snapshot_with_prefs(
             ..
         } => {
             let selected_route = pref_audio.and_then(|sel| {
+                let stripped_sel = strip_audio_host_prefix(sel);
                 report.available_audio_drivers.iter().find(|route| {
+                    let cap_id = strip_audio_host_prefix(&route.capture_device_id);
+                    let ren_id = strip_audio_host_prefix(&route.render_device_id);
                     route.capture_device_id.eq_ignore_ascii_case(sel)
+                        || cap_id.eq_ignore_ascii_case(stripped_sel)
                         || route.capture_device_name.eq_ignore_ascii_case(sel)
                         || route.render_device_id.eq_ignore_ascii_case(sel)
+                        || ren_id.eq_ignore_ascii_case(stripped_sel)
+                        || route.render_device_name.eq_ignore_ascii_case(sel)
                 })
             });
             let (effective_label, detail) = if let Some(route) = selected_route {
@@ -223,10 +228,87 @@ pub fn map_driver_health_to_snapshot_with_prefs(
     }
 }
 
-/// 归一化驱动选择器字符串，忽略空串及 `"auto"`。
+/// 归一化驱动选择器字符串，忽略空串、`"auto"` 及 `"default"`。
 fn normalize_selector(raw: Option<&str>) -> Option<&str> {
-    raw.map(str::trim)
-        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
+    raw.map(str::trim).filter(|value| {
+        !value.is_empty()
+            && !value.eq_ignore_ascii_case("auto")
+            && !value.eq_ignore_ascii_case("default")
+    })
+}
+
+/// 剥离 `cpal` 端点 ID 可能携带的宿主前缀，与 Windows COM 裸 Endpoint ID 精确对齐。
+fn strip_audio_host_prefix(selector: &str) -> &str {
+    for prefix in ["wasapi:", "coreaudio:", "alsa:", "pipewire:", "jack:"] {
+        if let Some(rest) = selector
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .and_then(|_| selector.get(prefix.len()..))
+        {
+            return rest.trim();
+        }
+    }
+    selector
+}
+
+/// 将虚拟声卡家族与完整 Windows 端点友好名压缩为下拉框内清晰无截断的短标签（保留多通道区分度）。
+fn format_audio_driver_option_label(
+    family: VirtualAudioFamily,
+    capture_device_name: &str,
+) -> String {
+    let short_family = match family {
+        VirtualAudioFamily::Nndesk => "NNDesk",
+        VirtualAudioFamily::VbCable => "VB-Cable",
+        VirtualAudioFamily::SteamStreaming => "Steam",
+        VirtualAudioFamily::Voicemeeter => "VoiceMeeter",
+        VirtualAudioFamily::UuRemote => "UU 远程",
+        VirtualAudioFamily::ToDesk => "ToDesk",
+        VirtualAudioFamily::GenericVirtual => "虚拟声卡",
+    };
+    let trimmed = capture_device_name.trim();
+    if trimmed.is_empty() {
+        return family.display_name().to_owned();
+    }
+    let prefix_part = trimmed
+        .split_once('(')
+        .map(|(head, _)| head.trim())
+        .filter(|head| !head.is_empty());
+    let is_generic_head = |head: &str| {
+        let lower = head.to_lowercase();
+        matches!(
+            lower.as_str(),
+            "microphone"
+                | "mic"
+                | "line"
+                | "line in"
+                | "audio"
+                | "input"
+                | "output"
+                | "麦克风"
+                | "麦克风阵列"
+                | "线路"
+                | "线路输入"
+        )
+    };
+    if let Some(head) = prefix_part
+        && !is_generic_head(head)
+    {
+        if head
+            .to_lowercase()
+            .starts_with(&short_family.to_lowercase())
+        {
+            return head.to_owned();
+        }
+        return format!("{short_family} · {head}");
+    }
+    if trimmed
+        .to_lowercase()
+        .starts_with(&short_family.to_lowercase())
+    {
+        trimmed.to_owned()
+    } else {
+        format!("{short_family} · {trimmed}")
+    }
 }
 
 /// 纯函数：将最新驱动健康探测结果实时同步至宿主机 `HostPlatformCapabilities`，确保免重启即刻生效。

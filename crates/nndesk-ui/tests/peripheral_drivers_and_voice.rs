@@ -580,18 +580,25 @@ fn drivers_tab_select_items_handle_auto_multi_restricted_and_stale_prefs() {
     assert!(!items[2].disabled);
     assert_eq!(selected_auto, DRIVER_AUTO_VALUE);
 
-    // 选中已就绪的 parsec_vdd 时精确命中；若偏好指向权限受限的 mtt_vdd 或已卸载驱动，自动安全回退到 auto
+    // 选中已就绪的 parsec_vdd 时精确命中；若偏好指向权限受限的 mtt_vdd 或已卸载驱动，
+    // 下拉框诚实回显并选中对应受限/离线占位项，避免左侧写「原选驱动不可用」而右侧假装选中「自动选择」的自相矛盾
     let (_, selected_parsec) =
         build_display_driver_select_items(&display_summary, Some("parsec_vdd"));
     assert_eq!(selected_parsec, "parsec_vdd");
-    let (_, selected_restricted) =
+    let (restricted_items, selected_restricted) =
         build_display_driver_select_items(&display_summary, Some("mtt_vdd"));
-    assert_eq!(selected_restricted, DRIVER_AUTO_VALUE);
-    let (_, selected_stale) =
+    assert_eq!(selected_restricted, "mtt_vdd");
+    assert!(restricted_items[1].disabled);
+    assert!(restricted_items[1].label.contains("权限受限 · 已回退"));
+    let (stale_items, selected_stale) =
         build_display_driver_select_items(&display_summary, Some("removed_driver"));
-    assert_eq!(selected_stale, DRIVER_AUTO_VALUE);
+    assert_eq!(selected_stale, "removed_driver");
+    assert_eq!(stale_items.len(), 4);
+    assert!(stale_items[3].disabled);
+    assert!(stale_items[3].label.contains("已离线 · 已回退"));
 
-    // 2. 虚拟麦克风：UU + ToDesk 双成对声卡 -> 首项自动选择，均可精准切换，失效偏好回退 auto
+    // 2. 虚拟麦克风：UU + ToDesk 双成对声卡 -> 首项自动选择，支持剥离 wasapi: 前缀匹配，
+    //    离线 COM GUID 回显友好中文占位（绝不暴露裸 GUID）
     let audio_summary = VirtualAudioDriverSummary {
         readiness: DriverReadiness::Ready,
         driver_label: "UU 远程虚拟音频".to_owned(),
@@ -600,23 +607,28 @@ fn drivers_tab_select_items_handle_auto_multi_restricted_and_stale_prefs() {
         vb_cable_url: Some("https://vb-audio.com/Cable/".to_owned()),
         available_drivers: vec![
             DriverChoiceOption {
-                id: "{uu-c}".to_owned(),
-                label: "UU 远程虚拟音频 · 麦克风阵列 (UU远程虚拟音频设备)".to_owned(),
+                id: "{0.0.1.00000000}.{uu-c}".to_owned(),
+                label: "UU 远程 · 麦克风阵列 (UU远程虚拟音频设备)".to_owned(),
                 detail: "注入 扬声器 → 录音 麦克风阵列".to_owned(),
                 ready: true,
             },
             DriverChoiceOption {
-                id: "{td-c}".to_owned(),
-                label: "ToDesk 虚拟音频 · 麦克风 (ToDesk Virtual Audio)".to_owned(),
+                id: "{0.0.1.00000000}.{td-c}".to_owned(),
+                label: "ToDesk · 麦克风 (ToDesk Virtual Audio)".to_owned(),
                 detail: "注入 扬声器 → 录音 麦克风".to_owned(),
                 ready: true,
             },
         ],
     };
-    let (audio_items, sel_td) = build_audio_driver_select_items(&audio_summary, Some("{td-c}"));
+    let (audio_items, sel_td) =
+        build_audio_driver_select_items(&audio_summary, Some("wasapi:{0.0.1.00000000}.{td-c}"));
     assert_eq!(audio_items.len(), 3);
     assert_eq!(audio_items[0].value, DRIVER_AUTO_VALUE);
-    assert_eq!(sel_td, "{td-c}");
-    let (_, sel_missing) = build_audio_driver_select_items(&audio_summary, Some("{gone}"));
-    assert_eq!(sel_missing, DRIVER_AUTO_VALUE);
+    assert_eq!(sel_td, "{0.0.1.00000000}.{td-c}");
+    let (missing_items, sel_missing) =
+        build_audio_driver_select_items(&audio_summary, Some("{0.0.1.00000000}.{dead-beef-0000}"));
+    assert_eq!(sel_missing, "{0.0.1.00000000}.{dead-beef-0000}");
+    assert_eq!(missing_items.len(), 4);
+    assert!(missing_items[3].disabled);
+    assert_eq!(missing_items[3].label, "原选虚拟声卡（已离线 · 已回退）");
 }

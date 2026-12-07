@@ -145,6 +145,9 @@ impl MainConsoleView {
         } else if nav == ConsoleNav::Settings && self.peripheral_driver_busy.is_none() {
             self.peripheral_drivers = self.bridge.peripheral_driver_snapshot();
             self.driver_selects_dirty = true;
+            if self.settings_tab == crate::console::settings_view::SettingsTab::Drivers {
+                self.pending_driver_silent_refresh = true;
+            }
         }
         self.device_menu_open = false;
         self.more_actions_open = false;

@@ -14,10 +14,10 @@ pub use crate::platform::{
         TopologyRestoreOp, TopologyRestorePlan, VIRTUAL_DISPLAY_STATE_FILENAME,
         VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION, classify_virtual_driver,
         compute_primary_switch_shifts, device_name_from_token, format_disp_change_error,
-        is_device_currently_attached, is_virtual_topology_entry, plan_primary_detach_promotion,
-        plan_topology_restore, probe_from_adapters, rank_usable_virtual_adapters,
-        rank_usable_virtual_adapters_with_preference, select_best_display_mode, slot_from_token,
-        virtual_display_state_path,
+        is_device_currently_attached, is_virtual_topology_entry, pick_plugged_virtual_adapter,
+        plan_primary_detach_promotion, plan_topology_restore, probe_from_adapters,
+        rank_usable_virtual_adapters, rank_usable_virtual_adapters_with_preference,
+        select_best_display_mode, slot_from_token, virtual_display_state_path,
     },
     virtual_display_win::{
         OnlineIddInterfaces, evaluate_virtual_display_capability, probe_online_idd_interfaces,
@@ -34,7 +34,9 @@ use crate::{
             capture_host_topology_snapshot, enumerate_host_display_adapters,
             is_windows_virtual_adapter_usable, wait_for_plugged_virtual_adapter,
         },
-        win_idd_driver::{IddDriverController, PluggedIddSlot, VirtualDisplayMountMode},
+        win_idd_driver::{
+            IddDriverController, IddDriverProtocol, PluggedIddSlot, VirtualDisplayMountMode,
+        },
     },
 };
 
@@ -386,6 +388,55 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
             VirtualDisplayMode::Extend
         };
 
+        let preferred_driver = self.idd_controller.preferred_driver();
+        // 根因修复：当用户明确选择了非主动插屏协议的已挂载第三方虚拟屏驱动（如 GameViewer/UU、Oray/ToDesk、SudoVDA）时，
+        // 优先尝试直接激活匹配该偏好的空闲虚拟适配器，避免无视用户偏好先向 MttVDD/Parsec 发送插屏指令。
+        if should_try_preattached_preferred_first(preferred_driver.as_deref())
+            && let Some(pref) = preferred_driver.as_deref()
+            && let Ok(adapters) = self.enumerate_adapters()
+        {
+            let matching_preattached: Vec<_> = rank_usable_virtual_adapters_with_preference(
+                &adapters,
+                is_windows_virtual_adapter_usable,
+                Some(pref),
+            )
+            .into_iter()
+            .filter(|(_, item)| {
+                item.detected_virtual_driver
+                    .is_some_and(|kind| kind.matches_selector(pref))
+                    && !claimed_devices
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&item.device_name))
+            })
+            .collect();
+            if !matching_preattached.is_empty()
+                && let Ok(snapshot) = self.capture_topology_snapshot()
+            {
+                for (idx, adapter) in matching_preattached {
+                    if activate_windows_virtual_adapter(
+                        &adapter,
+                        &snapshot,
+                        spec.width,
+                        spec.height,
+                        spec.refresh_hz,
+                        mode,
+                    )
+                    .is_ok()
+                    {
+                        return Ok((
+                            VirtualDisplayHandle::with_slot_mode(
+                                u16::try_from(idx.saturating_add(1)).unwrap_or(1),
+                                slot,
+                                domain_mode,
+                                format!("slot={slot};device={}", adapter.device_name),
+                            ),
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+
         let plugged_diag = match self.idd_controller.plug_in_slot(
             slot,
             spec.width,
@@ -440,7 +491,6 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         };
 
         let adapters = self.enumerate_adapters()?;
-        let preferred_driver = self.idd_controller.preferred_driver();
         let usable: Vec<_> = rank_usable_virtual_adapters_with_preference(
             &adapters,
             is_windows_virtual_adapter_usable,
@@ -518,6 +568,17 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
     fn set_preferred_driver(&self, preferred: Option<String>) {
         self.idd_controller.set_preferred_driver(preferred);
     }
+}
+
+/// 判断给定用户首选虚拟屏驱动选择器是否属于非主动插屏协议的已挂载第三方适配器（需先于主动 IddCx 握手尝试激活）。
+pub fn should_try_preattached_preferred_first(preferred: Option<&str>) -> bool {
+    let Some(sel) = preferred
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    else {
+        return false;
+    };
+    IddDriverProtocol::from_selector(sel).is_none()
 }
 
 /// 兼容旧名称的宿主显示探测后端别名。

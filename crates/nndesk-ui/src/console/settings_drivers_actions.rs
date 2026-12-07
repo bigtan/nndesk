@@ -61,6 +61,7 @@ pub(crate) fn init_driver_select_controls(
             if view.ui_prefs.preferred_virtual_display_driver == next {
                 return;
             }
+            view.driver_snapshot_generation = view.driver_snapshot_generation.wrapping_add(1);
             view.commit_ui_prefs_change(|p| p.preferred_virtual_display_driver = next.clone(), cx);
             if view.settings_save_error.is_none() {
                 view.peripheral_drivers = view.bridge.peripheral_driver_snapshot();
@@ -88,6 +89,7 @@ pub(crate) fn init_driver_select_controls(
             if view.ui_prefs.preferred_virtual_audio_driver == next {
                 return;
             }
+            view.driver_snapshot_generation = view.driver_snapshot_generation.wrapping_add(1);
             view.commit_ui_prefs_change(|p| p.preferred_virtual_audio_driver = next.clone(), cx);
             if view.settings_save_error.is_none() {
                 view.peripheral_drivers = view.bridge.peripheral_driver_snapshot();
@@ -117,38 +119,34 @@ pub(crate) fn sync_driver_select_states(
         &view.peripheral_drivers.virtual_display,
         view.ui_prefs.preferred_virtual_display_driver.as_deref(),
     );
+    let display_ix = find_item_index(&display_items, &display_selected);
     view.display_driver_select.update(cx, |state, cx| {
         state.set_items(display_items, window, cx);
-        if display_selected.is_empty() {
-            state.set_selected_index(None, window, cx);
-        } else {
-            state.set_selected_value(&display_selected, window, cx);
-        }
+        state.set_selected_index(display_ix, window, cx);
     });
 
     let (audio_items, audio_selected) = build_audio_driver_select_items(
         &view.peripheral_drivers.virtual_audio,
         view.ui_prefs.preferred_virtual_audio_driver.as_deref(),
     );
+    let audio_ix = find_item_index(&audio_items, &audio_selected);
     view.audio_driver_select.update(cx, |state, cx| {
         state.set_items(audio_items, window, cx);
-        if audio_selected.is_empty() {
-            state.set_selected_index(None, window, cx);
-        } else {
-            state.set_selected_value(&audio_selected, window, cx);
-        }
+        state.set_selected_index(audio_ix, window, cx);
     });
 }
 
-/// 在后台线程静默刷新本机虚拟外设驱动快照（切换至「驱动」分页时自动调用，无抖动、无冗余 Toast）。
+/// 在后台线程静默刷新本机虚拟外设驱动快照（切入「驱动」分页时自动调用，去重防重入、代次防旧覆盖且无冗余 Toast）。
 pub(crate) fn trigger_silent_refresh_peripheral_drivers(
     view: &mut MainConsoleView,
     window: &mut Window,
     cx: &mut Context<MainConsoleView>,
 ) {
-    if view.peripheral_driver_busy.is_some() {
+    if view.peripheral_driver_busy.is_some() || view.driver_silent_refresh_in_flight {
         return;
     }
+    view.driver_silent_refresh_in_flight = true;
+    let expected_gen = view.driver_snapshot_generation;
     let bridge = Arc::clone(&view.bridge);
     cx.spawn_in(window, async move |this, cx| {
         let result = cx
@@ -156,8 +154,17 @@ pub(crate) fn trigger_silent_refresh_peripheral_drivers(
             .spawn(async move { bridge.refresh_peripheral_drivers() })
             .await;
         let _ = this.update_in(cx, |view, window, cx| {
+            view.driver_silent_refresh_in_flight = false;
+            if view.peripheral_driver_busy.is_some() {
+                return;
+            }
             if let Ok(snapshot) = result {
-                view.peripheral_drivers = snapshot;
+                // 若后台探测期间用户已变更驱动偏好，回读基于最新偏好的即时投影，严禁旧快照覆盖新选择。
+                view.peripheral_drivers = if view.driver_snapshot_generation == expected_gen {
+                    snapshot
+                } else {
+                    view.bridge.peripheral_driver_snapshot()
+                };
                 sync_driver_select_states(view, window, cx);
                 cx.notify();
             }
@@ -175,9 +182,10 @@ pub(crate) fn trigger_refresh_peripheral_drivers(
     if view.peripheral_driver_busy.is_some() {
         return;
     }
+    view.driver_snapshot_generation = view.driver_snapshot_generation.wrapping_add(1);
     view.peripheral_driver_busy = Some(DriverBusyState::new(
         DriverActionTarget::Refresh,
-        "正在刷新…",
+        "正在检测…",
     ));
     cx.notify();
 
@@ -215,6 +223,7 @@ pub(crate) fn trigger_install_virtual_display_driver(
     if view.peripheral_driver_busy.is_some() {
         return;
     }
+    view.driver_snapshot_generation = view.driver_snapshot_generation.wrapping_add(1);
     view.peripheral_driver_busy = Some(DriverBusyState::new(
         DriverActionTarget::VirtualDisplay,
         if is_repair {
@@ -275,6 +284,7 @@ pub(crate) fn trigger_enable_steam_virtual_audio(
     if view.peripheral_driver_busy.is_some() {
         return;
     }
+    view.driver_snapshot_generation = view.driver_snapshot_generation.wrapping_add(1);
     view.peripheral_driver_busy = Some(DriverBusyState::new(
         DriverActionTarget::VirtualAudio,
         "正在启用…",

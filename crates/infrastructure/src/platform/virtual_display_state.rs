@@ -281,6 +281,42 @@ where
         .collect()
 }
 
+/// 从当前在线显示适配器列表中挑选刚完成插屏握手的未认领虚拟显示适配器。
+///
+/// 根因保障：
+/// - 在 PnP 到达等待窗口内（`allow_fallback == false`），当调用方指定了刚握手的驱动协议 `preferred_selector` 时，
+///   仅接受归属该协议族的未认领虚拟适配器，杜绝多虚拟显卡并存时在新屏尚未到达前抢走另一款旧驱动的适配器；
+/// - 仅在超时最后一轮兜底（`allow_fallback == true`）或未指定协议时，按偏好置顶顺序接受任意未认领虚拟适配器。
+pub fn pick_plugged_virtual_adapter<F>(
+    adapters: &[DisplayAdapterInfo],
+    is_usable: F,
+    previously_claimed: &[String],
+    preferred_selector: Option<&str>,
+    allow_fallback: bool,
+) -> Option<DisplayAdapterInfo>
+where
+    F: FnMut(&DisplayAdapterInfo) -> bool,
+{
+    let normalized_pref = preferred_selector
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    let usable = rank_usable_virtual_adapters_with_preference(adapters, is_usable, normalized_pref);
+    let unclaimed = usable.into_iter().map(|(_, item)| item).filter(|item| {
+        !previously_claimed
+            .iter()
+            .any(|claimed| claimed.eq_ignore_ascii_case(&item.device_name))
+    });
+    if let Some(pref) = normalized_pref
+        && !allow_fallback
+    {
+        return unclaimed.into_iter().find(|item| {
+            item.detected_virtual_driver
+                .is_some_and(|kind| kind.matches_selector(pref))
+        });
+    }
+    unclaimed.into_iter().next()
+}
+
 /// 将 Win32 `ChangeDisplaySettingsExW` 返回的 `DISP_CHANGE_*` 状态码翻译为可读中文诊断文案。
 pub fn format_disp_change_error(code: i32) -> String {
     match code {

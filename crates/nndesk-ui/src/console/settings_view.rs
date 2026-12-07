@@ -114,7 +114,7 @@ pub fn render(
         .into_any_element()
 }
 
-/// 渲染顶部紧凑下划线分页栏：`常规` | `安全` | `键盘` | `网络` | `关于`；有可用更新时在「关于」旁显示强调色提示圆点。
+/// 渲染顶部紧凑下划线分页栏：`常规` | `安全` | `键盘` | `网络` | `驱动` | `关于`；有可用更新时在「关于」旁显示强调色提示圆点。
 fn render_tabs_bar(
     active: SettingsTab,
     has_actionable_update: bool,

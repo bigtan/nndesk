@@ -59,14 +59,42 @@ pub(crate) fn render_drivers_tab(
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
 
-    let display_card =
-        render_display_driver_card(view, snapshot, local_busy, refresh_busy, theme, cx);
+    let display_card = render_display_driver_card(view, snapshot, local_busy, theme, cx);
     let audio_card = render_audio_driver_card(view, snapshot, local_busy, theme, cx);
+    let top_toolbar = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(theme.text_xs)
+                .text_color(theme.muted)
+                .child("自动探测本机虚拟显示与音频驱动，切换首选驱动后即时生效"),
+        )
+        .child(
+            Button::new("settings-driver-refresh-all")
+                .ghost()
+                .xsmall()
+                .disabled(refresh_busy)
+                .icon(IconName::RefreshCw)
+                .label(if refresh_busy {
+                    "检测中…"
+                } else {
+                    "重新检测"
+                })
+                .on_click(cx.listener(|view, _, window, cx| {
+                    trigger_refresh_peripheral_drivers(view, window, cx);
+                })),
+        );
 
     div()
         .flex()
         .flex_col()
         .gap(px(14.0))
+        .child(top_toolbar)
         .child(display_card)
         .child(audio_card)
         .when_some(last_error, |col, err| {
@@ -80,7 +108,6 @@ fn render_display_driver_card(
     view: &MainConsoleView,
     snapshot: &PeripheralDriverSnapshot,
     local_busy: Option<&DriverBusyState>,
-    refresh_busy: bool,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
@@ -117,12 +144,11 @@ fn render_display_driver_card(
     };
 
     let select_control = div()
-        .w(px(276.0))
+        .w(px(300.0))
         .child(
             Select::new(&view.display_driver_select)
                 .id("settings-driver-display-select")
                 .small()
-                .menu_width(px(330.0))
                 .disabled(select_disabled)
                 .placeholder(placeholder)
                 .accessibility_label("首选虚拟显示器驱动"),
@@ -130,34 +156,12 @@ fn render_display_driver_card(
         .into_any_element();
 
     let mut card = panel_card(theme)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(render_card_title_with_status(
-                    "虚拟显示器驱动",
-                    header_status.0,
-                    header_status.1,
-                    theme,
-                ))
-                .child(
-                    Button::new("settings-driver-refresh-all")
-                        .ghost()
-                        .xsmall()
-                        .disabled(refresh_busy)
-                        .icon(IconName::RefreshCw)
-                        .label(if refresh_busy {
-                            "刷新中…"
-                        } else {
-                            "刷新状态"
-                        })
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            trigger_refresh_peripheral_drivers(view, window, cx);
-                        })),
-                ),
-        )
+        .child(render_card_title_with_status(
+            "虚拟显示器驱动",
+            header_status.0,
+            header_status.1,
+            theme,
+        ))
         .child(setting_row(
             "首选驱动",
             display_status,
@@ -168,9 +172,9 @@ fn render_display_driver_card(
 
     if !is_unsupported {
         let install_hint = if display.managed_vdd_installed {
-            "支持复用 MttVDD、Parsec、SudoVDA 等虚拟屏驱动 · 内置 MttVDD 已由 nnDesk 托管"
+            "内置 MttVDD 已托管 · 兼容 Parsec / SudoVDA / UU / ToDesk 等虚拟屏驱动"
         } else {
-            "支持复用 MttVDD、Parsec、SudoVDA、UU / ToDesk 等虚拟屏驱动，用于超级屏与无头远控"
+            "支持内置 MttVDD 及 Parsec / SudoVDA / UU / ToDesk 等驱动，用于超级屏与无头远控"
         };
         card = card.child(render_install_action_row(
             "安装与获取",
@@ -223,12 +227,11 @@ fn render_audio_driver_card(
     };
 
     let select_control = div()
-        .w(px(276.0))
+        .w(px(300.0))
         .child(
             Select::new(&view.audio_driver_select)
                 .id("settings-driver-audio-select")
                 .small()
-                .menu_width(px(350.0))
                 .disabled(select_disabled)
                 .placeholder(placeholder)
                 .accessibility_label("首选虚拟麦克风声卡"),
@@ -253,7 +256,7 @@ fn render_audio_driver_card(
     if !is_unsupported {
         card = card.child(render_install_action_row(
             "安装与获取",
-            "自动配对同家族虚拟声卡（VB-Cable / Steam / VoiceMeeter / UU / ToDesk），未配置时仍支持扬声器对讲",
+            "自动配对 Steam / VB-Cable / VoiceMeeter / UU / ToDesk 同族声卡，未配置时仍可扬声器对讲",
             render_audio_install_actions(audio, audio_action, cx),
             theme,
         ));
@@ -319,13 +322,20 @@ fn render_display_install_actions(
             .into_any_element();
     }
 
-    let mut group = div().flex().items_center().gap(px(8.0));
+    let mut group = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0));
     if summary.can_install_bundled {
-        let is_repair = summary.readiness != DriverReadiness::NeedsInstall;
+        let is_repair =
+            summary.readiness == DriverReadiness::ActionAvailable || summary.managed_vdd_installed;
         let label = match summary.readiness {
             DriverReadiness::NeedsInstall => "一键安装内置驱动",
             DriverReadiness::ActionAvailable => "一键修复驱动权限",
-            DriverReadiness::Ready => "重新安装 / 修复",
+            DriverReadiness::Ready if summary.managed_vdd_installed => "重新安装 / 修复",
+            DriverReadiness::Ready => "安装内置 MttVDD",
             DriverReadiness::Unsupported => "",
         };
         let icon = if is_repair {
@@ -365,7 +375,7 @@ fn render_display_install_actions(
                 trigger_open_driver_url(
                     view,
                     url_owned.clone(),
-                    "已打开 MttVDD 虚拟显示器驱动官方页面，安装完成后请点击刷新状态",
+                    "已打开 MttVDD 虚拟显示器驱动官方页面，安装完成后请点击重新检测",
                     cx,
                 );
             }));
@@ -393,7 +403,12 @@ fn render_audio_install_actions(
             .into_any_element();
     }
 
-    let mut group = div().flex().items_center().gap(px(8.0));
+    let mut group = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0));
     if summary.can_enable_steam_audio {
         let mut btn = Button::new("settings-driver-audio-steam")
             .small()
@@ -420,7 +435,7 @@ fn render_audio_install_actions(
                 trigger_open_driver_url(
                     view,
                     url_owned.clone(),
-                    "已打开 VB-Cable 官方页面，安装完成后请点击刷新状态",
+                    "已打开 VB-Cable 官方页面，安装完成后请点击重新检测",
                     cx,
                 );
             }));
