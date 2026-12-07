@@ -17,7 +17,7 @@
   </p>
 </div>
 
-![nnDesk remote desktop session window: 36px slim topbar, live HEVC hardware-decoded viewport, Control Center quality menu, and performance HUD](docs/assets/readme/session-control-center.png)
+![nnDesk remote desktop session window: multi-display & virtual display topbar, live HEVC hardware-decoded Windows 11 desktop, Control Center quality menu, and real-time performance HUD](docs/assets/readme/session-control-center.png)
 
 **nnDesk** is an open-source, native remote desktop application built with **Rust**, **GPUI**, and **GPUI Kit**. Powered by **Iroh 1.5 QUIC** with end-to-end TLS 1.3 encryption, it pairs native **DXGI VRAM capture + Native NVENC 4:4:4 / 10-bit HDR hardware encoding + D3D11VA hardware decoding** to deliver near-local responsiveness and razor-sharp text rendering.
 
@@ -27,18 +27,20 @@ It works out of the box with zero registration or central servers over LAN and W
 
 ## Screenshots
 
-![nnDesk light console: minimal topbar, device sidebar, unified desktop preview card, action bar for file transfer / view-only / port forwarding, and quick launch](docs/assets/readme/console-light.png)
+![nnDesk light console: minimal topbar, unique bottom-left Settings entry, device sidebar, unified desktop preview card, action bar (File Transfer / ViewOnly / Terminal / Port Forwarding), and quick launch](docs/assets/readme/console-light.png)
 
 <details>
-<summary>View more screenshots (Dark Console / Quick Assist / All Devices)</summary>
+<summary>View more screenshots (Dark Console / Quick Assist / All Devices / Drivers Settings)</summary>
 
 <br />
 
 ![nnDesk dark console](docs/assets/readme/console-dark.png)
 
-![nnDesk Quick Assist: automatic ticket splitting, local assist credentials, and real-time LAN mDNS discovery](docs/assets/readme/quick-assist.png)
+![nnDesk Quick Assist: automatic ticket splitting, local assist credentials with 30-min PIN rotation, and real-time LAN mDNS discovery](docs/assets/readme/quick-assist.png)
 
-![nnDesk All Devices: online status and grouped device inventory](docs/assets/readme/all-devices.png)
+![nnDesk All Devices: online status, local device entry, and grouped inventory](docs/assets/readme/all-devices.png)
+
+![nnDesk Settings — Drivers tab: virtual display driver (MttVDD / SudoVDA / Parsec VDD) and virtual microphone driver management](docs/assets/readme/settings-drivers.png)
 
 </details>
 

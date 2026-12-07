@@ -17,7 +17,7 @@
   </p>
 </div>
 
-![nnDesk 远程桌面会话实窗：36px 超薄顶栏、实时 HEVC 硬件解码画面、控制中心画质子菜单与右下角性能浮窗](docs/assets/readme/session-control-center.png)
+![nnDesk 远程桌面会话实窗：多屏与虚拟屏超薄顶栏、实时 HEVC 硬件解码 Windows 11 画面、控制中心画质子菜单与右下角性能浮窗](docs/assets/readme/session-control-center.png)
 
 **nnDesk** 是一款用 **Rust**、**GPUI** 和 **GPUI Kit** 构建的开源原生远程桌面软件。基于 **Iroh 1.5 QUIC** 提供全程 TLS 1.3 端到端加密通道，配合 Windows 原生 **DXGI 显存采集 + Native NVENC 4:4:4 / 10-bit HDR 硬编 + D3D11VA 硬解**，兼顾接近本机的操控跟手感与锐利文字显示。
 
@@ -27,18 +27,20 @@
 
 ## 界面一览
 
-![nnDesk 浅色主控制台：极简顶栏、设备列表侧栏、一体化桌面预览卡、文件传输/观看模式/端口映射动作条与快速启动](docs/assets/readme/console-light.png)
+![nnDesk 浅色主控制台：极简顶栏、左下角唯一设置入口、设备列表侧栏、一体化桌面预览卡、文件传输/观看模式/终端/端口映射动作条与快速启动](docs/assets/readme/console-light.png)
 
 <details>
-<summary>查看更多实窗截图（深色控制台 / 远程协助 / 全部设备）</summary>
+<summary>查看更多实窗截图（深色控制台 / 远程协助 / 全部设备 / 驱动设置）</summary>
 
 <br />
 
 ![nnDesk 深色主控制台](docs/assets/readme/console-dark.png)
 
-![nnDesk 远程协助页：分享口令自动拆填、本机协助凭证与局域网 mDNS 实时发现](docs/assets/readme/quick-assist.png)
+![nnDesk 远程协助页：分享口令自动拆填、本机协助凭证（30 分钟轮换）与局域网 mDNS 实时发现](docs/assets/readme/quick-assist.png)
 
-![nnDesk 全部设备清单：在线状态与设备分组一览](docs/assets/readme/all-devices.png)
+![nnDesk 全部设备清单：本机行、在线状态与设备分组一览](docs/assets/readme/all-devices.png)
+
+![nnDesk 设置页独立「驱动」分页：虚拟显示器驱动（MttVDD / SudoVDA / Parsec VDD）与虚拟麦克风驱动管理](docs/assets/readme/settings-drivers.png)
 
 </details>
 
