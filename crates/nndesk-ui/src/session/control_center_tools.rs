@@ -191,7 +191,7 @@ pub(crate) fn render_peripherals_submenu(
     } else {
         let badge = mic_cap.badge_or_default();
         let reason = mic_cap.disabled_reason.unwrap_or_else(|| {
-            "被控端未配置虚拟麦克风声卡，请在被控端「设置 → 常规 → 虚拟外设与驱动」配置".to_owned()
+            "被控端未配置虚拟麦克风声卡，请在被控端「设置 → 驱动」配置".to_owned()
         });
         panel.child(submenu_option_row_disabled_with_badge(
             "sub-periph-mic",

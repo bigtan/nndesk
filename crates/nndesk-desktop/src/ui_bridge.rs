@@ -25,8 +25,8 @@ use std::{
 };
 
 pub use drivers::{
-    map_driver_health_to_snapshot, sync_host_capabilities_from_driver_report,
-    validate_external_driver_url,
+    map_driver_health_to_snapshot, map_driver_health_to_snapshot_with_prefs,
+    sync_host_capabilities_from_driver_report, validate_external_driver_url,
 };
 use nndesk_application::{
     InstalledAppDescriptor, RemotePowerAction,

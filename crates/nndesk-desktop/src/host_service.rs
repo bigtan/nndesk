@@ -18,7 +18,7 @@ use std::{
     future::Future,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex, atomic::AtomicBool},
+    sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -131,6 +131,7 @@ pub struct HostRuntimeService {
     pub(super) disconnecting_ids: StdMutex<HashSet<SessionId>>,
     pub(super) pre_handshake_hook: StdMutex<Option<PreHandshakeHook>>,
     pub(super) drop_target_resolver: StdMutex<Option<DropTargetDirResolver>>,
+    pub(super) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
 }
 
 impl HostRuntimeService {
@@ -153,6 +154,7 @@ impl HostRuntimeService {
             disconnecting_ids: StdMutex::new(HashSet::new()),
             pre_handshake_hook: StdMutex::new(None),
             drop_target_resolver: StdMutex::new(None),
+            preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
         });
 
         let svc_for_loop = Arc::clone(&service);
@@ -163,6 +165,17 @@ impl HostRuntimeService {
             *guard = Some(handle);
         }
         service
+    }
+
+    /// 设置本机用户在「设置 → 驱动」选定的默认首选虚拟麦克风标识（热更新免重启，全部在途与新会话即时可见）。
+    pub fn set_preferred_virtual_mic(&self, preferred: Option<String>) {
+        let normalized = preferred
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+        *self
+            .preferred_virtual_mic
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = normalized;
     }
 
     /// 持续接受 Iroh 入站 `nndesk/1` 连接，并在独立任务内执行鉴权与会话媒体泵。
@@ -240,6 +253,7 @@ impl HostRuntimeService {
             record.clone(),
             Arc::clone(&peer),
             drop_target_resolver,
+            Arc::clone(&self.preferred_virtual_mic),
         )
         .await
         {

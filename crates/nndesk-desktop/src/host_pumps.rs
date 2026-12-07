@@ -158,6 +158,7 @@ pub async fn spawn_session_pumps(
     mut record: HostSessionRecord,
     peer: Arc<IrohPeerTransport>,
     drop_target_resolver: Option<DropTargetDirResolver>,
+    preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
 ) -> Result<RunningHostSession, AppError> {
     let session_cancel = parent_cancel.child_token();
     let video_free = record.peer_capabilities.supported_codecs.is_empty();
@@ -377,6 +378,7 @@ pub async fn spawn_session_pumps(
         audio_enabled: Arc::clone(&audio_enabled),
         selected_output_device: Arc::clone(&selected_output_device),
         selected_input_device,
+        preferred_virtual_mic,
         audio_rebind_notify: Arc::clone(&audio_rebind_notify),
         clipboard_sync: Arc::clone(&clipboard_sync),
         mic_passthrough_enabled: Arc::clone(&mic_passthrough_enabled),

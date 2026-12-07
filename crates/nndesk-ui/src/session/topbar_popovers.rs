@@ -116,8 +116,7 @@ pub fn resolve_topbar_mic_button_state(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| {
-            "被控端未配置虚拟麦克风声卡且无可用扬声器，请在被控端「设置 → 常规 → 虚拟外设与驱动」配置"
-                .to_owned()
+            "被控端未配置虚拟麦克风声卡且无可用扬声器，请在被控端「设置 → 驱动」配置".to_owned()
         });
     TopbarMicButtonState {
         active: false,
@@ -272,7 +271,7 @@ pub fn render_display_picker_popover(
     } else {
         let badge = vd_cap.badge_or_default();
         let r1 = vd_cap.disabled_reason.unwrap_or_else(|| {
-            "远端尚未安装虚拟屏驱动，请在被控端「设置 → 常规 → 虚拟外设与驱动」一键安装".to_owned()
+            "远端尚未安装虚拟屏驱动，请在被控端「设置 → 驱动」一键安装".to_owned()
         });
         let r2 = r1.clone();
         panel = panel

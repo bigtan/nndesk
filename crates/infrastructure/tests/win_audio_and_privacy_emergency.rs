@@ -16,7 +16,8 @@ use nndesk_infrastructure::{
     SystemControlBackend, VK_LCONTROL_CODE, VK_LMENU_CODE, VK_P_CODE, VirtualAudioFamily,
     WindowsAudioEndpointManager, audio_endpoint_state_path, classify_virtual_audio_family,
     classify_virtual_microphone_rank, deduplicate_audio_device_briefs,
-    resolve_paired_virtual_mic_devices,
+    enumerate_paired_virtual_mic_devices, resolve_paired_virtual_mic_devices,
+    select_best_virtual_microphone,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -486,4 +487,125 @@ fn paired_virtual_mic_strictly_binds_same_family_and_rejects_unpaired_endpoints(
     assert_eq!(generic_pair.family, VirtualAudioFamily::GenericVirtual);
     assert_eq!(generic_pair.render_device_id, "{generic-mic-render}");
     assert_eq!(generic_pair.capture_device_id, "{generic-mic-cap}");
+}
+
+/// 根因回归：验证虚拟麦克风分级与家族分类共享单一真值源、全量成对枚举有序去重，
+/// 以及 `select_best_virtual_microphone` 剥离 `wasapi:` 前缀且严禁命中物理麦克风。
+#[test]
+fn virtual_mic_rank_single_source_full_enumeration_and_wasapi_prefix_matching() {
+    // 1. VoiceMeeter Aux Output / BlackHole / Virtual Audio Device 均必须被识别为虚拟麦，避免误当物理麦覆写 WAL 备份
+    assert_eq!(
+        classify_virtual_microphone_rank("VoiceMeeter Aux Output (VB-Audio VoiceMeeter AUX VAIO)"),
+        Some(VirtualAudioFamily::Voicemeeter.priority_rank())
+    );
+    assert_eq!(
+        classify_virtual_microphone_rank("BlackHole 2ch"),
+        Some(VirtualAudioFamily::GenericVirtual.priority_rank())
+    );
+    assert_eq!(
+        classify_virtual_microphone_rank("Microphone (Virtual Audio Device)"),
+        Some(VirtualAudioFamily::GenericVirtual.priority_rank())
+    );
+    assert_eq!(
+        classify_virtual_microphone_rank("麦克风 (ToDesk Virtual Audio)"),
+        Some(VirtualAudioFamily::ToDesk.priority_rank())
+    );
+
+    // 2. 全量成对枚举同时返回 VB-Cable、Steam、UU 与 ToDesk，自动剔除单边设备与物理设备
+    let renders = vec![
+        AudioDeviceBrief {
+            id: "{phys-r}".to_owned(),
+            name: "扬声器 (Realtek(R) Audio)".to_owned(),
+            is_default: true,
+            is_virtual: false,
+        },
+        AudioDeviceBrief {
+            id: "{todesk-r}".to_owned(),
+            name: "扬声器 (ToDesk Virtual Audio)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{uu-r}".to_owned(),
+            name: "扬声器 (UU远程虚拟音频设备)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{vb-r}".to_owned(),
+            name: "CABLE Input (VB-Audio Virtual Cable)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{orphan-steam-spk}".to_owned(),
+            name: "Speakers (Steam Streaming Speakers)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+    ];
+    let captures = vec![
+        AudioDeviceBrief {
+            id: "{phys-c}".to_owned(),
+            name: "麦克风 (Realtek(R) Audio)".to_owned(),
+            is_default: true,
+            is_virtual: false,
+        },
+        AudioDeviceBrief {
+            id: "{todesk-c}".to_owned(),
+            name: "麦克风 (ToDesk Virtual Audio)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{uu-c}".to_owned(),
+            name: "麦克风阵列 (UU远程虚拟音频设备)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{vb-c}".to_owned(),
+            name: "CABLE Output (VB-Audio Virtual Cable)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+    ];
+    let all_pairs = enumerate_paired_virtual_mic_devices(&renders, &captures);
+    assert_eq!(all_pairs.len(), 3);
+    assert_eq!(all_pairs[0].family, VirtualAudioFamily::VbCable);
+    assert_eq!(all_pairs[1].family, VirtualAudioFamily::UuRemote);
+    assert_eq!(all_pairs[2].family, VirtualAudioFamily::ToDesk);
+
+    // 3. `select_best_virtual_microphone` 剥离 `wasapi:` 前缀精准命中目标虚拟麦，且拒绝物理麦
+    let capture_infos = vec![
+        CaptureEndpointInfo {
+            id: "{0.0.1.00000000}.{phys-guid}".to_owned(),
+            friendly_name: "Microphone (Realtek(R) Audio)".to_owned(),
+            is_virtual_mic: false,
+            virtual_rank: None,
+        },
+        CaptureEndpointInfo {
+            id: "{0.0.1.00000000}.{vb-guid}".to_owned(),
+            friendly_name: "CABLE Output (VB-Audio Virtual Cable)".to_owned(),
+            is_virtual_mic: true,
+            virtual_rank: Some(1),
+        },
+        CaptureEndpointInfo {
+            id: "{0.0.1.00000000}.{uu-guid}".to_owned(),
+            friendly_name: "麦克风阵列 (UU远程虚拟音频设备)".to_owned(),
+            is_virtual_mic: true,
+            virtual_rank: Some(4),
+        },
+    ];
+    let prefixed_uu =
+        select_best_virtual_microphone(&capture_infos, Some("wasapi:{0.0.1.00000000}.{uu-guid}"))
+            .expect("wasapi: 前缀应准确匹配 UU 虚拟麦");
+    assert_eq!(prefixed_uu.id, "{0.0.1.00000000}.{uu-guid}");
+
+    // 传入物理麦 ID 绝不能选中物理麦，应安全回退最高优先级虚拟麦
+    let phys_rejected =
+        select_best_virtual_microphone(&capture_infos, Some("{0.0.1.00000000}.{phys-guid}"))
+            .expect("应回退到虚拟麦");
+    assert!(phys_rejected.is_virtual_mic);
+    assert_eq!(phys_rejected.id, "{0.0.1.00000000}.{vb-guid}");
 }

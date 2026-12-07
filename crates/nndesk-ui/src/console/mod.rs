@@ -8,7 +8,10 @@ use std::{collections::HashSet, sync::Arc};
 
 use gpui_kit::{
     Context, Entity, FocusHandle, Subscription, Window,
-    component::input::{InputEvent, InputState},
+    component::{
+        input::{InputEvent, InputState},
+        select::SelectState,
+    },
     prelude::*,
 };
 use nndesk_application::ports::{
@@ -46,6 +49,8 @@ pub mod quick_assist_local;
 mod render;
 mod settings_about;
 pub mod settings_drivers;
+mod settings_drivers_actions;
+mod settings_drivers_view;
 mod settings_tabs;
 mod settings_update;
 pub mod settings_view;
@@ -114,6 +119,9 @@ pub struct MainConsoleView {
     pub(crate) update_status: UpdateStatusSnapshot,
     pub(crate) peripheral_drivers: PeripheralDriverSnapshot,
     pub(crate) peripheral_driver_busy: Option<settings_drivers::DriverBusyState>,
+    pub(crate) display_driver_select: Entity<SelectState<Vec<settings_drivers::DriverSelectItem>>>,
+    pub(crate) audio_driver_select: Entity<SelectState<Vec<settings_drivers::DriverSelectItem>>>,
+    pub(crate) driver_selects_dirty: bool,
     pub(crate) account_register_mode: bool,
     pub(crate) account_busy: AccountBusyState,
     pub(crate) account_error: Option<String>,
@@ -383,6 +391,15 @@ impl MainConsoleView {
             ));
         }
 
+        let (display_driver_select, audio_driver_select, driver_select_subs) =
+            settings_drivers_actions::init_driver_select_controls(
+                &peripheral_drivers,
+                &ui_prefs,
+                window,
+                cx,
+            );
+        input_subs.extend(driver_select_subs);
+
         let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
             if view.settings_draft.theme == ThemePreference::System {
                 apply_theme_preference(
@@ -414,6 +431,9 @@ impl MainConsoleView {
             update_status,
             peripheral_drivers,
             peripheral_driver_busy: None,
+            display_driver_select,
+            audio_driver_select,
+            driver_selects_dirty: false,
             account_register_mode: false,
             account_busy: AccountBusyState::Idle,
             account_error: None,

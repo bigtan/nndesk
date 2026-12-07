@@ -344,8 +344,7 @@ impl RemoteSessionView {
             if !decision.enabled {
                 self.show_error_banner(
                     decision.disabled_reason.unwrap_or_else(|| {
-                        "被控端未配置虚拟麦克风声卡，请在被控端「设置 → 常规 → 虚拟外设与驱动」配置"
-                            .to_owned()
+                        "被控端未配置虚拟麦克风声卡，请在被控端「设置 → 驱动」配置".to_owned()
                     }),
                     cx,
                 );

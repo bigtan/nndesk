@@ -8,33 +8,85 @@
 
 use nndesk_infrastructure::{
     DriverHealthReport, DriverSetupAction, MTT_VDD_OFFICIAL_URL, VB_CABLE_OFFICIAL_URL,
-    VirtualAudioDriverHealth, VirtualDisplayDriverHealth, launch_elevated_host_driver_setup,
-    probe_driver_health, updater::open_url_in_browser,
+    VirtualAudioDriverHealth, VirtualAudioFamily, VirtualDisplayDriverHealth,
+    launch_elevated_host_driver_setup, probe_driver_health, updater::open_url_in_browser,
 };
 use nndesk_media::{
     has_audio_capture_endpoint, has_audio_playback_endpoint, has_paired_virtual_mic_endpoint,
 };
 use nndesk_protocol::HostPlatformCapabilities;
 use nndesk_ui::{
-    DriverReadiness, PeripheralDriverSnapshot, VirtualAudioDriverSummary,
+    DriverChoiceOption, DriverReadiness, PeripheralDriverSnapshot, VirtualAudioDriverSummary,
     VirtualDisplayDriverSummary,
 };
 
 use super::DesktopUiBridge;
 
-/// 纯函数：将底层 `DriverHealthReport` 映射为设置页展示所需的 `PeripheralDriverSnapshot`。
-///
-/// 设计取舍：保持纯数据转换无副作用，使 `PermissionRestricted` 映射为 `ActionAvailable`（便于引导一键修复），
-/// 并严格避免把未安装或单边声卡误标为 `Ready`。
+/// 纯函数：将底层 `DriverHealthReport` 按自动选择偏好映射为设置页展示所需的 `PeripheralDriverSnapshot`。
 pub fn map_driver_health_to_snapshot(report: &DriverHealthReport) -> PeripheralDriverSnapshot {
+    map_driver_health_to_snapshot_with_prefs(report, None, None)
+}
+
+/// 纯函数：结合用户选定的首选虚拟屏与首选虚拟声卡标识，将 `DriverHealthReport` 映射为 `PeripheralDriverSnapshot`。
+///
+/// 设计取舍：
+/// - 完整透传 `available_display_drivers` 与 `available_audio_drivers`，让「设置 → 驱动」下拉框直观展示本机全部可用驱动；
+/// - 即使已复用第三方驱动（如 UU/ToDesk）处于 `Ready` 态，仍保留官方下载入口与未激活的 Steam WHQL 启用能力，
+///   用户可随时安装/切换到官方推荐驱动；
+/// - 若用户曾指定的首选驱动当前已卸载或离线，自动平滑回退到首选可用驱动并在详情中如实提示，绝不阻塞使用。
+pub fn map_driver_health_to_snapshot_with_prefs(
+    report: &DriverHealthReport,
+    preferred_display: Option<&str>,
+    preferred_audio: Option<&str>,
+) -> PeripheralDriverSnapshot {
+    let pref_display = normalize_selector(preferred_display);
+    let pref_audio = normalize_selector(preferred_audio);
+
+    let display_options: Vec<DriverChoiceOption> = report
+        .available_display_drivers
+        .iter()
+        .map(|entry| DriverChoiceOption {
+            id: entry.id.clone(),
+            label: entry.display_name.clone(),
+            detail: entry.detail.clone().unwrap_or_else(|| {
+                if entry.ready {
+                    "已就绪".to_owned()
+                } else {
+                    "权限受限 · 需修复".to_owned()
+                }
+            }),
+            ready: entry.ready,
+        })
+        .collect();
+
     let virtual_display = match &report.virtual_display {
-        VirtualDisplayDriverHealth::Ready { driver_name } => VirtualDisplayDriverSummary {
-            readiness: DriverReadiness::Ready,
-            driver_label: driver_name.clone(),
-            detail: format!("已就绪 · {driver_name}"),
-            can_install_bundled: report.bundled_vdd_available,
-            download_url: None,
-        },
+        VirtualDisplayDriverHealth::Ready { driver_name } => {
+            let selected_ready = pref_display.and_then(|sel| {
+                display_options.iter().find(|opt| {
+                    opt.ready
+                        && (opt.id.eq_ignore_ascii_case(sel) || opt.label.eq_ignore_ascii_case(sel))
+                })
+            });
+            let (effective_label, detail) = if let Some(chosen) = selected_ready {
+                (chosen.label.clone(), format!("当前生效 · {}", chosen.label))
+            } else if pref_display.is_some() {
+                (
+                    driver_name.clone(),
+                    format!("原选驱动不可用，已自动回退 · {driver_name}"),
+                )
+            } else {
+                (driver_name.clone(), format!("已就绪 · {driver_name}"))
+            };
+            VirtualDisplayDriverSummary {
+                readiness: DriverReadiness::Ready,
+                driver_label: effective_label,
+                detail,
+                can_install_bundled: report.bundled_vdd_available,
+                download_url: Some(MTT_VDD_OFFICIAL_URL.to_owned()),
+                available_drivers: display_options,
+                managed_vdd_installed: report.managed_vdd_installed,
+            }
+        }
         VirtualDisplayDriverHealth::PermissionRestricted {
             driver_name,
             detail,
@@ -44,17 +96,21 @@ pub fn map_driver_health_to_snapshot(report: &DriverHealthReport) -> PeripheralD
             detail: detail.clone(),
             can_install_bundled: report.bundled_vdd_available,
             download_url: Some(MTT_VDD_OFFICIAL_URL.to_owned()),
+            available_drivers: display_options,
+            managed_vdd_installed: report.managed_vdd_installed,
         },
         VirtualDisplayDriverHealth::NotInstalled => VirtualDisplayDriverSummary {
             readiness: DriverReadiness::NeedsInstall,
             driver_label: String::new(),
             detail: if report.bundled_vdd_available {
-                "未安装 · 点击右侧可一键安装内置虚拟屏驱动".to_owned()
+                "未安装 · 可一键安装内置虚拟屏驱动，启用超级屏与无头远控".to_owned()
             } else {
-                "未安装 · 启用后可使用超级屏与无头远控".to_owned()
+                "未安装 · 安装后可使用超级屏与无头远控".to_owned()
             },
             can_install_bundled: report.bundled_vdd_available,
             download_url: Some(MTT_VDD_OFFICIAL_URL.to_owned()),
+            available_drivers: display_options,
+            managed_vdd_installed: report.managed_vdd_installed,
         },
         VirtualDisplayDriverHealth::UnsupportedPlatform { detail } => VirtualDisplayDriverSummary {
             readiness: DriverReadiness::Unsupported,
@@ -62,34 +118,92 @@ pub fn map_driver_health_to_snapshot(report: &DriverHealthReport) -> PeripheralD
             detail: detail.clone(),
             can_install_bundled: false,
             download_url: None,
+            available_drivers: Vec::new(),
+            managed_vdd_installed: false,
         },
     };
+
+    let audio_options: Vec<DriverChoiceOption> = report
+        .available_audio_drivers
+        .iter()
+        .map(|route| DriverChoiceOption {
+            id: route.capture_device_id.clone(),
+            label: format!(
+                "{} · {}",
+                route.family.display_name(),
+                route.capture_device_name
+            ),
+            detail: format!(
+                "注入 {} → 录音 {}",
+                route.render_device_name, route.capture_device_name
+            ),
+            ready: true,
+        })
+        .collect();
+    let has_steam_ready = report
+        .available_audio_drivers
+        .iter()
+        .any(|route| route.family == VirtualAudioFamily::SteamStreaming);
 
     let virtual_audio = match &report.virtual_audio {
         VirtualAudioDriverHealth::Ready {
             family_name,
             capture_device_name,
             ..
-        } => VirtualAudioDriverSummary {
-            readiness: DriverReadiness::Ready,
-            driver_label: family_name.clone(),
-            detail: format!("已就绪 · {family_name}（{capture_device_name}）"),
-            can_enable_steam_audio: false,
-            vb_cable_url: None,
-        },
+        } => {
+            let selected_route = pref_audio.and_then(|sel| {
+                report.available_audio_drivers.iter().find(|route| {
+                    route.capture_device_id.eq_ignore_ascii_case(sel)
+                        || route.capture_device_name.eq_ignore_ascii_case(sel)
+                        || route.render_device_id.eq_ignore_ascii_case(sel)
+                })
+            });
+            let (effective_label, detail) = if let Some(route) = selected_route {
+                (
+                    route.family.display_name().to_owned(),
+                    format!(
+                        "当前生效 · {}（{}）",
+                        route.family.display_name(),
+                        route.capture_device_name
+                    ),
+                )
+            } else if pref_audio.is_some() {
+                (
+                    family_name.clone(),
+                    format!("原选声卡已离线，已自动回退 · {family_name}（{capture_device_name}）"),
+                )
+            } else {
+                (
+                    family_name.clone(),
+                    format!("已就绪 · {family_name}（{capture_device_name}）"),
+                )
+            };
+            VirtualAudioDriverSummary {
+                readiness: DriverReadiness::Ready,
+                driver_label: effective_label,
+                detail,
+                can_enable_steam_audio: report.steam_audio_available && !has_steam_ready,
+                vb_cable_url: Some(VB_CABLE_OFFICIAL_URL.to_owned()),
+                available_drivers: audio_options,
+            }
+        }
         VirtualAudioDriverHealth::SteamDriverAvailable { .. } => VirtualAudioDriverSummary {
             readiness: DriverReadiness::ActionAvailable,
             driver_label: "Steam 虚拟声卡".to_owned(),
             detail: "检测到本机 Steam 驱动 · 可一键启用虚拟声卡".to_owned(),
             can_enable_steam_audio: true,
             vb_cable_url: Some(VB_CABLE_OFFICIAL_URL.to_owned()),
+            available_drivers: audio_options,
         },
         VirtualAudioDriverHealth::NotConfigured { download_url } => VirtualAudioDriverSummary {
             readiness: DriverReadiness::NeedsInstall,
             driver_label: String::new(),
             detail: "未配置 · 仅可使用扬声器对讲".to_owned(),
-            can_enable_steam_audio: false,
-            vb_cable_url: Some(download_url.clone()).filter(|url| !url.trim().is_empty()),
+            can_enable_steam_audio: report.steam_audio_available,
+            vb_cable_url: Some(download_url.clone())
+                .filter(|url| !url.trim().is_empty())
+                .or_else(|| Some(VB_CABLE_OFFICIAL_URL.to_owned())),
+            available_drivers: audio_options,
         },
         VirtualAudioDriverHealth::UnsupportedPlatform { detail } => VirtualAudioDriverSummary {
             readiness: DriverReadiness::Unsupported,
@@ -97,6 +211,7 @@ pub fn map_driver_health_to_snapshot(report: &DriverHealthReport) -> PeripheralD
             detail: detail.clone(),
             can_enable_steam_audio: false,
             vb_cable_url: None,
+            available_drivers: Vec::new(),
         },
     };
 
@@ -106,6 +221,12 @@ pub fn map_driver_health_to_snapshot(report: &DriverHealthReport) -> PeripheralD
         busy_action: None,
         last_error: None,
     }
+}
+
+/// 归一化驱动选择器字符串，忽略空串及 `"auto"`。
+fn normalize_selector(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
 }
 
 /// 纯函数：将最新驱动健康探测结果实时同步至宿主机 `HostPlatformCapabilities`，确保免重启即刻生效。
@@ -160,7 +281,17 @@ impl DesktopUiBridge {
         &self,
     ) -> Result<PeripheralDriverSnapshot, String> {
         let report = probe_driver_health();
-        let snapshot = map_driver_health_to_snapshot(&report);
+        let prefs = self.runtime.prefs.ui_preferences();
+        let snapshot = map_driver_health_to_snapshot_with_prefs(
+            &report,
+            prefs.preferred_virtual_display_driver.as_deref(),
+            prefs.preferred_virtual_audio_driver.as_deref(),
+        );
+        *self
+            .runtime
+            .cached_driver_report
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(report.clone());
         *self
             .runtime
             .cached_peripheral_drivers

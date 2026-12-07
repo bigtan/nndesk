@@ -337,7 +337,7 @@ pub fn render_display_submenu(
     } else {
         let badge = vd_cap.badge_or_default();
         let reason = vd_cap.disabled_reason.unwrap_or_else(|| {
-            "远端尚未安装虚拟屏驱动，请在被控端「设置 → 常规 → 虚拟外设与驱动」一键安装".to_owned()
+            "远端尚未安装虚拟屏驱动，请在被控端「设置 → 驱动」一键安装".to_owned()
         });
         panel = panel.child(submenu_option_row_disabled_with_badge(
             "sub-vd-enable",

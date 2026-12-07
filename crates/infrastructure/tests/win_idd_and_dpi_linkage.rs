@@ -29,9 +29,10 @@ use nndesk_infrastructure::{
     encode_parsec_remove_buffer, find_bundled_vdd_dir_near, find_oem_inf_in_pnputil_enum,
     find_steam_audio_driver_infs_in, find_steam_audio_driver_infs_in_roots, is_valid_inf_filename,
     is_valid_oem_inf_name, parse_inf_catalog_filename, parse_inf_root_hardware_id,
-    parse_published_oem_inf, recommended_dpi_for_resolution, render_mtt_vdd_settings_xml,
-    requires_virtual_display_fallback, resolve_host_exe_path_from, select_closest_physical_mode,
-    select_preferred_encode_gpu, summarize_driver_health, virtual_display_state_path,
+    parse_published_oem_inf, rank_usable_virtual_adapters_with_preference,
+    recommended_dpi_for_resolution, render_mtt_vdd_settings_xml, requires_virtual_display_fallback,
+    resolve_host_exe_path_from, select_closest_physical_mode, select_preferred_encode_gpu,
+    summarize_driver_health, virtual_display_state_path,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -757,5 +758,116 @@ DriverVer = 12/03/2026,26.12.3.103
             "RELOAD_DRIVER".to_owned(),
         ]
     );
+    Ok(())
+}
+
+/// 根因回归：验证 `IddDriverController` 首选驱动优先路由、失效平滑回退、混合协议下 MttVDD 屏数精确计数，
+/// 以及 `summarize_driver_health` 多驱动全量枚举（含第三方声卡已就绪时仍上报 Steam WHQL 可启用）。
+#[test]
+fn idd_controller_honors_preferred_driver_mixed_slot_count_and_full_driver_list() -> TestResult {
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    *transport.parsec_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+
+    // 1. 首选 parsec_vdd 时，即使 MttVDD 也在可用态，槽位 0 优先走 Parsec VDD
+    ctrl.set_preferred_driver(Some("parsec_vdd".to_owned()));
+    let (proto0, _) = ctrl
+        .plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .map_err(|d| d.message)?;
+    assert_eq!(proto0, IddDriverProtocol::ParsecVdd);
+
+    // 2. 切换首选 mtt_vdd 后再挂载槽位 1：MttVDD 屏数必须只计 MttVDD 自身槽位（count=1），而非包含 Parsec 的总数 2！
+    ctrl.set_preferred_driver(Some("mtt_vdd".to_owned()));
+    let (proto1, _) = ctrl
+        .plug_in_slot(1, 2560, 1440, 144, VirtualDisplayMountMode::Extended)
+        .map_err(|d| d.message)?;
+    assert_eq!(proto1, IddDriverProtocol::MttVdd);
+    assert!(
+        transport
+            .events()
+            .iter()
+            .any(|ev| ev.starts_with("mtt:count=1:")),
+        "混合协议下 MttVDD 屏数应仅计自身槽位 count=1，实际事件：{:?}",
+        transport.events()
+    );
+
+    // 3. 当首选驱动不可用时平滑回退到其余可用协议，不阻断建屏
+    ctrl.unplug_slot(0)?;
+    ctrl.unplug_slot(1)?;
+    *transport.parsec_mode.lock().unwrap() = MockDriverBehavior::Unavailable;
+    ctrl.set_preferred_driver(Some("parsec_vdd".to_owned()));
+    let (fallback_proto, _) = ctrl
+        .plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .map_err(|d| d.message)?;
+    assert_eq!(fallback_proto, IddDriverProtocol::MttVdd);
+    ctrl.unplug_slot(0)?;
+
+    // 4. 适配器排序尊重首选虚拟屏驱动
+    let adapters = vec![
+        DisplayAdapterInfo {
+            device_name: r"\\.\DISPLAY2".to_owned(),
+            device_string: "Virtual Display Driver (MttVDD)".to_owned(),
+            device_id: r"Root\MttVDD".to_owned(),
+            active: false,
+            primary: false,
+            mirroring_driver: false,
+            detected_virtual_driver: None,
+        },
+        DisplayAdapterInfo {
+            device_name: r"\\.\DISPLAY3".to_owned(),
+            device_string: "Parsec Virtual Display Adapter".to_owned(),
+            device_id: r"Root\ParsecVDA".to_owned(),
+            active: false,
+            primary: false,
+            mirroring_driver: false,
+            detected_virtual_driver: None,
+        },
+    ];
+    let ranked =
+        rank_usable_virtual_adapters_with_preference(&adapters, |_| true, Some("parsec_vdd"));
+    assert_eq!(ranked[0].1.device_name, r"\\.\DISPLAY3");
+
+    // 5. 多驱动共存汇总：同时保留 MttVDD（权限受限）+ Parsec（就绪）+ 双成对虚拟声卡 + Steam WHQL 可启用标记
+    let multi = summarize_driver_health(DriverHealthProbeInputs {
+        online_interfaces: OnlineIddInterfaces {
+            mtt_vdd_pipe_online: true,
+            mtt_vdd_pipe_access_denied: true,
+            parsec_vdd_online: true,
+            ..Default::default()
+        },
+        usable_display_drivers: vec![(
+            "gameviewer_vdd".to_owned(),
+            "GameViewer / UU Remote Virtual Display".to_owned(),
+        )],
+        available_paired_virtual_mics: vec![
+            PairedVirtualMicRoute {
+                family: VirtualAudioFamily::UuRemote,
+                render_device_id: "{uu-r}".to_owned(),
+                render_device_name: "扬声器 (UU远程虚拟音频设备)".to_owned(),
+                capture_device_id: "{uu-c}".to_owned(),
+                capture_device_name: "麦克风阵列 (UU远程虚拟音频设备)".to_owned(),
+            },
+            PairedVirtualMicRoute {
+                family: VirtualAudioFamily::ToDesk,
+                render_device_id: "{td-r}".to_owned(),
+                render_device_name: "扬声器 (ToDesk Virtual Audio)".to_owned(),
+                capture_device_id: "{td-c}".to_owned(),
+                capture_device_name: "麦克风 (ToDesk Virtual Audio)".to_owned(),
+            },
+        ],
+        steam_audio_infs: vec![std::path::PathBuf::from(
+            r"C:\Program Files (x86)\Common Files\Steam\drivers\Windows10\x64\SteamStreamingMicrophone.inf",
+        )],
+        ..Default::default()
+    });
+    assert_eq!(multi.available_display_drivers.len(), 3);
+    assert!(!multi.available_display_drivers[0].ready);
+    assert_eq!(multi.available_display_drivers[0].id, "mtt_vdd");
+    assert!(multi.available_display_drivers[1].ready);
+    assert_eq!(multi.available_display_drivers[1].id, "parsec_vdd");
+    assert_eq!(multi.available_display_drivers[2].id, "gameviewer_vdd");
+    assert_eq!(multi.available_audio_drivers.len(), 2);
+    assert!(multi.steam_audio_available);
     Ok(())
 }

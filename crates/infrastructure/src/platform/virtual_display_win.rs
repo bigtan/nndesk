@@ -33,6 +33,7 @@ use crate::{
     error::InfraError,
     platform::virtual_display::{
         DisplayAdapterInfo, DisplayTopologySnapshot, rank_usable_virtual_adapters,
+        rank_usable_virtual_adapters_with_preference,
     },
 };
 
@@ -397,9 +398,13 @@ pub(crate) fn apply_in_memory_display_mode(
 }
 
 /// 在 IddCx 驱动完成管道/IOCTL 插屏握手后，有界等待 Windows PnP 将新虚拟屏挂载到桌面并返回该适配器。
+///
+/// 根因修复：接收刚完成插屏握手的协议标识 `preferred_selector`，优先匹配对应协议族的新适配器，
+/// 避免多套虚拟屏驱动并存时把其他驱动的既有空闲适配器错配到本次插屏槽位。
 #[cfg(windows)]
 pub(crate) fn wait_for_plugged_virtual_adapter(
     previously_claimed: &[String],
+    preferred_selector: Option<&str>,
     timeout: Duration,
 ) -> Result<DisplayAdapterInfo, InfraError> {
     use windows::Win32::{
@@ -412,7 +417,11 @@ pub(crate) fn wait_for_plugged_virtual_adapter(
     let wait_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok() };
     let res = loop {
         let adapters = enumerate_host_display_adapters()?;
-        let usable = rank_usable_virtual_adapters(&adapters, is_windows_virtual_adapter_usable);
+        let usable = rank_usable_virtual_adapters_with_preference(
+            &adapters,
+            is_windows_virtual_adapter_usable,
+            preferred_selector,
+        );
         if let Some((_, found)) = usable.into_iter().find(|(_, item)| {
             !previously_claimed
                 .iter()
@@ -443,6 +452,7 @@ pub(crate) fn wait_for_plugged_virtual_adapter(
 #[cfg(not(windows))]
 pub(crate) fn wait_for_plugged_virtual_adapter(
     _previously_claimed: &[String],
+    _preferred_selector: Option<&str>,
     _timeout: Duration,
 ) -> Result<DisplayAdapterInfo, InfraError> {
     Err(InfraError::VirtualDisplay {

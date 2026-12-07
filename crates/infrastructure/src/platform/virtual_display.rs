@@ -16,7 +16,8 @@ pub use crate::platform::{
         compute_primary_switch_shifts, device_name_from_token, format_disp_change_error,
         is_device_currently_attached, is_virtual_topology_entry, plan_primary_detach_promotion,
         plan_topology_restore, probe_from_adapters, rank_usable_virtual_adapters,
-        select_best_display_mode, slot_from_token, virtual_display_state_path,
+        rank_usable_virtual_adapters_with_preference, select_best_display_mode, slot_from_token,
+        virtual_display_state_path,
     },
     virtual_display_win::{
         OnlineIddInterfaces, evaluate_virtual_display_capability, probe_online_idd_interfaces,
@@ -62,6 +63,53 @@ impl VirtualDisplayDriverKind {
             Self::ParsecVdd => "Parsec Virtual Display Adapter",
             Self::OrayVdd => "Oray / ToDesk Virtual Display",
             Self::ThirdPartyVirtualDisplay => "第三方虚拟显示器驱动 (Amyuni/Spacedesk)",
+        }
+    }
+
+    /// 返回跨持久化与 UI 下拉选择器通用的稳定驱动家族标识。
+    pub const fn stable_id(self) -> &'static str {
+        match self {
+            Self::NndeskIdd => "nndesk_idd",
+            Self::SudoVda => "sudo_vda",
+            Self::IddSampleOrMttVdd => "mtt_vdd",
+            Self::ParsecVdd => "parsec_vdd",
+            Self::GameViewerVdd => "gameviewer_vdd",
+            Self::OrayVdd => "oray_vdd",
+            Self::ThirdPartyVirtualDisplay => "third_party_vdd",
+        }
+    }
+
+    /// 判断当前驱动家族是否匹配给定选择器（支持稳定 ID、协议 ID 或中英文展示名关键字）。
+    pub fn matches_selector(self, selector: &str) -> bool {
+        let lower = selector.trim().to_ascii_lowercase();
+        if lower.is_empty() || lower == "auto" {
+            return false;
+        }
+        if self.stable_id() == lower
+            || self.display_name().to_ascii_lowercase().contains(&lower)
+            || lower.contains(&self.display_name().to_ascii_lowercase())
+        {
+            return true;
+        }
+        match self {
+            Self::NndeskIdd => lower.contains("nndesk"),
+            Self::SudoVda => lower.contains("sudo"),
+            Self::IddSampleOrMttVdd => {
+                lower.contains("mtt")
+                    || lower.contains("iddsample")
+                    || lower.contains("mikethetech")
+            }
+            Self::ParsecVdd => lower.contains("parsec"),
+            Self::GameViewerVdd => lower.contains("gameviewer") || lower.contains("uu"),
+            Self::OrayVdd => {
+                lower.contains("oray") || lower.contains("todesk") || lower.contains("sunlogin")
+            }
+            Self::ThirdPartyVirtualDisplay => {
+                lower == "amyuni_usbmmidd_v2"
+                    || lower.contains("amyuni")
+                    || lower.contains("usbmmidd")
+                    || lower.contains("spacedesk")
+            }
         }
     }
 
@@ -259,6 +307,9 @@ pub trait VirtualDisplayDriverBackend: Send + Sync {
     fn unplug_persisted_idd_slots(&self, _slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
         Ok(())
     }
+
+    /// 设置用户首选虚拟显示器驱动标识（`None` 或 `"auto"` 表示自动选择，默认无操作）。
+    fn set_preferred_driver(&self, _preferred: Option<String>) {}
 }
 
 /// 基于真实 Windows IddCx 管道/IOCTL 握手 + 内存态 CCD/GDI (`dwFlags = 0`) 的生产后端。
@@ -343,7 +394,11 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
             mode,
         ) {
             Ok((protocol, driver_index)) => {
-                match wait_for_plugged_virtual_adapter(claimed_devices, IDD_ARRIVAL_TIMEOUT) {
+                match wait_for_plugged_virtual_adapter(
+                    claimed_devices,
+                    Some(protocol.stable_id()),
+                    IDD_ARRIVAL_TIMEOUT,
+                ) {
                     Ok(adapter) => {
                         let snapshot = self.capture_topology_snapshot()?;
                         if let Err(err) = activate_windows_virtual_adapter(
@@ -385,15 +440,19 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         };
 
         let adapters = self.enumerate_adapters()?;
-        let usable: Vec<_> =
-            rank_usable_virtual_adapters(&adapters, is_windows_virtual_adapter_usable)
-                .into_iter()
-                .filter(|(_, item)| {
-                    !claimed_devices
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(&item.device_name))
-                })
-                .collect();
+        let preferred_driver = self.idd_controller.preferred_driver();
+        let usable: Vec<_> = rank_usable_virtual_adapters_with_preference(
+            &adapters,
+            is_windows_virtual_adapter_usable,
+            preferred_driver.as_deref(),
+        )
+        .into_iter()
+        .filter(|(_, item)| {
+            !claimed_devices
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&item.device_name))
+        })
+        .collect();
         if usable.is_empty() {
             if let Some(diag) = plugged_diag {
                 return Err(diag.into_infra_error());
@@ -454,6 +513,10 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
 
     fn unplug_persisted_idd_slots(&self, slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
         self.idd_controller.unplug_persisted_slots(slots)
+    }
+
+    fn set_preferred_driver(&self, preferred: Option<String>) {
+        self.idd_controller.set_preferred_driver(preferred);
     }
 }
 

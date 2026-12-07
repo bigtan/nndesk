@@ -72,12 +72,17 @@ impl MainConsoleView {
                 && self.peripheral_drivers.last_error.is_some()
                 && next_drivers.virtual_display == self.peripheral_drivers.virtual_display
                 && next_drivers.virtual_audio == self.peripheral_drivers.virtual_audio;
+            let changed = next_drivers.virtual_display != self.peripheral_drivers.virtual_display
+                || next_drivers.virtual_audio != self.peripheral_drivers.virtual_audio;
             if preserve_error {
                 let prev_err = self.peripheral_drivers.last_error.take();
                 self.peripheral_drivers = next_drivers;
                 self.peripheral_drivers.last_error = prev_err;
             } else {
                 self.peripheral_drivers = next_drivers;
+            }
+            if changed {
+                self.driver_selects_dirty = true;
             }
         }
         if let ConsoleNav::Device(id) = self.active_nav
@@ -139,6 +144,7 @@ impl MainConsoleView {
             self.permission_state = self.bridge.platform_permission_state();
         } else if nav == ConsoleNav::Settings && self.peripheral_driver_busy.is_none() {
             self.peripheral_drivers = self.bridge.peripheral_driver_snapshot();
+            self.driver_selects_dirty = true;
         }
         self.device_menu_open = false;
         self.more_actions_open = false;
@@ -177,7 +183,7 @@ impl MainConsoleView {
         }
     }
 
-    /// 侧栏底部唯一设置入口切换：非设置页时进入 5 分页设置并同步更新状态快照，已在设置页时切回先前页面。
+    /// 侧栏底部唯一设置入口切换：非设置页时进入 6 分页设置并同步更新状态快照，已在设置页时切回先前页面。
     pub(crate) fn toggle_settings_nav(&mut self, cx: &mut Context<Self>) {
         if self.active_nav == ConsoleNav::Settings {
             let fallback = self.resolve_fallback_nav();
@@ -186,6 +192,7 @@ impl MainConsoleView {
             self.update_status = self.bridge.update_status();
             if self.peripheral_driver_busy.is_none() {
                 self.peripheral_drivers = self.bridge.peripheral_driver_snapshot();
+                self.driver_selects_dirty = true;
             }
             self.select_nav(ConsoleNav::Settings, cx);
         }

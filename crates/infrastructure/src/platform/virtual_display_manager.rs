@@ -95,6 +95,11 @@ impl SystemVirtualDisplayPort {
         }
     }
 
+    /// 设置用户首选虚拟显示器驱动标识（`None` 或 `"auto"` 表示自动选择，热更新免重启生效）。
+    pub fn set_preferred_driver(&self, preferred: Option<String>) {
+        self.backend.set_preferred_driver(preferred);
+    }
+
     /// 执行只读显示适配器探测。
     pub fn probe(&self) -> Result<VirtualDisplayProbeReport, AppError> {
         let adapters = self.backend.enumerate_adapters()?;

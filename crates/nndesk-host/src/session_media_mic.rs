@@ -27,7 +27,8 @@ use crate::{
 };
 
 /// 被控端缺少成对虚拟声卡时回传主控端的权威引导文案（严禁静默降级物理音箱公放）。
-pub(crate) const MISSING_PAIRED_VIRTUAL_MIC_DETAIL: &str = "被控端未配置成对虚拟声卡（可在被控端「设置 → 常规 → 虚拟外设与驱动」启用 Steam 虚拟声卡或安装 VB-Cable）";
+pub(crate) const MISSING_PAIRED_VIRTUAL_MIC_DETAIL: &str =
+    "被控端未配置成对虚拟声卡（可在被控端「设置 → 驱动」启用 Steam 虚拟声卡或安装 VB-Cable）";
 
 /// 会话断开后的反向语音串行清理核心：
 /// 1. 第一时间取消会话令牌，阻断任何刚完成阻塞打开的语音异步任务写回状态；

@@ -59,6 +59,40 @@ pub enum IddDriverProtocol {
     PreAttachedIdd,
 }
 
+impl IddDriverProtocol {
+    /// 返回跨配置持久化与 UI 下拉选择器通用的稳定协议标识。
+    pub const fn stable_id(self) -> &'static str {
+        match self {
+            Self::MttVdd => "mtt_vdd",
+            Self::ParsecVdd => "parsec_vdd",
+            Self::AmyuniUsbmmiddV2 => "amyuni_usbmmidd_v2",
+            Self::PreAttachedIdd => "pre_attached_idd",
+        }
+    }
+
+    /// 将用户选择的驱动标识或展示名解析为对应的主动 IddCx 协议（不匹配则返回 `None`）。
+    pub fn from_selector(selector: &str) -> Option<Self> {
+        let lower = selector.trim().to_ascii_lowercase();
+        if lower.is_empty() || lower == "auto" {
+            return None;
+        }
+        if lower == "mtt_vdd"
+            || lower.contains("mttvdd")
+            || lower.contains("iddsample")
+            || lower.contains("mikethetech")
+        {
+            return Some(Self::MttVdd);
+        }
+        if lower == "parsec_vdd" || lower.contains("parsec") {
+            return Some(Self::ParsecVdd);
+        }
+        if lower == "amyuni_usbmmidd_v2" || lower.contains("amyuni") || lower.contains("usbmmidd") {
+            return Some(Self::AmyuniUsbmmiddV2);
+        }
+        None
+    }
+}
+
 /// 结构化虚拟显示器故障诊断分类。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum VirtualDisplayDiagKind {
@@ -236,6 +270,7 @@ pub struct IddDriverController {
 struct ControllerInner {
     active_slots: Vec<PluggedIddSlot>,
     parsec_keepalive: Option<ParsecKeepaliveHandle>,
+    preferred_driver: Option<String>,
 }
 
 impl Default for IddDriverController {
@@ -258,7 +293,30 @@ impl IddDriverController {
         }
     }
 
-    /// 按优先级（`MttVDD -> Parsec VDD -> Amyuni usbmmidd_v2`）为指定 `slot` 执行真实插屏握手。
+    /// 设置用户首选的虚拟显示器驱动标识（`None` 或 `"auto"` 表示按默认优先级自动选择）。
+    pub fn set_preferred_driver(&self, preferred: Option<String>) {
+        let normalized = preferred
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+        if let Ok(mut guard) = self.state.lock() {
+            guard.preferred_driver = normalized;
+        }
+    }
+
+    /// 读取当前生效的用户首选虚拟显示器驱动标识（`None` 表示自动选择）。
+    pub fn preferred_driver(&self) -> Option<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.preferred_driver.clone())
+    }
+
+    /// 按用户首选驱动优先、其余协议优雅回退（默认 `MttVDD -> Parsec VDD -> Amyuni usbmmidd_v2`）为指定 `slot` 执行真实插屏握手。
+    ///
+    /// 根因修复：
+    /// - `target_mtt_count` 仅统计当前已挂载的 `IddDriverProtocol::MttVdd` 槽位数 + 1（与 `unplug_slot` 严格对称），
+    ///   根治混合协议挂载时把 Parsec/Amyuni 槽位计入 MttVDD 屏数导致多屏冗余 Bug；
+    /// - 尊重 `preferred_driver` 顺序：优先尝试用户选定驱动，若该驱动已被卸载或离线则平滑回退到其他可用协议。
     pub fn plug_in_slot(
         &self,
         slot: u8,
@@ -276,78 +334,111 @@ impl IddDriverController {
             return Ok((existing.protocol, existing.driver_index));
         }
 
-        let target_mtt_count =
-            u8::try_from(guard.active_slots.len().saturating_add(1)).unwrap_or(1);
+        let target_mtt_count = u8::try_from(
+            guard
+                .active_slots
+                .iter()
+                .filter(|item| item.protocol == IddDriverProtocol::MttVdd)
+                .count()
+                .saturating_add(1),
+        )
+        .unwrap_or(1);
         let encode_gpu = self.transport.probe_encode_gpu();
         let mut elevation_denied: Option<String> = None;
 
-        match self.transport.mtt_set_display_count(
-            target_mtt_count,
-            encode_gpu.as_ref(),
-            Some((width, height, refresh_hz)),
-        ) {
-            Ok(()) => {
-                let idx = u16::from(slot);
-                guard.active_slots.push(PluggedIddSlot {
-                    slot,
-                    protocol: IddDriverProtocol::MttVdd,
-                    driver_index: idx,
-                    device_name: String::new(),
-                    mode,
-                });
-                return Ok((IddDriverProtocol::MttVdd, idx));
-            }
-            Err(MttVddOpError::ElevationRequired(reason)) => elevation_denied = Some(reason),
-            Err(_) => {}
+        let mut protocol_order = vec![
+            IddDriverProtocol::MttVdd,
+            IddDriverProtocol::ParsecVdd,
+            IddDriverProtocol::AmyuniUsbmmiddV2,
+        ];
+        if let Some(preferred) = guard
+            .preferred_driver
+            .as_deref()
+            .and_then(IddDriverProtocol::from_selector)
+            && let Some(pos) = protocol_order.iter().position(|p| *p == preferred)
+        {
+            let chosen = protocol_order.remove(pos);
+            protocol_order.insert(0, chosen);
         }
 
-        match self.transport.parsec_add_display() {
-            Ok(driver_index) => {
-                if guard.parsec_keepalive.is_none() {
-                    match ParsecKeepaliveHandle::spawn(Arc::clone(&self.transport)) {
-                        Ok(hb) => guard.parsec_keepalive = Some(hb),
-                        Err(err) => {
-                            let _ = self.transport.parsec_remove_display(driver_index);
-                            return Err(VirtualDisplayDiagnostic {
-                                kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
-                                message: format!("Parsec VDD 100ms 保活线程启动失败：{err}"),
-                                user_action_hint: "请检查系统线程资源或改用 WHQL MttVDD 驱动"
-                                    .to_owned(),
+        for protocol in protocol_order {
+            match protocol {
+                IddDriverProtocol::MttVdd => {
+                    match self.transport.mtt_set_display_count(
+                        target_mtt_count,
+                        encode_gpu.as_ref(),
+                        Some((width, height, refresh_hz)),
+                    ) {
+                        Ok(()) => {
+                            let idx = u16::from(slot);
+                            guard.active_slots.push(PluggedIddSlot {
+                                slot,
+                                protocol: IddDriverProtocol::MttVdd,
+                                driver_index: idx,
+                                device_name: String::new(),
+                                mode,
                             });
+                            return Ok((IddDriverProtocol::MttVdd, idx));
                         }
+                        Err(MttVddOpError::ElevationRequired(reason)) => {
+                            elevation_denied.get_or_insert(reason);
+                        }
+                        Err(_) => {}
                     }
                 }
-                guard.active_slots.push(PluggedIddSlot {
-                    slot,
-                    protocol: IddDriverProtocol::ParsecVdd,
-                    driver_index,
-                    device_name: String::new(),
-                    mode,
-                });
-                return Ok((IddDriverProtocol::ParsecVdd, driver_index));
+                IddDriverProtocol::ParsecVdd => match self.transport.parsec_add_display() {
+                    Ok(driver_index) => {
+                        if guard.parsec_keepalive.is_none() {
+                            match ParsecKeepaliveHandle::spawn(Arc::clone(&self.transport)) {
+                                Ok(hb) => guard.parsec_keepalive = Some(hb),
+                                Err(err) => {
+                                    let _ = self.transport.parsec_remove_display(driver_index);
+                                    return Err(VirtualDisplayDiagnostic {
+                                        kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
+                                        message: format!(
+                                            "Parsec VDD 100ms 保活线程启动失败：{err}"
+                                        ),
+                                        user_action_hint:
+                                            "请检查系统线程资源或改用 WHQL MttVDD 驱动".to_owned(),
+                                    });
+                                }
+                            }
+                        }
+                        guard.active_slots.push(PluggedIddSlot {
+                            slot,
+                            protocol: IddDriverProtocol::ParsecVdd,
+                            driver_index,
+                            device_name: String::new(),
+                            mode,
+                        });
+                        return Ok((IddDriverProtocol::ParsecVdd, driver_index));
+                    }
+                    Err(diag) if diag.kind == VirtualDisplayDiagKind::ElevationRequired => {
+                        elevation_denied.get_or_insert(diag.message);
+                    }
+                    Err(_) => {}
+                },
+                IddDriverProtocol::AmyuniUsbmmiddV2 => {
+                    match self.transport.amyuni_set_slot(slot, true) {
+                        Ok(()) => {
+                            let idx = u16::from(slot);
+                            guard.active_slots.push(PluggedIddSlot {
+                                slot,
+                                protocol: IddDriverProtocol::AmyuniUsbmmiddV2,
+                                driver_index: idx,
+                                device_name: String::new(),
+                                mode,
+                            });
+                            return Ok((IddDriverProtocol::AmyuniUsbmmiddV2, idx));
+                        }
+                        Err(diag) if diag.kind == VirtualDisplayDiagKind::ElevationRequired => {
+                            elevation_denied.get_or_insert(diag.message);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                IddDriverProtocol::PreAttachedIdd => {}
             }
-            Err(diag) if diag.kind == VirtualDisplayDiagKind::ElevationRequired => {
-                elevation_denied.get_or_insert(diag.message);
-            }
-            Err(_) => {}
-        }
-
-        match self.transport.amyuni_set_slot(slot, true) {
-            Ok(()) => {
-                let idx = u16::from(slot);
-                guard.active_slots.push(PluggedIddSlot {
-                    slot,
-                    protocol: IddDriverProtocol::AmyuniUsbmmiddV2,
-                    driver_index: idx,
-                    device_name: String::new(),
-                    mode,
-                });
-                return Ok((IddDriverProtocol::AmyuniUsbmmiddV2, idx));
-            }
-            Err(diag) if diag.kind == VirtualDisplayDiagKind::ElevationRequired => {
-                elevation_denied.get_or_insert(diag.message);
-            }
-            Err(_) => {}
         }
 
         if let Some(reason) = elevation_denied {

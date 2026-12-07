@@ -31,10 +31,11 @@ mod types;
 pub use memory::InMemoryUiBridge;
 pub use session::{AudioDeviceItem, SessionCommandBridge};
 pub use types::{
-    AccountSessionSnapshot, AssistAuthMode, DriverReadiness, FsDirectoryListing,
-    IncomingControllerSession, LocalNodeStatus, PeripheralDriverSnapshot, PortForwardRuleView,
-    ServerProbeResult, SessionLaunchRequest, SystemControlAck, TransferProgressItem,
-    UiExtraPreferences, VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
+    AccountSessionSnapshot, AssistAuthMode, DriverChoiceOption, DriverReadiness,
+    FsDirectoryListing, IncomingControllerSession, LocalNodeStatus, PeripheralDriverSnapshot,
+    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, SystemControlAck,
+    TransferProgressItem, UiExtraPreferences, VirtualAudioDriverSummary,
+    VirtualDisplayDriverSummary,
 };
 
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。

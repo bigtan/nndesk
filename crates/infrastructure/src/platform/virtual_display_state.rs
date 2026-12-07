@@ -219,11 +219,27 @@ pub fn probe_from_adapters(adapters: &[DisplayAdapterInfo]) -> VirtualDisplayPro
 /// 筛选当前可用的虚拟显示器候选适配器并按驱动优先级排序，自动过滤镜像驱动与未插屏零模式空壳适配器。
 pub fn rank_usable_virtual_adapters<F>(
     adapters: &[DisplayAdapterInfo],
-    mut is_usable: F,
+    is_usable: F,
 ) -> Vec<(usize, DisplayAdapterInfo)>
 where
     F: FnMut(&DisplayAdapterInfo) -> bool,
 {
+    rank_usable_virtual_adapters_with_preference(adapters, is_usable, None)
+}
+
+/// 筛选当前可用的虚拟显示器候选适配器，优先将命中 `preferred_selector`（稳定 ID 或展示名关键字）的驱动置顶，
+/// 其余适配器保持既有优先级排序；若首选驱动未命中则无缝回落默认排序，保障绝不因偏好失效阻断建屏。
+pub fn rank_usable_virtual_adapters_with_preference<F>(
+    adapters: &[DisplayAdapterInfo],
+    mut is_usable: F,
+    preferred_selector: Option<&str>,
+) -> Vec<(usize, DisplayAdapterInfo)>
+where
+    F: FnMut(&DisplayAdapterInfo) -> bool,
+{
+    let normalized_pref = preferred_selector
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
     let mut candidates: Vec<(usize, VirtualDisplayDriverKind, DisplayAdapterInfo)> = adapters
         .iter()
         .enumerate()
@@ -244,9 +260,13 @@ where
         .collect();
 
     candidates.sort_by(|(_, kind_a, a), (_, kind_b, b)| {
-        kind_a
-            .priority_rank()
-            .cmp(&kind_b.priority_rank())
+        let pref_penalty_a =
+            u8::from(normalized_pref.is_some_and(|sel| !kind_a.matches_selector(sel)));
+        let pref_penalty_b =
+            u8::from(normalized_pref.is_some_and(|sel| !kind_b.matches_selector(sel)));
+        pref_penalty_a
+            .cmp(&pref_penalty_b)
+            .then_with(|| kind_a.priority_rank().cmp(&kind_b.priority_rank()))
             .then_with(|| (!a.active).cmp(&(!b.active)))
             .then_with(|| {
                 a.device_name

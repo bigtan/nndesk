@@ -17,9 +17,10 @@ use nndesk_domain::{
 use uuid::Uuid;
 
 use super::{
-    AccountSessionSnapshot, DriverReadiness, FsDirectoryListing, IncomingControllerSession,
-    InstalledAppDescriptor, LocalNodeStatus, PeripheralDriverSnapshot, PortForwardRuleView,
-    ServerProbeResult, SessionLaunchRequest, TransferProgressItem, UiAppBridge, UiExtraPreferences,
+    AccountSessionSnapshot, DriverChoiceOption, DriverReadiness, FsDirectoryListing,
+    IncomingControllerSession, InstalledAppDescriptor, LocalNodeStatus, PeripheralDriverSnapshot,
+    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, TransferProgressItem,
+    UiAppBridge, UiExtraPreferences,
 };
 
 #[path = "bridge_memory_ext.rs"]
@@ -502,7 +503,31 @@ impl UiAppBridge for InMemoryUiBridge {
             guard.peripheral_drivers.virtual_display.driver_label = "MttVDD".to_owned();
             guard.peripheral_drivers.virtual_display.detail = "已就绪 · MttVDD".to_owned();
             guard.peripheral_drivers.virtual_display.can_install_bundled = false;
-            guard.peripheral_drivers.virtual_display.download_url = None;
+            guard
+                .peripheral_drivers
+                .virtual_display
+                .managed_vdd_installed = true;
+            if !guard
+                .peripheral_drivers
+                .virtual_display
+                .available_drivers
+                .iter()
+                .any(|item| item.id == "mtt_vdd")
+            {
+                guard
+                    .peripheral_drivers
+                    .virtual_display
+                    .available_drivers
+                    .insert(
+                        0,
+                        DriverChoiceOption {
+                            id: "mtt_vdd".to_owned(),
+                            label: "Virtual Display Driver (MttVDD)".to_owned(),
+                            detail: "支持动态插拔与高刷虚拟屏".to_owned(),
+                            ready: true,
+                        },
+                    );
+            }
             guard.peripheral_drivers.last_error = None;
             Ok("虚拟显示器驱动已安装就绪".to_owned())
         })
@@ -526,6 +551,27 @@ impl UiAppBridge for InMemoryUiBridge {
                 .peripheral_drivers
                 .virtual_audio
                 .can_enable_steam_audio = false;
+            if !guard
+                .peripheral_drivers
+                .virtual_audio
+                .available_drivers
+                .iter()
+                .any(|item| item.id == "steam_streaming")
+            {
+                guard
+                    .peripheral_drivers
+                    .virtual_audio
+                    .available_drivers
+                    .insert(
+                        0,
+                        DriverChoiceOption {
+                            id: "steam_streaming".to_owned(),
+                            label: "Steam 虚拟声卡 · Steam Streaming Microphone".to_owned(),
+                            detail: "Steam Streaming Microphone".to_owned(),
+                            ready: true,
+                        },
+                    );
+            }
             guard.peripheral_drivers.last_error = None;
             Ok("Steam 虚拟声卡已启用就绪".to_owned())
         })

@@ -183,6 +183,34 @@ impl DesktopRuntime {
         self.allow_file_transfer.store(allow, Ordering::Relaxed);
     }
 
+    /// 热更新宿主机默认首选虚拟显示器与虚拟麦克风驱动偏好，并即时重算内存驱动摘要快照（免重启生效）。
+    pub fn apply_preferred_drivers(
+        &self,
+        preferred_display: Option<String>,
+        preferred_audio: Option<String>,
+    ) {
+        self.virtual_display
+            .set_preferred_driver(preferred_display.clone());
+        self.host_service
+            .set_preferred_virtual_mic(preferred_audio.clone());
+        if let Some(report) = self
+            .cached_driver_report
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            let projected = crate::ui_bridge::map_driver_health_to_snapshot_with_prefs(
+                &report,
+                preferred_display.as_deref(),
+                preferred_audio.as_deref(),
+            );
+            *self
+                .cached_peripheral_drivers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = projected;
+        }
+    }
+
     /// 通知全部已打开的 GPUI 窗口立即同步最新浅/深/跟随系统主题。
     pub fn notify_theme_changed(&self, preference: ThemePreference, reduce_motion: bool) {
         let _ = self.window_cmd_tx.send(WindowCommand::RefreshAllThemes {

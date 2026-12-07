@@ -14,11 +14,12 @@ use nndesk_application::{
 };
 use nndesk_domain::{DeviceOs, EndpointIdentity};
 use nndesk_ui::{
-    BannerTone, DriverReadiness, InMemoryUiBridge, PeripheralDriverSnapshot, SessionFeature,
-    SystemControlAck, SystemControlAckTracker, UiAppBridge, VirtualAudioDriverSummary,
-    VirtualDisplayDriverSummary,
+    BannerTone, DriverChoiceOption, DriverReadiness, InMemoryUiBridge, PeripheralDriverSnapshot,
+    SessionFeature, SystemControlAck, SystemControlAckTracker, UiAppBridge,
+    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
     console::settings_drivers::{
-        AudioDriverAction, DisplayDriverAction, DriverActionTarget, DriverBusyState,
+        AudioDriverAction, DRIVER_AUTO_VALUE, DisplayDriverAction, DriverActionTarget,
+        DriverBusyState, build_audio_driver_select_items, build_display_driver_select_items,
         format_virtual_audio_status, format_virtual_display_status, resolve_audio_driver_action,
         resolve_display_driver_action,
     },
@@ -45,7 +46,7 @@ fn voice_capability_matrix_independently_gates_virtual_mic_and_voice_intercom() 
     assert_eq!(mic_decision.badge_or_default(), "需虚拟声卡");
     let mic_reason = mic_decision.disabled_reason.as_deref().unwrap_or_default();
     assert!(
-        mic_reason.contains("设置 → 常规 → 虚拟外设与驱动"),
+        mic_reason.contains("设置 → 驱动"),
         "虚拟麦克风禁用原因应引导至被控端设置页：{mic_reason}"
     );
 
@@ -59,7 +60,7 @@ fn voice_capability_matrix_independently_gates_virtual_mic_and_voice_intercom() 
         "无虚拟声卡时仍应允许扬声器语音对讲"
     );
 
-    // 虚拟显示器禁用提示同步引导到被控端「设置 → 常规 → 虚拟外设与驱动」一键安装
+    // 虚拟显示器禁用提示同步引导到被控端「设置 → 驱动」一键安装
     let vd_decision = evaluate_feature_capability(
         SessionFeature::VirtualDisplay,
         Some(DeviceOs::Windows),
@@ -68,7 +69,7 @@ fn voice_capability_matrix_independently_gates_virtual_mic_and_voice_intercom() 
     assert!(!vd_decision.enabled);
     assert_eq!(vd_decision.badge_or_default(), "需虚拟屏驱动");
     let vd_reason = vd_decision.disabled_reason.as_deref().unwrap_or_default();
-    assert!(vd_reason.contains("设置 → 常规 → 虚拟外设与驱动"));
+    assert!(vd_reason.contains("设置 → 驱动"));
 
     // 反向场景：无扬声器但具备虚拟声卡 -> 允许虚拟麦克风，禁用语音对讲
     let no_speaker_caps = HostPlatformCapabilities {
@@ -186,6 +187,8 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
                 "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest"
                     .to_owned(),
             ),
+            available_drivers: Vec::new(),
+            managed_vdd_installed: false,
         },
         virtual_audio: VirtualAudioDriverSummary {
             readiness: DriverReadiness::ActionAvailable,
@@ -193,6 +196,7 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
             detail: "检测到本机 Steam 驱动 · 可一键启用虚拟声卡".to_owned(),
             can_enable_steam_audio: true,
             vb_cable_url: Some("https://vb-audio.com/Cable/".to_owned()),
+            available_drivers: Vec::new(),
         },
         busy_action: None,
         last_error: None,
@@ -281,6 +285,8 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
             detail: "macOS 使用原生显示接口".to_owned(),
             can_install_bundled: false,
             download_url: None,
+            available_drivers: Vec::new(),
+            managed_vdd_installed: false,
         },
         virtual_audio: VirtualAudioDriverSummary {
             readiness: DriverReadiness::NeedsInstall,
@@ -288,6 +294,7 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
             detail: "仅可使用扬声器对讲".to_owned(),
             can_enable_steam_audio: false,
             vb_cable_url: Some("https://vb-audio.com/Cable/".to_owned()),
+            available_drivers: Vec::new(),
         },
         busy_action: None,
         last_error: None,
@@ -332,6 +339,8 @@ fn settings_drivers_no_bundled_vdd_offers_download_page_and_ready_audio_keeps_de
             detail: "启用后可使用超级屏与无头远控".to_owned(),
             can_install_bundled: false,
             download_url: Some(vdd_url.clone()),
+            available_drivers: Vec::new(),
+            managed_vdd_installed: false,
         },
         virtual_audio: VirtualAudioDriverSummary {
             readiness: DriverReadiness::Ready,
@@ -339,6 +348,7 @@ fn settings_drivers_no_bundled_vdd_offers_download_page_and_ready_audio_keeps_de
             detail: "已就绪 · VB-Cable（CABLE Output (VB-Audio Virtual Cable)）".to_owned(),
             can_enable_steam_audio: false,
             vb_cable_url: None,
+            available_drivers: Vec::new(),
         },
         busy_action: None,
         last_error: None,
@@ -361,6 +371,8 @@ fn settings_drivers_no_bundled_vdd_offers_download_page_and_ready_audio_keeps_de
             detail: "驱动管道权限受限，请修复或重新安装".to_owned(),
             can_install_bundled: false,
             download_url: Some(vdd_url.clone()),
+            available_drivers: Vec::new(),
+            managed_vdd_installed: false,
         },
         ..PeripheralDriverSnapshot::default()
     };
@@ -527,4 +539,84 @@ fn topbar_mic_button_reflects_both_virtual_mic_and_voice_intercom_states() {
         intercom_pending_off.click_action,
         TopbarMicClickAction::ShowNotice(_)
     ));
+}
+
+/// 验证「设置 → 驱动」下拉列表构建逻辑：自动选择置顶、权限受限项禁用呈现、有效偏好精确选中、失效偏好安全回退。
+#[test]
+fn drivers_tab_select_items_handle_auto_multi_restricted_and_stale_prefs() {
+    // 1. 虚拟显示器：Parsec 就绪 + MttVDD 权限受限 -> 首项自动选择，Parsec 可选，MttVDD 禁用并标注权限受限
+    let display_summary = VirtualDisplayDriverSummary {
+        readiness: DriverReadiness::Ready,
+        driver_label: "Parsec Virtual Display Adapter".to_owned(),
+        detail: "当前生效 · Parsec Virtual Display Adapter".to_owned(),
+        can_install_bundled: true,
+        download_url: Some(
+            "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest".to_owned(),
+        ),
+        available_drivers: vec![
+            DriverChoiceOption {
+                id: "mtt_vdd".to_owned(),
+                label: "Virtual Display Driver (MttVDD)".to_owned(),
+                detail: "目录不可写".to_owned(),
+                ready: false,
+            },
+            DriverChoiceOption {
+                id: "parsec_vdd".to_owned(),
+                label: "Parsec Virtual Display Adapter".to_owned(),
+                detail: "已就绪".to_owned(),
+                ready: true,
+            },
+        ],
+        managed_vdd_installed: false,
+    };
+    let (items, selected_auto) = build_display_driver_select_items(&display_summary, None);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].value, DRIVER_AUTO_VALUE);
+    assert!(!items[0].disabled);
+    assert_eq!(items[1].value, "mtt_vdd");
+    assert!(items[1].disabled);
+    assert!(items[1].label.contains("权限受限"));
+    assert_eq!(items[2].value, "parsec_vdd");
+    assert!(!items[2].disabled);
+    assert_eq!(selected_auto, DRIVER_AUTO_VALUE);
+
+    // 选中已就绪的 parsec_vdd 时精确命中；若偏好指向权限受限的 mtt_vdd 或已卸载驱动，自动安全回退到 auto
+    let (_, selected_parsec) =
+        build_display_driver_select_items(&display_summary, Some("parsec_vdd"));
+    assert_eq!(selected_parsec, "parsec_vdd");
+    let (_, selected_restricted) =
+        build_display_driver_select_items(&display_summary, Some("mtt_vdd"));
+    assert_eq!(selected_restricted, DRIVER_AUTO_VALUE);
+    let (_, selected_stale) =
+        build_display_driver_select_items(&display_summary, Some("removed_driver"));
+    assert_eq!(selected_stale, DRIVER_AUTO_VALUE);
+
+    // 2. 虚拟麦克风：UU + ToDesk 双成对声卡 -> 首项自动选择，均可精准切换，失效偏好回退 auto
+    let audio_summary = VirtualAudioDriverSummary {
+        readiness: DriverReadiness::Ready,
+        driver_label: "UU 远程虚拟音频".to_owned(),
+        detail: "当前生效 · UU 远程虚拟音频（麦克风阵列 (UU远程虚拟音频设备)）".to_owned(),
+        can_enable_steam_audio: true,
+        vb_cable_url: Some("https://vb-audio.com/Cable/".to_owned()),
+        available_drivers: vec![
+            DriverChoiceOption {
+                id: "{uu-c}".to_owned(),
+                label: "UU 远程虚拟音频 · 麦克风阵列 (UU远程虚拟音频设备)".to_owned(),
+                detail: "注入 扬声器 → 录音 麦克风阵列".to_owned(),
+                ready: true,
+            },
+            DriverChoiceOption {
+                id: "{td-c}".to_owned(),
+                label: "ToDesk 虚拟音频 · 麦克风 (ToDesk Virtual Audio)".to_owned(),
+                detail: "注入 扬声器 → 录音 麦克风".to_owned(),
+                ready: true,
+            },
+        ],
+    };
+    let (audio_items, sel_td) = build_audio_driver_select_items(&audio_summary, Some("{td-c}"));
+    assert_eq!(audio_items.len(), 3);
+    assert_eq!(audio_items[0].value, DRIVER_AUTO_VALUE);
+    assert_eq!(sel_td, "{td-c}");
+    let (_, sel_missing) = build_audio_driver_select_items(&audio_summary, Some("{gone}"));
+    assert_eq!(sel_missing, DRIVER_AUTO_VALUE);
 }

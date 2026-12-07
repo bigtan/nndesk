@@ -318,7 +318,7 @@ impl DesktopUiBridge {
             .map_err(|err| format!("发送打开远程终端窗口指令失败：{err}"))
     }
 
-    /// 保存 UI 扩展偏好并立即同步被控端鉴权模式、文件传输开关与同账号免密策略。
+    /// 保存 UI 扩展偏好并立即同步被控端鉴权模式、文件传输开关、同账号免密策略与首选虚拟外设驱动偏好。
     pub(super) fn save_ui_preferences_impl(
         &self,
         prefs: nndesk_ui::UiExtraPreferences,
@@ -329,6 +329,10 @@ impl DesktopUiBridge {
             .set_assist_auth_mode(super::map_ui_assist_auth_mode(prefs.assist_auth_mode));
         self.runtime
             .set_allow_file_transfer(prefs.allow_assist_file_transfer);
+        self.runtime.apply_preferred_drivers(
+            prefs.preferred_virtual_display_driver.clone(),
+            prefs.preferred_virtual_audio_driver.clone(),
+        );
         self.runtime
             .account_sync
             .set_allow_same_account_control(prefs.allow_same_account_control)?;

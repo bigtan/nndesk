@@ -1,4 +1,4 @@
-//! 设置页 5 分页（含独立「关于」分页）契约与无 UUID 占位设备名收藏回归测试。
+//! 设置页 6 分页（含独立「驱动」与「关于」分页）契约与无 UUID 占位设备名收藏回归测试。
 //!
 //! @author kongweiguang
 
@@ -86,11 +86,11 @@ impl SessionCommandBridge for RecordingDropBridge {
     }
 }
 
-/// 验证设置页分页清单精确包含 5 个顺序固定的分页，并将「关于」作为独立末页呈现。
+/// 验证设置页分页清单精确包含 6 个顺序固定的分页，并将「驱动」与「关于」独立呈现。
 #[test]
 fn settings_tabs_include_dedicated_about_tab() {
     let tabs = SettingsTab::all();
-    assert_eq!(tabs.len(), 5);
+    assert_eq!(tabs.len(), 6);
     assert_eq!(
         tabs[0],
         (SettingsTab::General, "settings-tab-general", "常规")
@@ -107,7 +107,11 @@ fn settings_tabs_include_dedicated_about_tab() {
         tabs[3],
         (SettingsTab::Network, "settings-tab-network", "网络")
     );
-    assert_eq!(tabs[4], (SettingsTab::About, "settings-tab-about", "关于"));
+    assert_eq!(
+        tabs[4],
+        (SettingsTab::Drivers, "settings-tab-drivers", "驱动")
+    );
+    assert_eq!(tabs[5], (SettingsTab::About, "settings-tab-about", "关于"));
 }
 
 /// 验证收藏裸 EndpointId 目标时不再把截断十六进制短码作为设备名称保存，而是使用友好默认名称。

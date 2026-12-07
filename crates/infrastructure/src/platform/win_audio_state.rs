@@ -196,6 +196,72 @@ pub fn classify_virtual_audio_family(friendly_name: &str) -> Option<VirtualAudio
     None
 }
 
+/// 纯函数：从在线渲染与录音设备列表中枚举全部严格同家族成对可用的虚拟麦克风路由（按家族优先级稳定排序并去重）。
+///
+/// 设计原因：为设置页「驱动」分页下拉选择器提供本机全部可用成对虚拟声卡清单（如 VB-Cable、Steam、VoiceMeeter、UU、ToDesk），
+/// 同时复用与 `resolve_paired_virtual_mic_devices` 相同的同家族与子通道配对规则，杜绝单边残缺设备混入。
+pub fn enumerate_paired_virtual_mic_devices(
+    render_devices: &[AudioDeviceBrief],
+    capture_devices: &[AudioDeviceBrief],
+) -> Vec<PairedVirtualMicRoute> {
+    let virtual_renders: Vec<(&AudioDeviceBrief, VirtualAudioFamily)> = render_devices
+        .iter()
+        .filter_map(|dev| classify_virtual_audio_family(&dev.name).map(|fam| (dev, fam)))
+        .collect();
+    let virtual_captures: Vec<(&AudioDeviceBrief, VirtualAudioFamily)> = capture_devices
+        .iter()
+        .filter_map(|dev| classify_virtual_audio_family(&dev.name).map(|fam| (dev, fam)))
+        .collect();
+
+    if virtual_renders.is_empty() || virtual_captures.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ranked_captures: Vec<(usize, &AudioDeviceBrief, VirtualAudioFamily)> = virtual_captures
+        .iter()
+        .enumerate()
+        .map(|(idx, &(dev, fam))| (idx, dev, fam))
+        .collect();
+    ranked_captures.sort_by_key(|(idx, dev, fam)| {
+        (
+            fam.priority_rank(),
+            capture_role_penalty(*fam, &dev.name),
+            *idx,
+        )
+    });
+
+    let mut routes = Vec::new();
+    for (_, cap_dev, family) in ranked_captures {
+        let Some(render_dev) = pick_best_render_for_family(&virtual_renders, family, Some(cap_dev))
+        else {
+            continue;
+        };
+        let duplicate = routes.iter().any(|existing: &PairedVirtualMicRoute| {
+            existing.family == family
+                && (existing.capture_device_id.eq_ignore_ascii_case(&cap_dev.id)
+                    || existing
+                        .capture_device_name
+                        .eq_ignore_ascii_case(&cap_dev.name))
+        });
+        if !duplicate {
+            routes.push(build_paired_route(family, render_dev, cap_dev));
+        }
+    }
+    routes
+}
+
+/// 计算同家族录音端角色惩罚值（供单选与全量枚举共用，确保排序规则单一真值源）。
+fn capture_role_penalty(family: VirtualAudioFamily, friendly_name: &str) -> u8 {
+    let lower = friendly_name.to_lowercase();
+    match family {
+        VirtualAudioFamily::SteamStreaming => u8::from(!lower.contains("microphone")),
+        VirtualAudioFamily::VbCable | VirtualAudioFamily::Voicemeeter => {
+            u8::from(!(lower.contains("output") || lower.contains("out")))
+        }
+        _ => 0,
+    }
+}
+
 /// 纯函数：从在线渲染与录音设备列表中解析严格同家族成对的虚拟麦克风路由。
 ///
 /// 根因保障：
@@ -364,14 +430,7 @@ fn pick_best_capture_for_family<'a>(
         .enumerate()
         .filter(|(_, (_, fam))| *fam == family)
         .min_by_key(|(idx, (dev, _))| {
-            let lower = dev.name.to_lowercase();
-            let role_penalty: u8 = match family {
-                VirtualAudioFamily::SteamStreaming => u8::from(!lower.contains("microphone")),
-                VirtualAudioFamily::VbCable | VirtualAudioFamily::Voicemeeter => {
-                    u8::from(!(lower.contains("output") || lower.contains("out")))
-                }
-                _ => 0,
-            };
+            let role_penalty = capture_role_penalty(family, &dev.name);
             let overlap_bonus = counterpart_render
                 .map(|ren| shared_subchannel_score(&ren.name, &dev.name))
                 .unwrap_or(0);
@@ -402,40 +461,11 @@ fn shared_subchannel_score(render_name: &str, capture_name: &str) -> usize {
 }
 
 /// 识别中英文虚拟声卡录音端点并返回优先级（`0` 最高，`None` 表示普通物理麦克风）。
+///
+/// 根因约束：直接复用 `classify_virtual_audio_family` 作为唯一真值源，杜绝两套关键字表漂移导致
+/// `VoiceMeeter Aux Output` / `BlackHole` / `Virtual Audio` 被误标为物理麦并污染崩溃恢复 WAL 备份。
 pub fn classify_virtual_microphone_rank(friendly_name: &str) -> Option<u8> {
-    let lower = friendly_name.to_lowercase();
-    if lower.contains("nndesk")
-        && (lower.contains("virtual") || lower.contains("mic") || lower.contains("虚拟"))
-    {
-        return Some(0);
-    }
-    if lower.contains("cable output")
-        || lower.contains("vb-audio virtual cable")
-        || lower.contains("vb-audio point")
-    {
-        return Some(1);
-    }
-    if lower.contains("steam streaming microphone") {
-        return Some(2);
-    }
-    if lower.contains("voicemeeter out")
-        || lower.contains("virtual audio cable")
-        || lower.contains("scream")
-    {
-        return Some(3);
-    }
-    if lower.contains("todesk virtual audio")
-        || lower.contains("gameviewer")
-        || lower.contains("uu远程虚拟")
-        || lower.contains("oray virtual")
-        || lower.contains("virtual microphone")
-        || lower.contains("虚拟音频")
-        || lower.contains("虚拟声卡")
-        || lower.contains("虚拟麦克风")
-    {
-        return Some(4);
-    }
-    None
+    classify_virtual_audio_family(friendly_name).map(VirtualAudioFamily::priority_rank)
 }
 
 /// 判断播放输出设备名称是否属于已知中英文虚拟扬声器端点。
@@ -471,7 +501,12 @@ pub fn deduplicate_audio_device_briefs(devices: Vec<AudioDeviceBrief>) -> Vec<Au
     out
 }
 
-/// 从在线录音端点列表中挑选最佳虚拟麦克风（支持按指定 ID/名称子串优先匹配）。
+/// 从在线录音端点列表中挑选最佳虚拟麦克风（支持按指定 ID/名称子串优先匹配，严格仅匹配虚拟麦克风）。
+///
+/// 根因约束：
+/// - 仅在 `ep.is_virtual_mic` 集合内匹配 `preferred_id_or_name`，防止误命中物理麦克风；
+/// - 兼容 `cpal` 带宿主前缀的端点 ID（如 `wasapi:{0.0.1.00000000}.{...}`），剥离前缀后与 COM Endpoint ID 精确对齐，
+///   消除因 ID 格式差异漏配而回落到其他虚拟声卡家族导致的哑麦 Bug。
 pub fn select_best_virtual_microphone<'a>(
     endpoints: &'a [CaptureEndpointInfo],
     preferred_id_or_name: Option<&str>,
@@ -480,10 +515,13 @@ pub fn select_best_virtual_microphone<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let pref_lower = pref.to_lowercase();
+        let stripped_pref = strip_audio_host_prefix(pref);
+        let pref_lower = stripped_pref.to_lowercase();
         if let Some(exact) = endpoints.iter().find(|ep| {
-            ep.id.eq_ignore_ascii_case(pref)
-                || ep.friendly_name.to_lowercase().contains(&pref_lower)
+            ep.is_virtual_mic
+                && (ep.id.eq_ignore_ascii_case(pref)
+                    || ep.id.eq_ignore_ascii_case(stripped_pref)
+                    || ep.friendly_name.to_lowercase().contains(&pref_lower))
         }) {
             return Some(exact);
         }
@@ -497,6 +535,20 @@ pub fn select_best_virtual_microphone<'a>(
                 ep.friendly_name.as_str(),
             )
         })
+}
+
+/// 剥离 `cpal` 端点 ID 可能携带的宿主前缀（如 `wasapi:` / `coreaudio:` / `alsa:`），与原生 COM ID 对齐。
+fn strip_audio_host_prefix(selector: &str) -> &str {
+    for prefix in ["wasapi:", "coreaudio:", "alsa:", "pipewire:", "jack:"] {
+        if let Some(rest) = selector
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .and_then(|_| selector.get(prefix.len()..))
+        {
+            return rest.trim();
+        }
+    }
+    selector
 }
 
 /// 从磁盘加载 `audio_endpoint_state.json`；若文件不存在则返回 `Ok(None)`。

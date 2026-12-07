@@ -171,6 +171,71 @@ pub fn classify_virtual_audio_family(device_name: &str) -> Option<VirtualAudioFa
     None
 }
 
+/// 纯函数：从在线渲染与录音设备列表中枚举全部严格同家族成对可用的虚拟麦克风路由（按家族优先级稳定排序并去重）。
+///
+/// 对齐约束：与 `nndesk-infrastructure::platform::win_audio_state::enumerate_paired_virtual_mic_devices` 逐项一致。
+pub fn enumerate_paired_virtual_mic_devices(
+    render_devices: &[AudioDeviceBrief],
+    capture_devices: &[AudioDeviceBrief],
+) -> Vec<PairedVirtualMicRoute> {
+    let virtual_renders: Vec<(&AudioDeviceBrief, VirtualAudioFamily)> = render_devices
+        .iter()
+        .filter_map(|dev| classify_virtual_audio_family(&dev.name).map(|fam| (dev, fam)))
+        .collect();
+    let virtual_captures: Vec<(&AudioDeviceBrief, VirtualAudioFamily)> = capture_devices
+        .iter()
+        .filter_map(|dev| classify_virtual_audio_family(&dev.name).map(|fam| (dev, fam)))
+        .collect();
+
+    if virtual_renders.is_empty() || virtual_captures.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ranked_captures: Vec<(usize, &AudioDeviceBrief, VirtualAudioFamily)> = virtual_captures
+        .iter()
+        .enumerate()
+        .map(|(idx, &(dev, fam))| (idx, dev, fam))
+        .collect();
+    ranked_captures.sort_by_key(|(idx, dev, fam)| {
+        (
+            fam.priority_rank(),
+            capture_role_penalty(*fam, &dev.name),
+            *idx,
+        )
+    });
+
+    let mut routes = Vec::new();
+    for (_, cap_dev, family) in ranked_captures {
+        let Some(render_dev) = pick_best_render_for_family(&virtual_renders, family, Some(cap_dev))
+        else {
+            continue;
+        };
+        let duplicate = routes.iter().any(|existing: &PairedVirtualMicRoute| {
+            existing.family == family
+                && (existing.capture_device_id.eq_ignore_ascii_case(&cap_dev.id)
+                    || existing
+                        .capture_device_name
+                        .eq_ignore_ascii_case(&cap_dev.name))
+        });
+        if !duplicate {
+            routes.push(build_paired_route(family, render_dev, cap_dev));
+        }
+    }
+    routes
+}
+
+/// 计算同家族录音端角色惩罚值（供单选与全量枚举共用）。
+fn capture_role_penalty(family: VirtualAudioFamily, friendly_name: &str) -> u8 {
+    let lower = friendly_name.to_lowercase();
+    match family {
+        VirtualAudioFamily::SteamStreaming => u8::from(!lower.contains("microphone")),
+        VirtualAudioFamily::VbCable | VirtualAudioFamily::Voicemeeter => {
+            u8::from(!(lower.contains("output") || lower.contains("out")))
+        }
+        _ => 0,
+    }
+}
+
 /// 纯函数：从在线渲染与录音设备列表中解析严格同家族成对的虚拟麦克风路由。
 ///
 /// 根因保障：
@@ -333,24 +398,7 @@ fn pick_best_capture_for_family<'a>(
         .enumerate()
         .filter(|(_, (_, fam))| *fam == family)
         .min_by_key(|(idx, (dev, _))| {
-            let lower = dev.name.to_lowercase();
-            let role_penalty: u8 = match family {
-                VirtualAudioFamily::SteamStreaming => {
-                    if lower.contains("microphone") {
-                        0
-                    } else {
-                        1
-                    }
-                }
-                VirtualAudioFamily::VbCable | VirtualAudioFamily::Voicemeeter => {
-                    if lower.contains("output") || lower.contains("out") {
-                        0
-                    } else {
-                        1
-                    }
-                }
-                _ => 0,
-            };
+            let role_penalty = capture_role_penalty(family, &dev.name);
             let overlap_bonus = counterpart_render
                 .map(|ren| shared_subchannel_score(&ren.name, &dev.name))
                 .unwrap_or(0);
@@ -637,8 +685,9 @@ where
         let id = raw_id
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| name.clone());
-        let is_virtual =
-            is_virtual_mic_render_endpoint_name(&name) || is_virtual_speaker_endpoint_name(&name);
+        let is_virtual = classify_virtual_audio_family(&name).is_some()
+            || is_virtual_mic_render_endpoint_name(&name)
+            || is_virtual_speaker_endpoint_name(&name);
         Some(AudioDeviceInfo {
             id,
             name,

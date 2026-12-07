@@ -86,6 +86,19 @@ pub enum VirtualAudioDriverHealth {
     UnsupportedPlatform { detail: String },
 }
 
+/// 探测到的单个本机虚拟显示器驱动候选条目（供设置页「驱动」分页下拉选择与健康诊断共用）。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DetectedVirtualDisplayDriver {
+    /// 跨持久化与底层路由通用的稳定驱动标识（如 `mtt_vdd`、`parsec_vdd`、`amyuni_usbmmidd_v2`、`gameviewer_vdd`）。
+    pub id: String,
+    /// 面向用户界面展示的清晰驱动名称。
+    pub display_name: String,
+    /// 当前是否已完全就绪可直接建屏；`false` 表示已安装但权限受限需先修复。
+    pub ready: bool,
+    /// 可选补充状态说明（如权限受限原因或控制方式摘要）。
+    pub detail: Option<String>,
+}
+
 /// 本机虚拟外设驱动综合健康只读报告。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DriverHealthReport {
@@ -99,6 +112,15 @@ pub struct DriverHealthReport {
     pub bundled_vdd_dir: Option<String>,
     /// `C:\VirtualDisplayDriver` 下是否存在 NNDesk 托管安装标记文件。
     pub managed_vdd_installed: bool,
+    /// 本机探测到的全部虚拟显示器驱动候选列表（按默认优先级排序并去重，含权限受限条目）。
+    #[serde(default)]
+    pub available_display_drivers: Vec<DetectedVirtualDisplayDriver>,
+    /// 本机探测到的全部严格同家族成对虚拟麦克风声卡列表（按家族优先级排序并去重）。
+    #[serde(default)]
+    pub available_audio_drivers: Vec<PairedVirtualMicRoute>,
+    /// 本机是否检测到含 `SteamStreamingMicrophone.inf` 的 Steam 官方 WHQL 驱动（即使已安装其他第三方虚拟声卡也如实上报）。
+    #[serde(default)]
+    pub steam_audio_available: bool,
 }
 
 /// 允许通过 UAC 提权委派给 `nndesk-host.exe` 执行的受控白名单驱动运维动作。
@@ -136,12 +158,16 @@ pub struct ManagedVddMarker {
 pub struct DriverHealthProbeInputs {
     /// 当前真实在线的 IddCx 驱动接口快照。
     pub online_interfaces: OnlineIddInterfaces,
-    /// 通过显示适配器枚举识别到的可用虚拟屏驱动名称（若存在）。
+    /// 通过显示适配器枚举识别到的可用虚拟屏驱动名称（若存在，向后兼容单值输入）。
     pub usable_display_driver_name: Option<String>,
+    /// 通过显示适配器枚举识别到的全部可用虚拟屏驱动列表 `(stable_id, display_name)`。
+    pub usable_display_drivers: Vec<(String, String)>,
     /// 当 MttVDD 管道在线时，`C:\VirtualDisplayDriver` 是否对当前普通用户可写。
     pub mtt_config_dir_writable: bool,
-    /// 当前检测到的成对可用虚拟麦克风路由（若存在）。
+    /// 当前检测到的成对可用虚拟麦克风路由（若存在，向后兼容单值输入）。
     pub paired_virtual_mic: Option<PairedVirtualMicRoute>,
+    /// 当前检测到的全部成对可用虚拟麦克风路由列表。
+    pub available_paired_virtual_mics: Vec<PairedVirtualMicRoute>,
     /// 本机探测到的 Steam 官方 WHQL 虚拟音频 `.inf` 路径列表。
     pub steam_audio_infs: Vec<PathBuf>,
     /// 随包虚拟屏驱动目录路径（仅当目录存在且包含 `.inf` 时为 `Some`）。
@@ -181,8 +207,10 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
         VirtualDisplayDriverHealth::Ready {
             driver_name: label.to_owned(),
         }
-    } else if let Some(name) = usable_adapter_name {
-        VirtualDisplayDriverHealth::Ready { driver_name: name }
+    } else if let Some(ref name) = usable_adapter_name {
+        VirtualDisplayDriverHealth::Ready {
+            driver_name: name.clone(),
+        }
     } else if inputs.online_interfaces.mtt_vdd_pipe_access_denied {
         VirtualDisplayDriverHealth::PermissionRestricted {
             driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
@@ -197,13 +225,96 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
         VirtualDisplayDriverHealth::NotInstalled
     };
 
-    let virtual_audio = if let Some(paired) = inputs.paired_virtual_mic {
+    let mut available_display_drivers: Vec<DetectedVirtualDisplayDriver> = Vec::new();
+    let mut push_display = |entry: DetectedVirtualDisplayDriver| {
+        if !available_display_drivers
+            .iter()
+            .any(|existing| existing.id.eq_ignore_ascii_case(&entry.id))
+        {
+            available_display_drivers.push(entry);
+        }
+    };
+    if mtt_ready {
+        push_display(DetectedVirtualDisplayDriver {
+            id: "mtt_vdd".to_owned(),
+            display_name: "Virtual Display Driver (MttVDD)".to_owned(),
+            ready: true,
+            detail: Some("支持动态插拔与高刷虚拟屏".to_owned()),
+        });
+    } else if inputs.online_interfaces.mtt_vdd_pipe_access_denied {
+        push_display(DetectedVirtualDisplayDriver {
+            id: "mtt_vdd".to_owned(),
+            display_name: "Virtual Display Driver (MttVDD)".to_owned(),
+            ready: false,
+            detail: Some("控制管道拒绝访问，需修复驱动权限".to_owned()),
+        });
+    } else if inputs.online_interfaces.mtt_vdd_pipe_online && !inputs.mtt_config_dir_writable {
+        push_display(DetectedVirtualDisplayDriver {
+            id: "mtt_vdd".to_owned(),
+            display_name: "Virtual Display Driver (MttVDD)".to_owned(),
+            ready: false,
+            detail: Some(format!("{MTT_VDD_CONFIG_DIR} 目录不可写，需修复驱动权限")),
+        });
+    }
+    if inputs.online_interfaces.parsec_vdd_online {
+        push_display(DetectedVirtualDisplayDriver {
+            id: "parsec_vdd".to_owned(),
+            display_name: "Parsec Virtual Display Adapter".to_owned(),
+            ready: true,
+            detail: Some("支持动态插拔与保活心跳".to_owned()),
+        });
+    }
+    if inputs.online_interfaces.amyuni_vdd_online {
+        push_display(DetectedVirtualDisplayDriver {
+            id: "amyuni_usbmmidd_v2".to_owned(),
+            display_name: "Amyuni Virtual Display (usbmmidd_v2)".to_owned(),
+            ready: true,
+            detail: Some("支持槽位插拔虚拟屏".to_owned()),
+        });
+    }
+    for (id, name) in &inputs.usable_display_drivers {
+        let trimmed_name = name.trim();
+        let trimmed_id = id.trim();
+        if !trimmed_name.is_empty() && !trimmed_id.is_empty() {
+            push_display(DetectedVirtualDisplayDriver {
+                id: trimmed_id.to_owned(),
+                display_name: trimmed_name.to_owned(),
+                ready: true,
+                detail: Some("已挂载可用虚拟显示适配器".to_owned()),
+            });
+        }
+    }
+    if let Some(ref name) = usable_adapter_name {
+        let inferred_id = infer_display_driver_id_from_name(name);
+        push_display(DetectedVirtualDisplayDriver {
+            id: inferred_id.to_owned(),
+            display_name: name.clone(),
+            ready: true,
+            detail: Some("已挂载可用虚拟显示适配器".to_owned()),
+        });
+    }
+
+    let mut available_audio_drivers = inputs.available_paired_virtual_mics;
+    if let Some(paired) = inputs.paired_virtual_mic {
+        let exists = available_audio_drivers.iter().any(|item| {
+            item.family == paired.family
+                && item
+                    .capture_device_id
+                    .eq_ignore_ascii_case(&paired.capture_device_id)
+        });
+        if !exists {
+            available_audio_drivers.insert(0, paired);
+        }
+    }
+    let steam_audio_available = has_steam_microphone_inf(&inputs.steam_audio_infs);
+
+    let virtual_audio = if let Some(paired) = available_audio_drivers.first() {
         VirtualAudioDriverHealth::Ready {
             family_name: paired.family.display_name().to_owned(),
-            render_device_name: paired.render_device_name,
-            capture_device_name: paired.capture_device_name,
+            render_device_name: paired.render_device_name.clone(),
+            capture_device_name: paired.capture_device_name.clone(),
         }
-    } else if has_steam_microphone_inf(&inputs.steam_audio_infs) {
+    } else if steam_audio_available {
         VirtualAudioDriverHealth::SteamDriverAvailable {
             inf_paths: inputs
                 .steam_audio_infs
@@ -228,6 +339,31 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
         bundled_vdd_available,
         bundled_vdd_dir,
         managed_vdd_installed: inputs.managed_vdd_installed,
+        available_display_drivers,
+        available_audio_drivers,
+        steam_audio_available,
+    }
+}
+
+/// 根据已识别的虚拟显示器驱动展示名推导稳定标识，用于兼容仅传入单值名称的探测输入。
+fn infer_display_driver_id_from_name(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("nndesk") {
+        "nndesk_idd"
+    } else if lower.contains("sudo") {
+        "sudo_vda"
+    } else if lower.contains("mttvdd") || lower.contains("iddsample") {
+        "mtt_vdd"
+    } else if lower.contains("parsec") {
+        "parsec_vdd"
+    } else if lower.contains("amyuni") || lower.contains("usbmmidd") {
+        "amyuni_usbmmidd_v2"
+    } else if lower.contains("gameviewer") || lower.contains("uu") {
+        "gameviewer_vdd"
+    } else if lower.contains("oray") || lower.contains("todesk") {
+        "oray_vdd"
+    } else {
+        "third_party_vdd"
     }
 }
 
@@ -525,21 +661,29 @@ pub fn probe_driver_health() -> DriverHealthReport {
                 enumerate_host_display_adapters, is_windows_virtual_adapter_usable,
                 probe_online_idd_interfaces,
             },
-            win_audio_endpoint::probe_paired_virtual_mic,
+            win_audio_endpoint::enumerate_paired_virtual_mics,
         };
 
         let online_interfaces = probe_online_idd_interfaces();
+        let usable_display_drivers: Vec<(String, String)> = enumerate_host_display_adapters()
+            .ok()
+            .map(|adapters| {
+                let mut seen = Vec::new();
+                for (_, adapter) in
+                    rank_usable_virtual_adapters(&adapters, is_windows_virtual_adapter_usable)
+                {
+                    if let Some(kind) = adapter.detected_virtual_driver {
+                        let id = kind.stable_id().to_owned();
+                        if !seen.iter().any(|(existing_id, _)| existing_id == &id) {
+                            seen.push((id, kind.display_name().to_owned()));
+                        }
+                    }
+                }
+                seen
+            })
+            .unwrap_or_default();
         let usable_display_driver_name =
-            enumerate_host_display_adapters().ok().and_then(|adapters| {
-                rank_usable_virtual_adapters(&adapters, is_windows_virtual_adapter_usable)
-                    .into_iter()
-                    .next()
-                    .and_then(|(_, adapter)| {
-                        adapter
-                            .detected_virtual_driver
-                            .map(|kind| kind.display_name().to_owned())
-                    })
-            });
+            usable_display_drivers.first().map(|(_, name)| name.clone());
         let mtt_config_dir_writable = if online_interfaces.mtt_vdd_pipe_online
             && !online_interfaces.mtt_vdd_pipe_access_denied
         {
@@ -547,7 +691,8 @@ pub fn probe_driver_health() -> DriverHealthReport {
         } else {
             false
         };
-        let paired_virtual_mic = probe_paired_virtual_mic(None);
+        let available_paired_virtual_mics = enumerate_paired_virtual_mics();
+        let paired_virtual_mic = available_paired_virtual_mics.first().cloned();
         let steam_audio_infs = find_steam_audio_driver_infs();
         let bundled_vdd_dir = find_bundled_vdd_dir();
         let managed_vdd_installed = Path::new(MTT_VDD_CONFIG_DIR)
@@ -557,8 +702,10 @@ pub fn probe_driver_health() -> DriverHealthReport {
         summarize_driver_health(DriverHealthProbeInputs {
             online_interfaces,
             usable_display_driver_name,
+            usable_display_drivers,
             mtt_config_dir_writable,
             paired_virtual_mic,
+            available_paired_virtual_mics,
             steam_audio_infs,
             bundled_vdd_dir,
             managed_vdd_installed,
@@ -576,6 +723,9 @@ pub fn probe_driver_health() -> DriverHealthReport {
             bundled_vdd_available: false,
             bundled_vdd_dir: None,
             managed_vdd_installed: false,
+            available_display_drivers: Vec::new(),
+            available_audio_drivers: Vec::new(),
+            steam_audio_available: false,
         }
     }
 }

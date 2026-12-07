@@ -152,8 +152,8 @@ pub use virtual_display::{
     device_name_from_token, evaluate_virtual_display_capability, format_disp_change_error,
     is_device_currently_attached, is_virtual_topology_entry, plan_primary_detach_promotion,
     plan_topology_restore, probe_from_adapters, probe_online_idd_interfaces,
-    rank_usable_virtual_adapters, select_best_display_mode, slot_from_token,
-    virtual_display_state_path,
+    rank_usable_virtual_adapters, rank_usable_virtual_adapters_with_preference,
+    select_best_display_mode, slot_from_token, virtual_display_state_path,
 };
 #[cfg(feature = "desktop")]
 pub use win_apps::{
@@ -167,7 +167,8 @@ pub use win_audio_endpoint::{
     PersistedAudioEndpointState, VirtualAudioFamily, VirtualMicRouteGuard,
     WindowsAudioEndpointManager, WindowsPolicyConfigBackend, audio_endpoint_state_path,
     classify_virtual_audio_family, classify_virtual_microphone_rank,
-    deduplicate_audio_device_briefs, has_paired_virtual_mic_endpoint,
+    deduplicate_audio_device_briefs, enumerate_paired_virtual_mic_devices,
+    enumerate_paired_virtual_mics, has_paired_virtual_mic_endpoint,
     is_virtual_render_endpoint_name, probe_paired_virtual_mic, recover_audio_endpoint_on_startup,
     resolve_paired_virtual_mic_devices, select_best_virtual_microphone,
 };
@@ -183,18 +184,18 @@ pub use win_display_mode::{
 };
 #[cfg(feature = "desktop")]
 pub use win_driver_setup::{
-    BUILTIN_USERS_SID, BUNDLED_VDD_RELATIVE_DIR, DriverHealthProbeInputs, DriverHealthReport,
-    DriverSetupAction, HOST_SETUP_STEAM_AUDIO_ARG, HOST_SETUP_VDD_ARG,
-    MANAGED_VDD_MARKER_SCHEMA_VERSION, MTT_VDD_CONFIG_DIR, MTT_VDD_DEFAULT_HARDWARE_ID,
-    MTT_VDD_OFFICIAL_URL, ManagedVddMarker, NNDESK_MANAGED_VDD_MARKER_FILENAME,
-    VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth, VirtualDisplayDriverHealth,
-    find_bundled_vdd_dir, find_bundled_vdd_dir_near, find_inf_files_in_dir,
-    find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs, find_steam_audio_driver_infs_in,
-    find_steam_audio_driver_infs_in_roots, is_valid_inf_filename, is_valid_oem_inf_name,
-    launch_elevated_host_driver_setup, parse_inf_catalog_filename, parse_inf_root_hardware_id,
-    parse_published_oem_inf, probe_driver_health, resolve_host_exe_path_from,
-    setup_bundled_vdd_driver, setup_steam_virtual_audio, summarize_driver_health,
-    uninstall_managed_vdd_driver,
+    BUILTIN_USERS_SID, BUNDLED_VDD_RELATIVE_DIR, DetectedVirtualDisplayDriver,
+    DriverHealthProbeInputs, DriverHealthReport, DriverSetupAction, HOST_SETUP_STEAM_AUDIO_ARG,
+    HOST_SETUP_VDD_ARG, MANAGED_VDD_MARKER_SCHEMA_VERSION, MTT_VDD_CONFIG_DIR,
+    MTT_VDD_DEFAULT_HARDWARE_ID, MTT_VDD_OFFICIAL_URL, ManagedVddMarker,
+    NNDESK_MANAGED_VDD_MARKER_FILENAME, VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth,
+    VirtualDisplayDriverHealth, find_bundled_vdd_dir, find_bundled_vdd_dir_near,
+    find_inf_files_in_dir, find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs,
+    find_steam_audio_driver_infs_in, find_steam_audio_driver_infs_in_roots, is_valid_inf_filename,
+    is_valid_oem_inf_name, launch_elevated_host_driver_setup, parse_inf_catalog_filename,
+    parse_inf_root_hardware_id, parse_published_oem_inf, probe_driver_health,
+    resolve_host_exe_path_from, setup_bundled_vdd_driver, setup_steam_virtual_audio,
+    summarize_driver_health, uninstall_managed_vdd_driver,
 };
 #[cfg(feature = "desktop")]
 pub use win_drop_target::{

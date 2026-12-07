@@ -126,7 +126,7 @@ pub fn evaluate_feature_capability(
             if remote_os == Some(DeviceOs::Windows) {
                 ControlCapabilityDecision::disabled_with_badge(
                     "需虚拟屏驱动",
-                    "Windows 被控端尚未安装签名 IddCx 虚拟屏驱动，请在被控端「设置 → 常规 → 虚拟外设与驱动」一键安装后启用超级屏与扩展虚拟屏",
+                    "Windows 被控端尚未安装签名 IddCx 虚拟屏驱动，请在被控端「设置 → 驱动」一键安装后启用超级屏与扩展虚拟屏",
                 )
             } else {
                 ControlCapabilityDecision::disabled(format!(
@@ -151,7 +151,7 @@ pub fn evaluate_feature_capability(
             ControlCapabilityDecision::disabled_with_badge(
                 "需虚拟声卡",
                 format!(
-                    "{os_name} 被控端未配置虚拟麦克风声卡，请在被控端「设置 → 常规 → 虚拟外设与驱动」配置后启用{missing_hint}"
+                    "{os_name} 被控端未配置虚拟麦克风声卡，请在被控端「设置 → 驱动」配置后启用{missing_hint}"
                 ),
             )
         }

@@ -28,7 +28,8 @@ use crate::{
 };
 
 /// 被控端缺少成对虚拟声卡时回传主控端的权威引导文案（严禁静默降级物理音箱公放）。
-pub(crate) const MISSING_PAIRED_VIRTUAL_MIC_DETAIL: &str = "被控端未配置成对虚拟声卡（可在被控端「设置 → 常规 → 虚拟外设与驱动」启用 Steam 虚拟声卡或安装 VB-Cable）";
+pub(crate) const MISSING_PAIRED_VIRTUAL_MIC_DETAIL: &str =
+    "被控端未配置成对虚拟声卡（可在被控端「设置 → 驱动」启用 Steam 虚拟声卡或安装 VB-Cable）";
 
 /// 会话断开后的反向语音串行清理核心：
 /// 1. 第一时间取消会话令牌，阻断任何刚完成阻塞打开的语音异步任务写回状态；
@@ -144,11 +145,18 @@ pub(crate) fn spawn_mic_passthrough_op(ctx: Arc<ControlRxContext>, enabled: bool
             return;
         }
 
-        let preferred_input = ctx
+        let session_preferred = ctx
             .selected_input_device
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone();
+            .clone()
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("default"));
+        let preferred_input = session_preferred.or_else(|| {
+            ctx.preferred_virtual_mic
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        });
         let audio_ep = ctx.deps.audio_endpoint.clone();
 
         let open_res =
@@ -307,10 +315,18 @@ pub(crate) fn spawn_rebind_virtual_mic_op(ctx: Arc<ControlRxContext>, preferred:
         {
             return;
         }
+        let effective_preferred = preferred
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("default"))
+            .or_else(|| {
+                ctx.preferred_virtual_mic
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+            });
         let audio_ep = ctx.deps.audio_endpoint.clone();
         let rebind_res = run_blocking_bounded("热切换虚拟麦克风配对声卡", move || {
             open_paired_virtual_mic_with(
-                preferred.as_deref(),
+                effective_preferred.as_deref(),
                 audio_ep.as_ref(),
                 probe_paired_virtual_mic,
                 CpalAudioPlayer::new_for_device_name,

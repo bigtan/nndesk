@@ -9,7 +9,8 @@ use gpui_kit::{Context, IntoElement, KeyDownEvent, Render, Window, div, prelude:
 use crate::{
     console::{
         ConsoleNav, MainConsoleView, NoticeKind, account_view, controlled_view, device_detail,
-        file_drawer, modals, quick_assist, settings_view, sidebar, titlebar,
+        file_drawer, modals, quick_assist, settings_drivers_actions, settings_view, sidebar,
+        titlebar,
     },
     theme::ThemeTokens,
 };
@@ -20,6 +21,10 @@ impl Render for MainConsoleView {
         if self.pending_root_focus {
             self.pending_root_focus = false;
             window.focus(&self.focus_handle, cx);
+        }
+        if self.driver_selects_dirty {
+            self.driver_selects_dirty = false;
+            settings_drivers_actions::sync_driver_select_states(self, window, cx);
         }
         let theme = ThemeTokens::current(window, cx);
         let main_pane = match self.active_nav {

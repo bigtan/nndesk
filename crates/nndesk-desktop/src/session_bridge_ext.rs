@@ -74,7 +74,7 @@ impl DesktopSessionBridge {
                 .is_none_or(|caps| !caps.supports_mic_passthrough)
         {
             return Err(
-                "被控端未配置成对虚拟声卡，可在被控端「设置 → 常规 → 虚拟外设与驱动」配置后开启虚拟麦克风"
+                "被控端未配置成对虚拟声卡，可在被控端「设置 → 驱动」配置后开启虚拟麦克风"
                     .to_owned(),
             );
         }

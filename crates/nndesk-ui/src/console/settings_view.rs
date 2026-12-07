@@ -1,6 +1,6 @@
-//! 设置视图主框架：顶部紧凑 5 分页下划线 Tab（`常规` | `安全` | `键盘` | `网络` | `关于`），
+//! 设置视图主框架：顶部紧凑 6 分页下划线 Tab（`常规` | `安全` | `键盘` | `网络` | `驱动` | `关于`），
 //! 本文件负责分页导航、自动保存状态条与`常规`/`安全`两个分页，`键盘`/`网络`拆离至 `settings_tabs.rs`，
-//! `关于`拆离至 `settings_about.rs`。
+//! `驱动`拆离至 `settings_drivers.rs`，`关于`拆离至 `settings_about.rs`。
 //!
 //! @author kongweiguang
 
@@ -21,7 +21,7 @@ use nndesk_application::ports::storage::ThemePreference;
 use crate::{
     bridge::AssistAuthMode,
     console::{
-        MainConsoleView, NoticeKind, settings_about, settings_drivers,
+        MainConsoleView, NoticeKind, settings_about, settings_drivers, settings_drivers_actions,
         settings_tabs::{choice_button, render_keyboard_tab, render_network_tab, setting_row},
     },
     theme::{
@@ -30,7 +30,7 @@ use crate::{
     },
 };
 
-/// 设置页顶部分页枚举：5 个职责清晰且全部真实可用的分组（`常规`/`安全`/`键盘`/`网络`/`关于`）。
+/// 设置页顶部分页枚举：6 个职责清晰且全部真实可用的分组（`常规`/`安全`/`键盘`/`网络`/`驱动`/`关于`）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SettingsTab {
     #[default]
@@ -38,23 +38,25 @@ pub enum SettingsTab {
     Security,
     Keyboard,
     Network,
+    Drivers,
     About,
 }
 
 impl SettingsTab {
     /// 按顺序返回全部分页定义及其展示名称。
-    pub const fn all() -> [(Self, &'static str, &'static str); 5] {
+    pub const fn all() -> [(Self, &'static str, &'static str); 6] {
         [
             (Self::General, "settings-tab-general", "常规"),
             (Self::Security, "settings-tab-security", "安全"),
             (Self::Keyboard, "settings-tab-keyboard", "键盘"),
             (Self::Network, "settings-tab-network", "网络"),
+            (Self::Drivers, "settings-tab-drivers", "驱动"),
             (Self::About, "settings-tab-about", "关于"),
         ]
     }
 }
 
-/// 渲染 5 分页自动保存设置页，所有配置更改立即生效保存并在固定状态条反馈结果。
+/// 渲染 6 分页自动保存设置页，所有配置更改立即生效保存并在固定状态条反馈结果。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -65,6 +67,7 @@ pub fn render(
         SettingsTab::Security => render_security_tab(view, theme, cx),
         SettingsTab::Keyboard => render_keyboard_tab(view, theme, cx),
         SettingsTab::Network => render_network_tab(view, theme, cx),
+        SettingsTab::Drivers => settings_drivers::render_drivers_tab(view, theme, cx),
         SettingsTab::About => settings_about::render_about_tab(view, theme, cx),
     };
     let has_actionable_update = view.update_status.has_actionable_update();
@@ -147,10 +150,14 @@ fn render_tabs_bar(
                 })
                 .text_color(if is_active { theme.accent } else { theme.muted })
                 .hover(move |style| style.text_color(theme.foreground))
-                .on_click(cx.listener(move |view, _, _, cx| {
+                .on_click(cx.listener(move |view, _, window, cx| {
                     view.settings_tab = tab;
                     if tab == SettingsTab::About {
                         view.update_status = view.bridge.update_status();
+                    } else if tab == SettingsTab::Drivers {
+                        settings_drivers_actions::trigger_silent_refresh_peripheral_drivers(
+                            view, window, cx,
+                        );
                     }
                     cx.notify();
                 }))
@@ -205,7 +212,7 @@ fn render_save_status_banner(view: &MainConsoleView, theme: ThemeTokens) -> AnyE
         .into_any_element()
 }
 
-/// 渲染「常规」分页：聚焦「常规与系统集成」与「虚拟外设与驱动」两张同级卡片。
+/// 渲染「常规」分页：聚焦「常规与系统集成」卡片（外设与驱动已收归独立「驱动」分页）。
 fn render_general_tab(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -215,7 +222,7 @@ fn render_general_tab(
     let prefs = &view.ui_prefs;
     let current_theme = settings.theme;
 
-    let general_card = panel_card(theme)
+    panel_card(theme)
         .child(section_header(theme, "常规与系统集成", None))
         .child(setting_row(
             "外观主题",
@@ -322,14 +329,7 @@ fn render_general_tab(
                     view.commit_ui_prefs_change(|p| p.clipboard_assist_auto_detect = enabled, cx);
                 }))
                 .into_any_element(),
-        ));
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(14.0))
-        .child(general_card)
-        .child(settings_drivers::render_drivers_card(view, theme, cx))
+        ))
         .into_any_element()
 }
 

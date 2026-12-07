@@ -51,6 +51,10 @@ struct PersistedUiPrefs {
     mac_alt: String,
     mac_ctrl: String,
     server_url: String,
+    #[serde(default)]
+    preferred_virtual_display_driver: Option<String>,
+    #[serde(default)]
+    preferred_virtual_audio_driver: Option<String>,
 }
 
 impl From<&UiExtraPreferences> for PersistedUiPrefs {
@@ -70,6 +74,12 @@ impl From<&UiExtraPreferences> for PersistedUiPrefs {
             mac_alt: mac_target_to_str(prefs.mac_key_mapping.alt_key).to_owned(),
             mac_ctrl: mac_target_to_str(prefs.mac_key_mapping.ctrl_key).to_owned(),
             server_url: prefs.server_url.clone(),
+            preferred_virtual_display_driver: normalize_driver_pref(
+                prefs.preferred_virtual_display_driver.as_deref(),
+            ),
+            preferred_virtual_audio_driver: normalize_driver_pref(
+                prefs.preferred_virtual_audio_driver.as_deref(),
+            ),
         }
     }
 }
@@ -92,8 +102,21 @@ impl From<PersistedUiPrefs> for UiExtraPreferences {
                 ctrl_key: str_to_mac_target(&raw.mac_ctrl, MacModifierTarget::Control),
             },
             server_url: raw.server_url,
+            preferred_virtual_display_driver: normalize_driver_pref(
+                raw.preferred_virtual_display_driver.as_deref(),
+            ),
+            preferred_virtual_audio_driver: normalize_driver_pref(
+                raw.preferred_virtual_audio_driver.as_deref(),
+            ),
         }
     }
+}
+
+/// 归一化驱动偏好标识：去除首尾空白并将空串或 `"auto"` 折叠为 `None`（自动选择）。
+fn normalize_driver_pref(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
+        .map(str::to_owned)
 }
 
 /// 桌面端扩展偏好、最近协助记录、端口映射规则与跨平台系统集成状态管理器。

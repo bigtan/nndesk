@@ -17,8 +17,8 @@ use nndesk_desktop::{
         format_voice_intercom_opened_detail, open_paired_virtual_mic_with,
     },
     ui_bridge::{
-        map_driver_health_to_snapshot, sync_host_capabilities_from_driver_report,
-        validate_external_driver_url,
+        map_driver_health_to_snapshot, map_driver_health_to_snapshot_with_prefs,
+        sync_host_capabilities_from_driver_report, validate_external_driver_url,
     },
     viewer_session::{
         RUNTIME_MIC_DISCONNECTED_DETAIL, runtime_mic_disconnect_actions,
@@ -27,7 +27,9 @@ use nndesk_desktop::{
 };
 use nndesk_domain::AudioDeviceBrief;
 use nndesk_infrastructure::{
-    DriverHealthReport, MTT_VDD_OFFICIAL_URL, VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth,
+    DetectedVirtualDisplayDriver, DriverHealthReport, MTT_VDD_OFFICIAL_URL,
+    PairedVirtualMicRoute as InfraPairedVirtualMicRoute, VB_CABLE_OFFICIAL_URL,
+    VirtualAudioDriverHealth, VirtualAudioFamily as InfraVirtualAudioFamily,
     VirtualDisplayDriverHealth, create_host_power_control,
 };
 use nndesk_media::{PairedVirtualMicRoute, VirtualAudioFamily};
@@ -176,16 +178,38 @@ fn maps_driver_health_variants_to_ui_snapshot_accurately() {
         bundled_vdd_available: true,
         bundled_vdd_dir: Some("C:\\Program Files\\nnDesk\\drivers\\vdd".to_owned()),
         managed_vdd_installed: true,
+        available_display_drivers: vec![DetectedVirtualDisplayDriver {
+            id: "mtt_vdd".to_owned(),
+            display_name: "MttVDD".to_owned(),
+            ready: true,
+            detail: Some("支持动态插拔与高刷虚拟屏".to_owned()),
+        }],
+        available_audio_drivers: vec![InfraPairedVirtualMicRoute {
+            family: InfraVirtualAudioFamily::SteamStreaming,
+            render_device_id: "{steam-r}".to_owned(),
+            render_device_name: "Steam Streaming Microphone".to_owned(),
+            capture_device_id: "{steam-c}".to_owned(),
+            capture_device_name: "Steam Streaming Microphone".to_owned(),
+        }],
+        steam_audio_available: true,
     };
     let ready_snap = map_driver_health_to_snapshot(&ready_report);
     assert_eq!(ready_snap.virtual_display.readiness, DriverReadiness::Ready);
     assert_eq!(ready_snap.virtual_display.driver_label, "MttVDD");
     assert!(ready_snap.virtual_display.can_install_bundled);
-    assert_eq!(ready_snap.virtual_display.download_url, None);
+    assert_eq!(
+        ready_snap.virtual_display.download_url.as_deref(),
+        Some(MTT_VDD_OFFICIAL_URL)
+    );
+    assert_eq!(ready_snap.virtual_display.available_drivers.len(), 1);
     assert_eq!(ready_snap.virtual_audio.readiness, DriverReadiness::Ready);
     assert_eq!(ready_snap.virtual_audio.driver_label, "Steam 虚拟声卡");
     assert!(!ready_snap.virtual_audio.can_enable_steam_audio);
-    assert_eq!(ready_snap.virtual_audio.vb_cable_url, None);
+    assert_eq!(
+        ready_snap.virtual_audio.vb_cable_url.as_deref(),
+        Some(VB_CABLE_OFFICIAL_URL)
+    );
+    assert_eq!(ready_snap.virtual_audio.available_drivers.len(), 1);
 
     let actionable_report = DriverHealthReport {
         virtual_display: VirtualDisplayDriverHealth::PermissionRestricted {
@@ -198,6 +222,9 @@ fn maps_driver_health_variants_to_ui_snapshot_accurately() {
         bundled_vdd_available: true,
         bundled_vdd_dir: Some("C:\\Program Files\\nnDesk\\drivers\\vdd".to_owned()),
         managed_vdd_installed: false,
+        available_display_drivers: Vec::new(),
+        available_audio_drivers: Vec::new(),
+        steam_audio_available: true,
     };
     let actionable_snap = map_driver_health_to_snapshot(&actionable_report);
     assert_eq!(
@@ -227,6 +254,9 @@ fn maps_driver_health_variants_to_ui_snapshot_accurately() {
         bundled_vdd_available: false,
         bundled_vdd_dir: None,
         managed_vdd_installed: false,
+        available_display_drivers: Vec::new(),
+        available_audio_drivers: Vec::new(),
+        steam_audio_available: false,
     };
     let missing_snap = map_driver_health_to_snapshot(&missing_report);
     assert_eq!(
@@ -258,6 +288,9 @@ fn maps_driver_health_variants_to_ui_snapshot_accurately() {
         bundled_vdd_available: false,
         bundled_vdd_dir: None,
         managed_vdd_installed: false,
+        available_display_drivers: Vec::new(),
+        available_audio_drivers: Vec::new(),
+        steam_audio_available: false,
     };
     let unsupported_snap = map_driver_health_to_snapshot(&unsupported_report);
     assert_eq!(
@@ -287,6 +320,9 @@ fn syncs_host_capabilities_live_from_driver_report() {
         bundled_vdd_available: true,
         bundled_vdd_dir: None,
         managed_vdd_installed: false,
+        available_display_drivers: Vec::new(),
+        available_audio_drivers: Vec::new(),
+        steam_audio_available: false,
     };
     sync_host_capabilities_from_driver_report(&mut caps, &restricted_report, false, true, false);
     assert!(!caps.supports_virtual_display);
@@ -306,6 +342,9 @@ fn syncs_host_capabilities_live_from_driver_report() {
         bundled_vdd_available: true,
         bundled_vdd_dir: None,
         managed_vdd_installed: true,
+        available_display_drivers: Vec::new(),
+        available_audio_drivers: Vec::new(),
+        steam_audio_available: false,
     };
     sync_host_capabilities_from_driver_report(&mut caps, &ready_report, false, true, true);
     assert!(caps.supports_virtual_display);
@@ -428,4 +467,79 @@ fn validates_external_driver_urls_strictly_https() {
     assert!(validate_external_driver_url("https://").is_err());
     assert!(validate_external_driver_url("https://vb-audio.com/Cable/ && calc").is_err());
     assert!(validate_external_driver_url("").is_err());
+}
+
+/// 验证多驱动偏好投影（选中生效、离线平滑回退、第三方就绪仍开放 Steam 启用）与 `DesktopPrefsManager` 持久化闭环。
+#[test]
+fn maps_preferred_drivers_with_fallback_and_persists_driver_preferences() {
+    let report = DriverHealthReport {
+        virtual_display: VirtualDisplayDriverHealth::Ready {
+            driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
+        },
+        virtual_audio: VirtualAudioDriverHealth::Ready {
+            family_name: "UU 远程虚拟音频".to_owned(),
+            render_device_name: "扬声器 (UU远程虚拟音频设备)".to_owned(),
+            capture_device_name: "麦克风阵列 (UU远程虚拟音频设备)".to_owned(),
+        },
+        bundled_vdd_available: true,
+        bundled_vdd_dir: Some("C:\\Program Files\\nnDesk\\drivers\\vdd".to_owned()),
+        managed_vdd_installed: true,
+        available_display_drivers: vec![
+            DetectedVirtualDisplayDriver {
+                id: "mtt_vdd".to_owned(),
+                display_name: "Virtual Display Driver (MttVDD)".to_owned(),
+                ready: true,
+                detail: Some("支持动态插拔与高刷虚拟屏".to_owned()),
+            },
+            DetectedVirtualDisplayDriver {
+                id: "parsec_vdd".to_owned(),
+                display_name: "Parsec Virtual Display Adapter".to_owned(),
+                ready: true,
+                detail: Some("支持动态插拔与保活心跳".to_owned()),
+            },
+        ],
+        available_audio_drivers: vec![
+            InfraPairedVirtualMicRoute {
+                family: InfraVirtualAudioFamily::UuRemote,
+                render_device_id: "{uu-r}".to_owned(),
+                render_device_name: "扬声器 (UU远程虚拟音频设备)".to_owned(),
+                capture_device_id: "{uu-c}".to_owned(),
+                capture_device_name: "麦克风阵列 (UU远程虚拟音频设备)".to_owned(),
+            },
+            InfraPairedVirtualMicRoute {
+                family: InfraVirtualAudioFamily::ToDesk,
+                render_device_id: "{td-r}".to_owned(),
+                render_device_name: "扬声器 (ToDesk Virtual Audio)".to_owned(),
+                capture_device_id: "{td-c}".to_owned(),
+                capture_device_name: "麦克风 (ToDesk Virtual Audio)".to_owned(),
+            },
+        ],
+        steam_audio_available: true,
+    };
+
+    // 1. 选中 Parsec 虚拟屏与 ToDesk 虚拟声卡：当前生效摘要精准反映所选驱动，且仍允许启用本机 Steam 虚拟声卡
+    let chosen =
+        map_driver_health_to_snapshot_with_prefs(&report, Some("parsec_vdd"), Some("{td-c}"));
+    assert_eq!(
+        chosen.virtual_display.driver_label,
+        "Parsec Virtual Display Adapter"
+    );
+    assert!(chosen.virtual_display.detail.contains("当前生效"));
+    assert_eq!(chosen.virtual_audio.driver_label, "ToDesk 虚拟音频");
+    assert!(chosen.virtual_audio.detail.contains("ToDesk Virtual Audio"));
+    assert!(
+        chosen.virtual_audio.can_enable_steam_audio,
+        "复用第三方声卡时若本机存在 Steam WHQL 驱动仍应允许用户一键启用"
+    );
+
+    // 2. 偏好驱动已卸载离线时，自动平滑回退并给出可读回退说明
+    let offline_fallback =
+        map_driver_health_to_snapshot_with_prefs(&report, Some("removed_vdd"), Some("{missing}"));
+    assert!(
+        offline_fallback
+            .virtual_display
+            .detail
+            .contains("已自动回退")
+    );
+    assert!(offline_fallback.virtual_audio.detail.contains("已自动回退"));
 }

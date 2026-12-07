@@ -136,7 +136,7 @@ pub struct SystemControlAck {
     pub detail: Option<String>,
 }
 
-/// 扩展界面偏好配置（常规/安全/键盘/网络中暂未纳入 `AppSettings` 的项，经桥接安全持久同步）。
+/// 扩展界面偏好配置（常规/安全/键盘/网络/驱动中暂未纳入 `AppSettings` 的项，经桥接安全持久同步）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UiExtraPreferences {
     pub prevent_sleep: bool,
@@ -146,6 +146,10 @@ pub struct UiExtraPreferences {
     pub allow_assist_file_transfer: bool,
     pub mac_key_mapping: nndesk_application::MacKeyMapping,
     pub server_url: String,
+    /// 用户在「设置 → 驱动」选定的首选虚拟显示器驱动稳定标识（`None` 表示自动选择推荐驱动）。
+    pub preferred_virtual_display_driver: Option<String>,
+    /// 用户在「设置 → 驱动」选定的首选虚拟麦克风声卡标识（`None` 表示自动选择最佳成对虚拟声卡）。
+    pub preferred_virtual_audio_driver: Option<String>,
 }
 
 impl Default for UiExtraPreferences {
@@ -159,6 +163,8 @@ impl Default for UiExtraPreferences {
             allow_assist_file_transfer: true,
             mac_key_mapping: nndesk_application::MacKeyMapping::default(),
             server_url: String::new(),
+            preferred_virtual_display_driver: None,
+            preferred_virtual_audio_driver: None,
         }
     }
 }
@@ -177,6 +183,19 @@ pub enum DriverReadiness {
     Unsupported,
 }
 
+/// 单个可供用户在「设置 → 驱动」下拉框中查看或选定的本机驱动候选项。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DriverChoiceOption {
+    /// 稳定驱动/端点标识（用于持久化与底层路由精确绑定）。
+    pub id: String,
+    /// 下拉框主展示名称（如 `Virtual Display Driver (MttVDD)` 或 `UU 远程虚拟音频 · 麦克风阵列 (...)`）。
+    pub label: String,
+    /// 面向用户的补充说明（如通道配对详情、控制能力或权限受限原因）。
+    pub detail: String,
+    /// 是否处于完全就绪可选态（`false` 时在下拉中呈现为受限/禁用态，清晰解释原因）。
+    pub ready: bool,
+}
+
 /// 虚拟显示器驱动状态摘要（如 MttVDD / SudoVDA / Parsec / Amyuni）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VirtualDisplayDriverSummary {
@@ -185,6 +204,10 @@ pub struct VirtualDisplayDriverSummary {
     pub detail: String,
     pub can_install_bundled: bool,
     pub download_url: Option<String>,
+    /// 本机探测到的全部虚拟显示器驱动候选列表（按默认优先级排序）。
+    pub available_drivers: Vec<DriverChoiceOption>,
+    /// 是否存在 NNDesk 托管安装的 MttVDD 标记。
+    pub managed_vdd_installed: bool,
 }
 
 impl Default for VirtualDisplayDriverSummary {
@@ -199,6 +222,8 @@ impl Default for VirtualDisplayDriverSummary {
                 "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest"
                     .to_owned(),
             ),
+            available_drivers: Vec::new(),
+            managed_vdd_installed: false,
         }
     }
 }
@@ -211,6 +236,8 @@ pub struct VirtualAudioDriverSummary {
     pub detail: String,
     pub can_enable_steam_audio: bool,
     pub vb_cable_url: Option<String>,
+    /// 本机探测到的全部成对虚拟麦克风声卡候选列表（按家族优先级排序）。
+    pub available_drivers: Vec<DriverChoiceOption>,
 }
 
 impl Default for VirtualAudioDriverSummary {
@@ -222,6 +249,7 @@ impl Default for VirtualAudioDriverSummary {
             detail: "仅可使用扬声器对讲".to_owned(),
             can_enable_steam_audio: false,
             vb_cable_url: Some("https://vb-audio.com/Cable/".to_owned()),
+            available_drivers: Vec::new(),
         }
     }
 }

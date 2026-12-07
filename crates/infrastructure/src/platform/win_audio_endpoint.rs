@@ -23,8 +23,9 @@ pub use crate::platform::win_audio_state::{
     AUDIO_ENDPOINT_STATE_FILENAME, AUDIO_ENDPOINT_STATE_SCHEMA_VERSION, CaptureEndpointInfo,
     DefaultCaptureSnapshot, PairedVirtualMicRoute, PersistedAudioEndpointState, VirtualAudioFamily,
     audio_endpoint_state_path, classify_virtual_audio_family, classify_virtual_microphone_rank,
-    deduplicate_audio_device_briefs, is_virtual_render_endpoint_name,
-    resolve_paired_virtual_mic_devices, select_best_virtual_microphone,
+    deduplicate_audio_device_briefs, enumerate_paired_virtual_mic_devices,
+    is_virtual_render_endpoint_name, resolve_paired_virtual_mic_devices,
+    select_best_virtual_microphone,
 };
 use crate::{
     error::InfraError,
@@ -469,6 +470,30 @@ impl Drop for VirtualMicRouteGuard {
 pub fn recover_audio_endpoint_on_startup(config_root: &Path) -> Result<bool, InfraError> {
     let mgr = WindowsAudioEndpointManager::new(audio_endpoint_state_path(config_root));
     mgr.recover_on_cold_start()
+}
+
+/// 只读枚举当前 Windows 主机全部严格同家族成对可用的虚拟麦克风渲染+录音端点（非 Windows 返回空列表）。
+pub fn enumerate_paired_virtual_mics() -> Vec<PairedVirtualMicRoute> {
+    let backend = WindowsPolicyConfigBackend;
+    let Ok(raw_renders) = backend.list_active_render_endpoints() else {
+        return Vec::new();
+    };
+    let Ok(raw_captures) = backend.list_active_capture_endpoints() else {
+        return Vec::new();
+    };
+    let renders = deduplicate_audio_device_briefs(raw_renders);
+    let captures = deduplicate_audio_device_briefs(
+        raw_captures
+            .into_iter()
+            .map(|ep| AudioDeviceBrief {
+                id: ep.id,
+                name: ep.friendly_name,
+                is_default: false,
+                is_virtual: ep.is_virtual_mic,
+            })
+            .collect(),
+    );
+    enumerate_paired_virtual_mic_devices(&renders, &captures)
 }
 
 /// 只读探测当前 Windows 主机是否存在严格同家族成对可用的虚拟麦克风渲染+录音端点（非 Windows 返回 `None`）。

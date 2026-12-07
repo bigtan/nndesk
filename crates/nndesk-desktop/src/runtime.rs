@@ -42,9 +42,9 @@ use nndesk_application::{
 };
 use nndesk_domain::{Device, DeviceId, EndpointIdentity, PortMappingRule};
 use nndesk_infrastructure::{
-    DataDirLayout, EncryptedSecretVault, LocalSealedKeyFileProvider, NodeIdentityStore,
-    SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort, TomlSettingsStore,
-    UdpWakeOnLanPort, UnattendedPasswordStore, create_audio_endpoint_port,
+    DataDirLayout, DriverHealthReport, EncryptedSecretVault, LocalSealedKeyFileProvider,
+    NodeIdentityStore, SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort,
+    TomlSettingsStore, UdpWakeOnLanPort, UnattendedPasswordStore, create_audio_endpoint_port,
     create_host_power_control, create_permission_checker, create_persistent_terminal_port,
     create_sleep_inhibitor, probe_driver_health, virtual_display_state_path,
 };
@@ -127,6 +127,7 @@ pub struct DesktopRuntime {
     pub(crate) current_pin: Arc<Mutex<String>>,
     pub(crate) pin_watchdog_cancel: CancellationToken,
     pub(super) cached_settings: Arc<Mutex<AppSettings>>,
+    pub(crate) cached_driver_report: Mutex<Option<DriverHealthReport>>,
     pub(crate) cached_peripheral_drivers: Mutex<PeripheralDriverSnapshot>,
     pub(crate) cached_devices: RwLock<Vec<Device>>,
     pub(crate) devices_refreshed_at: Mutex<Instant>,
@@ -192,6 +193,7 @@ impl DesktopRuntime {
         let virtual_display = Arc::new(SystemVirtualDisplayPort::with_state_file(
             virtual_display_state_path(layout.root()),
         ));
+        virtual_display.set_preferred_driver(ui_prefs.preferred_virtual_display_driver.clone());
         if let Err(err) = virtual_display.restore_all() {
             warn!("启动自检还原历史虚拟显示器状态失败：{err}");
         }
@@ -304,15 +306,21 @@ impl DesktopRuntime {
         )?);
         // 冷启动仅探测一次外设驱动健康状态，并复用同一份报告同时构建 UI 快照与宿主能力矩阵，
         // 消除重复探测与 `PermissionRestricted` 场景下的冷启动/刷新能力位漂移。
+        let init_pref_display = ui_prefs.preferred_virtual_display_driver.clone();
+        let init_pref_audio = ui_prefs.preferred_virtual_audio_driver.clone();
         let (
             initial_peripheral_drivers,
             initial_driver_report,
             media_mic_ok,
             playback_ok,
             capture_ok,
-        ) = tokio::task::spawn_blocking(|| {
+        ) = tokio::task::spawn_blocking(move || {
             let report = probe_driver_health();
-            let snapshot = crate::ui_bridge::map_driver_health_to_snapshot(&report);
+            let snapshot = crate::ui_bridge::map_driver_health_to_snapshot_with_prefs(
+                &report,
+                init_pref_display.as_deref(),
+                init_pref_audio.as_deref(),
+            );
             (
                 snapshot,
                 Some(report),
@@ -399,6 +407,7 @@ impl DesktopRuntime {
             let _ = tx_host_state.send(WindowCommand::SyncIncomingHostState);
         }));
         let host_service = HostRuntimeService::start(&runtime_handle, host_deps);
+        host_service.set_preferred_virtual_mic(ui_prefs.preferred_virtual_audio_driver.clone());
         let isolated_env = loopback_only
             || std::env::var_os(nndesk_infrastructure::CONFIG_ROOT_ENV_VAR)
                 .is_some_and(|v| !v.is_empty());
@@ -524,6 +533,7 @@ impl DesktopRuntime {
             current_pin,
             pin_watchdog_cancel,
             cached_settings,
+            cached_driver_report: Mutex::new(initial_driver_report),
             cached_peripheral_drivers: Mutex::new(initial_peripheral_drivers),
             cached_devices: RwLock::new(Vec::new()),
             devices_refreshed_at: Mutex::new(Instant::now()),
