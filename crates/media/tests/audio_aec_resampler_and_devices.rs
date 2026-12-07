@@ -490,6 +490,34 @@ fn paired_virtual_mic_resolver_prevents_cross_family_mute_and_single_sided_false
     assert_eq!(matched_second_pref.family, VirtualAudioFamily::ToDesk);
     assert_eq!(matched_second_pref.render_device_id, "todesk-r");
     assert_eq!(matched_second_pref.capture_device_id, "todesk-c");
+
+    // 对齐 nndesk-infrastructure：通用虚拟声卡家族同时存在虚拟扬声器与虚拟麦克风渲染端时，
+    // 必须优先选中虚拟麦克风渲染端而非排在前面的虚拟扬声器端。
+    let generic_renders = vec![
+        AudioDeviceBrief {
+            id: "{generic-spk}".to_owned(),
+            name: "Virtual Speaker (Acme)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{generic-mic-render}".to_owned(),
+            name: "Virtual Microphone (Acme)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+    ];
+    let generic_captures = vec![AudioDeviceBrief {
+        id: "{generic-mic-cap}".to_owned(),
+        name: "Virtual Microphone (Acme)".to_owned(),
+        is_default: false,
+        is_virtual: true,
+    }];
+    let generic_pair = resolve_paired_virtual_mic_devices(&generic_renders, &generic_captures, None)
+        .expect("通用虚拟声卡应成对匹配");
+    assert_eq!(generic_pair.family, VirtualAudioFamily::GenericVirtual);
+    assert_eq!(generic_pair.render_device_id, "{generic-mic-render}");
+    assert_eq!(generic_pair.capture_device_id, "{generic-mic-cap}");
 }
 
 /// Windows 真机冒烟：验证原生 WASAPI Loopback 在静音环境下依靠静默保活 + 10ms 超时补零可持续产出真 Opus 帧不断流。

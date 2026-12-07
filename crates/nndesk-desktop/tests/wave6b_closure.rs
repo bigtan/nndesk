@@ -521,9 +521,39 @@ async fn voice_intercom_and_virtual_mic_capabilities_are_independent() {
     bridge
         .set_voice_intercom(true)
         .expect("具备 supports_voice_intercom 时应允许发起语音对讲");
+    assert!(viewer.is_voice_intercom_requested());
+    // 模拟 UI 8 秒 Ack 超时清理：同步重置底层未确认的语音请求位，防止迟到回执意外拉起采集
+    bridge.clear_pending_voice_requests();
+    assert!(!viewer.is_voice_intercom_requested());
+    assert!(!viewer.is_mic_requested());
     bridge
         .set_voice_intercom(false)
         .expect("应允许关闭语音对讲");
+
+    // 模拟被控端在线安装/启用虚拟屏与虚拟声卡后热广播最新 HostInfo，已连接会话免重连立即解锁能力
+    let mut updated_caps = harness.host_orch.platform_capabilities();
+    updated_caps.supports_virtual_display = true;
+    updated_caps.supports_mic_passthrough = true;
+    updated_caps.supports_system_audio = true;
+    harness.host_orch.set_platform_capabilities(updated_caps);
+    let sent = harness.host_service.broadcast_host_info().await;
+    assert_eq!(sent, 1, "应向已连接的 1 条活跃会话成功广播最新 HostInfo");
+
+    let broadcast_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(live_caps) = viewer.snapshot().remote_capabilities
+            && live_caps.supports_virtual_display
+            && live_caps.supports_mic_passthrough
+            && live_caps.supports_system_audio
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < broadcast_deadline,
+            "主控端未在免重连状态下收到热广播的新 HostInfo 能力位"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let _ = viewer
         .disconnect_and_stop("done", ShutdownDeadline::from_timeout(Duration::from_secs(3)))

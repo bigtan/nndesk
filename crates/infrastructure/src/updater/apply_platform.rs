@@ -22,13 +22,17 @@ pub(super) fn old_backup_path(target_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Windows 平台写出并拉起脱离 PowerShell 协调脚本，在当前进程退出后以 UAC 提权执行 Inno Setup 静默安装升级。
+/// Windows 平台写出并拉起脱离 PowerShell 协调脚本，在当前进程退出后直接启动带 `PrivilegesRequired=admin`
+/// 的 Inno Setup 安装程序完成静默升级与迁移。
 ///
 /// 设计约束与取舍：
+/// - 严禁对 `setup.exe` 传入 `-Verb RunAs`：Inno Setup 6 官方文档明确要求必须由非提权进程直接启动安装器，
+///   由其非提权 bootstrapper 自动弹一次 UAC 并保留原普通用户令牌；若预先 `-Verb RunAs` 提权启动，
+///   Inno `[Run]` 中的 `runasoriginaluser` 将彻底失效，导致升级重启后的 `nnDesk.exe` 落入管理员高完整性级别
+///   （触发 Windows UIPI 阻断文件拖放，并在异账号 UAC 下错读管理员配置目录）；
 /// - `target_install_dir` 为 `Some`（管理员安装态）时附加 `/DIR="..."` 保持原安装目录；
 ///   为 `None`（历史 `HKCU` 每用户迁移态）时不传 `/DIR`，由管理员安装程序默认迁入 `{autopf}\nnDesk` 并清理旧版；
-/// - 安装成功后由 Inno `[Run]` 配合 `/RELAUNCH` + `runasoriginaluser` 以原普通用户令牌重启 `nnDesk.exe`，
-///   严禁从提权进程拉起管理员权限 GUI，防止 Windows UIPI 阻断文件拖放；
+/// - 安装成功后由 Inno `[Run]` 配合 `/RELAUNCH` + `runasoriginaluser` 以原普通用户令牌重启 `nnDesk.exe`；
 /// - 仅在 UAC 被取消或安装器返回非零退出码时，由普通用户权限的协调脚本重启 `fallbackExe` 恢复现场。
 #[cfg(windows)]
 pub(super) fn spawn_windows_installer_helper(
@@ -82,9 +86,11 @@ pub(super) fn spawn_windows_installer_helper(
 /// 生成 Windows 管理员 Inno Setup 升级协调 PowerShell 脚本（纯函数，便于跨平台单测验证参数拼装）。
 ///
 /// 关键约束：
-/// - 统一通过 `Start-Process -Verb RunAs ... -Wait -PassThru` 触发一次 UAC 静默覆盖安装；
+/// - 通过普通用户态 `Start-Process -FilePath $setupExe ... -Wait -PassThru` 直接启动安装器（**严禁** `-Verb RunAs`）：
+///   因 `nndesk.iss` 已声明 `PrivilegesRequired=admin`，Inno 非提权 bootstrapper 会自动触发一次 UAC
+///   并保留原普通用户令牌，使 `[Run]` 的 `runasoriginaluser` 生效，同时向协调脚本返回真实 `$proc.ExitCode`；
 /// - 传入 `/RELAUNCH` 交由 Inno `[Run]` 搭配 `runasoriginaluser` 以原普通用户权限重启新版 `nnDesk.exe`，
-///   脚本自身绝不在升级成功时重启 GUI，仅在失败回退时拉起 `$fallbackExe`；
+///   脚本自身绝不在升级成功时重启 GUI，仅在非零退出码或异常失败回退时拉起 `$fallbackExe`；
 /// - PowerShell 5.1 `Start-Process -ArgumentList` 按空格直拼命令行，不自动为含空格元素补引号，
 ///   同时 Windows `CommandLineToArgvW` 会把路径尾部反斜杠与紧随的 `"` 解析为转义引号，
 ///   因此当 `target_install_dir` 为 `Some` 时必须先剥离非盘符根的尾部反斜杠，再用 `"/DIR=""$installDir"""` 精确包裹；
@@ -141,7 +147,7 @@ for ($i = 0; $i -lt 150; $i++) {{
 
 $exitCode = 1
 try {{
-    $proc = Start-Process -FilePath $setupExe -Verb RunAs -ArgumentList @(
+    $proc = Start-Process -FilePath $setupExe -ArgumentList @(
 {arg_list_body}
     ) -Wait -PassThru
     if ($null -ne $proc) {{

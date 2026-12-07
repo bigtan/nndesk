@@ -32,6 +32,39 @@ use crate::{
     },
 };
 
+/// 驱动设置卡片当前进行中的维护目标，按行隔离禁用与加载文案，避免单行操作误伤另一行。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DriverActionTarget {
+    VirtualDisplay,
+    VirtualAudio,
+    Refresh,
+}
+
+/// 本地进行中的驱动维护状态（明确目标行 + 面向用户的加载文案）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DriverBusyState {
+    pub target: DriverActionTarget,
+    pub label: String,
+}
+
+impl DriverBusyState {
+    /// 构造指定目标行的进行中状态，供 UI 精确驱动该行的禁用态与进度文案。
+    pub fn new(target: DriverActionTarget, label: impl Into<String>) -> Self {
+        Self {
+            target,
+            label: label.into(),
+        }
+    }
+
+    /// 仅当当前忙碌目标覆盖指定行（自身行或全局 `Refresh`）时返回有效提示文案。
+    pub fn label_for(&self, row: DriverActionTarget) -> Option<&str> {
+        let applies = self.target == row || self.target == DriverActionTarget::Refresh;
+        applies
+            .then_some(self.label.trim())
+            .filter(|text| !text.is_empty())
+    }
+}
+
 /// 虚拟显示器驱动行右侧动作决策，纯数据模型便于单元测试覆盖全部就绪组合。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DisplayDriverAction {
@@ -39,7 +72,11 @@ pub enum DisplayDriverAction {
     Busy(String),
     /// 未安装且随包存在可用驱动，展示主按钮「一键安装驱动」。
     InstallBundled,
-    /// 已就绪或无随包驱动可安装，展示低调「刷新」按钮。
+    /// 驱动已存在但权限受限且随包具备修复条件，展示主按钮「一键修复驱动」。
+    RepairBundled,
+    /// 未安装或权限受限且无随包驱动，但存在官方安全下载链接，展示「获取虚拟屏驱动」并附轻量刷新按钮。
+    OpenDownloadPage(String),
+    /// 已就绪或无可用安装/下载出口，展示低调「刷新」按钮。
     Refresh,
     /// 当前平台不支持虚拟显示器驱动管理，隐藏无效动作。
     None,
@@ -102,16 +139,23 @@ pub fn format_virtual_display_status(summary: &VirtualDisplayDriverSummary) -> S
     }
 }
 
-/// 将虚拟麦克风驱动摘要格式化为克制、无重复前缀的实时状态说明文案。
+/// 将虚拟麦克风驱动摘要格式化为克制、无重复前缀的实时状态说明文案；
+/// `Ready` 态优先保留 `detail` 中的完整采集设备名（如 `已就绪 · VB-Cable（CABLE Output）`），不再丢弃括号信息。
 pub fn format_virtual_audio_status(summary: &VirtualAudioDriverSummary) -> String {
     let label = summary.driver_label.trim();
     let detail = summary.detail.trim();
     match summary.readiness {
         DriverReadiness::Ready => {
-            if !label.is_empty() && !label.starts_with("已就绪") {
+            if !detail.is_empty() {
+                if detail.starts_with("已就绪") {
+                    detail.to_owned()
+                } else {
+                    format!("已就绪 · {detail}")
+                }
+            } else if !label.is_empty() && !label.starts_with("已就绪") {
                 format!("已就绪 · {label}")
-            } else if !detail.is_empty() {
-                detail.to_owned()
+            } else if !label.is_empty() {
+                label.to_owned()
             } else {
                 "已就绪".to_owned()
             }
@@ -144,20 +188,35 @@ pub fn format_virtual_audio_status(summary: &VirtualAudioDriverSummary) -> Strin
     }
 }
 
-/// 依据快照与本地操作态解析虚拟显示器驱动行的单一动作。
+/// 依据快照与按行隔离的本地操作态解析虚拟显示器驱动行的单一动作。
+///
+/// 设计取舍：无随包 VDD 时不再退化成孤立的「刷新」按钮，而是与 VB-Cable 行对称提供「获取虚拟屏驱动」外链入口；
+/// `ActionAvailable`（含权限受限）且有随包时提供「一键修复驱动」入口。
 pub fn resolve_display_driver_action(
     snapshot: &PeripheralDriverSnapshot,
-    local_busy: Option<&str>,
+    local_busy: Option<&DriverBusyState>,
 ) -> DisplayDriverAction {
-    if let Some(busy) = active_busy_label(snapshot, local_busy) {
+    if let Some(busy) = active_busy_label(snapshot, local_busy, DriverActionTarget::VirtualDisplay)
+    {
         return DisplayDriverAction::Busy(busy);
     }
     let display = &snapshot.virtual_display;
     match display.readiness {
         DriverReadiness::Ready => DisplayDriverAction::Refresh,
-        DriverReadiness::NeedsInstall | DriverReadiness::ActionAvailable => {
+        DriverReadiness::NeedsInstall => {
             if display.can_install_bundled {
                 DisplayDriverAction::InstallBundled
+            } else if let Some(url) = non_empty_url(display.download_url.as_deref()) {
+                DisplayDriverAction::OpenDownloadPage(url.to_owned())
+            } else {
+                DisplayDriverAction::Refresh
+            }
+        }
+        DriverReadiness::ActionAvailable => {
+            if display.can_install_bundled {
+                DisplayDriverAction::RepairBundled
+            } else if let Some(url) = non_empty_url(display.download_url.as_deref()) {
+                DisplayDriverAction::OpenDownloadPage(url.to_owned())
             } else {
                 DisplayDriverAction::Refresh
             }
@@ -166,12 +225,12 @@ pub fn resolve_display_driver_action(
     }
 }
 
-/// 依据快照与本地操作态解析虚拟麦克风驱动行的动作。
+/// 依据快照与按行隔离的本地操作态解析虚拟麦克风驱动行的动作。
 pub fn resolve_audio_driver_action(
     snapshot: &PeripheralDriverSnapshot,
-    local_busy: Option<&str>,
+    local_busy: Option<&DriverBusyState>,
 ) -> AudioDriverAction {
-    if let Some(busy) = active_busy_label(snapshot, local_busy) {
+    if let Some(busy) = active_busy_label(snapshot, local_busy, DriverActionTarget::VirtualAudio) {
         return AudioDriverAction::Busy(busy);
     }
     let audio = &snapshot.virtual_audio;
@@ -180,12 +239,7 @@ pub fn resolve_audio_driver_action(
         DriverReadiness::NeedsInstall | DriverReadiness::ActionAvailable => {
             if audio.can_enable_steam_audio {
                 AudioDriverAction::EnableSteamAudio
-            } else if let Some(url) = audio
-                .vb_cable_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|u| !u.is_empty())
-            {
+            } else if let Some(url) = non_empty_url(audio.vb_cable_url.as_deref()) {
                 AudioDriverAction::OpenVbCable(url.to_owned())
             } else {
                 AudioDriverAction::RefreshOnly
@@ -195,13 +249,23 @@ pub fn resolve_audio_driver_action(
     }
 }
 
-/// 提取当前生效的进行中动作提示文案（本地交互态优先于桥接快照态）。
+/// 提取非空裁剪后的外部驱动链接。
+fn non_empty_url(url: Option<&str>) -> Option<&str> {
+    url.map(str::trim).filter(|u| !u.is_empty())
+}
+
+/// 提取当前针对指定行生效的进行中动作提示文案（本地按行态优先；本地另一行忙碌时不误伤本行）。
 fn active_busy_label(
     snapshot: &PeripheralDriverSnapshot,
-    local_busy: Option<&str>,
+    local_busy: Option<&DriverBusyState>,
+    row: DriverActionTarget,
 ) -> Option<String> {
-    local_busy
-        .or(snapshot.busy_action.as_deref())
+    if let Some(busy) = local_busy {
+        return busy.label_for(row).map(str::to_owned);
+    }
+    snapshot
+        .busy_action
+        .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned)
@@ -214,7 +278,7 @@ pub(crate) fn render_drivers_card(
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let snapshot = &view.peripheral_drivers;
-    let local_busy = view.peripheral_driver_busy.as_deref();
+    let local_busy = view.peripheral_driver_busy.as_ref();
     let display_status = format_virtual_display_status(&snapshot.virtual_display);
     let audio_status = format_virtual_audio_status(&snapshot.virtual_audio);
     let display_action = resolve_display_driver_action(snapshot, local_busy);
@@ -251,7 +315,7 @@ pub(crate) fn render_drivers_card(
         .into_any_element()
 }
 
-/// 渲染虚拟显示器驱动行右侧的单一动作控件。
+/// 渲染虚拟显示器驱动行右侧的单一动作控件（一键安装、一键修复、获取驱动 + 轻量刷新、或低调刷新）。
 fn render_display_action_control(
     action: DisplayDriverAction,
     cx: &mut Context<MainConsoleView>,
@@ -269,8 +333,46 @@ fn render_display_action_control(
             .icon(IconName::Download)
             .label("一键安装驱动")
             .on_click(cx.listener(|view, _, _, cx| {
-                trigger_install_virtual_display_driver(view, cx);
+                trigger_install_virtual_display_driver(view, false, cx);
             }))
+            .into_any_element(),
+        DisplayDriverAction::RepairBundled => Button::new("settings-driver-display-repair")
+            .primary()
+            .small()
+            .icon(IconName::Wrench)
+            .label("一键修复驱动")
+            .on_click(cx.listener(|view, _, _, cx| {
+                trigger_install_virtual_display_driver(view, true, cx);
+            }))
+            .into_any_element(),
+        DisplayDriverAction::OpenDownloadPage(url) => div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                Button::new("settings-driver-display-download")
+                    .small()
+                    .icon(IconName::SquareArrowOutUpRight)
+                    .label("获取虚拟屏驱动")
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        trigger_open_driver_url(
+                            view,
+                            url.clone(),
+                            "已打开虚拟显示器驱动官方页面，安装完成后请点击刷新",
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                Button::new("settings-driver-display-download-refresh")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .tooltip("刷新驱动状态")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        trigger_refresh_peripheral_drivers(view, cx);
+                    })),
+            )
             .into_any_element(),
         DisplayDriverAction::Refresh => Button::new("settings-driver-display-refresh")
             .ghost()
@@ -316,7 +418,12 @@ fn render_audio_action_control(
                     .icon(IconName::SquareArrowOutUpRight)
                     .label("获取 VB-Cable")
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        trigger_open_driver_url(view, url.clone(), cx);
+                        trigger_open_driver_url(
+                            view,
+                            url.clone(),
+                            "已打开 VB-Cable 官方页面，安装完成后请点击刷新",
+                            cx,
+                        );
                     })),
             )
             .child(
@@ -379,7 +486,10 @@ pub(crate) fn trigger_refresh_peripheral_drivers(
     if view.peripheral_driver_busy.is_some() {
         return;
     }
-    view.peripheral_driver_busy = Some("正在刷新…".to_owned());
+    view.peripheral_driver_busy = Some(DriverBusyState::new(
+        DriverActionTarget::Refresh,
+        "正在刷新…",
+    ));
     cx.notify();
 
     let bridge = Arc::clone(&view.bridge);
@@ -405,17 +515,33 @@ pub(crate) fn trigger_refresh_peripheral_drivers(
     .detach();
 }
 
-/// 在后台线程触发随包虚拟显示器驱动一键安装，完成后自动重新探测并反馈结果。
+/// 在后台线程触发随包虚拟显示器驱动一键安装或修复；完成后直接读取桥接已刷新的缓存快照，避免重复全量探测。
 pub(crate) fn trigger_install_virtual_display_driver(
     view: &mut MainConsoleView,
+    is_repair: bool,
     cx: &mut Context<MainConsoleView>,
 ) {
     if view.peripheral_driver_busy.is_some() {
         return;
     }
-    view.peripheral_driver_busy = Some("正在安装…".to_owned());
+    view.peripheral_driver_busy = Some(DriverBusyState::new(
+        DriverActionTarget::VirtualDisplay,
+        if is_repair {
+            "正在修复…"
+        } else {
+            "正在安装…"
+        },
+    ));
     view.peripheral_drivers.last_error = None;
-    view.show_notice(NoticeKind::Info, "正在安装虚拟显示器驱动…", cx);
+    view.show_notice(
+        NoticeKind::Info,
+        if is_repair {
+            "正在修复虚拟显示器驱动…"
+        } else {
+            "正在安装虚拟显示器驱动…"
+        },
+        cx,
+    );
 
     let bridge = Arc::clone(&view.bridge);
     cx.spawn(async move |this, cx| {
@@ -423,9 +549,7 @@ pub(crate) fn trigger_install_virtual_display_driver(
             .background_executor()
             .spawn(async move {
                 let outcome = bridge.install_virtual_display_driver();
-                let snapshot = bridge
-                    .refresh_peripheral_drivers()
-                    .unwrap_or_else(|_| bridge.peripheral_driver_snapshot());
+                let snapshot = bridge.peripheral_driver_snapshot();
                 (outcome, snapshot)
             })
             .await;
@@ -449,7 +573,7 @@ pub(crate) fn trigger_install_virtual_display_driver(
     .detach();
 }
 
-/// 在后台线程启用本机 Steam 官方 WHQL 虚拟音频驱动，完成后自动重新探测并反馈结果。
+/// 在后台线程启用本机 Steam 官方 WHQL 虚拟音频驱动；完成后直接读取桥接已刷新的缓存快照，避免重复全量探测。
 pub(crate) fn trigger_enable_steam_virtual_audio(
     view: &mut MainConsoleView,
     cx: &mut Context<MainConsoleView>,
@@ -457,7 +581,10 @@ pub(crate) fn trigger_enable_steam_virtual_audio(
     if view.peripheral_driver_busy.is_some() {
         return;
     }
-    view.peripheral_driver_busy = Some("正在启用…".to_owned());
+    view.peripheral_driver_busy = Some(DriverBusyState::new(
+        DriverActionTarget::VirtualAudio,
+        "正在启用…",
+    ));
     view.peripheral_drivers.last_error = None;
     view.show_notice(NoticeKind::Info, "正在启用 Steam 虚拟声卡…", cx);
 
@@ -467,9 +594,7 @@ pub(crate) fn trigger_enable_steam_virtual_audio(
             .background_executor()
             .spawn(async move {
                 let outcome = bridge.enable_steam_virtual_audio();
-                let snapshot = bridge
-                    .refresh_peripheral_drivers()
-                    .unwrap_or_else(|_| bridge.peripheral_driver_snapshot());
+                let snapshot = bridge.peripheral_driver_snapshot();
                 (outcome, snapshot)
             })
             .await;
@@ -497,16 +622,13 @@ pub(crate) fn trigger_enable_steam_virtual_audio(
 pub(crate) fn trigger_open_driver_url(
     view: &mut MainConsoleView,
     url: String,
+    success_notice: &'static str,
     cx: &mut Context<MainConsoleView>,
 ) {
     match view.bridge.open_external_driver_url(&url) {
         Ok(()) => {
             view.peripheral_drivers.last_error = None;
-            view.show_notice(
-                NoticeKind::Info,
-                "已打开 VB-Cable 官方页面，安装完成后请点击刷新",
-                cx,
-            );
+            view.show_notice(NoticeKind::Info, success_notice, cx);
         }
         Err(err) => {
             view.peripheral_drivers.last_error = Some(err.clone());

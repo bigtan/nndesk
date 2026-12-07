@@ -34,7 +34,7 @@ use nndesk_infrastructure::SystemClipboardPort;
 use nndesk_media::{FrameBufferPool, HostMediaConfig, HostMediaRunner};
 use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport, initial_bitrate_for_path};
 use tokio::{
-    sync::{Notify, mpsc},
+    sync::{Mutex as AsyncMutex, Notify, mpsc},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -94,6 +94,7 @@ pub struct RunningHostSession {
     mic_passthrough_enabled: Arc<AtomicBool>,
     voice_intercom_enabled: Arc<AtomicBool>,
     mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
+    voice_op_lock: Arc<AsyncMutex<()>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -112,15 +113,24 @@ impl RunningHostSession {
 
     pub async fn shutdown(self, deadline: ShutdownDeadline) {
         self.cancel.cancel();
-        let was_mic = self.mic_passthrough_enabled.swap(false, Ordering::SeqCst);
+        let voice_wait = deadline.remaining().min(Duration::from_secs(2));
+        let _voice_guard = if voice_wait.is_zero() {
+            None
+        } else {
+            tokio::time::timeout(voice_wait, self.voice_op_lock.lock())
+                .await
+                .ok()
+        };
+        self.mic_passthrough_enabled.store(false, Ordering::SeqCst);
         self.voice_intercom_enabled.store(false, Ordering::SeqCst);
         *self
             .mic_player
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        if was_mic && let Some(ref ep) = self.audio_endpoint {
+        if let Some(ref ep) = self.audio_endpoint {
             let _ = ep.restore_original_default_mic();
         }
+        drop(_voice_guard);
         if self.granted_mode == AccessMode::FullControl {
             {
                 let mut inj = self
@@ -371,6 +381,7 @@ pub async fn spawn_session_pumps(
         }));
     }
 
+    let voice_op_lock = Arc::new(AsyncMutex::new(()));
     tasks.push(spawn_control_rx_task(ControlRxArgs {
         deps: deps.clone(),
         peer: Arc::clone(&peer),
@@ -384,6 +395,7 @@ pub async fn spawn_session_pumps(
         mic_passthrough_enabled: Arc::clone(&mic_passthrough_enabled),
         voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
         mic_player: Arc::clone(&mic_player),
+        voice_op_lock: Arc::clone(&voice_op_lock),
         control_state: Arc::clone(&control_state),
         system_control: deps.system_control.clone(),
         media_runner: Arc::clone(&media_runner),
@@ -468,6 +480,7 @@ pub async fn spawn_session_pumps(
         mic_passthrough_enabled,
         voice_intercom_enabled,
         mic_player,
+        voice_op_lock,
         tasks,
     })
 }

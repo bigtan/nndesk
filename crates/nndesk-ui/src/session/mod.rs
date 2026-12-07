@@ -19,7 +19,7 @@ use nndesk_application::{
 use nndesk_domain::{AccessMode, CursorMode, StreamProfile};
 
 use crate::{
-    bridge::{PortForwardRuleView, SessionCommandBridge},
+    bridge::{AudioDeviceItem, PortForwardRuleView, SessionCommandBridge},
     session::{
         capabilities::{BannerTone, SystemControlAckTracker},
         control_center::ControlCenterState,
@@ -114,6 +114,10 @@ pub struct RemoteSessionView {
     pub(crate) last_nonzero_volume: f32,
     pub(crate) selected_output_device: Option<String>,
     pub(crate) selected_input_device: Option<String>,
+    /// 缓存的本地音频输出设备列表（仅在打开控制中心或切入声音子菜单时刷新，杜绝渲染热路径每帧枚举 WASAPI）。
+    pub(crate) cached_audio_output_devices: Vec<AudioDeviceItem>,
+    /// 缓存的本地麦克风输入设备列表（仅在打开控制中心或切入外设子菜单时刷新，杜绝渲染热路径每帧枚举 WASAPI）。
+    pub(crate) cached_audio_input_devices: Vec<AudioDeviceItem>,
     pub(crate) force_relay_enabled: bool,
     pub(crate) preferred_desktop_cursor_mode: CursorMode,
     pub(crate) always_on_top: bool,
@@ -323,6 +327,8 @@ impl RemoteSessionView {
             last_nonzero_volume,
             selected_output_device,
             selected_input_device,
+            cached_audio_output_devices: Vec::new(),
+            cached_audio_input_devices: Vec::new(),
             force_relay_enabled,
             preferred_desktop_cursor_mode,
             always_on_top: false,

@@ -502,6 +502,7 @@ impl UiAppBridge for InMemoryUiBridge {
             guard.peripheral_drivers.virtual_display.driver_label = "MttVDD".to_owned();
             guard.peripheral_drivers.virtual_display.detail = "已就绪 · MttVDD".to_owned();
             guard.peripheral_drivers.virtual_display.can_install_bundled = false;
+            guard.peripheral_drivers.virtual_display.download_url = None;
             guard.peripheral_drivers.last_error = None;
             Ok("虚拟显示器驱动已安装就绪".to_owned())
         })

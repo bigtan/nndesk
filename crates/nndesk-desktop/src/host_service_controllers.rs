@@ -33,6 +33,37 @@ impl HostRuntimeService {
         self.active_sessions.lock().await.len()
     }
 
+    /// 向当前所有未取消的活跃入站会话热广播最新 `ControlMessage::HostInfo`，
+    /// 使已连接远控会话在被控端装完虚拟屏或启用虚拟声卡后无需重连即可立即解锁能力。
+    pub async fn broadcast_host_info(&self) -> usize {
+        let peers: Vec<Arc<IrohPeerTransport>> = {
+            let guard = self.active_sessions.lock().await;
+            guard
+                .values()
+                .filter(|sess| !sess.is_cancelled())
+                .map(|sess| Arc::clone(sess.peer()))
+                .collect()
+        };
+        if peers.is_empty() {
+            return 0;
+        }
+        let msg = ControlMessage::HostInfo {
+            host_os: crate::shared_peer::current_device_os(),
+            host_name: self.deps.orchestrator.host_name(),
+            capabilities: self.deps.orchestrator.platform_capabilities(),
+        };
+        let mut sent = 0usize;
+        for peer in peers {
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(2), peer.send_control(&msg)).await,
+                Ok(Ok(()))
+            ) {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
     /// 依据当前非免视频桌面远控连接数自动开启或释放 `SleepInhibitPort`（空闲轻量连接不阻止系统休眠）。
     pub(super) fn sync_sleep_inhibition(&self, active_desktop_count: usize) {
         let Some(ref inhibitor) = self.deps.sleep_inhibitor else {

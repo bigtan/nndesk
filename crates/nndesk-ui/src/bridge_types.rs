@@ -186,16 +186,21 @@ pub struct VirtualDisplayDriverSummary {
     pub driver_label: String,
     pub detail: String,
     pub can_install_bundled: bool,
+    pub download_url: Option<String>,
 }
 
 impl Default for VirtualDisplayDriverSummary {
-    /// 返回默认的未安装虚拟显示器驱动摘要，提示安装后可解锁超级屏与无头远控。
+    /// 返回默认的未安装虚拟显示器驱动摘要，提示安装后可解锁超级屏与无头远控，并附带官方下载页出口。
     fn default() -> Self {
         Self {
             readiness: DriverReadiness::NeedsInstall,
             driver_label: "未安装".to_owned(),
             detail: "启用后可使用超级屏与无头远控".to_owned(),
             can_install_bundled: false,
+            download_url: Some(
+                "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest"
+                    .to_owned(),
+            ),
         }
     }
 }

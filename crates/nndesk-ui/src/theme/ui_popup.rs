@@ -98,11 +98,12 @@ pub fn menu_item_row(
         .child(
             div()
                 .flex()
+                .flex_1()
                 .items_center()
                 .gap(px(10.0))
                 .min_w_0()
                 .child(Icon::new(icon).small().text_color(icon_color))
-                .child(div().truncate().child(label.into())),
+                .child(div().flex_1().min_w_0().truncate().child(label.into())),
         )
         .when_some(trailing, |row, trailing| {
             row.child(
@@ -139,7 +140,7 @@ pub fn submenu_option_row(
         .text_color(theme.foreground)
         .when(highlighted, |row| row.bg(theme.hover))
         .hover(move |style| style.bg(theme.hover))
-        .child(div().truncate().child(label.into()))
+        .child(div().flex_1().min_w_0().truncate().child(label.into()))
         .when(checked, |row| {
             row.child(
                 div()
@@ -172,7 +173,7 @@ pub fn submenu_option_row_danger(
         .text_size(px(12.5))
         .text_color(theme.danger)
         .hover(move |style| style.bg(theme.danger_hover).text_color(theme.danger))
-        .child(div().truncate().child(label.into()))
+        .child(div().flex_1().min_w_0().truncate().child(label.into()))
 }
 
 /// 构造二级子菜单内可继续展开三级飞出面板的级联触发行（右侧展示可选当前值摘要 + `›` 箭头）。
@@ -259,7 +260,7 @@ pub fn submenu_option_row_disabled_with_badge(
             cx.stop_propagation();
             on_disabled_click(ev, window, cx);
         })
-        .child(div().truncate().child(label.into()))
+        .child(div().flex_1().min_w_0().truncate().child(label.into()))
         .child(
             div()
                 .flex_shrink_0()
@@ -420,6 +421,6 @@ pub fn compact_pill(
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
-        .child(div().truncate().child(label.into()))
+        .child(div().min_w_0().truncate().child(label.into()))
         .into_any_element()
 }

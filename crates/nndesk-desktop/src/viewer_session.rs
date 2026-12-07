@@ -68,7 +68,9 @@ pub type TransportReadyHook =
 pub type RemoteHostNameHook = Arc<dyn Fn(EndpointIdentity, Option<DeviceOs>, String) + Send + Sync>;
 
 pub use lifecycle::ActiveViewerPipelines;
-pub use mic::should_keep_local_mic_capture;
+pub use mic::{
+    RUNTIME_MIC_DISCONNECTED_DETAIL, runtime_mic_disconnect_actions, should_keep_local_mic_capture,
+};
 pub(crate) type SharedIrohTransportSlot = Arc<Mutex<Option<Arc<IrohPeerTransport>>>>;
 
 /// 单个主控端远程桌面连接绑定的实时会话运行时（支持单连接多屏独立拆窗共享同一实例）。

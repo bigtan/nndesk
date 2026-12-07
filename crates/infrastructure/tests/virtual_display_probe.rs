@@ -705,27 +705,80 @@ fn virtual_display_capability_never_false_positives_on_stale_xml_without_online_
         |adapter| adapter.active
     ));
 
-    // SudoVDA PnP 设备接口真实在线时应判定为 true
+    // SudoVDA PnP 设备接口单独在线（尚未接入 SudoVDA IOCTL 插屏握手）时绝不能误报可握手或可用
     let sudo_online = OnlineIddInterfaces {
         sudo_vda_online: true,
         ..Default::default()
     };
-    assert!(sudo_online.has_any_connectable());
-    assert_eq!(
-        sudo_online.primary_driver_label(),
-        Some("SudoVDA Virtual Display (SudoMaker)")
-    );
-    assert!(evaluate_virtual_display_capability(
+    assert!(!sudo_online.has_any_connectable());
+    assert_eq!(sudo_online.primary_driver_label(), None);
+    assert!(!evaluate_virtual_display_capability(
         sudo_online,
         &physical_only,
         |adapter| adapter.active
     ));
 
-    // MttVDD 真实命名管道在线时应判定为 true
+    // SudoVDA 已作为可用 GDI 显示适配器挂载时，由 rank_usable_virtual_adapters 承接并判定为 true
+    let with_mounted_sudo = vec![
+        physical_only[0].clone(),
+        DisplayAdapterInfo {
+            device_name: "\\\\.\\DISPLAY2".to_owned(),
+            device_string: "SudoVDA Virtual Display Adapter".to_owned(),
+            device_id: "ROOT\\SUDOVDA\\0000".to_owned(),
+            active: true,
+            primary: false,
+            mirroring_driver: false,
+            detected_virtual_driver: Some(VirtualDisplayDriverKind::SudoVda),
+        },
+    ];
+    assert!(evaluate_virtual_display_capability(
+        sudo_online,
+        &with_mounted_sudo,
+        |adapter| adapter.active
+    ));
+
+    // MttVDD 管道触发 ERROR_ACCESS_DENIED 且无其他可握手接口时，绝不能误报可握手或可用
+    let mtt_denied = OnlineIddInterfaces {
+        mtt_vdd_pipe_online: true,
+        mtt_vdd_pipe_access_denied: true,
+        ..Default::default()
+    };
+    assert!(!mtt_denied.has_any_connectable());
+    assert_eq!(mtt_denied.primary_driver_label(), None);
+    assert!(!evaluate_virtual_display_capability(
+        mtt_denied,
+        &physical_only,
+        |adapter| adapter.active
+    ));
+
+    // MttVDD 管道被拒但存在在线 Parsec VDD 时，由 Parsec 承接并判定为可握手
+    let mtt_denied_parsec_ok = OnlineIddInterfaces {
+        mtt_vdd_pipe_online: true,
+        mtt_vdd_pipe_access_denied: true,
+        parsec_vdd_online: true,
+        ..Default::default()
+    };
+    assert!(mtt_denied_parsec_ok.has_any_connectable());
+    assert_eq!(
+        mtt_denied_parsec_ok.primary_driver_label(),
+        Some("Parsec Virtual Display Adapter")
+    );
+    assert!(evaluate_virtual_display_capability(
+        mtt_denied_parsec_ok,
+        &physical_only,
+        |adapter| adapter.active
+    ));
+
+    // MttVDD 真实命名管道在线且未被拒绝访问时应判定为 true
     let mtt_online = OnlineIddInterfaces {
         mtt_vdd_pipe_online: true,
         ..Default::default()
     };
+    assert!(mtt_online.has_any_connectable());
+    assert_eq!(
+        mtt_online.primary_driver_label(),
+        Some("Virtual Display Driver (MttVDD)")
+    );
     assert!(evaluate_virtual_display_capability(
         mtt_online,
         &physical_only,

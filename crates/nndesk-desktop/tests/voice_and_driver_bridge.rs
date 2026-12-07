@@ -4,29 +4,37 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use nndesk_application::{
-    AppError, AudioEndpointPort,
+    AppError, AudioEndpointPort, ControlMessage, SystemControlKind,
     ports::media::{AudioFrame, AudioPlayer},
 };
 use nndesk_desktop::{
-    host_control::open_paired_virtual_mic_with,
+    host_control::{
+        HostPowerSessionGuard, cleanup_voice_state_on_disconnect,
+        format_voice_intercom_opened_detail, open_paired_virtual_mic_with,
+    },
     ui_bridge::{
         map_driver_health_to_snapshot, sync_host_capabilities_from_driver_report,
         validate_external_driver_url,
     },
-    viewer_session::should_keep_local_mic_capture,
+    viewer_session::{
+        RUNTIME_MIC_DISCONNECTED_DETAIL, runtime_mic_disconnect_actions,
+        should_keep_local_mic_capture,
+    },
 };
 use nndesk_domain::AudioDeviceBrief;
 use nndesk_infrastructure::{
-    DriverHealthReport, VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth,
-    VirtualDisplayDriverHealth,
+    DriverHealthReport, MTT_VDD_OFFICIAL_URL, VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth,
+    VirtualDisplayDriverHealth, create_host_power_control,
 };
 use nndesk_media::{PairedVirtualMicRoute, VirtualAudioFamily};
 use nndesk_protocol::HostPlatformCapabilities;
 use nndesk_ui::DriverReadiness;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
 
 struct StubPlayer {
     opened_render: String,
@@ -173,6 +181,7 @@ fn maps_driver_health_variants_to_ui_snapshot_accurately() {
     assert_eq!(ready_snap.virtual_display.readiness, DriverReadiness::Ready);
     assert_eq!(ready_snap.virtual_display.driver_label, "MttVDD");
     assert!(ready_snap.virtual_display.can_install_bundled);
+    assert_eq!(ready_snap.virtual_display.download_url, None);
     assert_eq!(ready_snap.virtual_audio.readiness, DriverReadiness::Ready);
     assert_eq!(ready_snap.virtual_audio.driver_label, "Steam 虚拟声卡");
     assert!(!ready_snap.virtual_audio.can_enable_steam_audio);
@@ -184,7 +193,7 @@ fn maps_driver_health_variants_to_ui_snapshot_accurately() {
             detail: "目录不可写".to_owned(),
         },
         virtual_audio: VirtualAudioDriverHealth::SteamDriverAvailable {
-            inf_paths: vec!["C:\\Steam\\SteamStreamingSpeakers.inf".to_owned()],
+            inf_paths: vec!["C:\\Steam\\SteamStreamingMicrophone.inf".to_owned()],
         },
         bundled_vdd_available: true,
         bundled_vdd_dir: Some("C:\\Program Files\\nnDesk\\drivers\\vdd".to_owned()),
@@ -196,6 +205,10 @@ fn maps_driver_health_variants_to_ui_snapshot_accurately() {
         DriverReadiness::ActionAvailable
     );
     assert_eq!(actionable_snap.virtual_display.detail, "目录不可写");
+    assert_eq!(
+        actionable_snap.virtual_display.download_url.as_deref(),
+        Some(MTT_VDD_OFFICIAL_URL)
+    );
     assert_eq!(
         actionable_snap.virtual_audio.readiness,
         DriverReadiness::ActionAvailable
@@ -222,6 +235,10 @@ fn maps_driver_health_variants_to_ui_snapshot_accurately() {
     );
     assert!(!missing_snap.virtual_display.can_install_bundled);
     assert_eq!(
+        missing_snap.virtual_display.download_url.as_deref(),
+        Some(MTT_VDD_OFFICIAL_URL)
+    );
+    assert_eq!(
         missing_snap.virtual_audio.readiness,
         DriverReadiness::NeedsInstall
     );
@@ -230,14 +247,40 @@ fn maps_driver_health_variants_to_ui_snapshot_accurately() {
         missing_snap.virtual_audio.vb_cable_url.as_deref(),
         Some(VB_CABLE_OFFICIAL_URL)
     );
+
+    let unsupported_report = DriverHealthReport {
+        virtual_display: VirtualDisplayDriverHealth::UnsupportedPlatform {
+            detail: "仅支持 Windows".to_owned(),
+        },
+        virtual_audio: VirtualAudioDriverHealth::UnsupportedPlatform {
+            detail: "仅支持 Windows".to_owned(),
+        },
+        bundled_vdd_available: false,
+        bundled_vdd_dir: None,
+        managed_vdd_installed: false,
+    };
+    let unsupported_snap = map_driver_health_to_snapshot(&unsupported_report);
+    assert_eq!(
+        unsupported_snap.virtual_display.readiness,
+        DriverReadiness::Unsupported
+    );
+    assert_eq!(unsupported_snap.virtual_display.download_url, None);
 }
 
-/// 验证驱动状态刷新能免重启即时更新宿主机能力位，且物理音箱不会伪造虚拟麦克风能力。
+/// 验证驱动状态刷新能免重启即时更新宿主机全部能力位（含 `supports_system_audio` 与 `PermissionRestricted` 降级），
+/// 且物理音箱不会伪造虚拟麦克风能力。
 #[test]
 fn syncs_host_capabilities_live_from_driver_report() {
-    let mut caps = HostPlatformCapabilities::default();
-    let missing_report = DriverHealthReport {
-        virtual_display: VirtualDisplayDriverHealth::NotInstalled,
+    let mut caps = HostPlatformCapabilities {
+        supports_virtual_display: true,
+        supports_system_audio: true,
+        ..HostPlatformCapabilities::default()
+    };
+    let restricted_report = DriverHealthReport {
+        virtual_display: VirtualDisplayDriverHealth::PermissionRestricted {
+            driver_name: "MttVDD".to_owned(),
+            detail: "管道权限受限".to_owned(),
+        },
         virtual_audio: VirtualAudioDriverHealth::NotConfigured {
             download_url: VB_CABLE_OFFICIAL_URL.to_owned(),
         },
@@ -245,10 +288,11 @@ fn syncs_host_capabilities_live_from_driver_report() {
         bundled_vdd_dir: None,
         managed_vdd_installed: false,
     };
-    sync_host_capabilities_from_driver_report(&mut caps, &missing_report, false, true);
+    sync_host_capabilities_from_driver_report(&mut caps, &restricted_report, false, true, false);
     assert!(!caps.supports_virtual_display);
     assert!(!caps.supports_mic_passthrough);
     assert!(caps.supports_voice_intercom);
+    assert!(!caps.supports_system_audio);
 
     let ready_report = DriverHealthReport {
         virtual_display: VirtualDisplayDriverHealth::Ready {
@@ -263,10 +307,116 @@ fn syncs_host_capabilities_live_from_driver_report() {
         bundled_vdd_dir: None,
         managed_vdd_installed: true,
     };
-    sync_host_capabilities_from_driver_report(&mut caps, &ready_report, false, true);
+    sync_host_capabilities_from_driver_report(&mut caps, &ready_report, false, true, true);
     assert!(caps.supports_virtual_display);
     assert!(caps.supports_mic_passthrough);
     assert!(caps.supports_voice_intercom);
+    assert!(caps.supports_system_audio);
+}
+
+/// 验证主控端本地麦运行期异常断开时，按此前活跃通道生成对应的关闭控制消息与 UI 归位回执。
+#[test]
+fn runtime_mic_disconnect_emits_close_commands_and_ui_reset_acks() {
+    let mic_only = runtime_mic_disconnect_actions(true, false);
+    assert_eq!(mic_only.len(), 1);
+    assert!(matches!(
+        mic_only[0].0,
+        ControlMessage::SetMicPassthrough { enabled: false }
+    ));
+    assert_eq!(mic_only[0].1.action, SystemControlKind::MicPassthrough);
+    assert!(!mic_only[0].1.accepted);
+    assert_eq!(
+        mic_only[0].1.detail.as_deref(),
+        Some(RUNTIME_MIC_DISCONNECTED_DETAIL)
+    );
+
+    let intercom_only = runtime_mic_disconnect_actions(false, true);
+    assert_eq!(intercom_only.len(), 1);
+    assert!(matches!(
+        intercom_only[0].0,
+        ControlMessage::SetVoiceIntercom { enabled: false }
+    ));
+    assert_eq!(intercom_only[0].1.action, SystemControlKind::VoiceIntercom);
+    assert!(!intercom_only[0].1.accepted);
+    assert_eq!(
+        intercom_only[0].1.detail.as_deref(),
+        Some(RUNTIME_MIC_DISCONNECTED_DETAIL)
+    );
+
+    let both = runtime_mic_disconnect_actions(true, true);
+    assert_eq!(both.len(), 2);
+}
+
+/// 验证桌面被控端断线清理必须第一时间取消令牌并持 `voice_op_lock` 等待在途操作结束后统一还原默认麦。
+#[tokio::test]
+async fn desktop_disconnect_voice_cleanup_serializes_with_in_flight_op() {
+    let cancel = CancellationToken::new();
+    let voice_op_lock = Arc::new(AsyncMutex::new(()));
+    let mic_enabled = Arc::new(AtomicBool::new(false));
+    let intercom_enabled = Arc::new(AtomicBool::new(false));
+    let mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>> = Arc::new(Mutex::new(None));
+    let ep = Arc::new(RecordingAudioEndpoint::default());
+    let ep_port: Arc<dyn AudioEndpointPort> = ep.clone();
+
+    let held = voice_op_lock.clone().lock_owned().await;
+    let cancel_c = cancel.clone();
+    let lock_c = Arc::clone(&voice_op_lock);
+    let mic_c = Arc::clone(&mic_enabled);
+    let intercom_c = Arc::clone(&intercom_enabled);
+    let player_c = Arc::clone(&mic_player);
+    let ep_c = Arc::clone(&ep_port);
+    let handle = tokio::spawn(async move {
+        cleanup_voice_state_on_disconnect(
+            &cancel_c,
+            &lock_c,
+            &mic_c,
+            &intercom_c,
+            &player_c,
+            Some(&ep_c),
+        )
+        .await;
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), cancel.cancelled())
+        .await
+        .expect("cancel must fire immediately");
+    tokio::task::yield_now().await;
+    assert_eq!(ep.restore_calls.load(Ordering::SeqCst), 0);
+
+    mic_enabled.store(true, Ordering::SeqCst);
+    *mic_player.lock().unwrap() = Some(Box::new(StubPlayer {
+        opened_render: "Steam Streaming Microphone".to_owned(),
+    }));
+    drop(held);
+
+    handle.await.expect("cleanup join");
+    assert!(!mic_enabled.load(Ordering::SeqCst));
+    assert!(!intercom_enabled.load(Ordering::SeqCst));
+    assert!(mic_player.lock().unwrap().is_none());
+    assert_eq!(ep.restore_calls.load(Ordering::SeqCst), 1);
+}
+
+/// 验证桌面被控端静音状态追踪与语音对讲静音/虚拟输出提醒文案。
+#[test]
+fn desktop_host_mute_state_and_voice_intercom_hint_match_expectation() {
+    let guard = HostPowerSessionGuard::new(create_host_power_control());
+    assert!(!guard.is_host_audio_muted());
+    guard.set_host_audio_muted_state(true);
+    assert!(guard.is_host_audio_muted());
+    guard.set_host_audio_muted_state(false);
+    assert!(!guard.is_host_audio_muted());
+
+    assert_eq!(
+        format_voice_intercom_opened_detail(true, None),
+        "语音对讲已开启（提示：当前被控端已静音，如需对方听见请先取消被控静音）"
+    );
+    assert_eq!(
+        format_voice_intercom_opened_detail(false, None),
+        "已开启被控端扬声器语音对讲"
+    );
+    let virtual_hint = format_voice_intercom_opened_detail(true, Some("VB-Audio Virtual Cable"));
+    assert!(virtual_hint.contains("当前被控端已静音"));
+    assert!(virtual_hint.contains("VB-Audio Virtual Cable"));
 }
 
 /// 验证外部驱动下载 URL 严格拦截非 HTTPS 与含空白/控制字符的非法链接。

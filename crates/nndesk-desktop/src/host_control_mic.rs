@@ -6,10 +6,18 @@
 //!
 //! @author kongweiguang
 
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use nndesk_application::{AppError, AudioEndpointPort, SystemControlKind, ports::media::AudioPlayer};
-use nndesk_media::{CpalAudioPlayer, PairedVirtualMicRoute, probe_paired_virtual_mic};
+use nndesk_media::{
+    CpalAudioPlayer, PairedVirtualMicRoute, classify_virtual_audio_family,
+    enumerate_audio_output_devices, probe_paired_virtual_mic,
+};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::{
@@ -19,6 +27,53 @@ use crate::{
 
 /// 被控端缺少成对虚拟声卡时回传主控端的权威引导文案（严禁静默降级物理音箱公放）。
 pub(crate) const MISSING_PAIRED_VIRTUAL_MIC_DETAIL: &str = "被控端未配置成对虚拟声卡（可在被控端「设置 → 常规 → 虚拟外设与驱动」启用 Steam 虚拟声卡或安装 VB-Cable）";
+
+/// 会话断开后的反向语音串行清理核心：
+/// 1. 第一时间取消会话令牌，阻断任何刚完成阻塞打开的语音异步任务写回状态；
+/// 2. 获取 `voice_op_lock`，等待在途的虚拟麦/语音对讲/热切换操作完全退出；
+/// 3. 在持锁保护下清零双路语音状态、释放播放器并幂等调用 `restore_original_default_mic()`，根治默认麦残留竞态。
+pub async fn cleanup_voice_state_on_disconnect(
+    cancel: &CancellationToken,
+    voice_op_lock: &AsyncMutex<()>,
+    mic_passthrough_enabled: &AtomicBool,
+    voice_intercom_enabled: &AtomicBool,
+    mic_player: &Mutex<Option<Box<dyn AudioPlayer>>>,
+    audio_endpoint: Option<&Arc<dyn AudioEndpointPort>>,
+) {
+    cancel.cancel();
+    let _voice_guard = voice_op_lock.lock().await;
+    mic_passthrough_enabled.store(false, Ordering::SeqCst);
+    voice_intercom_enabled.store(false, Ordering::SeqCst);
+    *mic_player.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    if let Some(ep) = audio_endpoint {
+        let _ = ep.restore_original_default_mic();
+    }
+}
+
+/// 纯函数：构造开启扬声器语音对讲后的成功回执文案。
+///
+/// 设计原因：当被控端已静音或系统默认输出恰好指向虚拟声卡时，及时给出清晰提醒，
+/// 避免用户误以为语音对讲失效，同时不破坏正常外放流程。
+pub fn format_voice_intercom_opened_detail(
+    host_audio_muted: bool,
+    default_output_virtual_name: Option<&str>,
+) -> String {
+    let virtual_hint = default_output_virtual_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (host_audio_muted, virtual_hint) {
+        (true, Some(name)) => format!(
+            "语音对讲已开启（提示：当前被控端已静音，如需对方听见请先取消被控静音；且默认输出设备为虚拟声卡「{name}」）"
+        ),
+        (true, None) => {
+            "语音对讲已开启（提示：当前被控端已静音，如需对方听见请先取消被控静音）".to_owned()
+        }
+        (false, Some(name)) => format!(
+            "已开启被控端扬声器语音对讲（提示：当前系统默认输出为虚拟声卡「{name}」，若无外放声请检查系统默认扬声器）"
+        ),
+        (false, None) => "已开启被控端扬声器语音对讲".to_owned(),
+    }
+}
 
 /// 通过可注入探针与播放器工厂打开严格同家族成对虚拟麦克风通道。
 ///
@@ -177,11 +232,23 @@ pub(crate) fn spawn_voice_intercom_op(ctx: Arc<ControlRxContext>, enabled: bool)
             return;
         }
 
+        let host_audio_muted = ctx.power_guard.is_host_audio_muted();
         let open_res = run_blocking_bounded("打开被控端扬声器语音对讲通道", move || {
+            let default_virtual_output = enumerate_audio_output_devices()
+                .into_iter()
+                .find(|dev| {
+                    dev.is_default
+                        && (dev.is_virtual || classify_virtual_audio_family(&dev.name).is_some())
+                })
+                .map(|dev| dev.name);
             let player = CpalAudioPlayer::new_with_reference_tap(None, None).map_err(|err| {
                 AppError::Media(format!("被控端无可用扬声器播放端点，无法开启语音对讲：{err}"))
             })?;
-            Ok((player, "已开启被控端扬声器语音对讲".to_owned()))
+            let detail = format_voice_intercom_opened_detail(
+                host_audio_muted,
+                default_virtual_output.as_deref(),
+            );
+            Ok((player, detail))
         })
         .await;
 

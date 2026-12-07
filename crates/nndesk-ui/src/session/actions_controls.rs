@@ -29,14 +29,23 @@ impl RemoteSessionView {
         .detach();
     }
 
-    /// 扫描并清理所有超过 8 秒未收到被控端 Ack 的挂起请求，弹出清晰中文超时告警。
+    /// 扫描并清理所有超过 8 秒未收到被控端 Ack 的挂起请求，弹出清晰中文超时告警；
+    /// 若虚拟麦克风或语音对讲超时，同步通知底层重置 `mic_requested` / `voice_intercom_requested`。
     pub(crate) fn expire_stale_pending_acks(&mut self, cx: &mut Context<Self>) {
         if !self.control_ack.has_any_pending() {
             return;
         }
+        let had_pending_mic = self.control_ack.pending_mic_passthrough.is_some();
+        let had_pending_intercom = self.control_ack.pending_voice_intercom.is_some();
         let expired = self.control_ack.expire_stale_pending(Instant::now());
         if expired.is_empty() {
             return;
+        }
+        let voice_timed_out = (had_pending_mic
+            && self.control_ack.pending_mic_passthrough.is_none())
+            || (had_pending_intercom && self.control_ack.pending_voice_intercom.is_none());
+        if voice_timed_out {
+            self.bridge.clear_pending_voice_requests();
         }
         if self.control_ack.pending_virtual_display.is_none() {
             self.pending_virtual_display_preset = None;
@@ -322,25 +331,27 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换本地麦克风向远端虚拟麦克风透传（与语音对讲互斥，任一通道等待回执期间禁止连点反转）。
+    /// 切换本地麦克风向远端虚拟麦克风透传（与语音对讲互斥，任一通道等待回执期间禁止连点反转；已开启时始终允许关闭）。
     pub(crate) fn toggle_mic_passthrough(&mut self, cx: &mut Context<Self>) {
         if self.control_ack.pending_mic_passthrough.is_some()
             || self.control_ack.pending_voice_intercom.is_some()
         {
             return;
         }
-        let decision = self.feature_capability(SessionFeature::MicPassthrough);
-        if !decision.enabled {
-            self.show_error_banner(
-                decision.disabled_reason.unwrap_or_else(|| {
-                    "被控端未配置虚拟麦克风声卡，请在被控端「设置 → 常规 → 虚拟外设与驱动」配置"
-                        .to_owned()
-                }),
-                cx,
-            );
-            return;
-        }
         let next = !self.control_ack.mic_passthrough_enabled;
+        if next {
+            let decision = self.feature_capability(SessionFeature::MicPassthrough);
+            if !decision.enabled {
+                self.show_error_banner(
+                    decision.disabled_reason.unwrap_or_else(|| {
+                        "被控端未配置虚拟麦克风声卡，请在被控端「设置 → 常规 → 虚拟外设与驱动」配置"
+                            .to_owned()
+                    }),
+                    cx,
+                );
+                return;
+            }
+        }
         match self.bridge.set_mic_passthrough(next) {
             Ok(()) => {
                 let note = self.control_ack.begin_mic_passthrough(next);
@@ -351,24 +362,26 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换通过被控端扬声器实时对话的语音对讲模式（与虚拟麦克风互斥，绝不静默误切）。
+    /// 切换通过被控端扬声器实时对话的语音对讲模式（与虚拟麦克风互斥，绝不静默误切；已开启时始终允许关闭）。
     pub(crate) fn toggle_voice_intercom(&mut self, cx: &mut Context<Self>) {
         if self.control_ack.pending_voice_intercom.is_some()
             || self.control_ack.pending_mic_passthrough.is_some()
         {
             return;
         }
-        let decision = self.feature_capability(SessionFeature::VoiceIntercom);
-        if !decision.enabled {
-            self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "被控端未检测到可用扬声器输出设备，暂不支持语音对讲".to_owned()),
-                cx,
-            );
-            return;
-        }
         let next = !self.control_ack.voice_intercom_enabled;
+        if next {
+            let decision = self.feature_capability(SessionFeature::VoiceIntercom);
+            if !decision.enabled {
+                self.show_error_banner(
+                    decision
+                        .disabled_reason
+                        .unwrap_or_else(|| "被控端未检测到可用扬声器输出设备，暂不支持语音对讲".to_owned()),
+                    cx,
+                );
+                return;
+            }
+        }
         match self.bridge.set_voice_intercom(next) {
             Ok(()) => {
                 let note = self.control_ack.begin_voice_intercom(next);

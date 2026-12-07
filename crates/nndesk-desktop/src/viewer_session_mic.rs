@@ -7,7 +7,10 @@
 //!
 //! @author kongweiguang
 
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use nndesk_application::{ControlMessage, SystemControlKind};
 use nndesk_media::{
@@ -23,6 +26,9 @@ use tracing::warn;
 use super::LiveViewerSession;
 use crate::viewer_pumps::ViewerAudioCommand;
 
+/// 主控端本地麦克风运行期意外断开时推送给 UI 的权威说明文案。
+pub const RUNTIME_MIC_DISCONNECTED_DETAIL: &str = "本地麦克风已断开，已自动关闭并通知被控端还原";
+
 /// 纯函数：根据虚拟麦克风与语音对讲的请求/活跃状态，判断主控端是否应保持本地麦克风 Opus 采集推流。
 ///
 /// 设计原因：两条远端播放通道复用同一条主控端本地麦克风采集推流链路；
@@ -36,6 +42,36 @@ pub const fn should_keep_local_mic_capture(
     mic_requested || mic_active || intercom_requested || intercom_active
 }
 
+/// 纯函数：在本地麦克风运行期异常断开时，根据此前活跃/请求通道生成需要补发给被控端的关闭指令与 UI 归位回执。
+pub fn runtime_mic_disconnect_actions(
+    was_mic: bool,
+    was_intercom: bool,
+) -> Vec<(ControlMessage, SystemControlAck)> {
+    let mut actions = Vec::new();
+    let close_mic = was_mic || !was_intercom;
+    if close_mic {
+        actions.push((
+            ControlMessage::SetMicPassthrough { enabled: false },
+            SystemControlAck {
+                action: SystemControlKind::MicPassthrough,
+                accepted: false,
+                detail: Some(RUNTIME_MIC_DISCONNECTED_DETAIL.to_owned()),
+            },
+        ));
+    }
+    if was_intercom {
+        actions.push((
+            ControlMessage::SetVoiceIntercom { enabled: false },
+            SystemControlAck {
+                action: SystemControlKind::VoiceIntercom,
+                accepted: false,
+                detail: Some(RUNTIME_MIC_DISCONNECTED_DETAIL.to_owned()),
+            },
+        ));
+    }
+    actions
+}
+
 impl LiveViewerSession {
     /// 记录用户是否已请求开启虚拟麦克风直通。
     pub(crate) fn set_mic_requested(&self, requested: bool) {
@@ -43,7 +79,7 @@ impl LiveViewerSession {
     }
 
     /// 查询当前是否处于期待开启虚拟麦克风直通的状态。
-    pub(crate) fn is_mic_requested(&self) -> bool {
+    pub fn is_mic_requested(&self) -> bool {
         self.mic_requested.load(Ordering::Acquire)
     }
 
@@ -54,8 +90,18 @@ impl LiveViewerSession {
     }
 
     /// 查询当前是否处于期待开启扬声器语音对讲的状态。
-    pub(crate) fn is_voice_intercom_requested(&self) -> bool {
+    pub fn is_voice_intercom_requested(&self) -> bool {
         self.voice_intercom_requested.load(Ordering::Acquire)
+    }
+
+    /// 将未确认的语音通道请求位对齐至当前实际活跃态：
+    /// 供 UI 8 秒 Ack 超时清理时调用，防止迟到回执意外拉起本地麦克风采集，同时绝不误伤已激活通道。
+    pub fn clear_pending_voice_requests(&self) {
+        self.mic_requested
+            .store(self.mic_passthrough.load(Ordering::Acquire), Ordering::Release);
+        self.voice_intercom_requested
+            .store(self.voice_intercom.load(Ordering::Acquire), Ordering::Release);
+        self.stop_mic_capture_if_idle();
     }
 
     /// 按动作种类查询对应语音模式当前是否仍处于期待开启态。
@@ -259,6 +305,8 @@ impl LiveViewerSession {
             self.clear_voice_kind_active(action);
             return;
         }
+        // 在拉起发送任务前先原子提交目标语音模式，避免采集流瞬时断开时读不到活跃通道标记。
+        self.commit_exclusive_voice_active(action);
 
         let cancel = CancellationToken::new();
         let (frame_tx, mut frame_rx) = mpsc::channel(16);
@@ -323,22 +371,25 @@ impl LiveViewerSession {
             send_cancel.cancel();
             if let Some(session) = session_weak.upgrade() {
                 let was_intercom = session.voice_intercom.swap(false, Ordering::SeqCst);
-                let _was_mic = session.mic_passthrough.swap(false, Ordering::SeqCst);
+                let was_mic = session.mic_passthrough.swap(false, Ordering::SeqCst);
                 if let Some(detail) = failure_detail {
-                    session.mic_requested.store(false, Ordering::Release);
-                    session
+                    warn!(reason = %detail, was_mic, was_intercom, "本地麦克风运行期中断，自动通知被控端还原并归位 UI");
+                    let was_mic_req = session.mic_requested.swap(false, Ordering::SeqCst);
+                    let was_intercom_req = session
                         .voice_intercom_requested
-                        .store(false, Ordering::Release);
-                    let failed_action = if was_intercom {
-                        SystemControlKind::VoiceIntercom
-                    } else {
-                        SystemControlKind::MicPassthrough
-                    };
-                    session.push_system_control_ack(SystemControlAck {
-                        action: failed_action,
-                        accepted: false,
-                        detail: Some(detail),
-                    });
+                        .swap(false, Ordering::SeqCst);
+                    let cleanup_actions = runtime_mic_disconnect_actions(
+                        was_mic || was_mic_req,
+                        was_intercom || was_intercom_req,
+                    );
+                    for (close_msg, ack) in cleanup_actions {
+                        session.push_system_control_ack(ack);
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            transport.send_control(&close_msg),
+                        )
+                        .await;
+                    }
                 }
             }
         });
@@ -349,7 +400,6 @@ impl LiveViewerSession {
             .unwrap_or_else(|p| p.into_inner()) = Some(dev_cmd_tx);
         *self.mic_cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(cancel);
         *self.mic_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(send_task);
-        self.commit_exclusive_voice_active(action);
         self.push_system_control_ack(SystemControlAck {
             action,
             accepted: true,

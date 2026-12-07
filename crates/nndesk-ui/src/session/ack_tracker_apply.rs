@@ -93,20 +93,39 @@ impl SystemControlAckTracker {
             SystemControlKind::MicPassthrough => {
                 let target = self.pending_mic_passthrough.take().map(|op| op.target);
                 if ack.accepted {
-                    let committed = target.unwrap_or(!self.mic_passthrough_enabled);
-                    self.mic_passthrough_enabled = committed;
-                    if committed {
-                        self.voice_intercom_enabled = false;
-                        self.pending_voice_intercom = None;
-                    }
-                    let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                    if let Some(committed) = target {
+                        self.mic_passthrough_enabled = committed;
                         if committed {
-                            "虚拟麦克风已开启".to_owned()
-                        } else {
-                            "虚拟麦克风已关闭".to_owned()
+                            self.voice_intercom_enabled = false;
+                            self.pending_voice_intercom = None;
                         }
-                    });
-                    AckOutcome::simple(BannerTone::Success, msg)
+                        let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                            if committed {
+                                "虚拟麦克风已开启".to_owned()
+                            } else {
+                                "虚拟麦克风已关闭".to_owned()
+                            }
+                        });
+                        AckOutcome::simple(BannerTone::Success, msg)
+                    } else {
+                        // 无 pending 时收到后台关麦确认或迟到的成功回执：绝不盲翻转开关，
+                        // 且在无附带 detail 时返回空串静默忽略，避免覆盖用户刚看到的掉麦/失败红色告警横幅
+                        let msg = custom_detail.map(str::to_owned).unwrap_or_default();
+                        AckOutcome::simple(BannerTone::Info, msg)
+                    }
+                } else if target.is_none() {
+                    // 无 pending 的主动故障回执（如运行期本地 USB 麦拔出或上行中断）：强制归位关麦，避免开关永久卡死
+                    self.mic_passthrough_enabled = false;
+                    let msg = custom_detail
+                        .map(|d| {
+                            if d.contains("虚拟麦克风") {
+                                d.to_owned()
+                            } else {
+                                format!("虚拟麦克风已中断：{d}")
+                            }
+                        })
+                        .unwrap_or_else(|| "虚拟麦克风运行中断，已自动关闭".to_owned());
+                    AckOutcome::simple(BannerTone::Error, msg)
                 } else {
                     let msg = custom_detail
                         .map(|d| format!("虚拟麦克风切换失败：{d}"))
@@ -117,20 +136,39 @@ impl SystemControlAckTracker {
             SystemControlKind::VoiceIntercom => {
                 let target = self.pending_voice_intercom.take().map(|op| op.target);
                 if ack.accepted {
-                    let committed = target.unwrap_or(!self.voice_intercom_enabled);
-                    self.voice_intercom_enabled = committed;
-                    if committed {
-                        self.mic_passthrough_enabled = false;
-                        self.pending_mic_passthrough = None;
-                    }
-                    let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                    if let Some(committed) = target {
+                        self.voice_intercom_enabled = committed;
                         if committed {
-                            "语音对讲已开启".to_owned()
-                        } else {
-                            "语音对讲已关闭".to_owned()
+                            self.mic_passthrough_enabled = false;
+                            self.pending_mic_passthrough = None;
                         }
-                    });
-                    AckOutcome::simple(BannerTone::Success, msg)
+                        let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                            if committed {
+                                "语音对讲已开启".to_owned()
+                            } else {
+                                "语音对讲已关闭".to_owned()
+                            }
+                        });
+                        AckOutcome::simple(BannerTone::Success, msg)
+                    } else {
+                        // 无 pending 时收到后台关对讲确认或迟到的成功回执：绝不盲翻转开关，
+                        // 且在无附带 detail 时返回空串静默忽略，避免覆盖用户刚看到的掉麦/失败红色告警横幅
+                        let msg = custom_detail.map(str::to_owned).unwrap_or_default();
+                        AckOutcome::simple(BannerTone::Info, msg)
+                    }
+                } else if target.is_none() {
+                    // 无 pending 的主动故障回执（如运行期本地麦拔出或上行中断）：强制归位关对讲，避免开关永久卡死
+                    self.voice_intercom_enabled = false;
+                    let msg = custom_detail
+                        .map(|d| {
+                            if d.contains("语音对讲") {
+                                d.to_owned()
+                            } else {
+                                format!("语音对讲已中断：{d}")
+                            }
+                        })
+                        .unwrap_or_else(|| "语音对讲运行中断，已自动关闭".to_owned());
+                    AckOutcome::simple(BannerTone::Error, msg)
                 } else {
                     let msg = custom_detail
                         .map(|d| format!("语音对讲切换失败：{d}"))

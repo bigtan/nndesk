@@ -112,7 +112,7 @@ pub struct MainConsoleView {
     pub(crate) account_snapshot: AccountSessionSnapshot,
     pub(crate) update_status: UpdateStatusSnapshot,
     pub(crate) peripheral_drivers: PeripheralDriverSnapshot,
-    pub(crate) peripheral_driver_busy: Option<String>,
+    pub(crate) peripheral_driver_busy: Option<settings_drivers::DriverBusyState>,
     pub(crate) account_register_mode: bool,
     pub(crate) account_busy: AccountBusyState,
     pub(crate) account_error: Option<String>,

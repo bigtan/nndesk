@@ -16,10 +16,12 @@ use nndesk_ui::{
     SystemControlAck, SystemControlAckTracker, UiAppBridge, VirtualAudioDriverSummary,
     VirtualDisplayDriverSummary,
     console::settings_drivers::{
-        AudioDriverAction, DisplayDriverAction, format_virtual_audio_status,
-        format_virtual_display_status, resolve_audio_driver_action, resolve_display_driver_action,
+        AudioDriverAction, DisplayDriverAction, DriverActionTarget, DriverBusyState,
+        format_virtual_audio_status, format_virtual_display_status, resolve_audio_driver_action,
+        resolve_display_driver_action,
     },
     evaluate_feature_capability,
+    session::topbar::{TopbarMicClickAction, resolve_topbar_mic_button_state},
 };
 
 #[test]
@@ -178,6 +180,10 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
             driver_label: String::new(),
             detail: "启用后可使用超级屏与无头远控".to_owned(),
             can_install_bundled: true,
+            download_url: Some(
+                "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest"
+                    .to_owned(),
+            ),
         },
         virtual_audio: VirtualAudioDriverSummary {
             readiness: DriverReadiness::ActionAvailable,
@@ -204,17 +210,40 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
         AudioDriverAction::EnableSteamAudio
     );
 
-    // 操作进行中时两行均切换为 Busy 禁用态
+    // 按行独立 busy 态：虚拟屏安装中仅虚拟屏行 Busy，虚拟麦行保持原有动作不被串扰
+    let vdd_busy = DriverBusyState::new(DriverActionTarget::VirtualDisplay, "正在安装…");
     assert_eq!(
-        resolve_display_driver_action(&initial, Some("正在安装…")),
+        resolve_display_driver_action(&initial, Some(&vdd_busy)),
         DisplayDriverAction::Busy("正在安装…".to_owned())
     );
     assert_eq!(
-        resolve_audio_driver_action(&initial, Some("正在安装…")),
-        AudioDriverAction::Busy("正在安装…".to_owned())
+        resolve_audio_driver_action(&initial, Some(&vdd_busy)),
+        AudioDriverAction::EnableSteamAudio
     );
 
-    // 执行一键安装虚拟显示器驱动 + 启用 Steam 虚拟声卡，验证状态流转至 Ready
+    // 虚拟麦启用中仅虚拟麦行 Busy，虚拟屏行保持原有动作不被串扰
+    let audio_busy = DriverBusyState::new(DriverActionTarget::VirtualAudio, "正在启用…");
+    assert_eq!(
+        resolve_display_driver_action(&initial, Some(&audio_busy)),
+        DisplayDriverAction::InstallBundled
+    );
+    assert_eq!(
+        resolve_audio_driver_action(&initial, Some(&audio_busy)),
+        AudioDriverAction::Busy("正在启用…".to_owned())
+    );
+
+    // 全局刷新时两行均展示「正在刷新…」
+    let refresh_busy = DriverBusyState::new(DriverActionTarget::Refresh, "正在刷新…");
+    assert_eq!(
+        resolve_display_driver_action(&initial, Some(&refresh_busy)),
+        DisplayDriverAction::Busy("正在刷新…".to_owned())
+    );
+    assert_eq!(
+        resolve_audio_driver_action(&initial, Some(&refresh_busy)),
+        AudioDriverAction::Busy("正在刷新…".to_owned())
+    );
+
+    // 执行一键安装虚拟显示器驱动 + 启用 Steam 虚拟声卡，验证直接读取快照即可流转至 Ready（无需二次全量刷新）
     let vdd_msg = bridge
         .install_virtual_display_driver()
         .expect("bundled vdd install succeeds");
@@ -224,9 +253,7 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
         .expect("steam audio enable succeeds");
     assert!(audio_msg.contains("Steam 虚拟声卡"));
 
-    let ready_snap = bridge
-        .refresh_peripheral_drivers()
-        .expect("refresh succeeds");
+    let ready_snap = bridge.peripheral_driver_snapshot();
     assert_eq!(
         format_virtual_display_status(&ready_snap.virtual_display),
         "已就绪 · MttVDD"
@@ -251,6 +278,7 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
             driver_label: String::new(),
             detail: "macOS 使用原生显示接口".to_owned(),
             can_install_bundled: false,
+            download_url: None,
         },
         virtual_audio: VirtualAudioDriverSummary {
             readiness: DriverReadiness::NeedsInstall,
@@ -287,4 +315,214 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
         bridge.opened_driver_urls(),
         vec!["https://vb-audio.com/Cable/".to_owned()]
     );
+}
+
+#[test]
+fn settings_drivers_no_bundled_vdd_offers_download_page_and_ready_audio_keeps_device_name() {
+    let vdd_url =
+        "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest".to_owned();
+
+    // 1. 无随包 VDD + NeedsInstall：必须提供 OpenDownloadPage，彻底消除死胡同
+    let no_bundled_snap = PeripheralDriverSnapshot {
+        virtual_display: VirtualDisplayDriverSummary {
+            readiness: DriverReadiness::NeedsInstall,
+            driver_label: String::new(),
+            detail: "启用后可使用超级屏与无头远控".to_owned(),
+            can_install_bundled: false,
+            download_url: Some(vdd_url.clone()),
+        },
+        virtual_audio: VirtualAudioDriverSummary {
+            readiness: DriverReadiness::Ready,
+            driver_label: "VB-Cable".to_owned(),
+            detail: "已就绪 · VB-Cable（CABLE Output (VB-Audio Virtual Cable)）".to_owned(),
+            can_enable_steam_audio: false,
+            vb_cable_url: None,
+        },
+        busy_action: None,
+        last_error: None,
+    };
+    assert_eq!(
+        resolve_display_driver_action(&no_bundled_snap, None),
+        DisplayDriverAction::OpenDownloadPage(vdd_url.clone())
+    );
+    // Ready 虚拟麦保留括号内的完整采集设备名
+    assert_eq!(
+        format_virtual_audio_status(&no_bundled_snap.virtual_audio),
+        "已就绪 · VB-Cable（CABLE Output (VB-Audio Virtual Cable)）"
+    );
+
+    // 2. PermissionRestricted (ActionAvailable) 且无随包时同样给出官方下载出口；有随包时给出「一键修复驱动」
+    let restricted_no_bundled = PeripheralDriverSnapshot {
+        virtual_display: VirtualDisplayDriverSummary {
+            readiness: DriverReadiness::ActionAvailable,
+            driver_label: "MttVDD".to_owned(),
+            detail: "驱动管道权限受限，请修复或重新安装".to_owned(),
+            can_install_bundled: false,
+            download_url: Some(vdd_url.clone()),
+        },
+        ..PeripheralDriverSnapshot::default()
+    };
+    assert_eq!(
+        resolve_display_driver_action(&restricted_no_bundled, None),
+        DisplayDriverAction::OpenDownloadPage(vdd_url)
+    );
+
+    let restricted_with_bundled = PeripheralDriverSnapshot {
+        virtual_display: VirtualDisplayDriverSummary {
+            can_install_bundled: true,
+            ..restricted_no_bundled.virtual_display.clone()
+        },
+        ..PeripheralDriverSnapshot::default()
+    };
+    assert_eq!(
+        resolve_display_driver_action(&restricted_with_bundled, None),
+        DisplayDriverAction::RepairBundled
+    );
+}
+
+#[test]
+fn ack_tracker_forces_off_on_unsolicited_runtime_failure_and_ignores_late_success_ack() {
+    let mut tracker = SystemControlAckTracker::default();
+    let t0 = Instant::now();
+
+    // 1. 先正常开启虚拟麦克风
+    let _ = tracker.begin_mic_passthrough_at(true, t0);
+    let _ = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::MicPassthrough,
+        accepted: true,
+        detail: None,
+    });
+    assert!(tracker.mic_passthrough_enabled);
+    assert!(tracker.pending_mic_passthrough.is_none());
+
+    // 2. 无 pending 时收到运行期故障回执（USB 麦拔出 / 发送中断）-> 强制归位关麦，不再卡死开启态
+    let runtime_drop = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::MicPassthrough,
+        accepted: false,
+        detail: Some("本地麦克风设备已断开".to_owned()),
+    });
+    assert_eq!(runtime_drop.tone, BannerTone::Error);
+    assert!(!tracker.mic_passthrough_enabled);
+    assert!(runtime_drop.message.contains("本地麦克风设备已断开"));
+
+    // 3. 无 pending 时收到后台关麦确认或迟到的成功回执 -> 安全忽略、绝不盲翻转且不弹出多余横幅覆盖红色告警
+    let late_mic_ack = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::MicPassthrough,
+        accepted: true,
+        detail: None,
+    });
+    assert_eq!(late_mic_ack.tone, BannerTone::Info);
+    assert!(late_mic_ack.message.is_empty());
+    assert!(!tracker.mic_passthrough_enabled);
+
+    // 4. 语音对讲完全对称：先开启，再收到无 pending 故障回执 -> 强制关闭；迟到成功回执不盲翻转
+    let _ = tracker.begin_voice_intercom_at(true, t0);
+    let _ = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::VoiceIntercom,
+        accepted: true,
+        detail: None,
+    });
+    assert!(tracker.voice_intercom_enabled);
+
+    let intercom_drop = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::VoiceIntercom,
+        accepted: false,
+        detail: Some("音频发送链路中断".to_owned()),
+    });
+    assert_eq!(intercom_drop.tone, BannerTone::Error);
+    assert!(!tracker.voice_intercom_enabled);
+
+    let late_intercom_ack = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::VoiceIntercom,
+        accepted: true,
+        detail: None,
+    });
+    assert_eq!(late_intercom_ack.tone, BannerTone::Info);
+    assert!(late_intercom_ack.message.is_empty());
+    assert!(!tracker.voice_intercom_enabled);
+}
+
+#[test]
+fn topbar_mic_button_reflects_both_virtual_mic_and_voice_intercom_states() {
+    // 1. 虚拟麦克风开启 -> 高亮 + 明确关闭提示 + 点击关闭虚拟麦克风
+    let mic_on = resolve_topbar_mic_button_state(true, None, true, None, true, false, false);
+    assert!(mic_on.active);
+    assert!(mic_on.clickable);
+    assert_eq!(mic_on.tooltip, "虚拟麦克风（已开启 · 点击关闭）");
+    assert_eq!(
+        mic_on.click_action,
+        TopbarMicClickAction::ToggleMicPassthrough
+    );
+
+    // 2. 语音对讲开启（即便虚拟麦克风不支持）-> 同样高亮，消除隐私误导 + 点击关闭语音对讲
+    let intercom_on = resolve_topbar_mic_button_state(
+        false,
+        Some("未装虚拟声卡"),
+        true,
+        None,
+        false,
+        true,
+        false,
+    );
+    assert!(intercom_on.active);
+    assert!(intercom_on.clickable);
+    assert_eq!(intercom_on.tooltip, "语音对讲（已开启 · 点击关闭）");
+    assert_eq!(
+        intercom_on.click_action,
+        TopbarMicClickAction::ToggleVoiceIntercom
+    );
+
+    // 3. 两路皆关且支持虚拟麦 -> 灰态，点击优先开启虚拟麦克风
+    let both_off_mic_ready =
+        resolve_topbar_mic_button_state(true, None, true, None, false, false, false);
+    assert!(!both_off_mic_ready.active);
+    assert!(both_off_mic_ready.clickable);
+    assert_eq!(
+        both_off_mic_ready.click_action,
+        TopbarMicClickAction::ToggleMicPassthrough
+    );
+
+    // 4. 两路皆关、不支持虚拟麦但支持语音对讲 -> 灰态，点击回落开启语音对讲
+    let both_off_intercom_only = resolve_topbar_mic_button_state(
+        false,
+        Some("未装虚拟声卡"),
+        true,
+        None,
+        false,
+        false,
+        false,
+    );
+    assert!(!both_off_intercom_only.active);
+    assert!(both_off_intercom_only.clickable);
+    assert_eq!(
+        both_off_intercom_only.click_action,
+        TopbarMicClickAction::ToggleVoiceIntercom
+    );
+
+    // 5. 两路皆不支持 -> 置灰不可点，点击弹出清晰引导提示
+    let neither_supported = resolve_topbar_mic_button_state(
+        false,
+        Some("被控端未配置虚拟麦克风声卡"),
+        false,
+        Some("无扬声器"),
+        false,
+        false,
+        false,
+    );
+    assert!(!neither_supported.active);
+    assert!(!neither_supported.clickable);
+    assert_eq!(
+        neither_supported.click_action,
+        TopbarMicClickAction::ShowNotice("被控端未配置虚拟麦克风声卡".to_owned())
+    );
+
+    // 6. 语音对讲关闭确认在途 -> 禁止连点，但仍保留 active 高亮直至确认已关
+    let intercom_pending_off =
+        resolve_topbar_mic_button_state(false, None, true, None, false, true, true);
+    assert!(intercom_pending_off.active);
+    assert!(!intercom_pending_off.clickable);
+    assert!(matches!(
+        intercom_pending_off.click_action,
+        TopbarMicClickAction::ShowNotice(_)
+    ));
 }

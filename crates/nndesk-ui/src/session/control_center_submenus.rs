@@ -300,7 +300,7 @@ fn render_audio_submenu(
     let audio_enabled = view.snapshot.profile.audio_enabled;
     let vol_pct = (view.audio_volume * 100.0).round().clamp(0.0, 100.0) as u8;
     let muted = !audio_enabled || vol_pct == 0;
-    let output_devices = view.bridge.audio_output_devices();
+    let output_devices = &view.cached_audio_output_devices;
     let selected_out = view
         .selected_output_device
         .as_deref()
@@ -430,7 +430,7 @@ fn render_audio_submenu(
         panel = panel
             .child(popup_divider(theme))
             .child(submenu_group_title(theme, "本地输出设备"));
-        for (idx, dev) in output_devices.into_iter().enumerate() {
+        for (idx, dev) in output_devices.iter().enumerate() {
             let is_default_item = dev.id.is_empty() || dev.id == "default";
             let checked = match selected_out {
                 None => is_default_item || (idx == 0 && dev.is_default),
@@ -440,7 +440,7 @@ fn render_audio_submenu(
             let dev_name = dev.name.clone();
             let row_id = SharedString::from(format!("sub-audio-out-{idx}"));
             panel = panel.child(
-                submenu_option_row(row_id, theme, dev.name, checked, false)
+                submenu_option_row(row_id, theme, dev.name.clone(), checked, false)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.select_audio_output_device(target_id.clone(), &dev_name, cx);

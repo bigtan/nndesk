@@ -24,6 +24,27 @@ pub const AUDIO_ENDPOINT_STATE_SCHEMA_VERSION: u32 = 1;
 
 const MAX_AUDIO_STATE_BYTES: u64 = 512 * 1024;
 
+/// 常见虚拟音频线/虚拟麦克风渲染端点名称特征表（与 `nndesk-media::audio::devices` 保持严格一致）。
+const VIRTUAL_MIC_RENDER_PATTERNS: &[&str] = &[
+    "cable input",
+    "vb-audio",
+    "virtual audio",
+    "virtual cable",
+    "blackhole",
+    "voicemeeter",
+    "nndesk virtual",
+    "nndesk mic",
+    "virtual mic",
+    "steam streaming microphone",
+    "gameviewer",
+    "uuremote",
+    "uu remote",
+    "oray virtual",
+    "虚拟音频",
+    "虚拟声卡",
+    "虚拟麦克风",
+];
+
 /// 计算指定配置根目录下 `audio_endpoint_state.json` 完整路径。
 pub fn audio_endpoint_state_path(config_root: &Path) -> PathBuf {
     config_root.join(AUDIO_ENDPOINT_STATE_FILENAME)
@@ -293,6 +314,18 @@ fn device_matches_selector(dev: &AudioDeviceBrief, selector: &str) -> bool {
     dev_name_lower.contains(&lower_sel) || lower_sel.contains(&dev_name_lower)
 }
 
+/// 判断音频渲染端点名称是否属于虚拟麦克风注入通道（与 `nndesk-media` 保持逐词一致，严禁跨 crate 漂移）。
+pub(crate) fn is_virtual_mic_render_endpoint_name(friendly_name: &str) -> bool {
+    let lower = friendly_name.trim().to_lowercase();
+    VIRTUAL_MIC_RENDER_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+}
+
+/// 在同一虚拟声卡家族中挑选最匹配的渲染注入端点（与 `nndesk-media::audio::devices::pick_best_render_for_family` 严格对齐）。
+///
+/// 设计约束：兜底分支统一以 `!is_virtual_mic_render_endpoint_name(&dev.name)` 作为 `role_penalty`，
+/// 防止通用/第三方虚拟声卡存在多个渲染端点（如虚拟扬声器 + 虚拟麦克风）时，基础设施层与媒体层选出不同端点。
 fn pick_best_render_for_family<'a>(
     virtual_renders: &[(&'a AudioDeviceBrief, VirtualAudioFamily)],
     family: VirtualAudioFamily,
@@ -309,7 +342,7 @@ fn pick_best_render_for_family<'a>(
                 VirtualAudioFamily::VbCable | VirtualAudioFamily::Voicemeeter => {
                     u8::from(!lower.contains("input"))
                 }
-                _ => 0,
+                _ => u8::from(!is_virtual_mic_render_endpoint_name(&dev.name)),
             };
             let overlap_bonus = counterpart_capture
                 .map(|cap| shared_subchannel_score(&dev.name, &cap.name))

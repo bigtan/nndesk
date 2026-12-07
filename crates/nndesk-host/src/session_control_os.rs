@@ -7,10 +7,7 @@ mod topology;
 
 use std::{
     collections::HashSet,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -25,7 +22,7 @@ use topology::{
     switch_runner_and_broadcast_topology, synthesize_virtual_display_list,
 };
 
-use crate::session_control::{ControlContext, send_system_control_ack};
+use crate::session_control::{ControlContext, SessionControlState, send_system_control_ack};
 
 pub(crate) const OS_CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -44,21 +41,20 @@ where
 }
 
 /// 在独立后台任务中有界执行单项宿主机 OS 控制动作并回发 `SystemControlAck`。
-pub(crate) fn spawn_bounded_system_ack_op<F>(
+pub(crate) fn spawn_bounded_system_ack_op<F, M>(
     ctx: Arc<ControlContext>,
     kind: SystemControlKind,
     op_label: &'static str,
-    flag_update_on_success: Option<(Arc<AtomicBool>, bool)>,
+    on_success: M,
     op: F,
 ) where
     F: FnOnce() -> Result<(), AppError> + Send + 'static,
+    M: FnOnce(&SessionControlState) + Send + 'static,
 {
     tokio::spawn(async move {
         match run_blocking_bounded(op_label, op).await {
             Ok(()) => {
-                if let Some((flag, value)) = flag_update_on_success {
-                    flag.store(value, Ordering::SeqCst);
-                }
+                on_success(&ctx.control_state);
                 if ctx.cancel.is_cancelled() {
                     crate::session_control::restore_system_control_bounded(
                         Arc::clone(&ctx.system_control),
@@ -79,16 +75,16 @@ pub(crate) fn spawn_bounded_system_ack_op<F>(
 
 pub(crate) fn spawn_privacy_mode_op(ctx: Arc<ControlContext>, mode: PrivacyScreenMode) {
     let target_active = mode != PrivacyScreenMode::Off;
-    let flag_update = Some((
-        Arc::clone(&ctx.control_state.privacy_screen_active),
-        target_active,
-    ));
     let control = Arc::clone(&ctx.system_control);
     spawn_bounded_system_ack_op(
         ctx,
         SystemControlKind::PrivacyScreen,
         "切换远端防窥模式",
-        flag_update,
+        move |state| {
+            state
+                .privacy_screen_active
+                .store(target_active, Ordering::SeqCst);
+        },
         move || control.set_privacy_mode(mode),
     );
 }

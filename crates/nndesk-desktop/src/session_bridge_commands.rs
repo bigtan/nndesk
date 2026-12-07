@@ -233,6 +233,10 @@ impl SessionCommandBridge for DesktopSessionBridge {
         self.set_voice_intercom_impl(enabled)
     }
 
+    fn clear_pending_voice_requests(&self) {
+        self.session.clear_pending_voice_requests();
+    }
+
     fn set_always_on_top(&self, enabled: bool) -> Result<(), String> {
         self.set_always_on_top_impl(enabled)
     }

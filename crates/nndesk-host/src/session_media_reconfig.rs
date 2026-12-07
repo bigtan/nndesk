@@ -8,7 +8,10 @@
 #[path = "session_media_mic.rs"]
 mod mic_ops;
 
-pub use mic_ops::open_paired_virtual_mic_with;
+pub use mic_ops::{
+    cleanup_voice_state_on_disconnect, format_voice_intercom_opened_detail,
+    open_paired_virtual_mic_with,
+};
 pub(crate) use mic_ops::{
     spawn_mic_passthrough_op, spawn_rebind_virtual_mic_op, spawn_voice_intercom_op,
 };

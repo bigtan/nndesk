@@ -411,19 +411,18 @@ fn main_entry_meta(
     }
 }
 
-/// 激活主菜单指定行并幂等同步其二级子菜单（若聚焦到显示屏菜单则按需拉取远端模式清单）。
+/// 激活主菜单指定行并幂等同步其二级子菜单（切入显示屏/声音/外设时按需刷新一次模式或设备列表缓存）。
 fn activate_main_entry_submenu(
     view: &mut RemoteSessionView,
     idx: usize,
     entry: ControlCenterEntry,
     cx: &mut Context<RemoteSessionView>,
 ) {
+    let previous = view.control_center.open_submenu;
     view.control_center.active_index = idx;
     view.control_center
         .set_open_submenu(entry.has_submenu().then_some(entry));
-    if entry == ControlCenterEntry::VirtualDisplay {
-        view.request_display_modes_if_needed();
-    }
+    view.on_control_center_submenu_changed(previous);
     cx.notify();
 }
 

@@ -21,14 +21,14 @@ use nndesk_infrastructure::{
     DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot,
     DriverHealthProbeInputs, DriverSetupAction, HOST_SETUP_STEAM_AUDIO_ARG, HOST_SETUP_VDD_ARG,
     HardwareEncodeGpuBinding, IddDriverController, IddDriverProtocol, IddDriverTransport,
-    InfraError, MttVddOpError, OnlineIddInterfaces, PairedVirtualMicRoute, PluggedIddSlot,
-    ResolutionDpiMemory, SUDO_VDA_INTERFACE_GUID_U128, SystemVirtualDisplayPort,
+    InfraError, MTT_VDD_OFFICIAL_URL, MttVddOpError, OnlineIddInterfaces, PairedVirtualMicRoute,
+    PluggedIddSlot, ResolutionDpiMemory, SUDO_VDA_INTERFACE_GUID_U128, SystemVirtualDisplayPort,
     VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth, VirtualAudioFamily, VirtualDisplayDiagKind,
     VirtualDisplayDiagnostic, VirtualDisplayDriverBackend, VirtualDisplayDriverHealth,
     VirtualDisplayMountMode, encode_amyuni_plug_packet, encode_parsec_remove_buffer,
     find_bundled_vdd_dir_near, find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs_in,
-    is_valid_inf_filename, is_valid_oem_inf_name, parse_published_oem_inf,
-    recommended_dpi_for_resolution, render_mtt_vdd_settings_xml,
+    find_steam_audio_driver_infs_in_roots, is_valid_inf_filename, is_valid_oem_inf_name,
+    parse_published_oem_inf, recommended_dpi_for_resolution, render_mtt_vdd_settings_xml,
     requires_virtual_display_fallback, resolve_host_exe_path_from, select_closest_physical_mode,
     select_preferred_encode_gpu, summarize_driver_health, virtual_display_state_path,
 };
@@ -472,6 +472,12 @@ fn idd_controller_binds_slot_device_name_and_exposes_sudo_vda_guid() -> TestResu
 /// 验证 `DriverHealthReport` 纯函数汇总规则、Steam/随包路径探测、`oem<N>.inf` 解析及提权白名单参数安全约束。
 #[test]
 fn driver_health_summary_and_setup_path_helpers_cover_all_states() -> TestResult {
+    // 0. 官方 MttVDD 发布页面常量必须指向安全 HTTPS 发布入口
+    assert_eq!(
+        MTT_VDD_OFFICIAL_URL,
+        "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest"
+    );
+
     // 1. 全未配置 + 无 Steam + 无随包驱动 -> NotInstalled + NotConfigured(VB-Cable HTTPS URL)
     let empty_report = summarize_driver_health(DriverHealthProbeInputs::default());
     assert_eq!(
@@ -487,7 +493,7 @@ fn driver_health_summary_and_setup_path_helpers_cover_all_states() -> TestResult
     assert!(!empty_report.bundled_vdd_available);
     assert!(!empty_report.managed_vdd_installed);
 
-    // 2. MttVDD 管道在线但配置目录不可写 -> PermissionRestricted；有 Steam INF -> SteamDriverAvailable
+    // 2. MttVDD 管道在线但配置目录不可写 -> PermissionRestricted；含 SteamStreamingMicrophone.inf -> SteamDriverAvailable
     let restricted_report = summarize_driver_health(DriverHealthProbeInputs {
         online_interfaces: OnlineIddInterfaces {
             mtt_vdd_pipe_online: true,
@@ -495,7 +501,7 @@ fn driver_health_summary_and_setup_path_helpers_cover_all_states() -> TestResult
         },
         mtt_config_dir_writable: false,
         steam_audio_infs: vec![std::path::PathBuf::from(
-            r"C:\Program Files (x86)\Common Files\Steam\drivers\Windows10\x64\SteamStreamingSpeakers.inf",
+            r"C:\Program Files (x86)\Common Files\Steam\drivers\Windows10\x64\SteamStreamingMicrophone.inf",
         )],
         bundled_vdd_dir: Some(std::path::PathBuf::from(r"C:\Program Files\nnDesk\drivers\vdd")),
         managed_vdd_installed: true,
@@ -511,6 +517,73 @@ fn driver_health_summary_and_setup_path_helpers_cover_all_states() -> TestResult
     ));
     assert!(restricted_report.bundled_vdd_available);
     assert!(restricted_report.managed_vdd_installed);
+
+    // 2b. 单边 SteamStreamingSpeakers.inf 绝不报告 SteamDriverAvailable；SudoVDA 单独在线不报告 Ready；
+    //     MttVDD 管道拒访且无其他可用驱动时报告 PermissionRestricted，有 Parsec/已挂载适配器时报告 Ready。
+    let single_sided_and_sudo = summarize_driver_health(DriverHealthProbeInputs {
+        online_interfaces: OnlineIddInterfaces {
+            sudo_vda_online: true,
+            ..Default::default()
+        },
+        steam_audio_infs: vec![std::path::PathBuf::from(
+            r"C:\Program Files (x86)\Common Files\Steam\drivers\Windows10\x64\SteamStreamingSpeakers.inf",
+        )],
+        ..Default::default()
+    });
+    assert_eq!(
+        single_sided_and_sudo.virtual_display,
+        VirtualDisplayDriverHealth::NotInstalled
+    );
+    assert_eq!(
+        single_sided_and_sudo.virtual_audio,
+        VirtualAudioDriverHealth::NotConfigured {
+            download_url: VB_CABLE_OFFICIAL_URL.to_owned(),
+        }
+    );
+
+    let sudo_mounted = summarize_driver_health(DriverHealthProbeInputs {
+        online_interfaces: OnlineIddInterfaces {
+            sudo_vda_online: true,
+            ..Default::default()
+        },
+        usable_display_driver_name: Some("SudoVDA Virtual Display (SudoMaker)".to_owned()),
+        ..Default::default()
+    });
+    assert_eq!(
+        sudo_mounted.virtual_display,
+        VirtualDisplayDriverHealth::Ready {
+            driver_name: "SudoVDA Virtual Display (SudoMaker)".to_owned(),
+        }
+    );
+
+    let mtt_denied_only = summarize_driver_health(DriverHealthProbeInputs {
+        online_interfaces: OnlineIddInterfaces {
+            mtt_vdd_pipe_online: true,
+            mtt_vdd_pipe_access_denied: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert!(matches!(
+        mtt_denied_only.virtual_display,
+        VirtualDisplayDriverHealth::PermissionRestricted { .. }
+    ));
+
+    let mtt_denied_with_parsec = summarize_driver_health(DriverHealthProbeInputs {
+        online_interfaces: OnlineIddInterfaces {
+            mtt_vdd_pipe_online: true,
+            mtt_vdd_pipe_access_denied: true,
+            parsec_vdd_online: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert_eq!(
+        mtt_denied_with_parsec.virtual_display,
+        VirtualDisplayDriverHealth::Ready {
+            driver_name: "Parsec Virtual Display Adapter".to_owned(),
+        }
+    );
 
     // 3. MttVDD 管道在线且目录可写 + 成对 VB-Cable 就绪 -> 双 Ready
     let ready_report = summarize_driver_health(DriverHealthProbeInputs {
@@ -543,19 +616,48 @@ fn driver_health_summary_and_setup_path_helpers_cover_all_states() -> TestResult
         }
     );
 
-    // 4. Steam INF、随包 VDD 目录与同目录 nndesk-host.exe 纯函数路径探测
+    // 4. Steam INF（单边 Speakers 拒绝 / 双 INF 识别 / 多根目录去重回退）、随包 VDD 目录与同目录 nndesk-host.exe 纯函数路径探测
     let temp = tempfile::tempdir()?;
-    let steam_x64 = temp
-        .path()
+    let x86_root = temp.path().join("common_x86");
+    let native_root = temp.path().join("common_native");
+    let x86_steam = x86_root
         .join("Steam")
         .join("drivers")
         .join("Windows10")
         .join("x64");
-    std::fs::create_dir_all(&steam_x64)?;
-    std::fs::write(steam_x64.join("SteamStreamingSpeakers.inf"), "[Version]\n")?;
-    std::fs::write(steam_x64.join("SteamStreamingMicrophone.inf"), "[Version]\n")?;
-    let found_steam = find_steam_audio_driver_infs_in(temp.path());
+    std::fs::create_dir_all(&x86_steam)?;
+    // 仅有单边 SteamStreamingSpeakers.inf 而缺 SteamStreamingMicrophone.inf 时必须返回空列表
+    std::fs::write(x86_steam.join("SteamStreamingSpeakers.inf"), "[Version]\n")?;
+    assert!(
+        find_steam_audio_driver_infs_in(&x86_root).is_empty(),
+        "仅有 SteamStreamingSpeakers.inf 时绝不能判定为可一键启用虚拟麦克风"
+    );
+
+    // 当 x86 目录缺 Microphone.inf 时，应回退扫描第二个候选目录 CommonProgramFiles
+    let native_steam = native_root
+        .join("Steam")
+        .join("drivers")
+        .join("Windows10")
+        .join("x64");
+    std::fs::create_dir_all(&native_steam)?;
+    std::fs::write(
+        native_steam.join("SteamStreamingMicrophone.inf"),
+        "[Version]\n",
+    )?;
+    let fallback_found =
+        find_steam_audio_driver_infs_in_roots(&[&x86_root, &x86_root, &native_root]);
+    assert_eq!(fallback_found.len(), 1);
+    assert!(fallback_found[0].ends_with("SteamStreamingMicrophone.inf"));
+
+    // 双 INF 均在 x86 目录时完整识别两个文件（Speakers + Microphone）
+    std::fs::write(
+        x86_steam.join("SteamStreamingMicrophone.inf"),
+        "[Version]\n",
+    )?;
+    let found_steam = find_steam_audio_driver_infs_in(&x86_root);
     assert_eq!(found_steam.len(), 2);
+    assert!(found_steam[0].ends_with("SteamStreamingSpeakers.inf"));
+    assert!(found_steam[1].ends_with("SteamStreamingMicrophone.inf"));
 
     let app_dir = temp.path().join("app");
     let vdd_dir = app_dir.join("drivers").join("vdd");

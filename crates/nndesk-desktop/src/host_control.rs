@@ -8,7 +8,10 @@ mod guard_ops;
 pub(crate) mod media_ops;
 
 pub use guard_ops::HostPowerSessionGuard;
-pub use media_ops::open_paired_virtual_mic_with;
+pub use media_ops::{
+    cleanup_voice_state_on_disconnect, format_voice_intercom_opened_detail,
+    open_paired_virtual_mic_with,
+};
 use guard_ops::try_intercept_blocking_display_msg;
 pub(crate) use guard_ops::{
     build_clamped_stream_profile, enforce_software_codec_clamp, restore_power_guard_bounded,
@@ -88,6 +91,7 @@ pub(crate) struct ControlRxArgs {
     pub granted_mode: AccessMode,
     pub video_free: bool,
     pub cancel_ctrl: CancellationToken,
+    pub voice_op_lock: Arc<AsyncMutex<()>>,
 }
 
 /// 供非阻塞 Plane 0 循环与独立有界 OS/媒体后台任务共享的控制上下文。
@@ -123,7 +127,7 @@ pub(crate) struct ControlRxContext {
     pub cancel_ctrl: CancellationToken,
     pub display_op_lock: AsyncMutex<()>,
     pub runner_op_lock: AsyncMutex<()>,
-    pub voice_op_lock: AsyncMutex<()>,
+    pub voice_op_lock: Arc<AsyncMutex<()>>,
 }
 
 impl From<ControlRxArgs> for ControlRxContext {
@@ -166,7 +170,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             cancel_ctrl: args.cancel_ctrl,
             display_op_lock: AsyncMutex::new(()),
             runner_op_lock: AsyncMutex::new(()),
-            voice_op_lock: AsyncMutex::new(()),
+            voice_op_lock: args.voice_op_lock,
         }
     }
 }
@@ -231,12 +235,15 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             }
         }
 
-        let was_mic_active = ctx.mic_passthrough_enabled.swap(false, Ordering::SeqCst);
-        ctx.voice_intercom_enabled.store(false, Ordering::SeqCst);
-        *ctx.mic_player.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        if was_mic_active && let Some(ref ep) = ctx.deps.audio_endpoint {
-            let _ = ep.restore_original_default_mic();
-        }
+        cleanup_voice_state_on_disconnect(
+            &ctx.cancel_ctrl,
+            &ctx.voice_op_lock,
+            &ctx.mic_passthrough_enabled,
+            &ctx.voice_intercom_enabled,
+            &ctx.mic_player,
+            ctx.deps.audio_endpoint.as_ref(),
+        )
+        .await;
 
         if !handled_closing && ctx.granted_mode == AccessMode::FullControl {
             let mut inj = ctx
@@ -254,7 +261,6 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             )
             .await;
         restore_power_guard_bounded(ctx.power_guard.clone()).await;
-        ctx.cancel_ctrl.cancel();
     })
 }
 
@@ -436,7 +442,7 @@ fn dispatch_authorized_side_effects(ctx: &Arc<ControlRxContext>, msg: ControlMes
                 SystemControlKind::MuteHostAudio,
                 "切换被控端物理扬声器静音",
                 move || sys.set_host_audio_muted(muted),
-                |guard| guard.mark_host_muted(true),
+                move |guard| guard.set_host_audio_muted_state(muted),
             );
         }
         ControlMessage::ListDisplayModes { display_id } => {

@@ -46,9 +46,9 @@ use crate::{
         spawn_set_display_mode_op, spawn_set_display_scale_op,
     },
     session_media_reconfig::{
-        spawn_hardware_codec_toggle_op, spawn_hot_profile_update_op, spawn_mic_passthrough_op,
-        spawn_rebind_virtual_mic_op, spawn_subscribe_display_op, spawn_unsubscribe_display_op,
-        spawn_voice_intercom_op,
+        cleanup_voice_state_on_disconnect, spawn_hardware_codec_toggle_op,
+        spawn_hot_profile_update_op, spawn_mic_passthrough_op, spawn_rebind_virtual_mic_op,
+        spawn_subscribe_display_op, spawn_unsubscribe_display_op, spawn_voice_intercom_op,
     },
     session_pumps::{SessionPumpDeps, subordinate::SubordinateDisplayMap},
     shared_peer::now_unix_us,
@@ -84,6 +84,7 @@ pub(crate) struct ControlRxArgs {
     pub(crate) granted_mode: AccessMode,
     pub(crate) video_free: bool,
     pub(crate) cancel: CancellationToken,
+    pub(crate) voice_op_lock: Arc<AsyncMutex<()>>,
 }
 
 /// 供非阻塞 Plane 0 循环与独立有界后台任务共享的控制上下文。
@@ -118,7 +119,7 @@ pub(crate) struct ControlContext {
     pub(crate) cancel: CancellationToken,
     pub(crate) display_op_lock: AsyncMutex<()>,
     pub(crate) runner_op_lock: AsyncMutex<()>,
-    pub(crate) voice_op_lock: AsyncMutex<()>,
+    pub(crate) voice_op_lock: Arc<AsyncMutex<()>>,
 }
 
 impl From<ControlRxArgs> for ControlContext {
@@ -163,7 +164,7 @@ impl From<ControlRxArgs> for ControlContext {
             cancel: args.cancel,
             display_op_lock: new_async_op_lock(),
             runner_op_lock: new_async_op_lock(),
-            voice_op_lock: new_async_op_lock(),
+            voice_op_lock: args.voice_op_lock,
         }
     }
 }
@@ -224,12 +225,15 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             }
         }
 
-        let was_mic = ctx.mic_passthrough_enabled.swap(false, Ordering::SeqCst);
-        ctx.voice_intercom_enabled.store(false, Ordering::SeqCst);
-        *ctx.mic_player.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        if was_mic && let Some(ref ep) = ctx.deps.audio_endpoint {
-            let _ = ep.restore_original_default_mic();
-        }
+        cleanup_voice_state_on_disconnect(
+            &ctx.cancel,
+            &ctx.voice_op_lock,
+            &ctx.mic_passthrough_enabled,
+            &ctx.voice_intercom_enabled,
+            &ctx.mic_player,
+            ctx.deps.audio_endpoint.as_ref(),
+        )
+        .await;
 
         if !handled_closing && ctx.granted_mode == AccessMode::FullControl {
             let mut inj = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
@@ -249,10 +253,6 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
                 ShutdownDeadline::from_timeout(Duration::from_secs(2)),
             )
             .await;
-        ctx.cancel.cancel();
-        ctx.mic_passthrough_enabled.store(false, Ordering::SeqCst);
-        ctx.voice_intercom_enabled.store(false, Ordering::SeqCst);
-        *ctx.mic_player.lock().unwrap_or_else(|p| p.into_inner()) = None;
     })
 }
 
@@ -396,36 +396,31 @@ fn dispatch_authorized_control_side_effects(ctx: &Arc<ControlContext>, msg: Cont
                 Arc::clone(ctx),
                 SystemControlKind::PowerAction(action),
                 "执行远端电源或安全控制动作",
-                None,
+                |_| {},
                 move || control.execute_power_action(action),
             );
         }
         ControlMessage::LockRemoteInput { locked }
             if ctx.granted_mode == AccessMode::FullControl =>
         {
-            let flag = Some((Arc::clone(&ctx.control_state.input_locked_active), locked));
             let control = Arc::clone(&ctx.system_control);
             spawn_bounded_system_ack_op(
                 Arc::clone(ctx),
                 SystemControlKind::LockRemoteInput,
                 "切换远端物理键鼠锁定状态",
-                flag,
+                move |state| state.input_locked_active.store(locked, Ordering::SeqCst),
                 move || control.set_input_locked(locked),
             );
         }
         ControlMessage::PrivacyScreen { enabled }
             if ctx.granted_mode == AccessMode::FullControl =>
         {
-            let flag = Some((
-                Arc::clone(&ctx.control_state.privacy_screen_active),
-                enabled,
-            ));
             let control = Arc::clone(&ctx.system_control);
             spawn_bounded_system_ack_op(
                 Arc::clone(ctx),
                 SystemControlKind::PrivacyScreen,
                 "切换远端隐私黑屏",
-                flag,
+                move |state| state.privacy_screen_active.store(enabled, Ordering::SeqCst),
                 move || control.set_privacy_screen(enabled),
             );
         }
@@ -433,13 +428,15 @@ fn dispatch_authorized_control_side_effects(ctx: &Arc<ControlContext>, msg: Cont
             spawn_privacy_mode_op(Arc::clone(ctx), mode);
         }
         ControlMessage::MuteHostAudio { muted } if ctx.granted_mode == AccessMode::FullControl => {
-            let flag = Some((Arc::clone(&ctx.control_state.host_muted_touched), true));
             let control = Arc::clone(&ctx.system_control);
             spawn_bounded_system_ack_op(
                 Arc::clone(ctx),
                 SystemControlKind::MuteHostAudio,
                 "切换被控端物理扬声器静音",
-                flag,
+                move |state| {
+                    state.host_muted_touched.store(true, Ordering::SeqCst);
+                    state.host_audio_muted.store(muted, Ordering::SeqCst);
+                },
                 move || control.set_host_audio_muted(muted),
             );
         }
@@ -477,7 +474,7 @@ fn dispatch_authorized_control_side_effects(ctx: &Arc<ControlContext>, msg: Cont
                 Arc::clone(ctx),
                 SystemControlKind::LaunchApp,
                 "远程启动桌面应用",
-                None,
+                |_| {},
                 move || control.launch_remote_app(&name, &executable_path, &args),
             );
         }

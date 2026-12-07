@@ -200,6 +200,10 @@ pub trait SessionCommandBridge: Send + Sync {
         Err("当前会话不支持语音对讲".to_owned())
     }
 
+    /// 通知底层会话运行时清理超时失效的语音通道挂起请求位（`mic_requested` / `voice_intercom_requested`），
+    /// 避免 8 秒 Ack 超时后迟到的旧回执意外拉起本地麦克风采集。
+    fn clear_pending_voice_requests(&self) {}
+
     /// 开关当前远程桌面会话窗口置顶；平台不支持时返回可读错误，绝不伪造成功态。
     fn set_always_on_top(&self, enabled: bool) -> Result<(), String>;
 

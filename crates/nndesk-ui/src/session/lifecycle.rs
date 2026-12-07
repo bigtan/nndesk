@@ -88,7 +88,11 @@ impl RemoteSessionView {
             self.adaptive_window_resolution = false;
             self.last_adaptive_target = None;
         }
-        self.show_banner_with_tone(outcome.tone, outcome.message, cx);
+        if !outcome.message.trim().is_empty() {
+            self.show_banner_with_tone(outcome.tone, outcome.message, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// 批量拉取并应用桥接队列中待处理的 `SystemControlAck` 回执，并巡检 8 秒超时挂起项。

@@ -171,14 +171,14 @@ pub use win_audio_endpoint::{
 pub use win_driver_setup::{
     BUILTIN_USERS_SID, BUNDLED_VDD_RELATIVE_DIR, DriverHealthProbeInputs, DriverHealthReport,
     DriverSetupAction, HOST_SETUP_STEAM_AUDIO_ARG, HOST_SETUP_VDD_ARG,
-    MANAGED_VDD_MARKER_SCHEMA_VERSION, MTT_VDD_CONFIG_DIR, ManagedVddMarker,
+    MANAGED_VDD_MARKER_SCHEMA_VERSION, MTT_VDD_CONFIG_DIR, MTT_VDD_OFFICIAL_URL, ManagedVddMarker,
     NNDESK_MANAGED_VDD_MARKER_FILENAME, VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth,
     VirtualDisplayDriverHealth, find_bundled_vdd_dir, find_bundled_vdd_dir_near,
     find_inf_files_in_dir, find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs,
-    find_steam_audio_driver_infs_in, is_valid_inf_filename, is_valid_oem_inf_name,
-    launch_elevated_host_driver_setup, parse_published_oem_inf, probe_driver_health,
-    resolve_host_exe_path_from, setup_bundled_vdd_driver, setup_steam_virtual_audio,
-    summarize_driver_health, uninstall_managed_vdd_driver,
+    find_steam_audio_driver_infs_in, find_steam_audio_driver_infs_in_roots, is_valid_inf_filename,
+    is_valid_oem_inf_name, launch_elevated_host_driver_setup, parse_published_oem_inf,
+    probe_driver_health, resolve_host_exe_path_from, setup_bundled_vdd_driver,
+    setup_steam_virtual_audio, summarize_driver_health, uninstall_managed_vdd_driver,
 };
 #[cfg(feature = "desktop")]
 pub use win_display_mode::{

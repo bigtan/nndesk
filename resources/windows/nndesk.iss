@@ -1,7 +1,7 @@
 ; @author kongweiguang
 ; NNDesk Windows x64 系统级管理员安装脚本（Inno Setup 6）。
 ; - 统一以 PrivilegesRequired=admin 安装至 {autopf}\nnDesk（C:\Program Files\nnDesk）并写入 HKLM；
-; - 通过 AppMutex=Global\nnDesk_Running_Mutex 实现跨会话与 UAC 提权态运行实例感知；
+; - 通过 AppMutex=Global\nnDesk_Running_Mutex,Local\nnDesk_PerUser_Running_Mutex 兼容感知新版管理员实例与仍在托盘运行的旧版每用户实例；
 ; - 支持内置虚拟显示器驱动（MttVDD）组件及本机 Steam 官方 WHQL 虚拟声卡按需一键启用；
 ; - 自动平滑迁移并清理历史 HKCU 每用户安装、旧目录与旧自启项，升级前后优雅启停 NNDeskHostService；
 ; - 正常安装及静默升级（/RELAUNCH）均严格通过 runasoriginaluser 以普通用户权限启动 nnDesk.exe，避免 UIPI 破坏拖放。
@@ -59,7 +59,7 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
-AppMutex=Global\nnDesk_Running_Mutex
+AppMutex=Global\nnDesk_Running_Mutex,Local\nnDesk_PerUser_Running_Mutex
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
 VersionInfoVersion={#MyAppFileVersion}
@@ -70,6 +70,8 @@ VersionInfoProductVersion={#MyAppFileVersion}
 LicenseFile={#SourceDir}\LICENSE.txt
 
 [Languages]
+; 说明：Inno Setup 6.7.1 官方发行包（含 GitHub Actions choco innosetup 6.7.1）默认未内置 ChineseSimplified.isl，
+; 为避免依赖外部社区语言文件导致 CI 或本地编译失败，此处保持官方内置 compiler:Default.isl 安全编译。
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Components]
@@ -109,7 +111,7 @@ Filename: "{app}\{#MyHostExeName}"; Parameters: "--setup-vdd"; Components: vdd; 
 #endif
 Filename: "{app}\{#MyHostExeName}"; Parameters: "--setup-steam-audio"; Components: steam_audio; Check: ShouldRunSteamAudioSetup; StatusMsg: "Enabling Steam virtual audio driver..."; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall runasoriginaluser skipifsilent
-Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall runasoriginaluser skipifnotsilent; Check: HasRelaunchSwitch
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser skipifnotsilent; Check: HasRelaunchSwitch
 
 [Code]
 const
@@ -122,6 +124,9 @@ const
   SERVICE_START_PENDING = $00000002;
   SERVICE_STOP_PENDING = $00000003;
   SERVICE_RUNNING = $00000004;
+  ERROR_SERVICE_ALREADY_RUNNING = 1056;
+  ERROR_SERVICE_CANNOT_ACCEPT_CTRL = 1061;
+  ERROR_SERVICE_NOT_ACTIVE = 1062;
 
 type
   TServiceStatus = record
@@ -178,7 +183,9 @@ begin
   Result := HasCommandLineSwitch('/SKIPDRIVERSETUP');
 end;
 
-// 检测本机是否已存在 Steam 官方 WHQL 虚拟声卡驱动 INF 文件，决定是否显示并启用 steam_audio 组件。
+// 检测本机是否已存在 Steam 官方 WHQL 虚拟麦克风驱动 INF 文件（必须检测到 SteamStreamingMicrophone.inf，
+// 优先探测 %CommonProgramFiles(x86)% 再回退 %CommonProgramFiles%，与 win_driver_setup.rs 保持一致），
+// 杜绝本机仅有单边 SteamStreamingSpeakers.inf 时展示并触发无效安装。
 function HasSteamAudioDriverInf(): Boolean;
 var
   CommonFilesX86: String;
@@ -186,7 +193,7 @@ var
 begin
   CommonFilesX86 := GetEnv('CommonProgramFiles(x86)');
   if (CommonFilesX86 <> '') and
-     FileExists(AddBackslash(CommonFilesX86) + 'Steam\drivers\Windows10\x64\SteamStreamingSpeakers.inf') then
+     FileExists(AddBackslash(CommonFilesX86) + 'Steam\drivers\Windows10\x64\SteamStreamingMicrophone.inf') then
   begin
     Result := True;
     Exit;
@@ -194,7 +201,7 @@ begin
 
   CommonFiles := GetEnv('CommonProgramFiles');
   Result := (CommonFiles <> '') and
-    FileExists(AddBackslash(CommonFiles) + 'Steam\drivers\Windows10\x64\SteamStreamingSpeakers.inf');
+    FileExists(AddBackslash(CommonFiles) + 'Steam\drivers\Windows10\x64\SteamStreamingMicrophone.inf');
 end;
 
 #ifdef HasBundledVdd
@@ -230,13 +237,39 @@ begin
   Result := RemoveBackslashUnlessRoot(Trim(RemoveQuotes(RawDir)));
 end;
 
-// 若 NNDeskHostService 系统服务正在运行，则优雅发送停止信号并等待其落盘退出，避免文件占用锁死。
+// 探测 Windows SCM 中是否已注册 NNDeskHostService 服务（供卸载阶段幂等决定是否调用 --uninstall-service）。
+function HostServiceExists(): Boolean;
+var
+  Scm: THandle;
+  Svc: THandle;
+begin
+  Result := False;
+  Scm := OpenSCManager(0, 0, SC_MANAGER_CONNECT);
+  if Scm = 0 then
+    Exit;
+  try
+    Svc := OpenService(Scm, '{#MyHostServiceName}', SERVICE_QUERY_STATUS);
+    if Svc <> 0 then
+    begin
+      Result := True;
+      CloseServiceHandle(Svc);
+    end;
+  finally
+    CloseServiceHandle(Scm);
+  end;
+end;
+
+// 若 NNDeskHostService 系统服务正在运行，则优雅发送停止信号并最多等待 15s（60×250ms）确认落盘退出。
+// 设计约束：显式检查 ControlService 返回值与 DLLGetLastError（区分已停止与异常），并记录最终是否达到 SERVICE_STOPPED，
+// 防止高负载下过早放弃导致锁文件或升级后立即拉起撞上 STOP_PENDING。
 procedure StopHostServiceIfRunning(var WasRunning: Boolean);
 var
   Scm: THandle;
   Svc: THandle;
   Status: TServiceStatus;
   Attempt: Integer;
+  LastErr: Longint;
+  Stopped: Boolean;
 begin
   WasRunning := False;
   Scm := OpenSCManager(0, 0, SC_MANAGER_CONNECT);
@@ -248,27 +281,63 @@ begin
       Exit;
     try
       if not QueryServiceStatus(Svc, Status) then
+      begin
+        Log(Format('Failed to query {#MyHostServiceName} status before stop (err=%d)', [DLLGetLastError]));
         Exit;
+      end;
+
       if (Status.dwCurrentState = SERVICE_RUNNING) or
          (Status.dwCurrentState = SERVICE_START_PENDING) then
       begin
         WasRunning := True;
         Log('Stopping running {#MyHostServiceName} before install/uninstall...');
-        ControlService(Svc, SERVICE_CONTROL_STOP, Status);
+        if not ControlService(Svc, SERVICE_CONTROL_STOP, Status) then
+        begin
+          LastErr := DLLGetLastError;
+          if LastErr = ERROR_SERVICE_NOT_ACTIVE then
+          begin
+            Log('{#MyHostServiceName} was already stopped when ControlService(STOP) was sent.');
+            Exit;
+          end
+          else if LastErr = ERROR_SERVICE_CANNOT_ACCEPT_CTRL then
+          begin
+            Log('{#MyHostServiceName} cannot accept STOP control right now (pending transition); polling state...');
+          end
+          else
+          begin
+            Log(Format('ControlService(STOP) for {#MyHostServiceName} failed (err=%d); polling state...', [LastErr]));
+          end;
+        end;
       end
-      else if Status.dwCurrentState <> SERVICE_STOP_PENDING then
+      else if Status.dwCurrentState = SERVICE_STOP_PENDING then
+      begin
+        Log('{#MyHostServiceName} is already STOP_PENDING; waiting for it to reach SERVICE_STOPPED...');
+      end
+      else
       begin
         Exit;
       end;
 
-      for Attempt := 0 to 30 do
+      Stopped := False;
+      for Attempt := 0 to 59 do
       begin
         if not QueryServiceStatus(Svc, Status) then
+        begin
+          Log(Format('QueryServiceStatus failed while waiting for {#MyHostServiceName} to stop (err=%d)', [DLLGetLastError]));
           Break;
+        end;
         if Status.dwCurrentState = SERVICE_STOPPED then
+        begin
+          Stopped := True;
           Break;
+        end;
         Sleep(250);
       end;
+
+      if Stopped then
+        Log('Confirmed {#MyHostServiceName} reached SERVICE_STOPPED.')
+      else
+        Log(Format('Timed out waiting 15s for {#MyHostServiceName} to stop (last state=%d); stale fallback may apply.', [Status.dwCurrentState]));
     finally
       CloseServiceHandle(Svc);
     end;
@@ -278,10 +347,14 @@ begin
 end;
 
 // 安装/升级完成后，若升级前 NNDeskHostService 处于运行态则自动恢复启动。
+// 启动前先查询服务状态，若仍处于 STOP_PENDING 则短暂等待其退出停止过渡态后再调用 StartService，防止拉起失败。
 procedure StartHostServiceIfNeeded();
 var
   Scm: THandle;
   Svc: THandle;
+  Status: TServiceStatus;
+  Attempt: Integer;
+  LastErr: Longint;
 begin
   if not WasHostServiceRunning then
     Exit;
@@ -291,12 +364,41 @@ begin
   if Scm = 0 then
     Exit;
   try
-    Svc := OpenService(Scm, '{#MyHostServiceName}', SERVICE_START);
+    Svc := OpenService(Scm, '{#MyHostServiceName}', SERVICE_START or SERVICE_QUERY_STATUS);
     if Svc = 0 then
       Exit;
     try
+      if QueryServiceStatus(Svc, Status) then
+      begin
+        if (Status.dwCurrentState = SERVICE_RUNNING) or
+           (Status.dwCurrentState = SERVICE_START_PENDING) then
+        begin
+          Log('{#MyHostServiceName} is already running after upgrade.');
+          Exit;
+        end;
+        if Status.dwCurrentState = SERVICE_STOP_PENDING then
+        begin
+          Log('{#MyHostServiceName} is still STOP_PENDING before restart; waiting briefly...');
+          for Attempt := 0 to 19 do
+          begin
+            Sleep(250);
+            if not QueryServiceStatus(Svc, Status) then
+              Break;
+            if Status.dwCurrentState <> SERVICE_STOP_PENDING then
+              Break;
+          end;
+          if Status.dwCurrentState = SERVICE_STOP_PENDING then
+            Log('{#MyHostServiceName} remained STOP_PENDING after 5s wait; attempting StartService anyway.');
+        end;
+      end;
+
       Log('Restarting {#MyHostServiceName} after upgrade...');
-      StartService(Svc, 0, 0);
+      if not StartService(Svc, 0, 0) then
+      begin
+        LastErr := DLLGetLastError;
+        if LastErr <> ERROR_SERVICE_ALREADY_RUNNING then
+          Log(Format('StartService for {#MyHostServiceName} failed (err=%d)', [LastErr]));
+      end;
     finally
       CloseServiceHandle(Svc);
     end;
@@ -359,13 +461,38 @@ begin
     Result := True;
 end;
 
+// 检查指定旧安装目录中是否仍残留 nnDesk.exe 或 nndesk-host.exe 核心二进制（绝不误判当前目标安装目录）。
+function HasRemainingLegacyBinaries(const DirPath, CurrentAppDir: String): Boolean;
+begin
+  Result := False;
+  if (DirPath = '') or (CompareText(DirPath, CurrentAppDir) = 0) or (not DirExists(DirPath)) then
+    Exit;
+  Result := FileExists(DirPath + '\{#MyAppExeName}') or FileExists(DirPath + '\{#MyHostExeName}');
+end;
+
 // 对非独占自定义历史目录仅删除已知 NNDesk 产物文件并尝试删除空目录，避免伤及无关用户数据。
-procedure CleanupKnownLegacyFilesInDir(const DirPath: String);
+// 返回 True 仅当核心二进制（nnDesk.exe / nndesk-host.exe）已确认清除；若因占用删除失败则返回 False 并记录日志。
+function CleanupKnownLegacyFilesInDir(const DirPath: String): Boolean;
 var
   StaleDir: String;
+  AppExePath: String;
+  HostExePath: String;
 begin
-  DeleteFile(DirPath + '\{#MyAppExeName}');
-  DeleteFile(DirPath + '\{#MyHostExeName}');
+  Result := True;
+  AppExePath := DirPath + '\{#MyAppExeName}';
+  HostExePath := DirPath + '\{#MyHostExeName}';
+
+  if FileExists(AppExePath) and (not DeleteFile(AppExePath)) then
+  begin
+    Log('Failed to delete legacy binary (file may be locked): ' + AppExePath);
+    Result := False;
+  end;
+  if FileExists(HostExePath) and (not DeleteFile(HostExePath)) then
+  begin
+    Log('Failed to delete legacy host binary (file may be locked): ' + HostExePath);
+    Result := False;
+  end;
+
   DeleteFile(DirPath + '\{#MyAppExeName}.old');
   DeleteFile(DirPath + '\{#MyHostExeName}.old');
   DeleteFile(DirPath + '\LICENSE.txt');
@@ -380,6 +507,9 @@ end;
 
 // 自动探测并平滑清理历史 HKCU 每用户安装（旧卸载项、%LOCALAPPDATA%\Programs\nnDesk 与旧登录自启项），
 // 杜绝升级至系统级 Program Files 后出现双卸载项或双实例自启抢占。
+// 设计约束：严格校验旧 unins000.exe 的 Exec 返回值与 ResultCode 及目录清理结果；若旧卸载器返回非零
+// 或旧 nnDesk.exe/nndesk-host.exe 删不掉，绝不静默删除 HKCU 卸载项或假装成功，防止留下孤儿进程与
+// 无法卸载的双份程序；仅当确认对应二进制已清理或原本不存在时，才删除 HKCU 卸载项、残余空目录及旧自启项。
 procedure CleanupLegacyPerUserInstall();
 var
   LegacyUninstallKey: String;
@@ -388,67 +518,155 @@ var
   DefaultLegacyDir: String;
   UninsStr: String;
   UninsExe: String;
+  UninsDir: String;
   RunVal: String;
   LegacyMenuDir: String;
   ResultCode: Integer;
+  ExecOk: Boolean;
   FoundLegacy: Boolean;
+  LegacyUninstOk: Boolean;
+  LegacyFilesClean: Boolean;
+  LegacyBinariesRemain: Boolean;
+  LegacyUninsRemains: Boolean;
+  LegacyCleanupFailed: Boolean;
   MatchesLegacyRun: Boolean;
 begin
   LegacyUninstallKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppIdRaw}_is1';
   CurrentAppDir := NormalizeDirForCompare(ExpandConstant('{app}'));
   DefaultLegacyDir := NormalizeDirForCompare(ExpandConstant('{localappdata}\Programs\nnDesk'));
   LegacyInstallDir := '';
+  UninsExe := '';
   FoundLegacy := False;
+  LegacyCleanupFailed := False;
 
   if RegKeyExists(HKEY_CURRENT_USER, LegacyUninstallKey) then
   begin
     FoundLegacy := True;
+    LegacyUninstOk := True;
+    LegacyFilesClean := True;
+
     if RegQueryStringValue(HKEY_CURRENT_USER, LegacyUninstallKey, 'InstallLocation', LegacyInstallDir) then
       LegacyInstallDir := NormalizeDirForCompare(LegacyInstallDir);
 
     if RegQueryStringValue(HKEY_CURRENT_USER, LegacyUninstallKey, 'UninstallString', UninsStr) then
     begin
       UninsExe := Trim(RemoveQuotes(UninsStr));
-      if (UninsExe <> '') and FileExists(UninsExe) and
-         (CompareText(NormalizeDirForCompare(ExtractFileDir(UninsExe)), CurrentAppDir) <> 0) then
+      UninsDir := NormalizeDirForCompare(ExtractFileDir(UninsExe));
+      if (UninsExe <> '') and FileExists(UninsExe) and (CompareText(UninsDir, CurrentAppDir) <> 0) then
       begin
         Log('Running legacy per-user uninstaller for smooth migration: ' + UninsExe);
-        Exec(UninsExe, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+        ResultCode := -1;
+        ExecOk := Exec(UninsExe, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+        if not ExecOk then
+        begin
+          LegacyUninstOk := False;
+          Log('Failed to launch legacy per-user uninstaller: ' + UninsExe);
+        end
+        else if ResultCode <> 0 then
+        begin
+          LegacyUninstOk := False;
+          Log(Format('Legacy per-user uninstaller exited with non-zero code %d (legacy process/files may still be locked): %s', [ResultCode, UninsExe]));
+        end
+        else
+        begin
+          Log('Legacy per-user uninstaller completed with exit code 0.');
+        end;
       end;
     end;
 
-    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, LegacyUninstallKey);
-
+    // 仅在旧卸载器成功（或不存在旧卸载器）时清理旧目录残留；若旧卸载器失败，避免盲目破坏锁死目录。
     if (LegacyInstallDir <> '') and
        (CompareText(LegacyInstallDir, CurrentAppDir) <> 0) and
        DirExists(LegacyInstallDir) then
     begin
-      if IsSafeDedicatedLegacyDir(LegacyInstallDir, DefaultLegacyDir) then
+      if LegacyUninstOk then
       begin
-        Log('Removing leftover dedicated legacy per-user install directory: ' + LegacyInstallDir);
-        DelTree(LegacyInstallDir, True, True, True);
+        if IsSafeDedicatedLegacyDir(LegacyInstallDir, DefaultLegacyDir) then
+        begin
+          Log('Removing leftover dedicated legacy per-user install directory: ' + LegacyInstallDir);
+          if (not DelTree(LegacyInstallDir, True, True, True)) or
+             HasRemainingLegacyBinaries(LegacyInstallDir, CurrentAppDir) then
+          begin
+            LegacyFilesClean := False;
+            Log('Failed to cleanly remove dedicated legacy per-user install directory (files may be locked): ' + LegacyInstallDir);
+          end;
+        end
+        else
+        begin
+          Log('Cleaning known NNDesk files in non-dedicated legacy directory: ' + LegacyInstallDir);
+          if (not CleanupKnownLegacyFilesInDir(LegacyInstallDir)) or
+             HasRemainingLegacyBinaries(LegacyInstallDir, CurrentAppDir) then
+          begin
+            LegacyFilesClean := False;
+            Log('Legacy binaries still remain in non-dedicated legacy directory: ' + LegacyInstallDir);
+          end;
+        end;
       end
       else
       begin
-        Log('Cleaning known NNDesk files in non-dedicated legacy directory: ' + LegacyInstallDir);
-        CleanupKnownLegacyFilesInDir(LegacyInstallDir);
+        if HasRemainingLegacyBinaries(LegacyInstallDir, CurrentAppDir) then
+        begin
+          LegacyFilesClean := False;
+          Log('Skipping forced DelTree on legacy directory because legacy uninstaller failed and binaries still exist: ' + LegacyInstallDir);
+        end;
       end;
+    end;
+
+    LegacyBinariesRemain := HasRemainingLegacyBinaries(LegacyInstallDir, CurrentAppDir);
+    LegacyUninsRemains := (UninsExe <> '') and
+      (CompareText(NormalizeDirForCompare(ExtractFileDir(UninsExe)), CurrentAppDir) <> 0) and
+      FileExists(UninsExe);
+
+    if LegacyUninstOk and LegacyFilesClean and (not LegacyBinariesRemain) and (not LegacyUninsRemains) then
+    begin
+      Log('Removing migrated HKCU legacy uninstall registry key.');
+      RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, LegacyUninstallKey);
+    end
+    else if (not LegacyBinariesRemain) and (not LegacyUninsRemains) then
+    begin
+      Log('Legacy binaries and uninstaller are already absent; removing stale HKCU legacy uninstall registry key.');
+      RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, LegacyUninstallKey);
+    end
+    else
+    begin
+      LegacyCleanupFailed := True;
+      Log('Preserving HKCU legacy uninstall registry key because legacy binaries or uninstaller could not be cleanly removed.');
     end;
   end;
 
-  // 若默认旧每用户独占目录仍残留可执行文件且不同于当前目标目录，一并彻底清理。
+  // 若默认旧每用户独占目录仍残留可执行文件且不同于当前目标目录，在未与上述失败目录重叠的前提下尝试清理。
   if (DefaultLegacyDir <> '') and
      (CompareText(DefaultLegacyDir, CurrentAppDir) <> 0) and
      IsSafeDedicatedLegacyDir(DefaultLegacyDir, DefaultLegacyDir) and
      DirExists(DefaultLegacyDir) and
-     (FileExists(DefaultLegacyDir + '\{#MyAppExeName}') or FileExists(DefaultLegacyDir + '\unins000.exe')) then
+     (FileExists(DefaultLegacyDir + '\{#MyAppExeName}') or
+      FileExists(DefaultLegacyDir + '\{#MyHostExeName}') or
+      FileExists(DefaultLegacyDir + '\unins000.exe')) then
   begin
     FoundLegacy := True;
-    Log('Removing default legacy per-user directory: ' + DefaultLegacyDir);
-    DelTree(DefaultLegacyDir, True, True, True);
+    if LegacyCleanupFailed and (CompareText(DefaultLegacyDir, LegacyInstallDir) = 0) then
+    begin
+      Log('Skipping duplicate cleanup of default legacy directory after earlier uninstall failure: ' + DefaultLegacyDir);
+    end
+    else
+    begin
+      Log('Removing default legacy per-user directory: ' + DefaultLegacyDir);
+      if (not DelTree(DefaultLegacyDir, True, True, True)) or
+         HasRemainingLegacyBinaries(DefaultLegacyDir, CurrentAppDir) then
+      begin
+        LegacyCleanupFailed := True;
+        Log('Failed to cleanly remove default legacy per-user directory (files may be locked): ' + DefaultLegacyDir);
+      end;
+    end;
   end;
 
-  // 仅清理未指向当前目标安装目录、且归属旧版每用户路径的登录自启项，保留已指向新版目录的合法自启。
+  if LegacyCleanupFailed then
+  begin
+    Log('Legacy per-user cleanup was incomplete; skipping removal of legacy Run entry and Start Menu shortcuts to avoid orphaned installs.');
+    Exit;
+  end;
+
+  // 成功卸载/清理后，仅移除未指向当前目标安装目录、且归属旧版每用户路径的登录自启项，保留已指向新版目录的合法自启。
   if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'NNDesk', RunVal) then
   begin
     if (CurrentAppDir = '') or (Pos(Uppercase(CurrentAppDir), Uppercase(RunVal)) = 0) then
@@ -486,7 +704,8 @@ begin
   end;
 end;
 
-// 卸载主生命周期钩子：卸载文件前先停止宿主服务、安全卸载由 NNDesk 托管的虚拟屏驱动，并清理登录自启项。
+// 卸载主生命周期钩子：卸载文件前先停止宿主服务、安全卸载由 NNDesk 托管的虚拟屏驱动、
+// 幂等卸载 Windows SCM 中的 NNDeskHostService 服务项，并清理登录自启项。
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DummyWasRunning: Boolean;
@@ -501,7 +720,23 @@ begin
     if (not ShouldSkipDriverSetup()) and FileExists(HostExe) then
     begin
       Log('Invoking nndesk-host.exe --uninstall-vdd to clean managed virtual display driver...');
-      Exec(HostExe, '--uninstall-vdd', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      ResultCode := -1;
+      if (not Exec(HostExe, '--uninstall-vdd', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or
+         (ResultCode <> 0) then
+      begin
+        Log(Format('nndesk-host.exe --uninstall-vdd failed or returned non-zero (exitCode=%d)', [ResultCode]));
+      end;
+    end;
+
+    if FileExists(HostExe) and HostServiceExists() then
+    begin
+      Log('Invoking nndesk-host.exe --uninstall-service to remove {#MyHostServiceName} from SCM...');
+      ResultCode := -1;
+      if (not Exec(HostExe, '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or
+         (ResultCode <> 0) then
+      begin
+        Log(Format('nndesk-host.exe --uninstall-service failed or returned non-zero (exitCode=%d)', [ResultCode]));
+      end;
     end;
 
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'NNDesk');

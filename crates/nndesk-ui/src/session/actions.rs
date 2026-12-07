@@ -35,6 +35,7 @@ impl RemoteSessionView {
             self.security_popover_open = false;
             self.tab_context_menu_for = None;
             self.release_input_guard(cx);
+            self.refresh_cached_audio_devices();
             self.control_center.open_menu();
             self.fullscreen_hud.set_menu_open(true);
             self.sync_local_cursor_visibility();
@@ -42,6 +43,25 @@ impl RemoteSessionView {
                 self.sync_os_input_hooks(window);
             }
             cx.notify();
+        }
+    }
+
+    /// 刷新本地音频输出与输入设备列表缓存（打开控制中心时执行一次，避免 `render()` 热路径每帧枚举 COM/WASAPI）。
+    pub(crate) fn refresh_cached_audio_devices(&mut self) {
+        self.cached_audio_output_devices = self.bridge.audio_output_devices();
+        self.cached_audio_input_devices = self.bridge.audio_input_devices();
+    }
+
+    /// 按目标二级子菜单按需刷新对应方向的本地音频设备列表缓存。
+    pub(crate) fn refresh_cached_audio_devices_for(&mut self, entry: ControlCenterEntry) {
+        match entry {
+            ControlCenterEntry::Audio => {
+                self.cached_audio_output_devices = self.bridge.audio_output_devices();
+            }
+            ControlCenterEntry::Peripherals => {
+                self.cached_audio_input_devices = self.bridge.audio_input_devices();
+            }
+            _ => {}
         }
     }
 
@@ -392,26 +412,23 @@ impl RemoteSessionView {
                 let _ = self.dismiss_top_overlay_on_escape(window, cx);
             }
             "up" | "arrowup" => {
+                let prev = self.control_center.open_submenu;
                 self.control_center.move_selection(-1);
-                if self.control_center.open_submenu == Some(ControlCenterEntry::VirtualDisplay) {
-                    self.request_display_modes_if_needed();
-                }
+                self.on_control_center_submenu_changed(prev);
                 cx.notify();
             }
             "down" | "arrowdown" => {
+                let prev = self.control_center.open_submenu;
                 self.control_center.move_selection(1);
-                if self.control_center.open_submenu == Some(ControlCenterEntry::VirtualDisplay) {
-                    self.request_display_modes_if_needed();
-                }
+                self.on_control_center_submenu_changed(prev);
                 cx.notify();
             }
             "left" | "arrowleft" => {
                 let entry = self.control_center.active_entry();
                 if entry.has_submenu() {
+                    let prev = self.control_center.open_submenu;
                     self.control_center.set_open_submenu(Some(entry));
-                    if entry == ControlCenterEntry::VirtualDisplay {
-                        self.request_display_modes_if_needed();
-                    }
+                    self.on_control_center_submenu_changed(prev);
                     cx.notify();
                 }
             }
@@ -435,10 +452,9 @@ impl RemoteSessionView {
                     self.disconnect_session("用户主动退出远控", cx);
                 }
                 other if other.has_submenu() => {
+                    let prev = self.control_center.open_submenu;
                     self.control_center.set_open_submenu(Some(other));
-                    if other == ControlCenterEntry::VirtualDisplay {
-                        self.request_display_modes_if_needed();
-                    }
+                    self.on_control_center_submenu_changed(prev);
                     cx.notify();
                 }
                 _ => {}
@@ -448,6 +464,21 @@ impl RemoteSessionView {
         cx.stop_propagation();
         window.prevent_default();
         true
+    }
+
+    /// 控制中心二级子菜单发生切换时按需触发一次远端显示模式或本地音频设备列表刷新。
+    pub(crate) fn on_control_center_submenu_changed(
+        &mut self,
+        previous: Option<ControlCenterEntry>,
+    ) {
+        let Some(current) = self.control_center.open_submenu else {
+            return;
+        };
+        if current == ControlCenterEntry::VirtualDisplay {
+            self.request_display_modes_if_needed();
+        } else if previous != Some(current) {
+            self.refresh_cached_audio_devices_for(current);
+        }
     }
 
     /// 执行已拦截的最高优先级本地保留组合键动作。

@@ -7,11 +7,13 @@
 //! @author kongweiguang
 
 use nndesk_infrastructure::{
-    DriverHealthReport, DriverSetupAction, VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth,
-    VirtualDisplayDriverHealth, launch_elevated_host_driver_setup, probe_driver_health,
-    updater::open_url_in_browser,
+    DriverHealthReport, DriverSetupAction, MTT_VDD_OFFICIAL_URL, VB_CABLE_OFFICIAL_URL,
+    VirtualAudioDriverHealth, VirtualDisplayDriverHealth, launch_elevated_host_driver_setup,
+    probe_driver_health, updater::open_url_in_browser,
 };
-use nndesk_media::{has_audio_playback_endpoint, has_paired_virtual_mic_endpoint};
+use nndesk_media::{
+    has_audio_capture_endpoint, has_audio_playback_endpoint, has_paired_virtual_mic_endpoint,
+};
 use nndesk_protocol::HostPlatformCapabilities;
 use nndesk_ui::{
     DriverReadiness, PeripheralDriverSnapshot, VirtualAudioDriverSummary,
@@ -31,6 +33,7 @@ pub fn map_driver_health_to_snapshot(report: &DriverHealthReport) -> PeripheralD
             driver_label: driver_name.clone(),
             detail: format!("已就绪 · {driver_name}"),
             can_install_bundled: report.bundled_vdd_available,
+            download_url: None,
         },
         VirtualDisplayDriverHealth::PermissionRestricted {
             driver_name,
@@ -40,6 +43,7 @@ pub fn map_driver_health_to_snapshot(report: &DriverHealthReport) -> PeripheralD
             driver_label: driver_name.clone(),
             detail: detail.clone(),
             can_install_bundled: report.bundled_vdd_available,
+            download_url: Some(MTT_VDD_OFFICIAL_URL.to_owned()),
         },
         VirtualDisplayDriverHealth::NotInstalled => VirtualDisplayDriverSummary {
             readiness: DriverReadiness::NeedsInstall,
@@ -50,12 +54,14 @@ pub fn map_driver_health_to_snapshot(report: &DriverHealthReport) -> PeripheralD
                 "未安装 · 启用后可使用超级屏与无头远控".to_owned()
             },
             can_install_bundled: report.bundled_vdd_available,
+            download_url: Some(MTT_VDD_OFFICIAL_URL.to_owned()),
         },
         VirtualDisplayDriverHealth::UnsupportedPlatform { detail } => VirtualDisplayDriverSummary {
             readiness: DriverReadiness::Unsupported,
             driver_label: String::new(),
             detail: detail.clone(),
             can_install_bundled: false,
+            download_url: None,
         },
     };
 
@@ -103,11 +109,15 @@ pub fn map_driver_health_to_snapshot(report: &DriverHealthReport) -> PeripheralD
 }
 
 /// 纯函数：将最新驱动健康探测结果实时同步至宿主机 `HostPlatformCapabilities`，确保免重启即刻生效。
+///
+/// 设计原因：冷启动与手动刷新驱动共用同一套纯映射，同时更新虚拟屏、虚拟麦、语音对讲与系统音频环回能力位，
+/// 消除冷启动 `PermissionRestricted` 漂移与无头主机刚启用虚拟声卡后系统音频位滞后。
 pub fn sync_host_capabilities_from_driver_report(
     caps: &mut HostPlatformCapabilities,
     report: &DriverHealthReport,
     media_paired_virtual_mic_ready: bool,
     has_playback_endpoint: bool,
+    has_capture_endpoint: bool,
 ) {
     caps.supports_virtual_display = matches!(
         report.virtual_display,
@@ -118,6 +128,7 @@ pub fn sync_host_capabilities_from_driver_report(
         VirtualAudioDriverHealth::Ready { .. }
     ) || media_paired_virtual_mic_ready;
     caps.supports_voice_intercom = has_playback_endpoint;
+    caps.supports_system_audio = has_capture_endpoint;
 }
 
 /// 严格校验外部驱动下载链接：仅放行非空、无空白或控制字符的安全 `https://` URL，拒绝 `http://`、`file://` 等协议。
@@ -161,10 +172,15 @@ impl DesktopUiBridge {
             &report,
             has_paired_virtual_mic_endpoint(),
             has_audio_playback_endpoint(),
+            has_audio_capture_endpoint(),
         );
         self.runtime
             .host_orchestrator
             .set_platform_capabilities(caps);
+        let host_service = std::sync::Arc::clone(&self.runtime.host_service);
+        self.runtime.runtime_handle.spawn(async move {
+            let _ = host_service.broadcast_host_info().await;
+        });
         Ok(snapshot)
     }
 

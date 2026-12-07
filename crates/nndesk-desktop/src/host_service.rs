@@ -137,8 +137,8 @@ impl HostRuntimeService {
     pub fn start(runtime: &tokio::runtime::Handle, deps: HostRuntimeDeps) -> Arc<Self> {
         if deps.enable_audio_capture || deps.audio_endpoint.is_some() {
             let mut caps = deps.orchestrator.platform_capabilities();
-            caps.supports_mic_passthrough = has_paired_virtual_mic_endpoint();
-            caps.supports_voice_intercom = has_audio_playback_endpoint();
+            caps.supports_mic_passthrough |= has_paired_virtual_mic_endpoint();
+            caps.supports_voice_intercom |= has_audio_playback_endpoint();
             deps.orchestrator.set_platform_capabilities(caps);
         }
 

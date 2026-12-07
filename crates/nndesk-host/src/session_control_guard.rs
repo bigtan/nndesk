@@ -35,6 +35,7 @@ const CONTROL_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
 pub(crate) struct SessionControlState {
     pub(crate) privacy_screen_active: Arc<AtomicBool>,
     pub(crate) host_muted_touched: Arc<AtomicBool>,
+    pub(crate) host_audio_muted: Arc<AtomicBool>,
     pub(crate) restore_host_audio_on_disconnect: Arc<AtomicBool>,
     pub(crate) display_mode_modified: Arc<AtomicBool>,
     pub(crate) input_locked_active: Arc<AtomicBool>,
@@ -47,6 +48,7 @@ impl SessionControlState {
         Self {
             privacy_screen_active: Arc::new(AtomicBool::new(false)),
             host_muted_touched: Arc::new(AtomicBool::new(false)),
+            host_audio_muted: Arc::new(AtomicBool::new(false)),
             restore_host_audio_on_disconnect: Arc::new(AtomicBool::new(true)),
             display_mode_modified: Arc::new(AtomicBool::new(false)),
             input_locked_active: Arc::new(AtomicBool::new(false)),
@@ -220,6 +222,9 @@ pub(crate) async fn restore_system_control_bounded(
         && state
             .restore_host_audio_on_disconnect
             .load(Ordering::SeqCst);
+    if restore_audio {
+        state.host_audio_muted.store(false, Ordering::SeqCst);
+    }
     let unlock_input = state.input_locked_active.swap(false, Ordering::SeqCst);
     let restore_display = state.display_mode_modified.swap(false, Ordering::SeqCst);
 

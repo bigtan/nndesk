@@ -344,7 +344,8 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         PreparedUpdatePayload::LinuxAppImage { .. }
     ));
 
-    // Windows 管理员安装态：使用 -Verb RunAs 提权静默升级 + /RELAUNCH 交由 Inno runasoriginaluser 重启，
+    // Windows 管理员安装态：严禁传递 -Verb RunAs（由带 PrivilegesRequired=admin 的 Inno 非提权壳自动触发 UAC
+    // 以保留原普通用户令牌供 runasoriginaluser 生效），配合 /RELAUNCH 重启新版，
     // 含空格与尾部反斜杠安装目录必须剥离尾斜杠并用双引号包裹 /DIR，且仅在失败回退时重启 fallbackExe。
     let machine_script = render_windows_installer_script(
         4242,
@@ -353,7 +354,8 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         Path::new(r"C:\Program Files\nnDesk\nnDesk.exe"),
         Some(Path::new(r"C:\Program Files\nnDesk\")),
     );
-    assert!(machine_script.contains("-Verb RunAs"));
+    assert!(!machine_script.contains("-Verb RunAs"));
+    assert!(machine_script.contains("Start-Process -FilePath $setupExe -ArgumentList @("));
     assert!(machine_script.contains("'/VERYSILENT'"));
     assert!(machine_script.contains("'/SUPPRESSMSGBOXES'"));
     assert!(machine_script.contains("'/NORESTART'"));
@@ -362,13 +364,14 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
     assert!(machine_script.contains("'/RELAUNCH'"));
     assert!(machine_script.contains("\"/DIR=\"\"$installDir\"\"\""));
     assert!(machine_script.contains("-Wait -PassThru"));
+    assert!(machine_script.contains("$exitCode = $proc.ExitCode"));
     assert!(machine_script.contains(r"$installDir = 'C:\Program Files\nnDesk'"));
     assert!(!machine_script.contains(r"nnDesk\'"));
     // 严禁在成功分支由脚本重启新版（防提权 GUI / 双实例），仅在非 0 退出码时回退重启 fallbackExe。
     assert!(!machine_script.contains("$launchedExe"));
     assert!(machine_script.contains("if ($exitCode -ne 0 -and (Test-Path -LiteralPath $fallbackExe))"));
 
-    // 历史每用户安装迁移态：同样 UAC 提权静默安装并带 /RELAUNCH，但不传 /DIR 以便迁入默认 Program Files\nnDesk。
+    // 历史每用户安装迁移态：同样不传 -Verb RunAs（交由 Inno 壳自动提权）并带 /RELAUNCH，不传 /DIR 以便迁入默认 Program Files\nnDesk。
     let legacy_migrate_script = render_windows_installer_script(
         4242,
         Path::new(r"C:\tmp\setup.exe"),
@@ -376,10 +379,12 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         Path::new(r"C:\Users\demo\AppData\Local\Programs\nnDesk\nnDesk.exe"),
         None,
     );
-    assert!(legacy_migrate_script.contains("-Verb RunAs"));
+    assert!(!legacy_migrate_script.contains("-Verb RunAs"));
+    assert!(legacy_migrate_script.contains("Start-Process -FilePath $setupExe -ArgumentList @("));
     assert!(legacy_migrate_script.contains("'/VERYSILENT'"));
     assert!(legacy_migrate_script.contains("'/RELAUNCH'"));
     assert!(legacy_migrate_script.contains("-Wait -PassThru"));
+    assert!(legacy_migrate_script.contains("$exitCode = $proc.ExitCode"));
     assert!(!legacy_migrate_script.contains("/DIR="));
     assert!(
         legacy_migrate_script

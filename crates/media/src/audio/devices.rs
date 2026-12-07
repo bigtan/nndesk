@@ -291,6 +291,9 @@ fn device_matches_selector(dev: &AudioDeviceBrief, selector: &str) -> bool {
 }
 
 /// 在同一虚拟声卡家族中挑选最匹配的渲染注入端点（优先真实麦克风注入端与同类子通道名）。
+///
+/// 对齐约束：与 `nndesk-infrastructure::platform::win_audio_state::pick_best_render_for_family` 保持逐项一致，
+/// 严禁基础设施层与媒体层出现选端漂移。
 fn pick_best_render_for_family<'a>(
     virtual_renders: &[(&'a AudioDeviceBrief, VirtualAudioFamily)],
     family: VirtualAudioFamily,
@@ -303,19 +306,9 @@ fn pick_best_render_for_family<'a>(
         .min_by_key(|(idx, (dev, _))| {
             let lower = dev.name.to_lowercase();
             let role_penalty: u8 = match family {
-                VirtualAudioFamily::SteamStreaming => {
-                    if lower.contains("microphone") {
-                        0
-                    } else {
-                        1
-                    }
-                }
+                VirtualAudioFamily::SteamStreaming => u8::from(!lower.contains("microphone")),
                 VirtualAudioFamily::VbCable | VirtualAudioFamily::Voicemeeter => {
-                    if lower.contains("input") {
-                        0
-                    } else {
-                        1
-                    }
+                    u8::from(!lower.contains("input"))
                 }
                 _ => u8::from(!is_virtual_mic_render_endpoint_name(&dev.name)),
             };

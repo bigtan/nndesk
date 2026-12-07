@@ -33,7 +33,8 @@ use crate::{
 
 pub use crate::session::{
     topbar_popovers::{
-        render_display_picker_popover, render_mic_toggle_button, render_security_popover,
+        TopbarMicButtonState, TopbarMicClickAction, render_display_picker_popover,
+        render_mic_toggle_button, render_security_popover, resolve_topbar_mic_button_state,
     },
     topbar_tabs::{display_tab_label, effective_display_tabs, format_display_tab_title},
 };
@@ -63,9 +64,20 @@ pub fn render(
     let audio_enabled = view.snapshot.profile.audio_enabled && view.audio_volume > 0.0;
     let audio_cap = view.feature_capability(SessionFeature::SystemAudio);
     let mic_enabled = view.control_ack.mic_passthrough_enabled;
+    let voice_intercom_enabled = view.control_ack.voice_intercom_enabled;
     let mic_pending = view.control_ack.pending_mic_passthrough.is_some()
         || view.control_ack.pending_voice_intercom.is_some();
     let mic_cap = view.feature_capability(SessionFeature::MicPassthrough);
+    let intercom_cap = view.feature_capability(SessionFeature::VoiceIntercom);
+    let mic_button_state = resolve_topbar_mic_button_state(
+        mic_cap.enabled,
+        mic_cap.disabled_reason.as_deref(),
+        intercom_cap.enabled,
+        intercom_cap.disabled_reason.as_deref(),
+        mic_enabled,
+        voice_intercom_enabled,
+        mic_pending,
+    );
     let cc_open = view.control_center.open;
     let security_open = view.security_popover_open;
     let security_protected = view.control_ack.privacy_screen_enabled || view.lock_on_disconnect;
@@ -223,15 +235,8 @@ pub fn render(
                 .h_full()
                 .flex_shrink_0()
                 .gap(px(4.0))
-                // 1. 🎙 麦克风快捷开关
-                .child(render_mic_toggle_button(
-                    mic_cap.enabled,
-                    mic_enabled,
-                    mic_pending,
-                    mic_cap.disabled_reason,
-                    theme,
-                    cx,
-                ))
+                // 1. 🎙 麦克风快捷开关（同时反映虚拟麦克风与语音对讲态，消除隐私误导）
+                .child(render_mic_toggle_button(mic_button_state, theme, cx))
                 // 2. 🔊 本地静音快捷开关
                 .child({
                     let audio_supported = audio_cap.enabled;

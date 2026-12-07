@@ -457,4 +457,32 @@ fn paired_virtual_mic_strictly_binds_same_family_and_rejects_unpaired_endpoints(
     assert_eq!(fallback_pref.family, VirtualAudioFamily::ToDesk);
     assert_eq!(fallback_pref.render_device_id, "{todesk-r}");
     assert_eq!(fallback_pref.capture_device_id, "{todesk-c}");
+
+    // 7. 对齐 nndesk-media::audio::devices::pick_best_render_for_family：通用虚拟声卡家族同时存在虚拟扬声器与虚拟麦克风渲染端时，
+    //    即使虚拟扬声器排在前面，也必须优先选择符合虚拟麦克风注入特征的渲染端，消除跨 crate 选端漂移。
+    let generic_renders = vec![
+        AudioDeviceBrief {
+            id: "{generic-spk}".to_owned(),
+            name: "Virtual Speaker (Acme)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{generic-mic-render}".to_owned(),
+            name: "Virtual Microphone (Acme)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+    ];
+    let generic_captures = vec![AudioDeviceBrief {
+        id: "{generic-mic-cap}".to_owned(),
+        name: "Virtual Microphone (Acme)".to_owned(),
+        is_default: false,
+        is_virtual: true,
+    }];
+    let generic_pair = resolve_paired_virtual_mic_devices(&generic_renders, &generic_captures, None)
+        .expect("通用虚拟声卡应成对匹配");
+    assert_eq!(generic_pair.family, VirtualAudioFamily::GenericVirtual);
+    assert_eq!(generic_pair.render_device_id, "{generic-mic-render}");
+    assert_eq!(generic_pair.capture_device_id, "{generic-mic-cap}");
 }

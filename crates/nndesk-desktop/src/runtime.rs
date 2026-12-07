@@ -302,11 +302,37 @@ impl DesktopRuntime {
             Arc::new(DefaultHostAuthVerifier),
             Some(vdisp_port),
         )?);
+        // 冷启动仅探测一次外设驱动健康状态，并复用同一份报告同时构建 UI 快照与宿主能力矩阵，
+        // 消除重复探测与 `PermissionRestricted` 场景下的冷启动/刷新能力位漂移。
+        let (initial_peripheral_drivers, initial_driver_report, media_mic_ok, playback_ok, capture_ok) =
+            tokio::task::spawn_blocking(|| {
+                let report = probe_driver_health();
+                let snapshot = crate::ui_bridge::map_driver_health_to_snapshot(&report);
+                (
+                    snapshot,
+                    Some(report),
+                    has_paired_virtual_mic_endpoint(),
+                    has_audio_playback_endpoint(),
+                    has_audio_capture_endpoint(),
+                )
+            })
+            .await
+            .unwrap_or_else(|_| (PeripheralDriverSnapshot::default(), None, false, false, false));
+
         let mut platform_caps = power_control.capabilities();
-        platform_caps.supports_system_audio = has_audio_capture_endpoint();
-        // 严格拆分同家族成对虚拟声卡直通能力与物理扬声器语音对讲能力，禁止以物理音箱冒充虚拟麦。
-        platform_caps.supports_mic_passthrough = has_paired_virtual_mic_endpoint();
-        platform_caps.supports_voice_intercom = has_audio_playback_endpoint();
+        if let Some(ref report) = initial_driver_report {
+            crate::ui_bridge::sync_host_capabilities_from_driver_report(
+                &mut platform_caps,
+                report,
+                media_mic_ok,
+                playback_ok,
+                capture_ok,
+            );
+        } else {
+            platform_caps.supports_system_audio = capture_ok;
+            platform_caps.supports_mic_passthrough = media_mic_ok;
+            platform_caps.supports_voice_intercom = playback_ok;
+        }
         platform_caps.supports_clipboard = true;
         platform_caps.supports_remote_terminal = true;
         if platform_caps.missing_permissions.is_empty() {
@@ -420,11 +446,6 @@ impl DesktopRuntime {
             window_cmd_tx.clone(),
         );
         update_manager.run_startup_maintenance(!loopback_only);
-
-        let initial_peripheral_drivers = tokio::task::spawn_blocking(probe_driver_health)
-            .await
-            .map(|report| crate::ui_bridge::map_driver_health_to_snapshot(&report))
-            .unwrap_or_default();
 
         let rt = Arc::new(Self {
             layout,

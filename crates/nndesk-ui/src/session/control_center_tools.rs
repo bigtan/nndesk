@@ -166,7 +166,7 @@ pub(crate) fn render_peripherals_submenu(
         .child(popup_divider(theme))
         .child(submenu_group_title(theme, "麦克风与语音"));
 
-    panel = if mic_cap.enabled {
+    panel = if mic_cap.enabled || view.control_ack.mic_passthrough_enabled {
         panel.child(popup_switch_row(
             PopupSwitchRowSpec {
                 id: "sub-periph-mic",
@@ -205,7 +205,7 @@ pub(crate) fn render_peripherals_submenu(
         ))
     };
 
-    panel = if intercom_cap.enabled {
+    panel = if intercom_cap.enabled || view.control_ack.voice_intercom_enabled {
         panel.child(popup_switch_row(
             PopupSwitchRowSpec {
                 id: "sub-periph-intercom",
@@ -244,15 +244,17 @@ pub(crate) fn render_peripherals_submenu(
         ))
     };
 
-    let input_devices = view.bridge.audio_input_devices();
+    let input_devices = &view.cached_audio_input_devices;
     if !input_devices.is_empty() {
-        panel = panel.child(submenu_group_title(theme, "本地麦克风输入"));
+        panel = panel
+            .child(popup_divider(theme))
+            .child(submenu_group_title(theme, "本地麦克风输入"));
     }
     let selected_in = view
         .selected_input_device
         .as_deref()
         .filter(|s| !s.is_empty());
-    for (idx, dev) in input_devices.into_iter().enumerate() {
+    for (idx, dev) in input_devices.iter().enumerate() {
         let is_default_item = dev.id.is_empty() || dev.id == "default";
         let checked = match selected_in {
             None => is_default_item || (idx == 0 && dev.is_default),
@@ -262,7 +264,7 @@ pub(crate) fn render_peripherals_submenu(
         let dev_name = dev.name.clone();
         let row_id = SharedString::from(format!("sub-mic-in-{idx}"));
         panel = panel.child(
-            submenu_option_row(row_id, theme, dev.name, checked, false)
+            submenu_option_row(row_id, theme, dev.name.clone(), checked, false)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.select_audio_input_device(target_id.clone(), &dev_name, cx);

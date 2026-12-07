@@ -33,6 +33,7 @@ pub struct HostPowerSessionGuard {
     power: Arc<dyn HostPowerControlPort>,
     privacy_screen_active: Arc<AtomicBool>,
     host_muted_touched: Arc<AtomicBool>,
+    host_audio_muted: Arc<AtomicBool>,
     restore_host_audio_on_disconnect: Arc<AtomicBool>,
     display_mode_modified: Arc<AtomicBool>,
     input_locked_active: Arc<AtomicBool>,
@@ -45,6 +46,7 @@ impl HostPowerSessionGuard {
             power,
             privacy_screen_active: Arc::new(AtomicBool::new(false)),
             host_muted_touched: Arc::new(AtomicBool::new(false)),
+            host_audio_muted: Arc::new(AtomicBool::new(false)),
             restore_host_audio_on_disconnect: Arc::new(AtomicBool::new(true)),
             display_mode_modified: Arc::new(AtomicBool::new(false)),
             input_locked_active: Arc::new(AtomicBool::new(false)),
@@ -61,6 +63,17 @@ impl HostPowerSessionGuard {
 
     pub fn mark_host_muted(&self, touched: bool) {
         self.host_muted_touched.store(touched, Ordering::SeqCst);
+    }
+
+    /// 记录被控端物理扬声器当前是否已由本会话静音，并同步置脏以便断开时按策略恢复。
+    pub fn set_host_audio_muted_state(&self, muted: bool) {
+        self.host_audio_muted.store(muted, Ordering::SeqCst);
+        self.host_muted_touched.store(true, Ordering::SeqCst);
+    }
+
+    /// 查询当前会话是否正处于「被控静音」状态（用于开启语音对讲时给出清晰提醒）。
+    pub fn is_host_audio_muted(&self) -> bool {
+        self.host_audio_muted.load(Ordering::SeqCst)
     }
 
     pub fn set_restore_host_audio_on_disconnect(&self, restore: bool) {
@@ -101,6 +114,7 @@ impl HostPowerSessionGuard {
         if self.host_muted_touched.swap(false, Ordering::SeqCst)
             && self.restore_host_audio_on_disconnect.load(Ordering::SeqCst)
         {
+            self.host_audio_muted.store(false, Ordering::SeqCst);
             let _ = self.power.restore_host_audio_state();
         }
         if self.display_mode_modified.swap(false, Ordering::SeqCst) {

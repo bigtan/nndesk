@@ -52,19 +52,24 @@ pub struct OnlineIddInterfaces {
 }
 
 impl OnlineIddInterfaces {
-    /// 判断是否存在至少一个真实在线可握手的 IddCx 驱动接口。
+    /// 判断是否存在至少一个真实在线且当前进程可直接主动握手的 IddCx 驱动接口。
+    ///
+    /// 设计约束与取舍：
+    /// - `mtt_vdd_pipe_online` 仅在 `!mtt_vdd_pipe_access_denied` 时算可握手，杜绝管道拒绝访问却误报能力可用；
+    /// - `sudo_vda_online` 在接入真实 SudoVDA IOCTL 插屏握手前不计入主动可握手接口，
+    ///   仅当其已作为可用 GDI 显示适配器出现时由 `rank_usable_virtual_adapters` 承接，防止空壳误报 `Ready` 后点击超级屏报错。
     pub const fn has_any_connectable(&self) -> bool {
-        self.mtt_vdd_pipe_online
-            || self.sudo_vda_online
+        (self.mtt_vdd_pipe_online && !self.mtt_vdd_pipe_access_denied)
             || self.parsec_vdd_online
             || self.amyuni_vdd_online
     }
 
-    /// 按驱动优先级返回首选在线驱动的可读名称，供健康报告与 UI 卡片展示。
+    /// 按驱动优先级返回首选在线可握手驱动的可读名称，供健康报告与 UI 卡片展示。
+    ///
+    /// 与 `has_any_connectable()` 保持严格一致：仅返回当前确实可主动握手的驱动标签，
+    /// 排除无 IOCTL 握手的 `sudo_vda_online` 及权限被拒的 MttVDD 管道。
     pub const fn primary_driver_label(&self) -> Option<&'static str> {
-        if self.sudo_vda_online {
-            Some("SudoVDA Virtual Display (SudoMaker)")
-        } else if self.mtt_vdd_pipe_online {
+        if self.mtt_vdd_pipe_online && !self.mtt_vdd_pipe_access_denied {
             Some("Virtual Display Driver (MttVDD)")
         } else if self.parsec_vdd_online {
             Some("Parsec Virtual Display Adapter")
