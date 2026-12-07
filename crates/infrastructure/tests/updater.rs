@@ -20,9 +20,9 @@ use nndesk_infrastructure::updater::{
     UpdateArchiveFormat, UpdateManifestV1, UpdatePlatformAsset, WINDOWS_INNO_APP_MUTEX,
     cleanup_stale_update_files, decode_windows_registry_dir, detect_linux_install_kind,
     detect_macos_install_kind, detect_windows_install_kind, download_and_verify_archive,
-    fetch_signed_manifest, parse_and_validate_manifest, parse_and_verify_envelope,
-    prepare_update_payload, render_windows_installer_script, resolve_macos_app_bundle_path,
-    unix_relaunch_wait_script, verifying_key_from_base64,
+    fetch_signed_manifest, open_url_in_browser, parse_and_validate_manifest,
+    parse_and_verify_envelope, prepare_update_payload, render_windows_installer_script,
+    resolve_macos_app_bundle_path, unix_relaunch_wait_script, verifying_key_from_base64,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -355,16 +355,20 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         Path::new(r"C:\tmp\staging"),
         Path::new(r"C:\Program Files\nnDesk\nnDesk.exe"),
         Some(Path::new(r"C:\Program Files\nnDesk\")),
+        Some(Path::new(r"C:\tmp\updates\last-install.log")),
     );
     assert!(!machine_script.contains("-Verb RunAs"));
     assert!(machine_script.contains("Start-Process -FilePath $setupExe -ArgumentList @("));
-    assert!(machine_script.contains("'/VERYSILENT'"));
+    assert!(machine_script.contains("'/SILENT'"));
+    assert!(!machine_script.contains("'/VERYSILENT'"));
     assert!(machine_script.contains("'/SUPPRESSMSGBOXES'"));
     assert!(machine_script.contains("'/NORESTART'"));
     assert!(machine_script.contains("'/SP-'"));
     assert!(machine_script.contains("'/CLOSEAPPLICATIONS'"));
     assert!(machine_script.contains("'/RELAUNCH'"));
     assert!(machine_script.contains("\"/DIR=\"\"$installDir\"\"\""));
+    assert!(machine_script.contains("\"/LOG=\"\"$installLog\"\"\""));
+    assert!(machine_script.contains("Remove-Item -LiteralPath $installLog"));
     assert!(machine_script.contains("-Wait -PassThru"));
     assert!(machine_script.contains("$exitCode = $proc.ExitCode"));
     assert!(machine_script.contains(r"$installDir = 'C:\Program Files\nnDesk'"));
@@ -382,14 +386,16 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         Path::new(r"C:\tmp\staging"),
         Path::new(r"C:\Users\demo\AppData\Local\Programs\nnDesk\nnDesk.exe"),
         None,
+        None,
     );
     assert!(!legacy_migrate_script.contains("-Verb RunAs"));
     assert!(legacy_migrate_script.contains("Start-Process -FilePath $setupExe -ArgumentList @("));
-    assert!(legacy_migrate_script.contains("'/VERYSILENT'"));
+    assert!(legacy_migrate_script.contains("'/SILENT'"));
     assert!(legacy_migrate_script.contains("'/RELAUNCH'"));
     assert!(legacy_migrate_script.contains("-Wait -PassThru"));
     assert!(legacy_migrate_script.contains("$exitCode = $proc.ExitCode"));
     assert!(!legacy_migrate_script.contains("/DIR="));
+    assert!(!legacy_migrate_script.contains("/LOG="));
     assert!(
         legacy_migrate_script
             .contains("if ($exitCode -ne 0 -and (Test-Path -LiteralPath $fallbackExe))")
@@ -562,6 +568,9 @@ fn windows_installer_helper_executes_script_with_unicode_paths_and_cleans_up() {
     )
     .unwrap();
 
+    let install_log = updates_root.join("last-install.log");
+    fs::write(&install_log, "stale log from previous failed run").unwrap();
+
     let mut child = spawn_windows_installer_helper_for_pid(
         exited_windows_child_pid(),
         &fake_setup,
@@ -579,18 +588,23 @@ fn windows_installer_helper_executes_script_with_unicode_paths_and_cleans_up() {
         "协调脚本必须真实执行并拉起安装程序（不能因 DETACHED_PROCESS 静默跳过）"
     );
     let captured_args = fs::read_to_string(&args_marker).expect("read installer args");
-    assert!(
-        captured_args.contains("/VERYSILENT"),
-        "args={captured_args}"
-    );
+    assert!(captured_args.contains("/SILENT"), "args={captured_args}");
     assert!(captured_args.contains("/RELAUNCH"), "args={captured_args}");
     assert!(
         captured_args.contains(&format!("/DIR=\"{}\"", install_dir.display())),
         "含空格与中文的安装目录必须完整传入 /DIR，实际={captured_args}"
     );
     assert!(
+        captured_args.contains(&format!("/LOG=\"{}\"", install_log.display())),
+        "必须向安装器传入 /LOG 诊断日志路径，实际={captured_args}"
+    );
+    assert!(
         !fallback_marker.exists(),
         "安装程序返回 0 时绝不能误触发 fallback 回退启动"
+    );
+    assert!(
+        wait_until_condition(Duration::from_secs(3), || !install_log.exists()),
+        "安装成功（退出码 0）后必须清理 last-install.log"
     );
     assert!(
         wait_until_condition(Duration::from_secs(3), || !staging_dir.exists()),
@@ -625,6 +639,8 @@ fn windows_installer_helper_relaunches_fallback_when_installer_fails() {
     let fake_setup = staging_dir.join("fake-fail-setup.cmd");
     let fake_fallback = install_dir.join("fallback.cmd");
 
+    let install_log = updates_root.join("last-install.log");
+    fs::write(&install_log, "stale previous log").unwrap();
     fs::write(&fake_setup, "@echo off\r\nexit /b 5\r\n").unwrap();
     fs::write(
         &fake_fallback,
@@ -650,6 +666,12 @@ fn windows_installer_helper_relaunches_fallback_when_installer_fails() {
     assert!(
         wait_until_condition(Duration::from_secs(5), || fallback_marker.is_file()),
         "安装程序失败/取消（非零退出码）时必须自动拉起 fallback 恢复应用"
+    );
+    let log_content =
+        fs::read_to_string(&install_log).expect("安装失败且未产出 Inno 日志时必须写入退出码摘要");
+    assert!(
+        !log_content.contains("stale previous log") && log_content.contains("code 5"),
+        "启动前必须清理旧日志并在失败时记录本次退出码，实际={log_content}"
     );
     assert!(
         wait_until_condition(Duration::from_secs(3), || !staging_dir.exists()),
@@ -800,6 +822,19 @@ async fn fetch_download_and_cleanup_verifies_sha256_progress_cancellation_and_st
     assert!(!mac_old.exists());
     assert!(!updates_root.join("staging").exists());
     assert!(!updates_root.join("apply").exists());
+
+    assert!(
+        open_url_in_browser("http://example.com").is_err(),
+        "必须拒绝非 HTTPS 链接"
+    );
+    assert!(
+        open_url_in_browser("https://example.com/a\0b").is_err(),
+        "必须拒绝包含 NUL 控制字符的链接"
+    );
+    assert!(
+        open_url_in_browser("https://example.com/a\nb").is_err(),
+        "必须拒绝包含换行控制字符的链接"
+    );
 
     server.abort();
     assert!(!cancel.load(Ordering::Acquire));

@@ -170,7 +170,7 @@ fn render_idle_or_up_to_date_body(
         None => (
             IconName::Shield,
             theme.muted,
-            "当前已是最新版本，点击“检查更新”拉取并校验官方签名清单".to_owned(),
+            "点击“检查更新”获取最新版本并自动校验官方签名清单".to_owned(),
         ),
     };
 
@@ -508,7 +508,11 @@ fn render_downloading_body(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.subtle)
-                        .child("下载完成后将自动校验 SHA-256 完整性与安装包格式安全边界"),
+                        .child(if total_bytes > 0 && received_bytes >= total_bytes {
+                            "下载完成，正在校验 SHA-256 完整性与安装包安全边界…"
+                        } else {
+                            "下载完成后将自动校验 SHA-256 完整性与安装包格式安全边界"
+                        }),
                 )
                 .child(
                     Button::new("settings-update-cancel-download")

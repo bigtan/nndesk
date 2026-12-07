@@ -12,7 +12,9 @@
 #[path = "apply_platform.rs"]
 pub mod platform;
 
-use std::{fs, path::Path, process::Command};
+#[cfg(not(windows))]
+use std::process::Command;
+use std::{fs, path::Path};
 
 use crate::{
     error::InfraError,
@@ -225,29 +227,62 @@ pub fn apply_extracted_update_and_relaunch(
 }
 
 /// 在系统默认浏览器中安全打开受信任的 HTTPS 发布页 URL（拒绝非 `https://` 协议）。
+///
+/// 设计取舍：Windows 下直接调用 Win32 `ShellExecuteW("open", ...)` 而非 `cmd /C start`，
+/// 避免 GUI 进程闪现黑色 CMD 窗口、杜绝 Shell 元字符解析风险且不阻塞调用线程。
 pub fn open_url_in_browser(url: &str) -> Result<(), InfraError> {
-    if !url.starts_with("https://") {
+    if !url.starts_with("https://") || url.bytes().any(|byte| byte.is_ascii_control()) {
         return Err(InfraError::Update {
-            reason: "拒绝打开非 HTTPS 协议链接".to_owned(),
+            reason: "拒绝打开非 HTTPS 或包含控制字符的链接".to_owned(),
         });
     }
 
     #[cfg(windows)]
-    let status = Command::new("cmd").args(["/C", "start", "", url]).status();
-    #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg(url).status();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let status = Command::new("xdg-open").arg(url).status();
+    {
+        use windows::{
+            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+            core::PCWSTR,
+        };
 
-    let status = status.map_err(|error| InfraError::Update {
-        reason: format!("启动系统浏览器失败：{error}"),
-    })?;
-    if !status.success() {
-        return Err(InfraError::Update {
-            reason: format!("系统浏览器返回非零退出码：{:?}", status.code()),
-        });
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: 宽字符串均以 NUL 结尾且在同步调用期间有效；`ShellExecuteW` 返回值 > 32 表示成功。
+        let hinst = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = hinst.0 as usize;
+        if code <= 32 {
+            return Err(InfraError::Update {
+                reason: format!("启动系统浏览器失败（ShellExecuteW 返回码 {code}）"),
+            });
+        }
+        Ok(())
     }
-    Ok(())
+
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "macos")]
+        let status = Command::new("open").arg(url).status();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let status = Command::new("xdg-open").arg(url).status();
+
+        let status = status.map_err(|error| InfraError::Update {
+            reason: format!("启动系统浏览器失败：{error}"),
+        })?;
+        if !status.success() {
+            return Err(InfraError::Update {
+                reason: format!("系统浏览器返回非零退出码：{:?}", status.code()),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// 仅删除与指定文件同名的 `.old` 常规备份文件，绝不跟随符号链接。

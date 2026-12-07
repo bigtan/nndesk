@@ -84,12 +84,14 @@ pub fn spawn_windows_installer_helper_for_pid(
         "apply-installer-{target_pid}-{}.ps1",
         Uuid::new_v4()
     ));
+    let install_log_path = updates_root.join("last-install.log");
     let script = render_windows_installer_script(
         target_pid,
         installer_path,
         staging_dir,
         current_exe,
         target_install_dir,
+        Some(&install_log_path),
     );
 
     let mut script_bytes = Vec::with_capacity(UTF8_BOM.len() + script.len());
@@ -143,8 +145,10 @@ fn resolve_windows_powershell_exe() -> PathBuf {
 /// - 通过普通用户态 `Start-Process -FilePath $setupExe ... -Wait -PassThru` 直接启动安装器（**严禁** `-Verb RunAs`）：
 ///   因 `nndesk.iss` 已声明 `PrivilegesRequired=admin`，Inno 非提权 bootstrapper 会自动触发一次 UAC
 ///   并保留原普通用户令牌，使 `[Run]` 的 `runasoriginaluser` 生效，同时向协调脚本返回真实 `$proc.ExitCode`；
-/// - 传入 `/RELAUNCH` 交由 Inno `[Run]` 搭配 `runasoriginaluser` 以原普通用户权限重启新版 `nnDesk.exe`，
-///   脚本自身绝不在升级成功时重启 GUI，仅在非零退出码或异常失败回退时拉起 `$fallbackExe`；
+/// - 使用 `/SILENT`（而非 `/VERYSILENT`）搭配 `/SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /RELAUNCH`：
+///   全程零交互自动执行，但向用户展示原生态进度窗口（停服、覆盖文件、驱动配置可见），消除 UAC 确认后黑盒空屏等待，
+///   安装完成后由 Inno `[Run]` 搭配 `runasoriginaluser` 以原普通用户权限自动重启新版 `nnDesk.exe`；
+/// - 传入可选 `install_log_path` 时附加 `"/LOG=""$installLog"""`：成功（退出码 0）自动清理日志，失败或异常时保留日志供排障；
 /// - PowerShell 5.1 `Start-Process -ArgumentList` 按空格直拼命令行，不自动为含空格元素补引号，
 ///   同时 Windows `CommandLineToArgvW` 会把路径尾部反斜杠与紧随的 `"` 解析为转义引号，
 ///   因此当 `target_install_dir` 为 `Some` 时必须先剥离非盘符根的尾部反斜杠，再用 `"/DIR=""$installDir"""` 精确包裹；
@@ -155,43 +159,50 @@ pub fn render_windows_installer_script(
     staging_dir: &Path,
     current_exe: &Path,
     target_install_dir: Option<&Path>,
+    install_log_path: Option<&Path>,
 ) -> String {
     let setup_exe = escape_ps(&installer_path.to_string_lossy());
     let staging = escape_ps(&staging_dir.to_string_lossy());
     let fallback_exe = escape_ps(&current_exe.to_string_lossy());
 
-    let (install_dir_var, arg_list_body) = if let Some(install_dir) = target_install_dir {
+    let mut extra_vars = String::new();
+    let mut arg_lines = vec![
+        "        '/SILENT'".to_owned(),
+        "        '/SUPPRESSMSGBOXES'".to_owned(),
+        "        '/NORESTART'".to_owned(),
+        "        '/SP-'".to_owned(),
+        "        '/CLOSEAPPLICATIONS'".to_owned(),
+        "        '/RELAUNCH'".to_owned(),
+    ];
+
+    if let Some(install_dir) = target_install_dir {
         let normalized_dir = normalize_windows_dir_for_inno(install_dir);
         let dir_escaped = escape_ps(&normalized_dir);
+        extra_vars.push_str(&format!("$installDir = '{dir_escaped}'\n"));
+        arg_lines.push("        \"/DIR=\"\"$installDir\"\"\"".to_owned());
+    }
+
+    let (pre_log_cleanup, catch_log_line, post_log_handling) = if let Some(log_path) =
+        install_log_path
+    {
+        let log_escaped = escape_ps(&log_path.to_string_lossy());
+        extra_vars.push_str(&format!("$installLog = '{log_escaped}'\n"));
+        arg_lines.push("        \"/LOG=\"\"$installLog\"\"\"".to_owned());
         (
-            format!("$installDir = '{dir_escaped}'\n"),
-            r#"        '/VERYSILENT',
-        '/SUPPRESSMSGBOXES',
-        '/NORESTART',
-        '/SP-',
-        '/CLOSEAPPLICATIONS',
-        '/RELAUNCH',
-        "/DIR=""$installDir""""#
-                .to_owned(),
+            "Remove-Item -LiteralPath $installLog -Force -ErrorAction SilentlyContinue\n",
+            "    Set-Content -LiteralPath $installLog -Value $_.Exception.Message -Encoding UTF8 -ErrorAction SilentlyContinue\n",
+            "if ($exitCode -eq 0) {\n    Remove-Item -LiteralPath $installLog -Force -ErrorAction SilentlyContinue\n} elseif (-not (Test-Path -LiteralPath $installLog)) {\n    Set-Content -LiteralPath $installLog -Value \"Installer exited with code $exitCode\" -Encoding UTF8 -ErrorAction SilentlyContinue\n}\n",
         )
     } else {
-        (
-            String::new(),
-            r#"        '/VERYSILENT',
-        '/SUPPRESSMSGBOXES',
-        '/NORESTART',
-        '/SP-',
-        '/CLOSEAPPLICATIONS',
-        '/RELAUNCH'"#
-                .to_owned(),
-        )
+        ("", "", "")
     };
+    let arg_list_body = arg_lines.join(",\n");
 
     format!(
         r#"$ErrorActionPreference = 'Stop'
 $targetPid = {target_pid}
 $setupExe = '{setup_exe}'
-{install_dir_var}$fallbackExe = '{fallback_exe}'
+{extra_vars}$fallbackExe = '{fallback_exe}'
 $stagingDir = '{staging}'
 
 for ($i = 0; $i -lt 150; $i++) {{
@@ -199,7 +210,7 @@ for ($i = 0; $i -lt 150; $i++) {{
     Start-Sleep -Milliseconds 200
 }}
 
-$exitCode = 1
+{pre_log_cleanup}$exitCode = 1
 try {{
     $proc = Start-Process -FilePath $setupExe -ArgumentList @(
 {arg_list_body}
@@ -208,10 +219,10 @@ try {{
         $exitCode = $proc.ExitCode
     }}
 }} catch {{
-    $exitCode = 1
+{catch_log_line}    $exitCode = 1
 }}
 
-if ($exitCode -ne 0 -and (Test-Path -LiteralPath $fallbackExe)) {{
+{post_log_handling}if ($exitCode -ne 0 -and (Test-Path -LiteralPath $fallbackExe)) {{
     try {{
         Start-Process -FilePath $fallbackExe
     }} catch {{}}
