@@ -445,6 +445,8 @@ fn run_host_loop(ctx: HostLoopContext) {
                 {
                     let _ = ctx.cursor_tx.try_send(delta);
                 }
+                // 先清除静态保活标志再派发运动帧，确保下游收到运动帧的瞬间即可观测到已退出 keepalive。
+                state.counters.in_keepalive.store(false, Ordering::Release);
                 let disconnected = state.encode_and_dispatch(&frame, false);
                 state.clear_still_frame();
                 if disconnected {

@@ -429,6 +429,8 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 let ts = state
                     .still_pacing
                     .next_monotonic_timestamp_us(frame.capture_timestamp_us);
+                // 先清除静态保活标志再派发运动帧，确保下游收到运动帧的瞬间即可观测到已退出 keepalive。
+                state.counters.in_keepalive.store(false, Ordering::Release);
                 let (disconnected, device_changed) =
                     state.encode_and_dispatch(&frame.texture, frame.display_id, ts, false);
                 if device_changed {

@@ -182,9 +182,10 @@ impl DecoderFactory {
         if prefer_hardware && matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
             match mac_vt_dec::MacVtDecoder::new(codec) {
                 Ok(vt) => {
+                    let backend = CodecBackendKind::VideoToolbox;
                     info!(
                         ?codec,
-                        backend = ?CodecBackendKind::VideoToolbox,
+                        ?backend,
                         name = vt.friendly_name(),
                         "已启用 macOS Apple VideoToolbox 硬件视频解码器"
                     );
