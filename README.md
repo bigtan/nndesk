@@ -1,156 +1,162 @@
 <!-- @author kongweiguang -->
 
 <div align="center">
-  <img src="resources/icons/nndesk-256.png" width="76" height="76" alt="nnDesk 图标" />
+  <img src="resources/icons/nndesk-256.png" width="76" height="76" alt="nnDesk logo" />
   <h1>nnDesk</h1>
-  <p><strong>Rust + GPUI + Iroh P2P 原生超低延迟远程桌面</strong></p>
-  <p>原生硬编硬解 · 4:4:4 真彩锐利文字 · 无需中心服务器即可跨网与局域网直连，亦支持一键对接自建服务端</p>
+  <p><strong>Native Ultra-Low-Latency P2P Remote Desktop built with Rust, GPUI &amp; Iroh 1.5</strong></p>
+  <p>Zero-copy hardware encoding · 4:4:4 crisp text &amp; 10-bit HDR · Zero-config LAN/WAN P2P direct connect with optional self-hosted server</p>
+  <p><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
   <p>
-    <a href="#界面一览">界面一览</a> ·
-    <a href="#核心亮点">核心亮点</a> ·
-    <a href="#跨网与局域网连接原理">连接原理</a> ·
-    <a href="#移动端客户端">移动端</a> ·
-    <a href="#自建服务端">自建服务端</a> ·
-    <a href="#快速开始">快速开始</a> ·
-    <a href="#系统架构">系统架构</a>
+    <a href="#screenshots">Screenshots</a> ·
+    <a href="#key-highlights">Key Highlights</a> ·
+    <a href="#how-connectivity-works">Connectivity</a> ·
+    <a href="#ecosystem">Ecosystem</a> ·
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#architecture">Architecture</a> ·
+    <a href="#platform-support">Platforms</a>
   </p>
 </div>
 
-![nnDesk 远程桌面会话实窗：36px 超薄顶栏、实时 HEVC 硬件解码画面、控制中心画质子菜单与右下角性能浮窗](docs/assets/readme/session-control-center.png)
+![nnDesk remote desktop session window: 36px slim topbar, live HEVC hardware-decoded viewport, Control Center quality menu, and performance HUD](docs/assets/readme/session-control-center.png)
 
-**nnDesk** 是一款用 Rust、GPUI 和 GPUI Kit 构建的开源原生远程桌面软件。基于 **Iroh 1.5 QUIC** 提供全程 TLS 1.3 端到端加密通道，配合 Windows 原生 **DXGI 显存采集 + Native NVENC 4:4:4 / 10-bit HDR 硬编 + D3D11VA 硬解**，兼顾接近本机的操控跟手感与锐利文字显示。无需注册账号即可开箱直连，也支持配合单二进制自建服务端 [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server) 实现多端设备同步与私有加密中继，并通过官方移动端 [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile) 在手机和平板上远程操控电脑。
+**nnDesk** is an open-source, native remote desktop application built with **Rust**, **GPUI**, and **GPUI Kit**. Powered by **Iroh 1.5 QUIC** with end-to-end TLS 1.3 encryption, it pairs native **DXGI VRAM capture + Native NVENC 4:4:4 / 10-bit HDR hardware encoding + D3D11VA hardware decoding** to deliver near-local responsiveness and razor-sharp text rendering.
 
-<sub>Windows 11 原生 GPUI 窗口实拍（演示与本机回环数据）。</sub>
+It works out of the box with zero registration or central servers over LAN and WAN. When you need multi-device syncing and a private encrypted relay, pair it with the single-binary self-hosted [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server), and control your desktops from phones or tablets using the official [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile) client.
 
-## 界面一览
+<sub>Captured from native Windows 11 GPUI windows (demo &amp; local loopback data).</sub>
 
-![nnDesk 浅色主控制台：极简顶栏、设备列表侧栏、一体化桌面预览卡、文件传输/观看模式/端口映射动作条与快速启动](docs/assets/readme/console-light.png)
+## Screenshots
+
+![nnDesk light console: minimal topbar, device sidebar, unified desktop preview card, action bar for file transfer / view-only / port forwarding, and quick launch](docs/assets/readme/console-light.png)
 
 <details>
-<summary>查看更多实窗截图（深色控制台 / 远程协助 / 全部设备）</summary>
+<summary>View more screenshots (Dark Console / Quick Assist / All Devices)</summary>
 
 <br />
 
-![nnDesk 深色主控制台](docs/assets/readme/console-dark.png)
+![nnDesk dark console](docs/assets/readme/console-dark.png)
 
-![nnDesk 远程协助页：分享口令自动拆填、本机协助凭证与局域网 mDNS 实时发现](docs/assets/readme/quick-assist.png)
+![nnDesk Quick Assist: automatic ticket splitting, local assist credentials, and real-time LAN mDNS discovery](docs/assets/readme/quick-assist.png)
 
-![nnDesk 全部设备清单：在线状态与设备分组一览](docs/assets/readme/all-devices.png)
+![nnDesk All Devices: online status and grouped device inventory](docs/assets/readme/all-devices.png)
 
 </details>
 
-## 核心亮点
+## Key Highlights
 
-- **零拷贝硬编与真彩 4:4:4**：Windows 端采用 DXGI 显存采集（静态自动降至 `0–1 fps` 节能）+ HLSL 色彩着色器 + 动态加载 Native NVENC，支持 **H.264 / HEVC 4:4:4 真彩**与 **10-bit HDR**，远程看代码、细线条不发虚；硬件不可用时按 `Native NVENC / VideoToolbox → Media Foundation → OpenH264` 自动回退。
-- **四平面 QUIC 优先级隔离**：单条连接隔离控制（P0）、鼠移与音频（P1）、视频帧（P2，拥塞即 `reset` 丢弃旧帧）和文件/端口映射（P3，限窗切片），满速传大文件不卡顿画面与键鼠。
-- **画质稳定与弱网抗压**：无限 GOP + 0.5s VBV + 静止画面精细化补帧消除周期性模糊呼吸感；内置路径感知 ABR、国内 STUN 探测与中继帧率保护。
-- **顺手且安全的远控工具箱**：控制中心集成画质/码率/帧率调节、多屏与超级屏（虚拟屏）、隐私黑屏、被控端一键静音、快捷键发送、双栏流式文件传输、TCP 端口映射与性能 HUD；`ViewOnly` 观看模式全链路门控，独立 `nndesk-host` 支持 Windows 系统服务（UAC / 锁屏穿透）。
-- **本地安全与零配置起步**：SQLite WAL 设备簿、原子 TOML 配置与 `Argon2id + XChaCha20-Poly1305` 凭据加密库；开箱免登录即可使用。
+- **Zero-Copy Hardware Encoding, 4:4:4 True Color &amp; 4K**: On Windows, DXGI VRAM capture (auto-throttling to `1–2 fps` still keepalive when idle) feeds HLSL color shaders and dynamically loaded Native NVENC (2-pass + spatial AQ) for **H.264 / HEVC 4:4:4** and **10-bit HDR** up to 4K, keeping code and fine UI lines crisp. Automatic fallback chain: `Native NVENC / VideoToolbox → Media Foundation → OpenH264`.
+- **4-Plane QUIC Isolation &amp; BBRv3**: A single encrypted QUIC connection isolates control (`P0`), pointer &amp; audio (`P1`), GoP-ordered video (`P2`, congestion-reset with bidirectional IDR self-healing), and bulk file / port-forward streams (`P3`, windowed chunking). Saturated file transfers never stall input or video. Includes BBRv3 congestion control, sliding loss-window ABR, STUN probing, and relay framerate protection.
+- **Ultra-Low-Latency Audio &amp; Bidirectional Voice Intercom**: Pure Rust Opus (`48 kHz`), adaptive declick jitter buffer, WASAPI process loopback, **AEC3** acoustic echo cancellation, surround downmix, hot audio device switching, and bidirectional microphone passthrough.
+- **Multi-Display Windows, Virtual Displays &amp; Driver Management**: Open multiple remote monitors in independent windows within a single session, or create virtual displays (Super Display) via `IddCx` with CCD DPI linkage and topology rollback. A dedicated **Settings → Drivers** tab lets you select, install, or repair virtual display drivers (`MttVDD`, `SudoVDA`, `Parsec VDD`, etc.) and virtual audio drivers.
+- **Complete Remote Toolbox &amp; Canvas Drag-and-Drop**: Built-in **GPUI remote terminal** (ConPTY / POSIX PTY with Session 0 persistence), dual-pane streaming file transfer with `BLAKE3` resume, **drag-and-drop files and nested folders directly onto the remote desktop canvas** (targeting the active Windows Explorer folder or Desktop), TCP port forwarding, privacy screen curtain, remote input lock, one-click host mute, `ViewOnly` mode, inbound controlled-session floating capsule with one-click disconnect, and headless `nndesk-host` Windows Service (UAC &amp; lock-screen passthrough).
+- **Local-First Security &amp; Signed Self-Updates**: SQLite WAL device book, atomic TOML settings, `Argon2id + XChaCha20-Poly1305` encrypted credential vault, **Ed25519-signed in-app self-updates** (Settings → About), and same-account passwordless trust (`controller_endpoint_ids`) with `nnDesk Mobile`.
 
-## 跨网与局域网连接原理
+## How Connectivity Works
 
 <p align="center">
-  <img src="docs/assets/readme/iroh-discovery.svg" width="100%" alt="nnDesk Iroh P2P 寻址与同局域网、跨公网默认、自建服务端三种路由路径" />
+  <img src="docs/assets/readme/iroh-discovery.svg" width="100%" alt="nnDesk Iroh P2P discovery and routing paths across LAN, public WAN, and self-hosted server" />
 </p>
 
-每个 nnDesk 节点由持久化 Ed25519 公钥标识（`EndpointId`），按网络环境自动选择最优路径：
+Every nnDesk node is identified by a persistent Ed25519 public key (`EndpointId`) and automatically selects the optimal route:
 
-| 场景 | 中继策略 | 发现方式 | 实际传输路径 |
+| Scenario | Relay Policy | Discovery | Transport Path |
 | --- | --- | --- | --- |
-| **同局域网** | `DefaultN0` 或 `Disabled` | mDNS 自动发现 / `nnd1:` 票据 | `DirectLan` 纯局域网直连（实测 RTT 约 1–4 ms，零公网流量） |
-| **跨公网（开箱即用）** | `DefaultN0`（默认） | n0 DNS / STUN / `nnd1:` 票据 | 优先并发 UDP 打洞切 `DirectWan` 直连；打不通自动加密中继兜底 |
-| **跨公网（自建私有）** | `Custom`（对接 `nnDesk Server`） | 自建账号设备簿 / `nnd1:` 票据 | QAD 证书固定 + 打洞直连优先，失败走私有加密中继，零公共外联 |
-| **纯内网 / 离线** | `Disabled` | mDNS / 直连 IP 票据 | 仅直连，不发起任何公网请求 |
+| **Same LAN** | `DefaultN0` or `Disabled` | mDNS auto-discovery / `nnd1:` ticket | `DirectLan` pure LAN direct connect (~1–4 ms RTT, zero WAN traffic) |
+| **Across WAN (Out of the Box)** | `DefaultN0` (default) | n0 DNS / STUN / `nnd1:` ticket | Concurrent UDP hole-punching to `DirectWan`; encrypted relay fallback if blocked |
+| **Across WAN (Self-Hosted)** | `Custom` (`nnDesk Server`) | Self-hosted device book / `nnd1:` ticket | Pinned QAD cert + direct hole-punching first; private encrypted relay fallback, zero public external dependencies |
+| **Air-Gapped / Offline LAN** | `Disabled` | mDNS / direct IP ticket | Direct connections only; zero outbound internet requests |
 
 > [!TIP]
-> 跨公网且双方均在普通 NAT 后时，需要保持默认 `DefaultN0` 或配置自建 [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server) / `iroh-relay` 来协调打洞；中继层仅转发密文，无法解密任何画面、音频或按键。
+> When both peers are behind standard NAT across the internet, keep the default `DefaultN0` or point nnDesk to a self-hosted [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server) / `iroh-relay` to coordinate hole-punching. Relays only forward ciphertext and can never decrypt video, audio, input, or files.
 
-## 移动端客户端
+## Ecosystem
 
-如需在手机或平板上远程控制桌面电脑、传输文件、操作终端或配置端口映射，可使用官方原生移动端客户端（纯主控端，Android Jetpack Compose + iOS / iPadOS SwiftUI，共享 Rust + Iroh 1.5 P2P 内核）：
+| Repository | Description |
+| --- | --- |
+| [**kongweiguang/nndesk**](https://github.com/kongweiguang/nndesk) | Desktop client (controller + host) and headless service `nndesk-host` (Windows / macOS / Linux) |
+| [**kongweiguang/nndesk-mobile**](https://github.com/kongweiguang/nndesk-mobile) | Official native mobile controller client for Android (Jetpack Compose) &amp; iOS / iPadOS (SwiftUI) |
+| [**kongweiguang/nndesk-server**](https://github.com/kongweiguang/nndesk-server) | Single-binary self-hosted server with SQLite account/device sync, embedded Iroh 1.5 relay &amp; UDP QAD |
 
-👉 **[kongweiguang/nndesk-mobile](https://github.com/kongweiguang/nndesk-mobile)**（支持原生硬解、横屏沉浸触控、局域网/口令直连，以及配合 `nnDesk Server` 的同账号免密连接）
+To connect your self-hosted server, enter its URL in **Settings → Network / Account &amp; Server** — nnDesk automatically discovers the private relay URL, UDP QAD port, and pinned TLS certificate.
 
-## 自建服务端
+## Quick Start
 
-如需跨设备同步「我的设备」、查看实时在线状态并掌控私有加密中继，可一键部署官方配套服务端：
+### Option 1: Download Prebuilt Installers
 
-👉 **[kongweiguang/nndesk-server](https://github.com/kongweiguang/nndesk-server)**（单二进制、内置 SQLite 与 `iroh-relay` + UDP QAD，零外置数据库）
+Download signed native installers for **Windows**, **macOS**, and **Linux** from [**GitHub Releases**](https://github.com/kongweiguang/nndesk/releases). Installed builds support Ed25519-verified in-app self-updates under **Settings → About**.
 
-在客户端「设置 → 账号与服务端」填入自建服地址，客户端会自动发现私有中继地址、UDP QAD 端口与固定证书并支持一键切换。
+### Option 2: Build from Source
 
-## 快速开始
+#### Prerequisites
 
-### 环境准备
+- Install the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml) (Edition `2024` / MSRV `1.98`):
+  - **Windows**: Visual Studio MSVC Build Tools
+  - **macOS**: Xcode Command Line Tools
+  - **Linux (Ubuntu/Debian)**: X11 / Wayland / Vulkan / ALSA development packages (see [.github/workflows/ci.yml](.github/workflows/ci.yml))
 
-- 安装仓库锁定的 Rust 工具链（见 [rust-toolchain.toml](rust-toolchain.toml)，Edition `2024` / MSRV `1.98`）：
-  - **Windows**：Visual Studio MSVC 构建工具
-  - **macOS**：Xcode Command Line Tools
-  - **Linux (Ubuntu/Debian)**：安装 X11 / Wayland / Vulkan / ALSA 等系统开发包（见 [.github/workflows/ci.yml](.github/workflows/ci.yml)）
-
-### 运行桌面客户端
+#### Run Desktop Client
 
 ```bash
 git clone https://github.com/kongweiguang/nndesk.git
 cd nndesk
 
-# 启动桌面端（内置主控 + 被控双能力）
+# Launch desktop app (controller + host)
 cargo run --release -p nndesk-desktop
 ```
 
-### 运行无头被控服务（`nndesk-host`）
+#### Run Headless Host Service (`nndesk-host`)
 
 ```bash
-# 前台调试运行（Windows / macOS / Linux）
+# Foreground console mode (Windows / macOS / Linux)
 cargo run --release -p nndesk-host -- --run-console
 
-# 安装 / 卸载 Windows 系统服务（管理员权限，用于 UAC 与锁屏穿透）
+# Install / uninstall Windows System Service (Administrator, enables UAC & lock-screen passthrough)
 nndesk-host.exe --install-service
 nndesk-host.exe --uninstall-service
 ```
 
-> 数据隔离：正式构建默认使用 `~/.nndesk`，开发构建使用 `~/.nndesk-dev`，可通过 `NNDESK_CONFIG_ROOT` 指定独立目录。运行全仓 CI 门禁：`cargo --locked run -p xtask -- ci`。
+> **Data Isolation**: Release builds store data in `~/.nndesk` and debug builds in `~/.nndesk-dev` (overridable via `NNDESK_CONFIG_ROOT`). Run the full workspace CI gate with `cargo --locked run -p xtask -- ci`.
 
-## 系统架构
+## Architecture
 
 <p align="center">
-  <img src="docs/assets/readme/architecture.svg" width="100%" alt="nnDesk 低延迟媒体管线、Iroh 四平面 QUIC 复用与 9-Crate DDD 单向架构" />
+  <img src="docs/assets/readme/architecture.svg" width="100%" alt="nnDesk low-latency media pipeline, Iroh 4-plane QUIC multiplexing, and 9-crate DDD architecture" />
 </p>
 
 <details>
-<summary>查看 9-Crate 模块职责与本机硬件实测参考</summary>
+<summary>View 9-Crate Responsibilities &amp; Windows 11 Hardware Benchmarks</summary>
 
 <br />
 
-| Crate | 职责 |
+| Crate | Responsibility |
 | --- | --- |
-| `nndesk-domain` | 设备、会话状态机、画质预设与访问策略（零 I/O 与 OS 依赖） |
-| `nndesk-protocol` | `nndesk/1` 线缆协议、24B 视频帧头、控制/批量帧与 HID 键码契约 |
-| `nndesk-application` | 出站端口 Traits 与主控/被控/账号同步/文件传输/端口映射编排 |
-| `nndesk-transport` | Iroh 1.5 端点、mDNS、STUN / QAD 证书固定、四平面 QUIC 与 ABR |
-| `nndesk-media` | 跨平台桌面采集、硬件编解码、音频热切换与键鼠输入注入 |
-| `nndesk-infrastructure` | SQLite WAL、原子 TOML、加密 Vault、剪贴板、电源/服务与虚拟屏 |
-| `nndesk-ui` | GPUI + `gpui-kit` 纯原生双窗界面、主题令牌与控制中心 |
-| `nndesk-desktop` / `nndesk-host` | 桌面客户端（含托盘）与无头守护服务两个独立组合根 |
+| `nndesk-domain` | Devices, session state machines, quality presets, and access policies (zero I/O or OS deps) |
+| `nndesk-protocol` | `nndesk/1` wire protocol (v3), 24B video frame header, multi-slot displays, VTE terminal grid, and HID keycode contracts |
+| `nndesk-application` | Outbound port traits and orchestration for controller, host, account sync, file transfer, terminal, and port forwarding |
+| `nndesk-transport` | Iroh 1.5 endpoints, mDNS, STUN / QAD cert pinning, 4-plane QUIC multiplexing, BBRv3, and ABR |
+| `nndesk-media` | Cross-platform capture, hardware codecs, Opus + AEC3 audio with hot switching, and input injection |
+| `nndesk-infrastructure` | SQLite WAL, atomic TOML, encrypted vault, clipboard, power/service management, PTY pool, and virtual display drivers |
+| `nndesk-ui` | Native GPUI + `gpui-kit` multi-window UI, theme tokens, Control Center, terminal view, and 6-tab Settings |
+| `nndesk-desktop` / `nndesk-host` | Independent composition roots for the desktop app (with tray) and headless host daemon |
 
-**Windows 11 实测参考**（RTX 5080 + 1080p 300 帧 `--release` 本机基准，结果随硬件与网络变化）：
+**Windows 11 Local Reference Benchmarks** (RTX 5080, 1080p 300-frame `--release` loopback; actual results vary by hardware and network):
 
-- **VRAM 色彩转换**：HLSL `BGRA → AYUV (4:4:4)` `P50 = 14 µs`；`D3D11VP BGRA → NV12` `P50 = 56 µs`
-- **Native NVENC 零拷贝硬编**：H.264 4:4:4 `P50 = 2.02 ms`；HEVC 4:4:4 `P50 = 2.21 ms`；HEVC 10-bit HDR `P50 = 2.32 ms`
-- **编解码闭环**：H.264 `P50 ≈ 4.1 ms`；HEVC `P50 ≈ 5.0 ms`；32 MiB 文件满速传输时 Plane 0 控制往返 `P50 = 5.08 ms`、视频 60fps 零丢帧
+- **VRAM Color Conversion**: HLSL `BGRA → AYUV (4:4:4)` `P50 = 14 µs`; `D3D11VP BGRA → NV12` `P50 = 56 µs`
+- **Native NVENC Zero-Copy Encoding**: H.264 4:4:4 `P50 = 2.02 ms`; HEVC 4:4:4 `P50 = 2.21 ms`; HEVC 10-bit HDR `P50 = 2.32 ms`
+- **Encode–Decode Loop**: H.264 `P50 ≈ 4.1 ms`; HEVC `P50 ≈ 5.0 ms`; under full-speed 32 MiB file transfer, Plane 0 control RTT `P50 = 5.08 ms` with zero dropped frames at 60 fps
 
 </details>
 
-## 平台支持
+## Platform Support
 
-| 平台 | 当前状态 | 后端实现 |
+| Platform | Status | Native Backends |
 | --- | --- | --- |
-| **Windows 11 (x64)** | 已原生实测 | DXGI、Native NVENC / MF / D3D11VA、WASAPI、`SendInput`、Windows Service |
-| **macOS (Apple Silicon)** | 原生后端与 CI 已接入 | ScreenCaptureKit、VideoToolbox、CoreAudio Process Tap、`CGEvent`（实机回归完善中） |
-| **Linux (x64, X11 / Wayland)** | 原生后端与 CI 已接入 | Wayland PipeWire Portal / X11 XShm、OpenH264、`.monitor` 音频、Portal / XTest / uinput（实机回归完善中） |
-| **Android (9+, API 28+)** | 纯主控端（见 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)） | Jetpack Compose、NDK `AMediaCodec`、Opus、共享 `nndesk-mobile-core` Rust 内核 |
-| **iOS / iPadOS (17+)** | 纯主控端（见 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)） | SwiftUI、`AVSampleBufferVideoRenderer`、Opus、XCFramework + `xtool` |
+| **Windows 11 (x64)** | Verified on hardware | DXGI, Native NVENC / MF / D3D11VA, WASAPI + AEC3, `SendInput`, `IddCx` Virtual Displays, Windows Service |
+| **macOS (Apple Silicon)** | Native backends &amp; CI enabled | ScreenCaptureKit, VideoToolbox, CoreAudio Process Tap, `CGEvent` (hardware regression ongoing) |
+| **Linux (x64, X11 / Wayland)** | Native backends &amp; CI enabled | Wayland PipeWire Portal / X11 XShm, OpenH264, `.monitor` audio, Portal / XTest / `uinput` (hardware regression ongoing) |
+| **Android (9+, API 28+)** | Controller-only ([nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)) | Jetpack Compose, NDK `AMediaCodec`, Opus, shared `nndesk-mobile-core` Rust runtime |
+| **iOS / iPadOS (17+)** | Controller-only ([nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)) | SwiftUI, `AVSampleBufferVideoRenderer`, Opus, XCFramework + `xtool` |
 
-## 开源协议
+## License
 
-nnDesk 使用 **GPL-3.0-or-later** 协议开源。详见 [LICENSE](LICENSE)、[设计规范](design.md)、移动端 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile) 与自建服务端 [nnDesk Server](https://github.com/kongweiguang/nndesk-server)。
+nnDesk is licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE), [design.md](design.md), [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile), and [nnDesk Server](https://github.com/kongweiguang/nndesk-server).
