@@ -9,6 +9,7 @@
     <a href="#界面一览">界面一览</a> ·
     <a href="#核心亮点">核心亮点</a> ·
     <a href="#跨网与局域网连接原理">连接原理</a> ·
+    <a href="#移动端客户端">移动端</a> ·
     <a href="#自建服务端">自建服务端</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#系统架构">系统架构</a>
@@ -17,7 +18,7 @@
 
 ![nnDesk 远程桌面会话实窗：36px 超薄顶栏、实时 HEVC 硬件解码画面、控制中心画质子菜单与右下角性能浮窗](docs/assets/readme/session-control-center.png)
 
-**nnDesk** 是一款用 Rust、GPUI 和 GPUI Kit 构建的开源原生远程桌面软件。基于 **Iroh 1.5 QUIC** 提供全程 TLS 1.3 端到端加密通道，配合 Windows 原生 **DXGI 显存采集 + Native NVENC 4:4:4 / 10-bit HDR 硬编 + D3D11VA 硬解**，兼顾接近本机的操控跟手感与锐利文字显示。无需注册账号即可开箱直连，也支持配合单二进制自建服务端 [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server) 实现多端设备同步与私有加密中继。
+**nnDesk** 是一款用 Rust、GPUI 和 GPUI Kit 构建的开源原生远程桌面软件。基于 **Iroh 1.5 QUIC** 提供全程 TLS 1.3 端到端加密通道，配合 Windows 原生 **DXGI 显存采集 + Native NVENC 4:4:4 / 10-bit HDR 硬编 + D3D11VA 硬解**，兼顾接近本机的操控跟手感与锐利文字显示。无需注册账号即可开箱直连，也支持配合单二进制自建服务端 [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server) 实现多端设备同步与私有加密中继，并通过官方移动端 [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile) 在手机和平板上远程操控电脑。
 
 <sub>Windows 11 原生 GPUI 窗口实拍（演示与本机回环数据）。</sub>
 
@@ -63,6 +64,12 @@
 
 > [!TIP]
 > 跨公网且双方均在普通 NAT 后时，需要保持默认 `DefaultN0` 或配置自建 [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server) / `iroh-relay` 来协调打洞；中继层仅转发密文，无法解密任何画面、音频或按键。
+
+## 移动端客户端
+
+如需在手机或平板上远程控制桌面电脑、传输文件、操作终端或配置端口映射，可使用官方原生移动端客户端（纯主控端，Android Jetpack Compose + iOS / iPadOS SwiftUI，共享 Rust + Iroh 1.5 P2P 内核）：
+
+👉 **[kongweiguang/nndesk-mobile](https://github.com/kongweiguang/nndesk-mobile)**（支持原生硬解、横屏沉浸触控、局域网/口令直连，以及配合 `nnDesk Server` 的同账号免密连接）
 
 ## 自建服务端
 
@@ -141,7 +148,9 @@ nndesk-host.exe --uninstall-service
 | **Windows 11 (x64)** | 已原生实测 | DXGI、Native NVENC / MF / D3D11VA、WASAPI、`SendInput`、Windows Service |
 | **macOS (Apple Silicon)** | 原生后端与 CI 已接入 | ScreenCaptureKit、VideoToolbox、CoreAudio Process Tap、`CGEvent`（实机回归完善中） |
 | **Linux (x64, X11 / Wayland)** | 原生后端与 CI 已接入 | Wayland PipeWire Portal / X11 XShm、OpenH264、`.monitor` 音频、Portal / XTest / uinput（实机回归完善中） |
+| **Android (9+, API 28+)** | 纯主控端（见 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)） | Jetpack Compose、NDK `AMediaCodec`、Opus、共享 `nndesk-mobile-core` Rust 内核 |
+| **iOS / iPadOS (17+)** | 纯主控端（见 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)） | SwiftUI、`AVSampleBufferVideoRenderer`、Opus、XCFramework + `xtool` |
 
 ## 开源协议
 
-nnDesk 使用 **GPL-3.0-or-later** 协议开源。详见 [LICENSE](LICENSE)、[设计规范](design.md) 与自建服务端 [nnDesk Server](https://github.com/kongweiguang/nndesk-server)。
+nnDesk 使用 **GPL-3.0-or-later** 协议开源。详见 [LICENSE](LICENSE)、[设计规范](design.md)、移动端 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile) 与自建服务端 [nnDesk Server](https://github.com/kongweiguang/nndesk-server)。
