@@ -22,6 +22,8 @@ use crate::{
     },
 };
 
+#[cfg(windows)]
+pub use platform::spawn_windows_installer_helper_for_pid;
 pub use platform::{render_windows_installer_script, unix_relaunch_wait_script};
 
 /// 启动时清理历史更新遗留的 `.old` 备份、Windows `.stale/*.old` 热替换残留、macOS `.app.old`、

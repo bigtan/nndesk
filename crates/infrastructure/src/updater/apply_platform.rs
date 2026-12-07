@@ -22,10 +22,16 @@ pub(super) fn old_backup_path(target_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Windows 平台写出并拉起脱离 PowerShell 协调脚本，在当前进程退出后直接启动带 `PrivilegesRequired=admin`
+/// Windows 平台写出并拉起后台 PowerShell 协调脚本，在当前进程退出后直接启动带 `PrivilegesRequired=admin`
 /// 的 Inno Setup 安装程序完成静默升级与迁移。
 ///
 /// 设计约束与取舍：
+/// - **严禁**对 `powershell.exe` 传入 `DETACHED_PROCESS`：Win32 `CREATE_NO_WINDOW` 与 `DETACHED_PROCESS` 互斥，
+///   使用 `DETACHED_PROCESS` 会剥离控制台并阻止创建隐藏控制台，导致 Windows PowerShell 5.1 `ConsoleHost`
+///   直接以退出码 `0` 静默退出、一行 `-File` 脚本也不执行；改用 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`
+///   并配合 `Stdio::null()` 与 `-NonInteractive`，既不闪现黑框、与父进程信号组解耦，又保证脚本完整运行；
+/// - 写出 `.ps1` 时前置 UTF-8 BOM（`0xEF 0xBB 0xBF`），避免中文 Windows 下 PowerShell 5.1 按 GBK 解析无 BOM
+///   脚本导致含中文用户名或安装目录的路径乱码；
 /// - 严禁对 `setup.exe` 传入 `-Verb RunAs`：Inno Setup 6 官方文档明确要求必须由非提权进程直接启动安装器，
 ///   由其非提权 bootstrapper 自动弹一次 UAC 并保留原普通用户令牌；若预先 `-Verb RunAs` 提权启动，
 ///   Inno `[Run]` 中的 `runasoriginaluser` 将彻底失效，导致升级重启后的 `nnDesk.exe` 落入管理员高完整性级别
@@ -42,31 +48,61 @@ pub(super) fn spawn_windows_installer_helper(
     target_install_dir: Option<&Path>,
     updates_root: &Path,
 ) -> Result<(), InfraError> {
-    use std::os::windows::process::CommandExt;
+    spawn_windows_installer_helper_for_pid(
+        std::process::id(),
+        installer_path,
+        staging_dir,
+        current_exe,
+        target_install_dir,
+        updates_root,
+    )
+    .map(|_| ())
+}
+
+/// 按指定待退出 `target_pid` 写出带 UTF-8 BOM 的升级协调脚本并以隐藏控制台拉起 `powershell.exe`
+/// （供生产与隔离回归测试复用，测试可直接驱动真实 `powershell.exe` 验证启动标志、UTF-8 BOM 与清理闭环）。
+#[cfg(windows)]
+pub fn spawn_windows_installer_helper_for_pid(
+    target_pid: u32,
+    installer_path: &Path,
+    staging_dir: &Path,
+    current_exe: &Path,
+    target_install_dir: Option<&Path>,
+    updates_root: &Path,
+) -> Result<std::process::Child, InfraError> {
+    use std::{os::windows::process::CommandExt, process::Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
     let apply_dir = updates_root.join("apply");
     fs::create_dir_all(&apply_dir)
         .map_err(|error| InfraError::storage_io("create_update_apply_dir", error))?;
 
-    let pid = std::process::id();
-    let script_path = apply_dir.join(format!("apply-installer-{pid}-{}.ps1", Uuid::new_v4()));
+    let script_path = apply_dir.join(format!(
+        "apply-installer-{target_pid}-{}.ps1",
+        Uuid::new_v4()
+    ));
     let script = render_windows_installer_script(
-        pid,
+        target_pid,
         installer_path,
         staging_dir,
         current_exe,
         target_install_dir,
     );
 
-    fs::write(&script_path, script.as_bytes())
+    let mut script_bytes = Vec::with_capacity(UTF8_BOM.len() + script.len());
+    script_bytes.extend_from_slice(UTF8_BOM);
+    script_bytes.extend_from_slice(script.as_bytes());
+    fs::write(&script_path, &script_bytes)
         .map_err(|error| InfraError::storage_io("write_windows_installer_script", error))?;
 
-    Command::new("powershell.exe")
+    let powershell_exe = resolve_windows_powershell_exe();
+    Command::new(&powershell_exe)
         .args([
             "-NoProfile",
+            "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
             "-WindowStyle",
@@ -74,13 +110,31 @@ pub(super) fn spawn_windows_installer_helper(
             "-File",
         ])
         .arg(&script_path)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|error| InfraError::Update {
             reason: format!("启动 Windows 安装升级协调进程失败：{error}"),
-        })?;
+        })
+}
 
-    Ok(())
+/// 优先解析 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 绝对路径，
+/// 避免依赖 `PATH` 或受工作目录同名文件干扰；系统路径不存在时回退至 `"powershell.exe"`。
+#[cfg(windows)]
+fn resolve_windows_powershell_exe() -> PathBuf {
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(system_root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("powershell.exe")
 }
 
 /// 生成 Windows 管理员 Inno Setup 升级协调 PowerShell 脚本（纯函数，便于跨平台单测验证参数拼装）。
@@ -150,7 +204,7 @@ try {{
     $proc = Start-Process -FilePath $setupExe -ArgumentList @(
 {arg_list_body}
     ) -Wait -PassThru
-    if ($null -ne $proc) {{
+    if ($null -ne $proc -and $null -ne $proc.ExitCode) {{
         $exitCode = $proc.ExitCode
     }}
 }} catch {{
@@ -158,7 +212,9 @@ try {{
 }}
 
 if ($exitCode -ne 0 -and (Test-Path -LiteralPath $fallbackExe)) {{
-    Start-Process -FilePath $fallbackExe
+    try {{
+        Start-Process -FilePath $fallbackExe
+    }} catch {{}}
 }}
 
 Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue

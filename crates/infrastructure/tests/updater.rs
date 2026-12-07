@@ -496,6 +496,175 @@ fn windows_rejects_portable_binary_self_replacement() {
     assert!(err.to_string().contains("管理员安装版"));
 }
 
+/// 返回一个确定已退出的短生命周期子进程 PID，避免 Windows 更新协调脚本阻塞等待测试进程。
+#[cfg(windows)]
+fn exited_windows_child_pid() -> u32 {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/C", "exit", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .expect("spawn short-lived cmd");
+    let pid = child.id();
+    let _ = child.wait();
+    pid
+}
+
+/// 在限定超时内轮询等待文件系统副作用落盘，用于校验真实 Windows PowerShell 协调脚本行为。
+#[cfg(windows)]
+fn wait_until_condition(timeout: std::time::Duration, predicate: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if predicate() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    predicate()
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_installer_helper_executes_script_with_unicode_paths_and_cleans_up() {
+    use std::time::Duration;
+
+    use nndesk_infrastructure::updater::spawn_windows_installer_helper_for_pid;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let unicode_root = temp.path().join("更新 测试");
+    let updates_root = unicode_root.join("updates");
+    let staging_dir = updates_root.join("staging").join("0.1.4-run");
+    let install_dir = unicode_root.join("Program Files").join("nnDesk");
+    fs::create_dir_all(&staging_dir).unwrap();
+    fs::create_dir_all(&install_dir).unwrap();
+
+    let args_marker = temp.path().join("installer-args.txt");
+    let fallback_marker = temp.path().join("fallback-ran.txt");
+    let fake_setup = staging_dir.join("fake-setup.cmd");
+    let fake_fallback = install_dir.join("fallback.cmd");
+
+    fs::write(
+        &fake_setup,
+        format!(
+            "@echo off\r\nchcp 65001 >nul\r\necho %* > \"{}\"\r\nexit /b 0\r\n",
+            args_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &fake_fallback,
+        format!(
+            "@echo off\r\nchcp 65001 >nul\r\necho fallback > \"{}\"\r\nexit /b 0\r\n",
+            fallback_marker.display()
+        ),
+    )
+    .unwrap();
+
+    let mut child = spawn_windows_installer_helper_for_pid(
+        exited_windows_child_pid(),
+        &fake_setup,
+        &staging_dir,
+        &fake_fallback,
+        Some(&install_dir),
+        &updates_root,
+    )
+    .expect("spawn installer helper");
+    let status = child.wait().expect("wait helper powershell");
+    assert!(status.success(), "helper powershell should exit 0");
+
+    assert!(
+        wait_until_condition(Duration::from_secs(5), || args_marker.is_file()),
+        "协调脚本必须真实执行并拉起安装程序（不能因 DETACHED_PROCESS 静默跳过）"
+    );
+    let captured_args = fs::read_to_string(&args_marker).expect("read installer args");
+    assert!(
+        captured_args.contains("/VERYSILENT"),
+        "args={captured_args}"
+    );
+    assert!(captured_args.contains("/RELAUNCH"), "args={captured_args}");
+    assert!(
+        captured_args.contains(&format!("/DIR=\"{}\"", install_dir.display())),
+        "含空格与中文的安装目录必须完整传入 /DIR，实际={captured_args}"
+    );
+    assert!(
+        !fallback_marker.exists(),
+        "安装程序返回 0 时绝不能误触发 fallback 回退启动"
+    );
+    assert!(
+        wait_until_condition(Duration::from_secs(3), || !staging_dir.exists()),
+        "安装协调结束后必须清理 staging 目录"
+    );
+    let leftover_scripts: Vec<_> = fs::read_dir(updates_root.join("apply"))
+        .expect("read apply dir")
+        .flatten()
+        .collect();
+    assert!(
+        leftover_scripts.is_empty(),
+        "安装协调结束后必须删除临时 .ps1 脚本，残留={leftover_scripts:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_installer_helper_relaunches_fallback_when_installer_fails() {
+    use std::time::Duration;
+
+    use nndesk_infrastructure::updater::spawn_windows_installer_helper_for_pid;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let unicode_root = temp.path().join("回退 测试");
+    let updates_root = unicode_root.join("updates");
+    let staging_dir = updates_root.join("staging").join("0.1.4-fail");
+    let install_dir = unicode_root.join("Program Files").join("nnDesk");
+    fs::create_dir_all(&staging_dir).unwrap();
+    fs::create_dir_all(&install_dir).unwrap();
+
+    let fallback_marker = temp.path().join("fallback-after-fail.txt");
+    let fake_setup = staging_dir.join("fake-fail-setup.cmd");
+    let fake_fallback = install_dir.join("fallback.cmd");
+
+    fs::write(&fake_setup, "@echo off\r\nexit /b 5\r\n").unwrap();
+    fs::write(
+        &fake_fallback,
+        format!(
+            "@echo off\r\nchcp 65001 >nul\r\necho recovered > \"{}\"\r\nexit /b 0\r\n",
+            fallback_marker.display()
+        ),
+    )
+    .unwrap();
+
+    let mut child = spawn_windows_installer_helper_for_pid(
+        exited_windows_child_pid(),
+        &fake_setup,
+        &staging_dir,
+        &fake_fallback,
+        Some(&install_dir),
+        &updates_root,
+    )
+    .expect("spawn installer helper");
+    let status = child.wait().expect("wait helper powershell");
+    assert!(status.success());
+
+    assert!(
+        wait_until_condition(Duration::from_secs(5), || fallback_marker.is_file()),
+        "安装程序失败/取消（非零退出码）时必须自动拉起 fallback 恢复应用"
+    );
+    assert!(
+        wait_until_condition(Duration::from_secs(3), || !staging_dir.exists()),
+        "失败回退后同样必须清理 staging 目录"
+    );
+    let leftover_scripts: Vec<_> = fs::read_dir(updates_root.join("apply"))
+        .expect("read apply dir")
+        .flatten()
+        .collect();
+    assert!(
+        leftover_scripts.is_empty(),
+        "失败回退后同样必须删除临时 .ps1 脚本，残留={leftover_scripts:?}"
+    );
+}
+
 #[tokio::test]
 async fn fetch_download_and_cleanup_verifies_sha256_progress_cancellation_and_stale_recovery() {
     let signing_key = test_signing_key(42);

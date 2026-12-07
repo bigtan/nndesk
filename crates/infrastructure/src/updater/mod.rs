@@ -12,6 +12,8 @@ pub mod install;
 pub mod manifest;
 pub mod staging;
 
+#[cfg(windows)]
+pub use apply::spawn_windows_installer_helper_for_pid;
 pub use apply::{
     apply_extracted_update_and_relaunch, apply_prepared_update_and_relaunch,
     cleanup_stale_update_files, is_install_dir_writable, open_url_in_browser,
