@@ -262,7 +262,12 @@ pub fn write_mtt_vdd_settings_xml(
     })
 }
 
-/// 构造发往 `\\.\pipe\MttVirtualDisplayPipe` 的标准控制命令序列（绑定 GPU + 设置挂载屏数 + 触发驱动热重载）。
+/// 构造发往 `\\.\pipe\MttVirtualDisplayPipe` 的标准控制命令序列（对齐 `MttVDD 26.12.3` `Driver.cpp` 协议）。
+///
+/// 协议约束（源自 `VirtualDrivers/Virtual-Display-Driver@26.12.3` `Driver.cpp`）：
+/// - `SETGPU "<friendly_name>"`：驱动对 `buffer + 7` 执行 `substr(1, size - 2)` 剥离首尾双引号；
+/// - `SETDISPLAYCOUNT <count>`：驱动以 `swscanf_s(buffer + 15, L"%d", ...)` 解析屏幕数量；
+/// - `RELOAD_DRIVER`：触发 `ReloadDriver(hPipe)` 重新读取 `vdd_settings.xml` 并热重载显示适配器。
 pub fn build_mtt_pipe_commands(
     monitor_count: u8,
     gpu: Option<&HardwareEncodeGpuBinding>,
@@ -271,10 +276,10 @@ pub fn build_mtt_pipe_commands(
     if let Some(binding) = gpu
         && !binding.friendly_name.is_empty()
     {
-        cmds.push(format!("SETGPU {}", binding.friendly_name));
+        cmds.push(format!("SETGPU \"{}\"", binding.friendly_name));
     }
-    cmds.push(format!("SETCOUNT {monitor_count}"));
-    cmds.push("RELOAD".to_owned());
+    cmds.push(format!("SETDISPLAYCOUNT {monitor_count}"));
+    cmds.push("RELOAD_DRIVER".to_owned());
     cmds
 }
 
@@ -378,10 +383,9 @@ pub fn send_mtt_pipe_commands(pipe_path: &str, commands: &[String]) -> Result<()
             )));
         }
 
-        let payload_utf16: Vec<u16> = format!("{cmd}\n")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        // MttVDD 26.12.3 HandleClient 以 `buffer[bytesRead / sizeof(wchar_t)] = L'\0'` 封端，
+        // 严禁附加 `\n` 或尾部 NUL，否则 `SETGPU` 的 `substr(1, size - 2)` 会截断显卡名末尾字符。
+        let payload_utf16: Vec<u16> = cmd.encode_utf16().collect();
         let byte_len = (payload_utf16.len() * std::mem::size_of::<u16>()) as u32;
         let mut written = 0u32;
         // SAFETY: `raw_handle` 为有效管道句柄，写入完整 UTF-16LE 命令帧后立即刷新并关闭句柄。

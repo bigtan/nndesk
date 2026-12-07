@@ -60,6 +60,8 @@ pub(crate) mod win_display_ccd_dpi;
 pub(crate) mod win_display_ccd_scale;
 #[cfg(feature = "desktop")]
 pub mod win_display_mode;
+#[cfg(all(feature = "desktop", windows))]
+pub(crate) mod win_driver_pnp;
 #[cfg(feature = "desktop")]
 pub mod win_driver_setup;
 #[cfg(feature = "desktop")]
@@ -168,19 +170,6 @@ pub use win_audio_endpoint::{
     resolve_paired_virtual_mic_devices, select_best_virtual_microphone,
 };
 #[cfg(feature = "desktop")]
-pub use win_driver_setup::{
-    BUILTIN_USERS_SID, BUNDLED_VDD_RELATIVE_DIR, DriverHealthProbeInputs, DriverHealthReport,
-    DriverSetupAction, HOST_SETUP_STEAM_AUDIO_ARG, HOST_SETUP_VDD_ARG,
-    MANAGED_VDD_MARKER_SCHEMA_VERSION, MTT_VDD_CONFIG_DIR, MTT_VDD_OFFICIAL_URL, ManagedVddMarker,
-    NNDESK_MANAGED_VDD_MARKER_FILENAME, VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth,
-    VirtualDisplayDriverHealth, find_bundled_vdd_dir, find_bundled_vdd_dir_near,
-    find_inf_files_in_dir, find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs,
-    find_steam_audio_driver_infs_in, find_steam_audio_driver_infs_in_roots, is_valid_inf_filename,
-    is_valid_oem_inf_name, launch_elevated_host_driver_setup, parse_published_oem_inf,
-    probe_driver_health, resolve_host_exe_path_from, setup_bundled_vdd_driver,
-    setup_steam_virtual_audio, summarize_driver_health, uninstall_managed_vdd_driver,
-};
-#[cfg(feature = "desktop")]
 pub use win_display_mode::{
     COMMON_WINDOWS_DPI_SCALES, DISPLAY_DPI_MEMORY_FILENAME, DisplayRestoreTracker,
     PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE, ResolutionDpiMemory, WINDOWS_DPI_SCALE_TABLE,
@@ -189,6 +178,21 @@ pub use win_display_mode::{
     recommended_dpi_for_resolution, requires_virtual_display_fallback,
     restore_windows_display_settings, select_closest_physical_mode, set_windows_display_mode,
     set_windows_display_scale,
+};
+#[cfg(feature = "desktop")]
+pub use win_driver_setup::{
+    BUILTIN_USERS_SID, BUNDLED_VDD_RELATIVE_DIR, DriverHealthProbeInputs, DriverHealthReport,
+    DriverSetupAction, HOST_SETUP_STEAM_AUDIO_ARG, HOST_SETUP_VDD_ARG,
+    MANAGED_VDD_MARKER_SCHEMA_VERSION, MTT_VDD_CONFIG_DIR, MTT_VDD_DEFAULT_HARDWARE_ID,
+    MTT_VDD_OFFICIAL_URL, ManagedVddMarker, NNDESK_MANAGED_VDD_MARKER_FILENAME,
+    VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth, VirtualDisplayDriverHealth,
+    find_bundled_vdd_dir, find_bundled_vdd_dir_near, find_inf_files_in_dir,
+    find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs, find_steam_audio_driver_infs_in,
+    find_steam_audio_driver_infs_in_roots, is_valid_inf_filename, is_valid_oem_inf_name,
+    launch_elevated_host_driver_setup, parse_inf_catalog_filename, parse_inf_root_hardware_id,
+    parse_published_oem_inf, probe_driver_health, resolve_host_exe_path_from,
+    setup_bundled_vdd_driver, setup_steam_virtual_audio, summarize_driver_health,
+    uninstall_managed_vdd_driver,
 };
 #[cfg(feature = "desktop")]
 pub use win_idd_driver::{

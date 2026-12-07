@@ -22,10 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::InfraError,
-    platform::{
-        virtual_display::OnlineIddInterfaces,
-        win_audio_endpoint::PairedVirtualMicRoute,
-    },
+    platform::{virtual_display::OnlineIddInterfaces, win_audio_endpoint::PairedVirtualMicRoute},
 };
 
 /// VB-Audio Virtual Cable 官方安全 HTTPS 下载页面（仅用于打开浏览器引导，不在应用内下载未签名二进制）。
@@ -40,6 +37,9 @@ pub const BUNDLED_VDD_RELATIVE_DIR: &str = "drivers/vdd";
 
 /// MttVDD 默认配置与托管标记根目录。
 pub const MTT_VDD_CONFIG_DIR: &str = r"C:\VirtualDisplayDriver";
+
+/// MttVDD 官方 INF 定义的默认 Root 枚举硬件 ID。
+pub const MTT_VDD_DEFAULT_HARDWARE_ID: &str = r"Root\MttVDD";
 
 /// NNDesk 托管安装的虚拟显示器驱动标记文件名（用于卸载时安全识别，防止误删用户自有驱动）。
 pub const NNDESK_MANAGED_VDD_MARKER_FILENAME: &str = ".nndesk-managed-vdd.json";
@@ -126,6 +126,8 @@ pub struct ManagedVddMarker {
     pub schema_version: u32,
     pub source_inf_name: String,
     pub published_oem_inf: Option<String>,
+    #[serde(default)]
+    pub hardware_id: Option<String>,
     pub installed_at_unix_ms: i64,
 }
 
@@ -372,7 +374,10 @@ pub fn is_valid_inf_filename(name: &str) -> bool {
     if trimmed.is_empty() || trimmed != name || trimmed.contains("..") {
         return false;
     }
-    if trimmed.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | ':')) {
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | ':'))
+    {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -409,7 +414,10 @@ pub fn find_oem_inf_in_pnputil_enum(enum_output: &str, source_inf_name: &str) ->
             let exact_matched = trimmed
                 .split(|c: char| {
                     c.is_whitespace()
-                        || matches!(c, ':' | '：' | ';' | ',' | '"' | '\'' | '(' | ')' | '[' | ']')
+                        || matches!(
+                            c,
+                            ':' | '：' | ';' | ',' | '"' | '\'' | '(' | ')' | '[' | ']'
+                        )
                 })
                 .any(|token| token.eq_ignore_ascii_case(target));
             if exact_matched {
@@ -432,10 +440,70 @@ pub fn is_valid_oem_inf_name(name: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// 纯函数：从驱动 `.inf` 文本 `[Version]` 节中解析安全单文件名 `CatalogFile=<name>.cat`。
+///
+/// 安全约束：剥离 `;` 行注释，拒绝路径分隔符、`..` 与非 `.cat` 后缀，防止畸形 INF 导致目录穿越。
+pub fn parse_inf_catalog_filename(inf_text: &str) -> Option<String> {
+    for raw_line in inf_text.lines() {
+        let line = raw_line.split(';').next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("CatalogFile") {
+            continue;
+        }
+        let candidate = value.trim().trim_matches('"');
+        if candidate.is_empty()
+            || candidate.contains("..")
+            || candidate
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | ':'))
+        {
+            return None;
+        }
+        if candidate
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("cat"))
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+/// 纯函数：从驱动 `.inf` 文本中解析 Root 枚举硬件 ID（如 `Root\MttVDD`）。
+///
+/// 设计原因：`MttVDD 26.12.3` 的 `[Standard.NTamd64]` 定义 `%DeviceName%=MyDevice_Install, Root\MttVDD`，
+/// 必须先创建对应 `Root\...` PnP 设备节点再绑定 INF，仅 `pnputil /add-driver /install` 无法在全新主机创建该设备。
+pub fn parse_inf_root_hardware_id(inf_text: &str) -> Option<String> {
+    for raw_line in inf_text.lines() {
+        let line = raw_line.split(';').next().unwrap_or("").trim();
+        let Some((_, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        for field in rhs.split(',').skip(1) {
+            let token = field.trim().trim_matches('"');
+            if token.len() > 5
+                && token[..5].eq_ignore_ascii_case("root\\")
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'\\' | b'_' | b'-'))
+            {
+                return Some(token.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// 纯函数：从 `pnputil /add-driver` 输出（兼容中英文 Windows 本地化文本）中提取发布的 `oem<N>.inf` 名称。
 pub fn parse_published_oem_inf(pnputil_output: &str) -> Option<String> {
     for token in pnputil_output.split(|c: char| {
-        c.is_whitespace() || matches!(c, ':' | '：' | ';' | ',' | '"' | '\'' | '(' | ')' | '[' | ']')
+        c.is_whitespace()
+            || matches!(
+                c,
+                ':' | '：' | ';' | ',' | '"' | '\'' | '(' | ')' | '[' | ']'
+            )
     }) {
         let cleaned = token.trim();
         if is_valid_oem_inf_name(cleaned) {
@@ -452,7 +520,7 @@ pub fn probe_driver_health() -> DriverHealthReport {
     #[cfg(windows)]
     {
         use crate::platform::{
-            virtual_display::{rank_usable_virtual_adapters},
+            virtual_display::rank_usable_virtual_adapters,
             virtual_display_win::{
                 enumerate_host_display_adapters, is_windows_virtual_adapter_usable,
                 probe_online_idd_interfaces,
@@ -461,9 +529,8 @@ pub fn probe_driver_health() -> DriverHealthReport {
         };
 
         let online_interfaces = probe_online_idd_interfaces();
-        let usable_display_driver_name = enumerate_host_display_adapters()
-            .ok()
-            .and_then(|adapters| {
+        let usable_display_driver_name =
+            enumerate_host_display_adapters().ok().and_then(|adapters| {
                 rank_usable_virtual_adapters(&adapters, is_windows_virtual_adapter_usable)
                     .into_iter()
                     .next()
@@ -473,18 +540,19 @@ pub fn probe_driver_health() -> DriverHealthReport {
                             .map(|kind| kind.display_name().to_owned())
                     })
             });
-        let mtt_config_dir_writable =
-            if online_interfaces.mtt_vdd_pipe_online && !online_interfaces.mtt_vdd_pipe_access_denied
-            {
-                is_dir_writable_probe(Path::new(MTT_VDD_CONFIG_DIR))
-            } else {
-                false
-            };
+        let mtt_config_dir_writable = if online_interfaces.mtt_vdd_pipe_online
+            && !online_interfaces.mtt_vdd_pipe_access_denied
+        {
+            is_dir_writable_probe(Path::new(MTT_VDD_CONFIG_DIR))
+        } else {
+            false
+        };
         let paired_virtual_mic = probe_paired_virtual_mic(None);
         let steam_audio_infs = find_steam_audio_driver_infs();
         let bundled_vdd_dir = find_bundled_vdd_dir();
-        let managed_vdd_installed =
-            Path::new(MTT_VDD_CONFIG_DIR).join(NNDESK_MANAGED_VDD_MARKER_FILENAME).is_file();
+        let managed_vdd_installed = Path::new(MTT_VDD_CONFIG_DIR)
+            .join(NNDESK_MANAGED_VDD_MARKER_FILENAME)
+            .is_file();
 
         summarize_driver_health(DriverHealthProbeInputs {
             online_interfaces,
@@ -527,7 +595,10 @@ pub fn setup_bundled_vdd_driver(driver_dir: &Path) -> Result<String, InfraError>
     let primary_inf = select_primary_vdd_inf(&infs).ok_or_else(|| {
         InfraError::invalid_input(
             "driver_dir",
-            format!("虚拟显示器驱动目录中未找到 .inf 安装文件：{}", driver_dir.display()),
+            format!(
+                "虚拟显示器驱动目录中未找到 .inf 安装文件：{}",
+                driver_dir.display()
+            ),
         )
     })?;
 
@@ -599,12 +670,10 @@ pub fn launch_elevated_host_driver_setup(action: DriverSetupAction) -> Result<()
 fn select_primary_vdd_inf(infs: &[PathBuf]) -> Option<PathBuf> {
     infs.iter()
         .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| {
-                    let lower = name.to_ascii_lowercase();
-                    lower.contains("mttvdd") || lower.contains("vdd") || lower.contains("idd")
-                })
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.contains("mttvdd") || lower.contains("vdd") || lower.contains("idd")
+            })
         })
         .or_else(|| infs.first())
         .cloned()
@@ -666,14 +735,21 @@ mod win_ops {
 
     use super::{
         BUILTIN_USERS_SID, DriverSetupAction, MANAGED_VDD_MARKER_SCHEMA_VERSION,
-        MTT_VDD_CONFIG_DIR, ManagedVddMarker, NNDESK_MANAGED_VDD_MARKER_FILENAME,
-        find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs, is_valid_inf_filename,
-        is_valid_oem_inf_name, parse_published_oem_inf, resolve_host_exe_path_from,
+        MTT_VDD_CONFIG_DIR, MTT_VDD_DEFAULT_HARDWARE_ID, ManagedVddMarker,
+        NNDESK_MANAGED_VDD_MARKER_FILENAME, find_oem_inf_in_pnputil_enum,
+        find_steam_audio_driver_infs, is_valid_inf_filename, is_valid_oem_inf_name,
+        parse_inf_catalog_filename, parse_inf_root_hardware_id, parse_published_oem_inf,
+        resolve_host_exe_path_from,
     };
     use crate::{
         error::InfraError,
         platform::{
             win_audio_endpoint::probe_paired_virtual_mic,
+            win_driver_pnp::{
+                ensure_root_vdd_device_installed, remove_root_vdd_devices,
+                trust_catalog_signer_certificate,
+            },
+            win_idd_mtt::{probe_primary_hardware_encode_gpu, write_mtt_vdd_settings_xml},
             win_policy_config_com::{
                 capture_default_audio_endpoints_snapshot, restore_default_audio_endpoints_snapshot,
             },
@@ -724,8 +800,67 @@ mod win_ops {
     }
 
     pub(super) fn setup_bundled_vdd_driver_win(inf_path: &Path) -> Result<String, InfraError> {
-        ensure_elevated("setup_bundled_vdd_driver", "安装虚拟显示器驱动与配置目录权限需要管理员权限")?;
+        ensure_elevated(
+            "setup_bundled_vdd_driver",
+            "安装虚拟显示器驱动与配置目录权限需要管理员权限",
+        )?;
 
+        let inf_text = fs::read_to_string(inf_path).unwrap_or_default();
+        let hardware_id = parse_inf_root_hardware_id(&inf_text)
+            .unwrap_or_else(|| MTT_VDD_DEFAULT_HARDWARE_ID.to_owned());
+
+        // 1. 先准备 C:\VirtualDisplayDriver、跨语言 Users 写权限与默认 vdd_settings.xml（若尚不存在），
+        // 确保 Root\MttVDD 首次加载时立即读到合法配置并启动控制管道，同时绝不覆盖用户既有配置。
+        let config_dir = Path::new(MTT_VDD_CONFIG_DIR);
+        fs::create_dir_all(config_dir)
+            .map_err(|err| InfraError::storage_io("创建 MttVDD 配置目录", err))?;
+
+        let xml_path = config_dir.join("vdd_settings.xml");
+        if !xml_path.is_file() {
+            let bundled_xml = inf_path.parent().map(|dir| dir.join("vdd_settings.xml"));
+            if let Some(src_xml) = bundled_xml.filter(|p| p.is_file()) {
+                fs::copy(&src_xml, &xml_path)
+                    .map_err(|err| InfraError::storage_io("初始化 MttVDD 默认配置文件", err))?;
+            } else {
+                let encode_gpu = probe_primary_hardware_encode_gpu();
+                write_mtt_vdd_settings_xml(&xml_path, 1, encode_gpu.as_ref(), None)
+                    .map_err(|err| err.into_infra_error())?;
+            }
+        }
+
+        let grant_spec = format!("{BUILTIN_USERS_SID}:(OI)(CI)M");
+        let acl_output = Command::new("icacls.exe")
+            .args([MTT_VDD_CONFIG_DIR, "/grant", &grant_spec, "/T", "/C"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|err| InfraError::VirtualDisplay {
+                reason: format!("执行 icacls.exe 配置目录权限失败：{err}"),
+            })?;
+        if !acl_output.status.success() {
+            let acl_diag = format!(
+                "{} {}",
+                String::from_utf8_lossy(&acl_output.stdout).trim(),
+                String::from_utf8_lossy(&acl_output.stderr).trim()
+            );
+            return Err(InfraError::VirtualDisplay {
+                reason: format!(
+                    "配置 {MTT_VDD_CONFIG_DIR} Users 修改权限失败（退出码 {:?}）：{}",
+                    acl_output.status.code(),
+                    acl_diag.trim()
+                ),
+            });
+        }
+
+        // 2. 若随包携带 Authenticode 签名 .cat，先将叶级签名者证书登记至 LocalMachine\TrustedPublisher，
+        // 避免静默安装（如 SignPath Foundation 签名）被 Windows 安全确认弹窗阻断。
+        if let Some(cat_name) = parse_inf_catalog_filename(&inf_text)
+            && let Some(cat_path) = inf_path.parent().map(|dir| dir.join(cat_name))
+            && cat_path.is_file()
+        {
+            trust_catalog_signer_certificate(&cat_path)?;
+        }
+
+        // 3. 通过 pnputil 预置驱动包至 DriverStore 并获取发布名 oem<N>.inf。
         let output = Command::new("pnputil.exe")
             .arg("/add-driver")
             .arg(inf_path)
@@ -751,44 +886,23 @@ mod win_ops {
             });
         }
 
-        let published_oem_inf = parse_published_oem_inf(&combined);
-
-        let config_dir = Path::new(MTT_VDD_CONFIG_DIR);
-        fs::create_dir_all(config_dir)
-            .map_err(|err| InfraError::storage_io("创建 MttVDD 配置目录", err))?;
-
-        let grant_spec = format!("{BUILTIN_USERS_SID}:(OI)(CI)M");
-        let acl_output = Command::new("icacls.exe")
-            .args([MTT_VDD_CONFIG_DIR, "/grant", &grant_spec, "/T", "/C"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|err| InfraError::VirtualDisplay {
-                reason: format!("执行 icacls.exe 配置目录权限失败：{err}"),
-            })?;
-        if !acl_output.status.success() {
-            let acl_diag = format!(
-                "{} {}",
-                String::from_utf8_lossy(&acl_output.stdout).trim(),
-                String::from_utf8_lossy(&acl_output.stderr).trim()
-            );
-            return Err(InfraError::VirtualDisplay {
-                reason: format!(
-                    "配置 {MTT_VDD_CONFIG_DIR} Users 修改权限失败（退出码 {:?}）：{}",
-                    acl_output.status.code(),
-                    acl_diag.trim()
-                ),
-            });
-        }
+        // 4. 创建（若不存在）并绑定 Root\MttVDD PnP 设备节点，确保全新主机真正拉起 MttVDD.dll 与控制管道。
+        let (created_devnode, pnp_reboot_required) =
+            ensure_root_vdd_device_installed(inf_path, &hardware_id)?;
 
         let source_inf_name = inf_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("MttVDD.inf")
             .to_owned();
+        let published_oem_inf = parse_published_oem_inf(&combined)
+            .or_else(|| find_oem_inf_by_original_name(&source_inf_name));
+
         let marker = ManagedVddMarker {
             schema_version: MANAGED_VDD_MARKER_SCHEMA_VERSION,
             source_inf_name: source_inf_name.clone(),
             published_oem_inf: published_oem_inf.clone(),
+            hardware_id: Some(hardware_id.clone()),
             installed_at_unix_ms: Utc::now().timestamp_millis(),
         };
         let marker_bytes =
@@ -798,7 +912,7 @@ mod win_ops {
         let marker_path = config_dir.join(NNDESK_MANAGED_VDD_MARKER_FILENAME);
         atomic_write_file(&marker_path, &marker_bytes)?;
 
-        let reboot_hint = if exit_code == EXIT_REBOOT_REQUIRED {
+        let reboot_hint = if exit_code == EXIT_REBOOT_REQUIRED || pnp_reboot_required {
             "（系统提示可能需要重启后生效）"
         } else {
             ""
@@ -807,8 +921,13 @@ mod win_ops {
             .as_deref()
             .map(|oem| format!("（发布名 {oem}）"))
             .unwrap_or_default();
+        let node_hint = if created_devnode {
+            format!("、已创建 {hardware_id} 设备节点")
+        } else {
+            format!("、已更新 {hardware_id} 设备节点")
+        };
         Ok(format!(
-            "已安装虚拟显示器驱动 {source_inf_name}{oem_hint} 并配置 {MTT_VDD_CONFIG_DIR} 目录权限{reboot_hint}"
+            "已安装虚拟显示器驱动 {source_inf_name}{oem_hint}{node_hint} 并配置 {MTT_VDD_CONFIG_DIR} 目录权限{reboot_hint}"
         ))
     }
 
@@ -853,7 +972,10 @@ mod win_ops {
             });
         }
 
-        ensure_elevated("uninstall_managed_vdd_driver", "卸载托管虚拟显示器驱动需要管理员权限")?;
+        ensure_elevated(
+            "uninstall_managed_vdd_driver",
+            "卸载托管虚拟显示器驱动需要管理员权限",
+        )?;
 
         let raw = fs::read_to_string(&marker_path)
             .map_err(|err| InfraError::storage_io("读取虚拟屏托管标记文件", err))?;
@@ -872,12 +994,23 @@ mod win_ops {
             });
         }
 
+        let hardware_id = marker
+            .hardware_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or(MTT_VDD_DEFAULT_HARDWARE_ID);
+        let removed_devices = remove_root_vdd_devices(hardware_id)?;
+
         let target_oem = marker
             .published_oem_inf
             .filter(|oem| is_valid_oem_inf_name(oem))
             .or_else(|| find_oem_inf_by_original_name(&marker.source_inf_name));
 
-        let mut detail = String::from("已清理 NNDesk 虚拟屏托管标记");
+        let mut detail = if removed_devices > 0 {
+            format!("已移除 {removed_devices} 个托管虚拟显示设备节点并清理标记")
+        } else {
+            String::from("已清理 NNDesk 虚拟屏托管标记")
+        };
         if let Some(oem_inf) = target_oem {
             let output = Command::new("pnputil.exe")
                 .args(["/delete-driver", &oem_inf, "/uninstall", "/force"])
@@ -900,7 +1033,9 @@ mod win_ops {
                     ),
                 });
             }
-            detail = format!("已卸载 NNDesk 托管虚拟显示器驱动 {oem_inf}");
+            detail = format!(
+                "已卸载 NNDesk 托管虚拟显示器驱动 {oem_inf}（移除 {removed_devices} 个设备节点）"
+            );
         }
 
         let _ = fs::remove_file(&marker_path);
@@ -930,12 +1065,17 @@ mod win_ops {
 
         let dll_wide = to_wide_null("newdev.dll");
         // SAFETY: 显式传入 `LOAD_LIBRARY_SEARCH_SYSTEM32` 仅从 System32 加载官方 `newdev.dll`，防止 DLL 劫持。
-        let module =
-            unsafe { LoadLibraryExW(PCWSTR(dll_wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
-                .map_err(|err| InfraError::SystemControl {
-                    action: "setup_steam_virtual_audio",
-                    reason: format!("加载系统 newdev.dll 失败：{err}"),
-                })?;
+        let module = unsafe {
+            LoadLibraryExW(
+                PCWSTR(dll_wide.as_ptr()),
+                None,
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+        .map_err(|err| InfraError::SystemControl {
+            action: "setup_steam_virtual_audio",
+            reason: format!("加载系统 newdev.dll 失败：{err}"),
+        })?;
         let _lib_guard = OwnedHModule(module);
 
         // SAFETY: 在已加载的 `newdev.dll` 中查找导出符号 `DiInstallDriverW`。
@@ -1045,15 +1185,14 @@ mod win_ops {
             action: "launch_elevated_host_driver_setup",
             reason: format!("无法定位当前可执行文件路径：{err}"),
         })?;
-        let host_exe = resolve_host_exe_path_from(&current_exe).ok_or_else(|| {
-            InfraError::SystemControl {
+        let host_exe =
+            resolve_host_exe_path_from(&current_exe).ok_or_else(|| InfraError::SystemControl {
                 action: "launch_elevated_host_driver_setup",
                 reason: format!(
                     "未在 {} 同目录中找到 nndesk-host.exe，无法发起受控提权驱动安装",
                     current_exe.display()
                 ),
-            }
-        })?;
+            })?;
 
         let verb = to_wide_null("runas");
         let file = to_wide_null(&host_exe.to_string_lossy());

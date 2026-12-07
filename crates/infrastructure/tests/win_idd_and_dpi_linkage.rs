@@ -25,9 +25,10 @@ use nndesk_infrastructure::{
     PluggedIddSlot, ResolutionDpiMemory, SUDO_VDA_INTERFACE_GUID_U128, SystemVirtualDisplayPort,
     VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth, VirtualAudioFamily, VirtualDisplayDiagKind,
     VirtualDisplayDiagnostic, VirtualDisplayDriverBackend, VirtualDisplayDriverHealth,
-    VirtualDisplayMountMode, encode_amyuni_plug_packet, encode_parsec_remove_buffer,
-    find_bundled_vdd_dir_near, find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs_in,
-    find_steam_audio_driver_infs_in_roots, is_valid_inf_filename, is_valid_oem_inf_name,
+    VirtualDisplayMountMode, build_mtt_pipe_commands, encode_amyuni_plug_packet,
+    encode_parsec_remove_buffer, find_bundled_vdd_dir_near, find_oem_inf_in_pnputil_enum,
+    find_steam_audio_driver_infs_in, find_steam_audio_driver_infs_in_roots, is_valid_inf_filename,
+    is_valid_oem_inf_name, parse_inf_catalog_filename, parse_inf_root_hardware_id,
     parse_published_oem_inf, recommended_dpi_for_resolution, render_mtt_vdd_settings_xml,
     requires_virtual_display_fallback, resolve_host_exe_path_from, select_closest_physical_mode,
     select_preferred_encode_gpu, summarize_driver_health, virtual_display_state_path,
@@ -503,7 +504,9 @@ fn driver_health_summary_and_setup_path_helpers_cover_all_states() -> TestResult
         steam_audio_infs: vec![std::path::PathBuf::from(
             r"C:\Program Files (x86)\Common Files\Steam\drivers\Windows10\x64\SteamStreamingMicrophone.inf",
         )],
-        bundled_vdd_dir: Some(std::path::PathBuf::from(r"C:\Program Files\nnDesk\drivers\vdd")),
+        bundled_vdd_dir: Some(std::path::PathBuf::from(
+            r"C:\Program Files\nnDesk\drivers\vdd",
+        )),
         managed_vdd_installed: true,
         ..Default::default()
     });
@@ -714,6 +717,45 @@ Provider Name:      NVIDIA
     assert_eq!(
         DriverSetupAction::SetupSteamAudio.cli_arg(),
         HOST_SETUP_STEAM_AUDIO_ARG
+    );
+
+    // 7. MttVDD 26.12.3 INF 元数据解析（CatalogFile + Root\MttVDD 硬件 ID）与真实命名管道指令格式校验
+    let mtt_inf_sample = "\
+[Version]
+Class = Display
+CatalogFile=MttVDD.cat ; signed by SignPath Foundation
+DriverVer = 12/03/2026,26.12.3.103
+
+[Standard.NTamd64]
+%DeviceName%=MyDevice_Install, Root\\MttVDD ; TODO: edit hw-id
+%DeviceName%=MyDevice_Install, MttVDD
+";
+    assert_eq!(
+        parse_inf_catalog_filename(mtt_inf_sample),
+        Some("MttVDD.cat".to_owned())
+    );
+    assert_eq!(
+        parse_inf_root_hardware_id(mtt_inf_sample),
+        Some("Root\\MttVDD".to_owned())
+    );
+    assert_eq!(
+        parse_inf_catalog_filename("[Version]\nCatalogFile=../evil.cat\n"),
+        None
+    );
+
+    let rtx = HardwareEncodeGpuBinding {
+        friendly_name: "NVIDIA GeForce RTX 5080".to_owned(),
+        luid_high: 0,
+        luid_low: 0x89d7,
+        dedicated_vram_bytes: 16 * 1024 * 1024 * 1024,
+    };
+    assert_eq!(
+        build_mtt_pipe_commands(2, Some(&rtx)),
+        vec![
+            "SETGPU \"NVIDIA GeForce RTX 5080\"".to_owned(),
+            "SETDISPLAYCOUNT 2".to_owned(),
+            "RELOAD_DRIVER".to_owned(),
+        ]
     );
     Ok(())
 }
