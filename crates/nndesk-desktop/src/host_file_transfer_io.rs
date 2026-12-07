@@ -28,7 +28,7 @@ use crate::host_bulk::{
     DropTargetDirResolver, STREAMING_FILE_CHUNK_BYTES, sanitize_safe_file_name,
 };
 
-/// 解析由主控端拖放画布生成的向后兼容落点标记 `/@drop/{display_id}/{x_norm}/{y_norm}[/{file_name}]`。
+/// 解析由主控端拖放画布生成的向后兼容落点标记 `/@drop/{display_id}/{x_norm}/{y_norm}[/@rel/{rel_subpath}]`。
 ///
 /// 设计原因：完全复用现有 `Offer.remote_path: String` 线缆字段，老版本被控端收到后自动回落默认接收目录，
 /// 新版本被控端据此定位落点处资源管理器文件夹或桌面，实现零协议破坏的“拖到哪放哪”。
@@ -40,6 +40,28 @@ pub fn parse_drop_target_remote_path(remote_path: &str) -> Option<(u16, u16, u16
     let x_norm = parts.next()?.parse::<u16>().ok()?;
     let y_norm = parts.next()?.parse::<u16>().ok()?;
     Some((display_id, x_norm, y_norm))
+}
+
+/// 从 `/@drop/.../@rel/{rel_subpath}` 或 `/incoming/@rel/{rel_subpath}` 提取并严格校验相对子目录段。
+///
+/// 每一级子目录名均须通过 `sanitize_safe_file_name`，彻底拦截 `..`、盘符前缀、ADS 冒号与系统保留设备名。
+fn extract_safe_marker_relative_subdir(trimmed: &str) -> Result<Option<PathBuf>, AppError> {
+    let Some((_, raw_rel)) = trimmed.split_once("/@rel/") else {
+        return Ok(None);
+    };
+    let mut rel_path = PathBuf::new();
+    for seg in raw_rel.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        let safe_seg = sanitize_safe_file_name(seg)?;
+        rel_path.push(safe_seg);
+    }
+    if rel_path.as_os_str().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(rel_path))
+    }
 }
 
 /// 上传 `Offer` 帧解析出的核心传输元数据。
@@ -65,7 +87,17 @@ pub fn resolve_upload_target_path(
         || trimmed.starts_with("\\incoming\\")
         || trimmed.starts_with("/@drop/")
     {
-        return Ok((download_dir.to_path_buf(), download_dir.join(safe_name)));
+        let dest_dir = match extract_safe_marker_relative_subdir(trimmed)? {
+            Some(rel_sub) => download_dir.join(rel_sub),
+            None => download_dir.to_path_buf(),
+        };
+        let dest_path = dest_dir.join(safe_name);
+        if dest_path.parent() != Some(dest_dir.as_path()) {
+            return Err(AppError::PermissionDenied(format!(
+                "目标文件路径越出接收目录：{safe_name}"
+            )));
+        }
+        return Ok((dest_dir, dest_path));
     }
 
     let candidate = Path::new(trimmed);

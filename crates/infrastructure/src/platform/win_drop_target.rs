@@ -156,7 +156,15 @@ mod win_impl {
             return dirs::desktop_dir().filter(|p| p.is_dir());
         }
         if class_name.eq_ignore_ascii_case("CabinetWClass") {
-            return query_explorer_window_folder(target_hwnd);
+            // 在独立全新 OS 线程中执行 STA COM 查询：Tokio 阻塞线程池可能已被媒体/音频模块初始化为 MTA，
+            // 直接复用线程池线程调用 `CoInitializeEx(COINIT_APARTMENTTHREADED)` 会触发 `RPC_E_CHANGED_MODE`。
+            let raw_hwnd = target_hwnd.0 as usize;
+            return std::thread::Builder::new()
+                .name("nndesk-win-drop-sta".to_owned())
+                .spawn(move || query_explorer_window_folder(HWND(raw_hwnd as *mut _)))
+                .ok()
+                .and_then(|handle| handle.join().ok())
+                .flatten();
         }
         None
     }

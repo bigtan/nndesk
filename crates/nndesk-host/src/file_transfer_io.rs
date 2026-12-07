@@ -52,7 +52,23 @@ pub fn resolve_upload_target_path(
         || trimmed == "/incoming"
         || trimmed.starts_with("/@drop/")
     {
-        return Ok((download_dir.to_path_buf(), download_dir.join(safe_name)));
+        let mut dest_dir = download_dir.to_path_buf();
+        if let Some((_, raw_rel)) = trimmed.split_once("/@rel/") {
+            for seg in raw_rel.split('/') {
+                if seg.is_empty() {
+                    continue;
+                }
+                let safe_seg = sanitize_safe_file_name(seg)?;
+                dest_dir.push(safe_seg);
+            }
+        }
+        let dest_path = dest_dir.join(safe_name);
+        if dest_path.parent() != Some(dest_dir.as_path()) {
+            return Err(AppError::PermissionDenied(format!(
+                "目标文件路径越出接收目录：{safe_name}"
+            )));
+        }
+        return Ok((dest_dir, dest_path));
     }
 
     let candidate = Path::new(trimmed);

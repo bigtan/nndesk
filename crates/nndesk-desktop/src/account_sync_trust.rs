@@ -74,6 +74,18 @@ impl AccountSyncManager {
                 continue;
             };
             if ep == local_id {
+                // 心跳拉取时若发现云端本机条目仍为历史占位名（如旧版 NNDesk-Host 或截断短码），
+                // 而本机已解析出真实计算机名，则主动异步回补云端，无需等待重启。
+                if is_placeholder_device_name(&item.name) {
+                    let local_name = self
+                        .device_name
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if !is_placeholder_device_name(&local_name) {
+                        self.spawn_cloud_name_repair(ep.as_str().to_owned(), local_name);
+                    }
+                }
                 continue;
             }
             if is_controller_device_view(item) {

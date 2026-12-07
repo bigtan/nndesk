@@ -233,6 +233,25 @@ fn drop_target_marker_and_multimonitor_screen_point_mapping_are_accurate() {
         resolve_upload_target_path("/@drop/0/100/200", "demo.txt", fallback).expect("resolve drop");
     assert_eq!(dir, fallback);
     assert_eq!(dest, fallback.join("demo.txt"));
+
+    // 拖入嵌套文件夹时，`/@rel/{sub}` 应保留完整相对子目录结构，并严厉拒绝 `..` / 保留设备名穿越。
+    let (nested_dir, nested_dest) =
+        resolve_upload_target_path("/@drop/0/100/200/@rel/project/src", "main.rs", fallback)
+            .expect("resolve nested drop dir");
+    assert_eq!(nested_dir, fallback.join("project").join("src"));
+    assert_eq!(
+        nested_dest,
+        fallback.join("project").join("src").join("main.rs")
+    );
+    assert!(
+        resolve_upload_target_path("/@drop/0/100/200/@rel/../escape", "demo.txt", fallback)
+            .is_err(),
+        "/@rel/ 相对子目录中的 `..` 路径穿越必须被拦截"
+    );
+    assert!(
+        resolve_upload_target_path("/incoming/@rel/CON/sub", "demo.txt", fallback).is_err(),
+        "/@rel/ 相对子目录中的 Windows 保留设备名必须被拦截"
+    );
     assert!(
         resolve_upload_target_path("../escape", "demo.txt", fallback).is_err(),
         "包含相对回溯组件的路径必须被拦截"

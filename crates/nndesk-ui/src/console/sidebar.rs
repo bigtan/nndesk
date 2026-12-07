@@ -141,6 +141,7 @@ pub fn render(
                         selected: view.active_nav == ConsoleNav::Settings,
                         show_badge: has_actionable_update,
                         tooltip: has_actionable_update.then_some("应用设置（发现新版本）"),
+                        bottom_gap: false,
                     },
                     theme,
                     cx.listener(|view, _, _, cx| view.toggle_settings_nav(cx)),
@@ -311,6 +312,7 @@ struct StaticNavItemSpec {
     selected: bool,
     show_badge: bool,
     tooltip: Option<&'static str>,
+    bottom_gap: bool,
 }
 
 /// 渲染固定功能导航项（如`全部设备`、`开始协助`、`收藏设备`）。
@@ -330,6 +332,7 @@ fn static_nav_item(
             selected,
             show_badge: false,
             tooltip: None,
+            bottom_gap: true,
         },
         theme,
         on_click,
@@ -346,7 +349,7 @@ fn render_static_nav_item(
         .id(spec.id)
         .relative()
         .h(theme.metrics.nav_item_height)
-        .mb(px(2.0))
+        .when(spec.bottom_gap, |item| item.mb(px(2.0)))
         .px(px(10.0))
         .rounded(theme.radius_ctrl)
         .flex()

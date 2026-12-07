@@ -51,7 +51,10 @@ impl TransferManager {
         );
     }
 
-    /// 异步启动一批拖放本地文件 64 KiB 流式上传，并携带可选的远端画布落点目标标记（如 `/@drop/0/32768/32768`）。
+    /// 异步启动一批拖放本地文件或文件夹 64 KiB 流式上传，并携带可选的远端画布落点目标标记（如 `/@drop/0/32768/32768`）。
+    ///
+    /// 设计原因：拖入文件夹时在本地安全递归展开普通文件（跳过符号链接防循环），
+    /// 并通过向后兼容的 `{base}/@rel/{rel_subpath}` 保留完整相对子目录层级，实现文件与文件夹“拖到哪放哪”。
     pub fn spawn_uploads_at(
         self: &Arc<Self>,
         runtime_handle: &tokio::runtime::Handle,
@@ -63,16 +66,51 @@ impl TransferManager {
     ) {
         let mgr = Arc::clone(self);
         runtime_handle.spawn(async move {
+            let base_marker = target_remote_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/incoming")
+                .trim_end_matches('/')
+                .to_owned();
             for local_path in local_paths {
-                mgr.run_single_upload(
-                    Arc::clone(&transport),
-                    device_id,
-                    endpoint_id.clone(),
-                    local_path,
-                    target_remote_dir.clone(),
-                    None,
-                )
-                .await;
+                let path = PathBuf::from(&local_path);
+                let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+                    warn!(path = %local_path, "读取待拖放上传本地路径元数据失败，已跳过");
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let expanded = collect_dropped_dir_files(&path).await;
+                    for (file_path, rel_dir) in expanded {
+                        let remote_target = if rel_dir.is_empty() {
+                            target_remote_dir.clone()
+                        } else {
+                            Some(format!("{base_marker}/@rel/{rel_dir}"))
+                        };
+                        mgr.run_single_upload(
+                            Arc::clone(&transport),
+                            device_id,
+                            endpoint_id.clone(),
+                            file_path.to_string_lossy().into_owned(),
+                            remote_target,
+                            None,
+                        )
+                        .await;
+                    }
+                } else if meta.is_file() {
+                    mgr.run_single_upload(
+                        Arc::clone(&transport),
+                        device_id,
+                        endpoint_id.clone(),
+                        local_path,
+                        target_remote_dir.clone(),
+                        None,
+                    )
+                    .await;
+                }
             }
         });
     }
@@ -457,4 +495,43 @@ impl TransferManager {
         }
         (initial_items, work_items)
     }
+}
+
+/// 递归收集拖入本地文件夹内的所有普通文件及以 `/` 分隔的相对目录路径（含顶层文件夹名，跳过符号链接防死循环）。
+async fn collect_dropped_dir_files(root_dir: &Path) -> Vec<(PathBuf, String)> {
+    let Some(root_name) = root_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let mut stack = vec![(root_dir.to_path_buf(), root_name)];
+    while let Some((cur_dir, cur_rel)) = stack.pop() {
+        let Ok(mut rd) = tokio::fs::read_dir(&cur_dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let entry_path = entry.path();
+            let Ok(ft) = entry.file_type().await else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if let Some(name) = entry.file_name().to_str()
+                    && !name.is_empty()
+                {
+                    stack.push((entry_path, format!("{cur_rel}/{name}")));
+                }
+            } else if ft.is_file() {
+                files.push((entry_path, cur_rel.clone()));
+            }
+        }
+    }
+    files
 }

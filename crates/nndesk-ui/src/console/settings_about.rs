@@ -109,7 +109,6 @@ pub(crate) fn render_about_tab(
                         })),
                 ),
         )
-        .child(about_meta_row("当前版本", version_tag, true, true, theme))
         .child(about_meta_row(
             "运行平台",
             platform_label,
@@ -121,13 +120,6 @@ pub(crate) fn render_about_tab(
             "开源协议",
             "GPL-3.0-or-later",
             true,
-            true,
-            theme,
-        ))
-        .child(about_meta_row(
-            "安全校验",
-            "Ed25519 签名清单 · SHA-256 完整性校验",
-            false,
             false,
             theme,
         ));
