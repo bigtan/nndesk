@@ -92,6 +92,7 @@ pub struct RunningHostSession {
     audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
     control_state: Arc<SessionControlState>,
     mic_passthrough_enabled: Arc<AtomicBool>,
+    voice_intercom_enabled: Arc<AtomicBool>,
     mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -112,6 +113,7 @@ impl RunningHostSession {
     pub async fn shutdown(self, deadline: ShutdownDeadline) {
         self.cancel.cancel();
         let was_mic = self.mic_passthrough_enabled.swap(false, Ordering::SeqCst);
+        self.voice_intercom_enabled.store(false, Ordering::SeqCst);
         *self
             .mic_player
             .lock()
@@ -322,6 +324,7 @@ pub async fn spawn_session_pumps(
     let audio_notify = Arc::new(Notify::new());
     let control_state = Arc::new(SessionControlState::new(deps.prefer_hardware_encoder));
     let mic_passthrough_enabled = Arc::new(AtomicBool::new(false));
+    let voice_intercom_enabled = Arc::new(AtomicBool::new(false));
     let mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>> = Arc::new(Mutex::new(None));
     let active_enc_cfg = Arc::new(Mutex::new(enc_cfg));
     let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
@@ -379,6 +382,7 @@ pub async fn spawn_session_pumps(
         selected_input_device,
         audio_notify: Arc::clone(&audio_notify),
         mic_passthrough_enabled: Arc::clone(&mic_passthrough_enabled),
+        voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
         mic_player: Arc::clone(&mic_player),
         control_state: Arc::clone(&control_state),
         system_control: deps.system_control.clone(),
@@ -415,6 +419,7 @@ pub async fn spawn_session_pumps(
         Arc::clone(&injector),
         Arc::clone(&media_runner),
         Arc::clone(&mic_passthrough_enabled),
+        Arc::clone(&voice_intercom_enabled),
         Arc::clone(&mic_player),
         record.granted_mode,
         session_cancel.clone(),
@@ -461,6 +466,7 @@ pub async fn spawn_session_pumps(
         audio_endpoint: deps.audio_endpoint.clone(),
         control_state,
         mic_passthrough_enabled,
+        voice_intercom_enabled,
         mic_player,
         tasks,
     })

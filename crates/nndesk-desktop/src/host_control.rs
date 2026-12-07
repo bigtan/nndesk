@@ -8,6 +8,7 @@ mod guard_ops;
 pub(crate) mod media_ops;
 
 pub use guard_ops::HostPowerSessionGuard;
+pub use media_ops::open_paired_virtual_mic_with;
 use guard_ops::try_intercept_blocking_display_msg;
 pub(crate) use guard_ops::{
     build_clamped_stream_profile, enforce_software_codec_clamp, restore_power_guard_bounded,
@@ -43,7 +44,8 @@ use tracing::debug;
 
 use media_ops::{
     spawn_hardware_codec_toggle_op, spawn_hot_profile_update_op, spawn_mic_passthrough_op,
-    spawn_subscribe_display_op, spawn_unsubscribe_display_op,
+    spawn_rebind_virtual_mic_op, spawn_subscribe_display_op, spawn_unsubscribe_display_op,
+    spawn_voice_intercom_op,
 };
 
 use crate::{
@@ -79,6 +81,7 @@ pub(crate) struct ControlRxArgs {
     pub audio_rebind_notify: Arc<Notify>,
     pub clipboard_sync: Arc<AtomicBool>,
     pub mic_passthrough_enabled: Arc<AtomicBool>,
+    pub voice_intercom_enabled: Arc<AtomicBool>,
     pub mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
     pub peer_capabilities: CodecCapabilities,
     pub session_id: SessionId,
@@ -111,6 +114,7 @@ pub(crate) struct ControlRxContext {
     pub audio_rebind_notify: Arc<Notify>,
     pub clipboard_sync: Arc<AtomicBool>,
     pub mic_passthrough_enabled: Arc<AtomicBool>,
+    pub voice_intercom_enabled: Arc<AtomicBool>,
     pub mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
     pub peer_capabilities: CodecCapabilities,
     pub session_id: SessionId,
@@ -119,6 +123,7 @@ pub(crate) struct ControlRxContext {
     pub cancel_ctrl: CancellationToken,
     pub display_op_lock: AsyncMutex<()>,
     pub runner_op_lock: AsyncMutex<()>,
+    pub voice_op_lock: AsyncMutex<()>,
 }
 
 impl From<ControlRxArgs> for ControlRxContext {
@@ -152,6 +157,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             audio_rebind_notify: args.audio_rebind_notify,
             clipboard_sync: args.clipboard_sync,
             mic_passthrough_enabled: args.mic_passthrough_enabled,
+            voice_intercom_enabled: args.voice_intercom_enabled,
             mic_player: args.mic_player,
             peer_capabilities: args.peer_capabilities,
             session_id: args.session_id,
@@ -160,6 +166,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             cancel_ctrl: args.cancel_ctrl,
             display_op_lock: AsyncMutex::new(()),
             runner_op_lock: AsyncMutex::new(()),
+            voice_op_lock: AsyncMutex::new(()),
         }
     }
 }
@@ -225,6 +232,7 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
         }
 
         let was_mic_active = ctx.mic_passthrough_enabled.swap(false, Ordering::SeqCst);
+        ctx.voice_intercom_enabled.store(false, Ordering::SeqCst);
         *ctx.mic_player.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if was_mic_active && let Some(ref ep) = ctx.deps.audio_endpoint {
             let _ = ep.restore_original_default_mic();
@@ -263,6 +271,7 @@ fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemControlKind> {
         ControlMessage::RestoreDisplays => Some(SystemControlKind::RestoreDisplays),
         ControlMessage::PowerAction(action) => Some(SystemControlKind::PowerAction(*action)),
         ControlMessage::SetMicPassthrough { .. } => Some(SystemControlKind::MicPassthrough),
+        ControlMessage::SetVoiceIntercom { .. } => Some(SystemControlKind::VoiceIntercom),
         ControlMessage::SetDisplayMode { .. } => Some(SystemControlKind::DisplayMode),
         ControlMessage::SetDisplayScale { .. } | ControlMessage::SetDisplayDpiScale { .. } => {
             Some(SystemControlKind::DisplayScale)
@@ -354,10 +363,10 @@ fn dispatch_authorized_side_effects(ctx: &Arc<ControlRxContext>, msg: ControlMes
             *ctx.selected_input_device
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = device_id.clone();
-            if ctx.mic_passthrough_enabled.load(Ordering::Relaxed)
-                && let Some(ref ep) = ctx.deps.audio_endpoint
+            if ctx.mic_passthrough_enabled.load(Ordering::SeqCst)
+                && !ctx.voice_intercom_enabled.load(Ordering::SeqCst)
             {
-                let _ = ep.activate_virtual_mic_as_default(device_id.as_deref());
+                spawn_rebind_virtual_mic_op(Arc::clone(ctx), device_id);
             }
         }
         ControlMessage::SetHardwareCodec { enabled } if !ctx.video_free => {
@@ -367,6 +376,11 @@ fn dispatch_authorized_side_effects(ctx: &Arc<ControlRxContext>, msg: ControlMes
             if ctx.granted_mode == AccessMode::FullControl =>
         {
             spawn_mic_passthrough_op(Arc::clone(ctx), enabled);
+        }
+        ControlMessage::SetVoiceIntercom { enabled }
+            if ctx.granted_mode == AccessMode::FullControl =>
+        {
+            spawn_voice_intercom_op(Arc::clone(ctx), enabled);
         }
         ControlMessage::ClipboardUpdate(payload)
             if ctx.granted_mode == AccessMode::FullControl

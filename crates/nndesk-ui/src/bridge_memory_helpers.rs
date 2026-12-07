@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 use super::{
     AccountSessionSnapshot, InMemoryUiBridge, IncomingControllerSession, InstalledAppDescriptor,
-    LocalNodeStatus, PortForwardRuleView, SessionLaunchRequest, TransferProgressItem,
-    UiExtraPreferences, ext,
+    LocalNodeStatus, PeripheralDriverSnapshot, PortForwardRuleView, SessionLaunchRequest,
+    TransferProgressItem, UiExtraPreferences, ext,
 };
 use crate::bridge::RemoteFsEntry;
 
@@ -52,6 +52,8 @@ pub(crate) struct InMemoryBridgeState {
     pub(crate) local_hostname: String,
     pub(crate) local_fs: HashMap<String, Vec<RemoteFsEntry>>,
     pub(crate) remote_fs: HashMap<String, Vec<RemoteFsEntry>>,
+    pub(crate) peripheral_drivers: PeripheralDriverSnapshot,
+    pub(crate) opened_driver_urls: Vec<String>,
 }
 
 impl InMemoryUiBridge {
@@ -97,6 +99,8 @@ impl InMemoryUiBridge {
                 local_hostname: "NNDesk-Local-PC".to_owned(),
                 local_fs: ext::fs::default_local_fs(),
                 remote_fs: ext::fs::default_remote_fs(),
+                peripheral_drivers: PeripheralDriverSnapshot::default(),
+                opened_driver_urls: Vec::new(),
             }),
         }
     }
@@ -247,6 +251,21 @@ impl InMemoryUiBridge {
         self.state
             .lock()
             .map(|g| g.launched_quick_apps.clone())
+            .unwrap_or_default()
+    }
+
+    /// 注入本机虚拟外设驱动快照，供测试验证设置页「虚拟外设与驱动」状态展示与动作触发闭环。
+    pub fn set_peripheral_driver_snapshot(&self, snapshot: PeripheralDriverSnapshot) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.peripheral_drivers = snapshot;
+        }
+    }
+
+    /// 返回测试期间通过 `open_external_driver_url` 请求打开的全部外部驱动 URL 记录。
+    pub fn opened_driver_urls(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|g| g.opened_driver_urls.clone())
             .unwrap_or_default()
     }
 

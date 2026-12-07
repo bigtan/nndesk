@@ -95,18 +95,46 @@ impl SystemControlAckTracker {
                 if ack.accepted {
                     let committed = target.unwrap_or(!self.mic_passthrough_enabled);
                     self.mic_passthrough_enabled = committed;
+                    if committed {
+                        self.voice_intercom_enabled = false;
+                        self.pending_voice_intercom = None;
+                    }
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if committed {
-                            "麦克风透传已开启".to_owned()
+                            "虚拟麦克风已开启".to_owned()
                         } else {
-                            "麦克风透传已关闭".to_owned()
+                            "虚拟麦克风已关闭".to_owned()
                         }
                     });
                     AckOutcome::simple(BannerTone::Success, msg)
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("麦克风透传切换失败：{d}"))
-                        .unwrap_or_else(|| "被控端不支持或拒绝麦克风透传".to_owned());
+                        .map(|d| format!("虚拟麦克风切换失败：{d}"))
+                        .unwrap_or_else(|| "被控端未配置虚拟声卡或拒绝开启虚拟麦克风".to_owned());
+                    AckOutcome::simple(BannerTone::Error, msg)
+                }
+            }
+            SystemControlKind::VoiceIntercom => {
+                let target = self.pending_voice_intercom.take().map(|op| op.target);
+                if ack.accepted {
+                    let committed = target.unwrap_or(!self.voice_intercom_enabled);
+                    self.voice_intercom_enabled = committed;
+                    if committed {
+                        self.mic_passthrough_enabled = false;
+                        self.pending_mic_passthrough = None;
+                    }
+                    let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
+                        if committed {
+                            "语音对讲已开启".to_owned()
+                        } else {
+                            "语音对讲已关闭".to_owned()
+                        }
+                    });
+                    AckOutcome::simple(BannerTone::Success, msg)
+                } else {
+                    let msg = custom_detail
+                        .map(|d| format!("语音对讲切换失败：{d}"))
+                        .unwrap_or_else(|| "被控端不支持或拒绝开启语音对讲".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }

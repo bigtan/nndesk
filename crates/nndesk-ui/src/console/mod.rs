@@ -21,8 +21,8 @@ use nndesk_domain::{Device, DeviceId, TransferId};
 use crate::{
     bridge::{
         AccountSessionSnapshot, IncomingControllerSession, InstalledAppDescriptor, LocalNodeStatus,
-        PortForwardRuleView, TransferProgressItem, UiAppBridge, UiExtraPreferences,
-        UpdateStatusSnapshot,
+        PeripheralDriverSnapshot, PortForwardRuleView, TransferProgressItem, UiAppBridge,
+        UiExtraPreferences, UpdateStatusSnapshot,
     },
     theme::apply_theme_preference,
 };
@@ -44,6 +44,7 @@ pub mod quick_assist;
 mod quick_assist_lan;
 pub mod quick_assist_local;
 mod render;
+pub mod settings_drivers;
 mod settings_tabs;
 mod settings_update;
 pub mod settings_view;
@@ -110,6 +111,8 @@ pub struct MainConsoleView {
     pub(crate) port_forward_rules: Vec<PortForwardRuleView>,
     pub(crate) account_snapshot: AccountSessionSnapshot,
     pub(crate) update_status: UpdateStatusSnapshot,
+    pub(crate) peripheral_drivers: PeripheralDriverSnapshot,
+    pub(crate) peripheral_driver_busy: Option<String>,
     pub(crate) account_register_mode: bool,
     pub(crate) account_busy: AccountBusyState,
     pub(crate) account_error: Option<String>,
@@ -192,6 +195,7 @@ impl MainConsoleView {
         let settings = bridge.settings();
         let account_snapshot = bridge.account_snapshot();
         let update_status = bridge.update_status();
+        let peripheral_drivers = bridge.peripheral_driver_snapshot();
         let ui_prefs = bridge.ui_preferences();
         let committed_revision = settings.revision;
 
@@ -407,6 +411,8 @@ impl MainConsoleView {
             port_forward_rules,
             account_snapshot,
             update_status,
+            peripheral_drivers,
+            peripheral_driver_busy: None,
             account_register_mode: false,
             account_busy: AccountBusyState::Idle,
             account_error: None,

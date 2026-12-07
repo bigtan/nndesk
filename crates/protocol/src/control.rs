@@ -82,8 +82,12 @@ pub struct HostPlatformCapabilities {
     pub supports_ctrl_alt_del: bool,
     pub supports_system_audio: bool,
     pub supports_clipboard: bool,
+    /// 仅代表被控端具备成对可用的虚拟麦克风渲染与录音端点，支持虚拟麦克风直通注入（不包含物理扬声器公放）。
     #[serde(default)]
     pub supports_mic_passthrough: bool,
+    /// 代表被控端具备可用的扬声器播放端点，支持通过被控端扬声器进行语音对讲。
+    #[serde(default)]
+    pub supports_voice_intercom: bool,
     #[serde(default)]
     pub supports_display_mode_switch: bool,
     #[serde(default)]
@@ -283,6 +287,8 @@ pub enum SystemControlKind {
     ColorFormatMutualExclusion,
     LaunchApp,
     HardwareCodec,
+    /// 切换被控端物理/默认扬声器语音对讲（与虚拟麦克风直通互斥）。
+    VoiceIntercom,
 }
 
 /// Plane 0 可靠控制消息枚举，使用 4 字节大端长度前缀 + `postcard` 编码。
@@ -378,6 +384,7 @@ pub enum ControlMessage {
     SetRestoreHostAudio {
         restore_on_disconnect: bool,
     },
+    /// 切换主控端本地麦克风向被控端成对虚拟声卡的直通注入（无虚拟声卡时拒绝，不降级公放）。
     SetMicPassthrough {
         enabled: bool,
     },
@@ -431,6 +438,10 @@ pub enum ControlMessage {
         name: String,
         executable_path: String,
         args: Vec<String>,
+    },
+    /// 切换主控端通过被控端扬声器实时发声的显式语音对讲通道（与 `SetMicPassthrough` 互斥）。
+    SetVoiceIntercom {
+        enabled: bool,
     },
 }
 

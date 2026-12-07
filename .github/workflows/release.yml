@@ -208,14 +208,49 @@ jobs:
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          VDD_DRIVER_URL: ${{ vars.NNDESK_VDD_DRIVER_URL }}
+          VDD_DRIVER_SHA256: ${{ vars.NNDESK_VDD_DRIVER_SHA256 }}
         run: |
-          pwsh -NoProfile -File scripts/package-windows-installer.ps1 `
-            -Version $env:RELEASE_VERSION `
-            -Target ${{ matrix.target }} `
-            -OutputDirectory dist
+          $ErrorActionPreference = 'Stop'
+          $packageArgs = @(
+            '-NoProfile',
+            '-File', 'scripts/package-windows-installer.ps1',
+            '-Version', $env:RELEASE_VERSION,
+            '-Target', '${{ matrix.target }}',
+            '-OutputDirectory', 'dist'
+          )
+
+          $hasUrl = -not [string]::IsNullOrWhiteSpace($env:VDD_DRIVER_URL)
+          $hasSha = -not [string]::IsNullOrWhiteSpace($env:VDD_DRIVER_SHA256)
+          if ($hasUrl -xor $hasSha) {
+            throw 'NNDESK_VDD_DRIVER_URL and NNDESK_VDD_DRIVER_SHA256 must both be configured together so external drivers are always SHA-256 verified.'
+          }
+          if ($hasUrl -and $hasSha) {
+            $driverUrl = $env:VDD_DRIVER_URL.Trim()
+            if (-not $driverUrl.StartsWith('https://', [StringComparison]::OrdinalIgnoreCase)) {
+              throw "NNDESK_VDD_DRIVER_URL must use HTTPS: $driverUrl"
+            }
+            $driverZip = Join-Path $env:RUNNER_TEMP 'mttvdd-driver.zip'
+            $driverExtractDir = Join-Path $env:RUNNER_TEMP 'mttvdd-driver'
+            Invoke-WebRequest -Uri $driverUrl -OutFile $driverZip
+            $actualSha = (Get-FileHash -LiteralPath $driverZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expectedSha = $env:VDD_DRIVER_SHA256.Trim().ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+              throw "Pinned VDD driver archive SHA-256 mismatch: expected=$expectedSha, actual=$actualSha"
+            }
+            if (Test-Path -LiteralPath $driverExtractDir) {
+              Remove-Item -LiteralPath $driverExtractDir -Recurse -Force
+            }
+            Expand-Archive -LiteralPath $driverZip -DestinationPath $driverExtractDir -Force
+            $packageArgs += @('-DriverSourceDir', $driverExtractDir)
+          }
+
+          pwsh @packageArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -NoProfile -File scripts/smoke-windows-installer.ps1 `
             -Installer "dist/nnDesk-v$env:RELEASE_VERSION-windows-x86_64-setup.exe" `
             -ExpectedVersion $env:RELEASE_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package and smoke-test macOS DMG and updater archive
         if: matrix.platform == 'macos-aarch64'

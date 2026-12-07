@@ -46,12 +46,13 @@ use nndesk_infrastructure::{
     SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort, TomlSettingsStore,
     UdpWakeOnLanPort, UnattendedPasswordStore, create_audio_endpoint_port,
     create_host_power_control, create_permission_checker, create_persistent_terminal_port,
-    create_sleep_inhibitor, virtual_display_state_path,
+    create_sleep_inhibitor, probe_driver_health, virtual_display_state_path,
 };
 use nndesk_media::{
     CaptureFactory, CodecProbeReport, has_audio_capture_endpoint, has_audio_playback_endpoint,
-    probe_local_codecs, probe_virtual_mic_render_device,
+    has_paired_virtual_mic_endpoint, probe_local_codecs,
 };
+use nndesk_ui::PeripheralDriverSnapshot;
 use nndesk_transport::{
     EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
 };
@@ -126,6 +127,7 @@ pub struct DesktopRuntime {
     pub(crate) current_pin: Arc<Mutex<String>>,
     pub(crate) pin_watchdog_cancel: CancellationToken,
     pub(super) cached_settings: Arc<Mutex<AppSettings>>,
+    pub(crate) cached_peripheral_drivers: Mutex<PeripheralDriverSnapshot>,
     pub(crate) cached_devices: RwLock<Vec<Device>>,
     pub(crate) devices_refreshed_at: Mutex<Instant>,
     pub(crate) port_forward_owners: Mutex<HashMap<Uuid, DeviceId>>,
@@ -302,9 +304,9 @@ impl DesktopRuntime {
         )?);
         let mut platform_caps = power_control.capabilities();
         platform_caps.supports_system_audio = has_audio_capture_endpoint();
-        // 支持虚拟声卡直通与无虚拟声卡时的物理扬声器语音对讲兜底回传。
-        platform_caps.supports_mic_passthrough =
-            probe_virtual_mic_render_device().is_some() || has_audio_playback_endpoint();
+        // 严格拆分同家族成对虚拟声卡直通能力与物理扬声器语音对讲能力，禁止以物理音箱冒充虚拟麦。
+        platform_caps.supports_mic_passthrough = has_paired_virtual_mic_endpoint();
+        platform_caps.supports_voice_intercom = has_audio_playback_endpoint();
         platform_caps.supports_clipboard = true;
         platform_caps.supports_remote_terminal = true;
         if platform_caps.missing_permissions.is_empty() {
@@ -419,6 +421,11 @@ impl DesktopRuntime {
         );
         update_manager.run_startup_maintenance(!loopback_only);
 
+        let initial_peripheral_drivers = tokio::task::spawn_blocking(probe_driver_health)
+            .await
+            .map(|report| crate::ui_bridge::map_driver_health_to_snapshot(&report))
+            .unwrap_or_default();
+
         let rt = Arc::new(Self {
             layout,
             runtime_handle,
@@ -453,6 +460,7 @@ impl DesktopRuntime {
             current_pin,
             pin_watchdog_cancel,
             cached_settings,
+            cached_peripheral_drivers: Mutex::new(initial_peripheral_drivers),
             cached_devices: RwLock::new(Vec::new()),
             devices_refreshed_at: Mutex::new(Instant::now()),
             port_forward_owners: Mutex::new(pf_owners),

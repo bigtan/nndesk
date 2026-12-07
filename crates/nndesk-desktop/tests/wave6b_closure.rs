@@ -81,10 +81,14 @@ async fn disconnect_with_auto_lock_orders_lock_before_guard_release_and_honest_a
     assert_eq!(snap.phase, SessionPhase::Streaming);
 
     let bridge = DesktopSessionBridge::new(Arc::clone(&viewer));
-    // 诚实能力边界：麦克风反向通道未协商时必须报错；主控端静音可真实切换
+    // 诚实能力边界：虚拟麦克风与语音对讲通道未声明时均必须诚实拦截报错；主控端静音可真实切换
     assert!(
         bridge.set_mic_passthrough(true).is_err(),
-        "缺少反向麦克风通道时不得伪造成功"
+        "缺少成对虚拟声卡时不得伪造虚拟麦克风成功"
+    );
+    assert!(
+        bridge.set_voice_intercom(true).is_err(),
+        "缺少扬声器对讲能力声明时不得伪造语音对讲成功"
     );
     bridge.set_host_muted(true).expect("mute host playback");
     assert!(viewer.is_host_muted());
@@ -458,3 +462,74 @@ async fn disconnect_cancels_in_flight_connect_immediately_without_waiting_dial_t
 
 #[path = "suites/wave6b_profile_and_retry.rs"]
 mod wave6b_profile_and_retry;
+
+/// 验证被控端仅有扬声器对讲能力（无成对虚拟声卡）时：虚拟麦克风被诚实拦截，语音对讲可正常下发且不与虚拟麦克风混淆。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_intercom_and_virtual_mic_capabilities_are_independent() {
+    let temp = TempDir::new().expect("temp");
+    let harness = setup_real_host(temp.path().join("downloads"), AccessPolicy::default()).await;
+    let mut caps = harness.host_orch.platform_capabilities();
+    caps.supports_mic_passthrough = false;
+    caps.supports_voice_intercom = true;
+    harness.host_orch.set_platform_capabilities(caps);
+
+    let host_addr = harness.host_ep.local_peer_address().expect("host addr");
+    let viewer = LiveViewerSession::create(ViewerSessionInit {
+        device_name: "voice-split-host".to_owned(),
+        runtime: tokio::runtime::Handle::current(),
+        endpoint: Arc::clone(&harness.viewer_ep) as Arc<dyn TransportEndpoint>,
+        request: ViewerConnectRequest {
+            target: host_addr,
+            device_id: None,
+            access_mode: AccessMode::FullControl,
+            profile: StreamProfile::balanced(),
+            auth_method: AuthMethod::TemporaryPin,
+            credential: harness.pin.as_bytes().to_vec(),
+            capabilities: h264_software_caps(),
+            client_name: "voice-split-viewer".to_owned(),
+            client_os: current_device_os(),
+        },
+        file_transfer: Arc::new(FileTransferService::new()),
+        clipboard: None,
+        diagnostics_dir: temp.path().to_path_buf(),
+        prefer_hardware_decoder: false,
+        enable_audio_playback: false,
+    })
+    .expect("create viewer");
+    let snap = viewer
+        .connect_and_start(ShutdownDeadline::from_timeout(Duration::from_secs(8)))
+        .await
+        .expect("connect");
+    assert_eq!(snap.phase, SessionPhase::Streaming);
+    let remote_caps = snap
+        .remote_capabilities
+        .as_ref()
+        .expect("remote capabilities");
+    assert!(!remote_caps.supports_mic_passthrough);
+    assert!(remote_caps.supports_voice_intercom);
+
+    let bridge = DesktopSessionBridge::new(Arc::clone(&viewer));
+    // 虚拟麦克风必须因缺少成对虚拟声卡被拦截
+    let mic_err = bridge
+        .set_mic_passthrough(true)
+        .expect_err("无成对虚拟声卡时必须拒绝虚拟麦克风");
+    assert!(
+        mic_err.contains("虚拟声卡") || mic_err.contains("虚拟外设与驱动"),
+        "错误文案应明确引导配置虚拟声卡：{mic_err}"
+    );
+    // 语音对讲具备独立能力位，可成功派发开启与关闭指令
+    bridge
+        .set_voice_intercom(true)
+        .expect("具备 supports_voice_intercom 时应允许发起语音对讲");
+    bridge
+        .set_voice_intercom(false)
+        .expect("应允许关闭语音对讲");
+
+    let _ = viewer
+        .disconnect_and_stop("done", ShutdownDeadline::from_timeout(Duration::from_secs(3)))
+        .await;
+    let _ = harness
+        .host_service
+        .shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(3)))
+        .await;
+}

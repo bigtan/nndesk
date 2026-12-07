@@ -14,9 +14,10 @@ use nndesk_application::{
 };
 use nndesk_infrastructure::{
     DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot,
-    InfraError, SystemVirtualDisplayPort, VirtualDisplayDriverBackend, VirtualDisplayDriverKind,
-    classify_virtual_driver, compute_primary_switch_shifts, probe_from_adapters,
-    select_best_display_mode, virtual_display_state_path,
+    InfraError, OnlineIddInterfaces, SystemVirtualDisplayPort, VirtualDisplayDriverBackend,
+    VirtualDisplayDriverKind, classify_virtual_driver, compute_primary_switch_shifts,
+    evaluate_virtual_display_capability, probe_from_adapters, select_best_display_mode,
+    virtual_display_state_path,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -177,8 +178,16 @@ fn virtual_display_classifier_identifies_known_drivers() {
         Some(VirtualDisplayDriverKind::IddSampleOrMttVdd)
     );
     assert_eq!(
-        classify_virtual_driver("SudoMaker Virtual Display", "ROOT\\SUDOMAKER"),
+        classify_virtual_driver("MttVDD Virtual Display", "ROOT\\MTTVDD\\0000"),
         Some(VirtualDisplayDriverKind::IddSampleOrMttVdd)
+    );
+    assert_eq!(
+        classify_virtual_driver("SudoMaker Virtual Display", "ROOT\\SUDOMAKER"),
+        Some(VirtualDisplayDriverKind::SudoVda)
+    );
+    assert_eq!(
+        classify_virtual_driver("SudoVDA Virtual Display Adapter", "ROOT\\SUDOVDA\\0000"),
+        Some(VirtualDisplayDriverKind::SudoVda)
     );
     assert_eq!(
         classify_virtual_driver("Parsec Virtual Display Adapter", "ROOT\\PARSEC"),
@@ -664,5 +673,63 @@ fn virtual_display_restore_all_clears_baseline_after_handles_drained_on_topology
             .len(),
         1
     );
+    Ok(())
+}
+
+/// 根因回归：卸载驱动后磁盘即使残留 `vdd_settings.xml`，只要在线管道与 PnP 接口均离线且无可用虚拟显示适配器，
+/// `evaluate_virtual_display_capability` 必须返回 `false`（杜绝能力误报）；一旦 SudoVDA 或 MttVDD 真实在线则返回 `true`。
+#[test]
+fn virtual_display_capability_never_false_positives_on_stale_xml_without_online_interface()
+-> TestResult {
+    let dir = tempfile::tempdir()?;
+    let stale_xml = dir.path().join("vdd_settings.xml");
+    std::fs::write(&stale_xml, "<vdd_settings><monitors><count>1</count></monitors></vdd_settings>")?;
+    assert!(stale_xml.exists());
+
+    let physical_only = vec![DisplayAdapterInfo {
+        device_name: "\\\\.\\DISPLAY1".to_owned(),
+        device_string: "NVIDIA GeForce RTX 5080".to_owned(),
+        device_id: "PCI\\VEN_10DE".to_owned(),
+        active: true,
+        primary: true,
+        mirroring_driver: false,
+        detected_virtual_driver: None,
+    }];
+
+    // 无任何在线管道/PnP 接口且仅有物理显卡时，必须判定为 false
+    let offline = OnlineIddInterfaces::default();
+    assert!(!offline.has_any_connectable());
+    assert!(!evaluate_virtual_display_capability(
+        offline,
+        &physical_only,
+        |adapter| adapter.active
+    ));
+
+    // SudoVDA PnP 设备接口真实在线时应判定为 true
+    let sudo_online = OnlineIddInterfaces {
+        sudo_vda_online: true,
+        ..Default::default()
+    };
+    assert!(sudo_online.has_any_connectable());
+    assert_eq!(
+        sudo_online.primary_driver_label(),
+        Some("SudoVDA Virtual Display (SudoMaker)")
+    );
+    assert!(evaluate_virtual_display_capability(
+        sudo_online,
+        &physical_only,
+        |adapter| adapter.active
+    ));
+
+    // MttVDD 真实命名管道在线时应判定为 true
+    let mtt_online = OnlineIddInterfaces {
+        mtt_vdd_pipe_online: true,
+        ..Default::default()
+    };
+    assert!(evaluate_virtual_display_capability(
+        mtt_online,
+        &physical_only,
+        |adapter| adapter.active
+    ));
     Ok(())
 }

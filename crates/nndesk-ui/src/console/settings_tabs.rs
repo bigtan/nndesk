@@ -525,8 +525,8 @@ fn mac_modifier_row(
 
 /// 渲染标准设置项双列行（左侧主副标题 + 右侧控件）。
 pub(crate) fn setting_row(
-    title: &'static str,
-    description: &'static str,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
     border_bottom: bool,
     theme: ThemeTokens,
     control: AnyElement,
@@ -551,13 +551,13 @@ pub(crate) fn setting_row(
                         .text_size(theme.text_sm)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child(title),
+                        .child(title.into()),
                 )
                 .child(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child(description),
+                        .child(description.into()),
                 ),
         )
         .child(div().flex_shrink_0().child(control))

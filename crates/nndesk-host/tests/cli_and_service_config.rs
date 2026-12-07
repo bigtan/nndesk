@@ -15,7 +15,7 @@ use nndesk_application::{
     AppError,
     ports::media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
 };
-use nndesk_host::{HostRunMode, VirtualDisplayRestoreGuard, parse_cli_args};
+use nndesk_host::{HostRunMode, VirtualDisplayRestoreGuard, format_usage, parse_cli_args};
 use nndesk_infrastructure::{
     DesktopKind, NNDESK_SERVICE_NAME, WINDOWS_DEFAULT_DESKTOP, WINDOWS_WINLOGON_DESKTOP,
     WindowsServiceConfig, build_worker_command_line, query_host_session_snapshot,
@@ -100,6 +100,32 @@ fn cli_parses_all_supported_host_modes() -> TestResult {
 
     let help = parse_cli_args(["--help"])?;
     assert_eq!(help.mode, HostRunMode::ShowHelp);
+
+    let setup_vdd_default = parse_cli_args(["--setup-vdd"])?;
+    assert_eq!(
+        setup_vdd_default.mode,
+        HostRunMode::SetupVdd { driver_dir: None }
+    );
+
+    let setup_vdd_custom = parse_cli_args(["--setup-vdd", "--driver-dir", "C:/nnDesk/drivers/vdd"])?;
+    assert_eq!(
+        setup_vdd_custom.mode,
+        HostRunMode::SetupVdd {
+            driver_dir: Some(PathBuf::from("C:/nnDesk/drivers/vdd")),
+        }
+    );
+
+    let uninstall_vdd = parse_cli_args(["--uninstall-vdd"])?;
+    assert_eq!(uninstall_vdd.mode, HostRunMode::UninstallVdd);
+
+    let setup_steam = parse_cli_args(["--setup-steam-audio"])?;
+    assert_eq!(setup_steam.mode, HostRunMode::SetupSteamAudio);
+
+    let usage = format_usage();
+    assert!(usage.contains("--setup-vdd"));
+    assert!(usage.contains("--uninstall-vdd"));
+    assert!(usage.contains("--setup-steam-audio"));
+    assert!(usage.contains("--driver-dir"));
     Ok(())
 }
 
@@ -108,6 +134,15 @@ fn cli_parses_all_supported_host_modes() -> TestResult {
 fn cli_rejects_mutually_exclusive_and_invalid_arguments() {
     assert!(parse_cli_args(["--run-console", "--run-service"]).is_err());
     assert!(parse_cli_args(["--install-service", "--uninstall-service"]).is_err());
+    assert!(parse_cli_args(["--setup-vdd", "--uninstall-vdd"]).is_err());
+    assert!(parse_cli_args(["--setup-vdd", "--setup-steam-audio"]).is_err());
+    assert!(parse_cli_args(["--uninstall-vdd", "--setup-steam-audio"]).is_err());
+    assert!(parse_cli_args(["--run-console", "--setup-vdd"]).is_err());
+    assert!(parse_cli_args(["--run-console", "--driver-dir", "C:/vdd"]).is_err());
+    assert!(parse_cli_args(["--setup-steam-audio", "--driver-dir", "C:/vdd"]).is_err());
+    assert!(parse_cli_args(["--setup-vdd", "--driver-dir"]).is_err());
+    assert!(parse_cli_args(["--setup-vdd", "--driver-dir", "   "]).is_err());
+    assert!(parse_cli_args(["--setup-vdd", "--session-id", "1"]).is_err());
     assert!(parse_cli_args(["--run-console", "--session-id", "1"]).is_err());
     assert!(parse_cli_args(["--worker", "--session-id", "abc"]).is_err());
     assert!(parse_cli_args(["--unknown-flag"]).is_err());

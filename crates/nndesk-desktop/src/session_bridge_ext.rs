@@ -59,7 +59,7 @@ impl DesktopSessionBridge {
         Ok(())
     }
 
-    /// 切换主控端本地麦克风向被控端反向透传（远端未声明 `supports_mic_passthrough` 时诚实拦截报错，禁止伪造成功）。
+    /// 切换主控端本地麦克风向被控端虚拟声卡直通（远端未声明 `supports_mic_passthrough` 时诚实拦截报错，绝不误走公放）。
     pub(super) fn set_mic_passthrough_impl(&self, enabled: bool) -> Result<(), String> {
         let transport = self
             .session
@@ -73,11 +73,15 @@ impl DesktopSessionBridge {
                 .as_ref()
                 .is_none_or(|caps| !caps.supports_mic_passthrough)
         {
-            return Err("远端被控主机未声明支持反向麦克风或语音对讲通道".to_owned());
+            return Err(
+                "被控端未配置成对虚拟声卡，可在被控端「设置 → 常规 → 虚拟外设与驱动」配置后开启虚拟麦克风"
+                    .to_owned(),
+            );
         }
         self.session.set_mic_requested(enabled);
         if !enabled {
-            self.session.stop_mic_capture_stream();
+            self.session.mic_passthrough.store(false, Ordering::Release);
+            self.session.stop_mic_capture_if_idle();
         }
         let session = Arc::clone(&self.session);
         self.session.runtime.spawn(async move {
@@ -87,10 +91,53 @@ impl DesktopSessionBridge {
             {
                 if enabled {
                     session.set_mic_requested(false);
-                    session.stop_mic_capture_stream();
+                    session.stop_mic_capture_if_idle();
                 }
                 session.push_system_control_ack(SystemControlAck {
                     action: SystemControlKind::MicPassthrough,
+                    accepted: false,
+                    detail: Some(format!("指令发送失败：{err}")),
+                });
+            }
+        });
+        Ok(())
+    }
+
+    /// 切换主控端向被控端物理扬声器实时外放的语音对讲通道（远端未声明 `supports_voice_intercom` 时诚实拦截）。
+    ///
+    /// 防呆约束：仅在虚拟麦克风与语音对讲两路都关闭时停止本机麦克风采集推流，防止互斥切换时误断流。
+    pub(super) fn set_voice_intercom_impl(&self, enabled: bool) -> Result<(), String> {
+        let transport = self
+            .session
+            .active_transport()
+            .ok_or_else(|| "当前会话尚未建立连接".to_owned())?;
+        if enabled
+            && self
+                .session
+                .snapshot()
+                .remote_capabilities
+                .as_ref()
+                .is_none_or(|caps| !caps.supports_voice_intercom)
+        {
+            return Err("远端被控主机未声明支持扬声器语音对讲通道".to_owned());
+        }
+        self.session.set_voice_intercom_requested(enabled);
+        if !enabled {
+            self.session.voice_intercom.store(false, Ordering::Release);
+            self.session.stop_mic_capture_if_idle();
+        }
+        let session = Arc::clone(&self.session);
+        self.session.runtime.spawn(async move {
+            if let Err(err) = transport
+                .send_control(&ControlMessage::SetVoiceIntercom { enabled })
+                .await
+            {
+                if enabled {
+                    session.set_voice_intercom_requested(false);
+                    session.stop_mic_capture_if_idle();
+                }
+                session.push_system_control_ack(SystemControlAck {
+                    action: SystemControlKind::VoiceIntercom,
                     accepted: false,
                     detail: Some(format!("指令发送失败：{err}")),
                 });

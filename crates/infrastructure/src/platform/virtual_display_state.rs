@@ -154,10 +154,12 @@ pub fn classify_virtual_driver(
     if combined.contains("oray") || combined.contains("sunlogin") || combined.contains("todesk") {
         return Some(VirtualDisplayDriverKind::OrayVdd);
     }
+    if combined.contains("sudomaker") || combined.contains("sudovda") {
+        return Some(VirtualDisplayDriverKind::SudoVda);
+    }
     if combined.contains("iddsampledriver")
         || combined.contains("mttvdd")
         || combined.contains("mikethetech")
-        || combined.contains("sudomaker")
         || combined.contains("virtual display driver")
         || combined.contains("indirect display")
     {

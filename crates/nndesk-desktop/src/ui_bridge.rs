@@ -9,6 +9,8 @@
 mod account_apps;
 #[path = "ui_bridge_devices.rs"]
 mod devices;
+#[path = "ui_bridge_drivers.rs"]
+mod drivers;
 #[path = "ui_bridge_files_ports.rs"]
 mod files_ports;
 #[path = "ui_bridge_incoming.rs"]
@@ -29,10 +31,14 @@ use nndesk_application::{
 use nndesk_domain::{Device, DeviceId, QuickLaunchApp, QuickLaunchPreset, SessionId, TransferId};
 use nndesk_ui::{
     AccountSessionSnapshot, FsDirectoryListing, IncomingControllerSession, LocalNodeStatus,
-    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, TransferProgressItem,
-    UiAppBridge, UiExtraPreferences, UpdateStatusSnapshot,
+    PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
+    TransferProgressItem, UiAppBridge, UiExtraPreferences, UpdateStatusSnapshot,
 };
 use uuid::Uuid;
+pub use drivers::{
+    map_driver_health_to_snapshot, sync_host_capabilities_from_driver_report,
+    validate_external_driver_url,
+};
 
 use crate::{
     file_browser_client::{create_local_dir, list_local_dir, list_local_roots, local_hostname},
@@ -470,5 +476,25 @@ impl UiAppBridge for DesktopUiBridge {
 
     fn open_releases_page(&self) -> Result<(), String> {
         self.runtime.update_manager.open_releases_page()
+    }
+
+    fn peripheral_driver_snapshot(&self) -> PeripheralDriverSnapshot {
+        self.peripheral_driver_snapshot_impl()
+    }
+
+    fn refresh_peripheral_drivers(&self) -> Result<PeripheralDriverSnapshot, String> {
+        self.refresh_peripheral_drivers_impl()
+    }
+
+    fn install_virtual_display_driver(&self) -> Result<String, String> {
+        self.install_virtual_display_driver_impl()
+    }
+
+    fn enable_steam_virtual_audio(&self) -> Result<String, String> {
+        self.enable_steam_virtual_audio_impl()
+    }
+
+    fn open_external_driver_url(&self, url: &str) -> Result<(), String> {
+        self.open_external_driver_url_impl(url)
     }
 }

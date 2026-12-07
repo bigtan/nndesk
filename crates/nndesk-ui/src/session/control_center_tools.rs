@@ -1,7 +1,7 @@
 //! 控制中心`外设`、`工具`、`更多`三个二级子菜单与`鼠标模式 ›`三级飞出面板。
 //!
 //! 外设与工具子菜单：
-//! - `外设 ›`：键盘（发送系统快捷键到被控端 + 配置快捷键）| 鼠标（鼠标模式 › 三态 + 锁定游戏鼠标）| 剪贴板 | 麦克风（开启麦克风 + 设备选择）
+//! - `外设 ›`：键盘（发送系统快捷键到被控端 + 配置快捷键）| 鼠标（鼠标模式 › 三态 + 锁定游戏鼠标）| 剪贴板 | 麦克风与语音（虚拟麦克风 / 语音对讲互斥开关 + 本地输入设备）
 //! - `工具 ›`：文件传输、远程终端 (Ctrl+Alt+T)、端口映射 | 启用观看模式 (Alt+Shift+V)、截屏、刷新画面
 //! - `更多 ›`：显示网络状态 (Ctrl+Alt+H)、全屏状态隐藏悬浮球 (Ctrl+Alt+G) | 重启被控端… / 关闭被控端… / 导出诊断日志
 //!
@@ -23,7 +23,7 @@ use crate::{
         ui_popup::{
             PopupSwitchRowSpec, popup_divider, popup_switch_row, submenu_cascade_row,
             submenu_group_title, submenu_option_row, submenu_option_row_danger,
-            submenu_option_row_disabled,
+            submenu_option_row_disabled, submenu_option_row_disabled_with_badge,
         },
     },
 };
@@ -38,7 +38,10 @@ pub(crate) fn render_peripherals_submenu(
     let profile = &view.snapshot.profile;
     let clip_cap = view.feature_capability(SessionFeature::Clipboard);
     let mic_cap = view.feature_capability(SessionFeature::MicPassthrough);
+    let intercom_cap = view.feature_capability(SessionFeature::VoiceIntercom);
     let mic_pending = view.control_ack.pending_mic_passthrough.is_some();
+    let intercom_pending = view.control_ack.pending_voice_intercom.is_some();
+    let voice_busy = mic_pending || intercom_pending;
     let game_locked = profile.cursor_mode == CursorMode::GameRelativeLocked;
     let game_label = format!(
         "锁定游戏鼠标 ({})",
@@ -161,16 +164,20 @@ pub(crate) fn render_peripherals_submenu(
 
     panel = panel
         .child(popup_divider(theme))
-        .child(submenu_group_title(theme, "麦克风"));
+        .child(submenu_group_title(theme, "麦克风与语音"));
 
     panel = if mic_cap.enabled {
         panel.child(popup_switch_row(
             PopupSwitchRowSpec {
                 id: "sub-periph-mic",
-                label: SharedString::from("开启麦克风"),
-                subtitle: mic_pending.then(|| SharedString::from("正在等待被控端确认…")),
+                label: SharedString::from("虚拟麦克风"),
+                subtitle: Some(SharedString::from(if mic_pending {
+                    "正在等待被控端确认…"
+                } else {
+                    "供远端会议、游戏等软件收音"
+                })),
                 checked: view.control_ack.mic_passthrough_enabled,
-                disabled: mic_pending,
+                disabled: voice_busy,
                 border_bottom: false,
             },
             theme,
@@ -178,17 +185,58 @@ pub(crate) fn render_peripherals_submenu(
                 view.toggle_mic_passthrough(cx);
             }),
             Some(Box::new(cx.listener(|view, _, _, cx| {
-                view.show_banner_with_tone(BannerTone::Info, "正在等待被控端确认麦克风透传…", cx);
+                view.show_banner_with_tone(BannerTone::Info, "正在等待被控端确认语音通道切换…", cx);
             }))),
         ))
     } else {
-        let reason = mic_cap
-            .disabled_reason
-            .unwrap_or_else(|| "远端未就绪虚拟麦克风".to_owned());
-        panel.child(submenu_option_row_disabled(
+        let badge = mic_cap.badge_or_default();
+        let reason = mic_cap.disabled_reason.unwrap_or_else(|| {
+            "被控端未配置虚拟麦克风声卡，请在被控端「设置 → 常规 → 虚拟外设与驱动」配置".to_owned()
+        });
+        panel.child(submenu_option_row_disabled_with_badge(
             "sub-periph-mic",
             theme,
-            "开启麦克风",
+            "虚拟麦克风",
+            badge,
+            reason.clone(),
+            cx.listener(move |view, _, _, cx| {
+                view.show_banner_with_tone(BannerTone::Info, reason.clone(), cx);
+            }),
+        ))
+    };
+
+    panel = if intercom_cap.enabled {
+        panel.child(popup_switch_row(
+            PopupSwitchRowSpec {
+                id: "sub-periph-intercom",
+                label: SharedString::from("语音对讲"),
+                subtitle: Some(SharedString::from(if intercom_pending {
+                    "正在等待被控端确认…"
+                } else {
+                    "通过被控端扬声器实时对话"
+                })),
+                checked: view.control_ack.voice_intercom_enabled,
+                disabled: voice_busy,
+                border_bottom: false,
+            },
+            theme,
+            cx.listener(|view, _, _, cx| {
+                view.toggle_voice_intercom(cx);
+            }),
+            Some(Box::new(cx.listener(|view, _, _, cx| {
+                view.show_banner_with_tone(BannerTone::Info, "正在等待被控端确认语音通道切换…", cx);
+            }))),
+        ))
+    } else {
+        let badge = intercom_cap.badge_or_default();
+        let reason = intercom_cap
+            .disabled_reason
+            .unwrap_or_else(|| "被控端未检测到可用扬声器输出设备，暂不支持语音对讲".to_owned());
+        panel.child(submenu_option_row_disabled_with_badge(
+            "sub-periph-intercom",
+            theme,
+            "语音对讲",
+            badge,
             reason.clone(),
             cx.listener(move |view, _, _, cx| {
                 view.show_banner_with_tone(BannerTone::Info, reason.clone(), cx);
@@ -197,6 +245,9 @@ pub(crate) fn render_peripherals_submenu(
     };
 
     let input_devices = view.bridge.audio_input_devices();
+    if !input_devices.is_empty() {
+        panel = panel.child(submenu_group_title(theme, "本地麦克风输入"));
+    }
     let selected_in = view
         .selected_input_device
         .as_deref()

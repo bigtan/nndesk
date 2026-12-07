@@ -1,10 +1,11 @@
 //! 跨平台更新安装分发入口、历史残留回收（`.old`/`.stale`/`.app.old`/暂存目录）与安全打开 Release 页面。
 //!
 //! 设计取舍：
-//! - Windows 正式每用户安装态直接调用校验过的 Inno Setup 安装程序静默覆盖并重启，同步更新系统卸载版本元数据；
+//! - Windows 正式管理员安装态与历史每用户迁移态统一通过 UAC 提权执行校验过的 Inno Setup 安装程序静默覆盖，
+//!   由安装程序 `[Run]` 配合 `runasoriginaluser`（匹配 `/RELAUNCH`）以原普通用户权限重启新版 GUI，防 UIPI 拖放失效；
 //! - macOS `.app` 安装态在同父目录原子替换整个 `.app` Bundle 并 `open -n` 重启；
 //! - Linux `AppImage` 在同父目录原子替换 `$APPIMAGE` 并重启，系统包管理器（`.deb`）显式拒绝自覆盖；
-//! - 所有清理逻辑均严格跳过符号链接，只回收本更新器目录、`.old` 备份与 `.stale/*.old` 热替换残留。
+//! - 所有清理逻辑均严格跳过符号链接，只回收本更新器目录、`.old` 备份与 `.stale/*.old` 历史热替换残留。
 //!
 //! @author kongweiguang
 
@@ -83,11 +84,12 @@ pub fn apply_prepared_update_and_relaunch(
         } => {
             #[cfg(windows)]
             {
-                let silent_dir = match install_kind {
-                    CurrentInstallKind::WindowsInnoUser { install_dir } => {
+                // 管理员安装态传入既有安装目录做原地覆盖；历史每用户迁移态传 None 让安装器迁入默认系统目录 `{autopf}\nnDesk`。
+                let target_install_dir = match install_kind {
+                    CurrentInstallKind::WindowsInnoMachine { install_dir } => {
                         Some(install_dir.as_path())
                     }
-                    CurrentInstallKind::Portable { .. } => None,
+                    CurrentInstallKind::WindowsInnoLegacyUser { .. } => None,
                     _ => {
                         return Err(InfraError::Update {
                             reason: "当前运行形态不支持执行 Windows 安装程序，请前往发布页手动升级"
@@ -99,7 +101,7 @@ pub fn apply_prepared_update_and_relaunch(
                     installer_path,
                     staging_dir,
                     current_exe,
-                    silent_dir,
+                    target_install_dir,
                     updates_root,
                 )
             }
@@ -169,37 +171,52 @@ pub fn apply_prepared_update_and_relaunch(
             }
         }
         PreparedUpdatePayload::PortableBinaries(extracted) => {
-            apply_extracted_update_and_relaunch(extracted, current_exe, updates_root)
+            #[cfg(windows)]
+            {
+                let _ = extracted;
+                Err(InfraError::Update {
+                    reason: "Windows 平台已统一为管理员安装版，不支持便携压缩包原地替换，请运行官方安装程序"
+                        .to_owned(),
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                apply_extracted_update_and_relaunch(extracted, current_exe, updates_root)
+            }
         }
     }
 }
 
-/// 将已校验解压的便携二进制载荷应用到当前可执行文件目录并拉起新版进程（兼容历史便携包）。
+/// 将已校验解压的便携二进制载荷应用到当前可执行文件目录并拉起新版进程（仅 Unix 保留，Windows 已废弃便携版）。
 pub fn apply_extracted_update_and_relaunch(
     payload: &ExtractedUpdatePayload,
     current_exe: &Path,
     updates_root: &Path,
 ) -> Result<(), InfraError> {
-    let exe_meta = fs::symlink_metadata(current_exe)
-        .map_err(|error| InfraError::storage_io("stat_current_exe", error))?;
-    if exe_meta.file_type().is_symlink() || !exe_meta.is_file() {
-        return Err(InfraError::Update {
-            reason: "当前程序路径不是可替换的常规文件，请前往发布页手动更新".to_owned(),
-        });
-    }
-    if !is_install_dir_writable(current_exe) {
-        return Err(InfraError::Update {
-            reason: "当前程序安装目录无写入权限，请以合适权限运行或前往发布页手动替换".to_owned(),
-        });
-    }
-
     #[cfg(windows)]
     {
-        platform::spawn_windows_portable_apply_helper(payload, current_exe, updates_root)
+        let _ = (payload, current_exe, updates_root);
+        Err(InfraError::Update {
+            reason: "Windows 平台已统一为管理员安装版，不支持便携压缩包原地替换，请运行官方安装程序"
+                .to_owned(),
+        })
     }
     #[cfg(not(windows))]
     {
         let _ = updates_root;
+        let exe_meta = fs::symlink_metadata(current_exe)
+            .map_err(|error| InfraError::storage_io("stat_current_exe", error))?;
+        if exe_meta.file_type().is_symlink() || !exe_meta.is_file() {
+            return Err(InfraError::Update {
+                reason: "当前程序路径不是可替换的常规文件，请前往发布页手动更新".to_owned(),
+            });
+        }
+        if !is_install_dir_writable(current_exe) {
+            return Err(InfraError::Update {
+                reason: "当前程序安装目录无写入权限，请以合适权限运行或前往发布页手动替换"
+                    .to_owned(),
+            });
+        }
         platform::apply_unix_portable_in_place_and_relaunch(payload, current_exe)
     }
 }

@@ -119,8 +119,7 @@ impl LiveViewerSession {
         let (connect_token, _lifecycle_guard) = self.prepare_cancellable_connect(false).await?;
         self.clear_remote_failure();
         self.reset_host_mute_state();
-        self.mic_requested.store(false, Ordering::Release);
-        self.stop_mic_capture_stream();
+        self.reset_voice_state();
         let snapshot = tokio::select! {
             biased;
             _ = connect_token.cancelled() => {
@@ -152,8 +151,7 @@ impl LiveViewerSession {
         let (connect_token, _lifecycle_guard) = self.prepare_cancellable_connect(true).await?;
         self.clear_remote_failure();
         self.reset_host_mute_state();
-        self.mic_requested.store(false, Ordering::Release);
-        self.stop_mic_capture_stream();
+        self.reset_voice_state();
         self.stop_active_pipelines(deadline).await;
         self.clear_generation_caches();
         let snapshot = tokio::select! {
@@ -482,8 +480,7 @@ impl LiveViewerSession {
 
     /// 停止并回收当前活跃解码线程、麦克风采集任务与异步接收泵。
     async fn stop_active_pipelines(&self, deadline: ShutdownDeadline) {
-        self.mic_requested.store(false, Ordering::Release);
-        self.stop_mic_capture_stream();
+        self.reset_voice_state();
         *self.audio_cmd_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let active = self.active_pipelines.lock().await.take();
         if let Some(pipelines) = active {

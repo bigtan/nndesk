@@ -86,6 +86,7 @@ pub(super) fn control_message_to_system_kind(
         ControlMessage::RestoreDisplays => Some(SystemControlKind::RestoreDisplays),
         ControlMessage::PowerAction(action) => Some(SystemControlKind::PowerAction(*action)),
         ControlMessage::SetMicPassthrough { .. } => Some(SystemControlKind::MicPassthrough),
+        ControlMessage::SetVoiceIntercom { .. } => Some(SystemControlKind::VoiceIntercom),
         ControlMessage::SetDisplayMode { .. } => Some(SystemControlKind::DisplayMode),
         ControlMessage::SetDisplayScale { .. } | ControlMessage::SetDisplayDpiScale { .. } => {
             Some(SystemControlKind::DisplayScale)

@@ -65,6 +65,8 @@ pub struct SystemControlAckTracker {
     pub pending_host_mute: Option<PendingControlOp<bool>>,
     pub mic_passthrough_enabled: bool,
     pub pending_mic_passthrough: Option<PendingControlOp<bool>>,
+    pub voice_intercom_enabled: bool,
+    pub pending_voice_intercom: Option<PendingControlOp<bool>>,
     pub restore_host_audio: bool,
     pub hardware_codec_enabled: bool,
     pub pending_hardware_codec: Option<PendingControlOp<bool>>,
@@ -87,6 +89,8 @@ impl Default for SystemControlAckTracker {
             pending_host_mute: None,
             mic_passthrough_enabled: false,
             pending_mic_passthrough: None,
+            voice_intercom_enabled: false,
+            pending_voice_intercom: None,
             restore_host_audio: true,
             hardware_codec_enabled: true,
             pending_hardware_codec: None,
@@ -167,21 +171,45 @@ impl SystemControlAckTracker {
         }
     }
 
-    /// 登记本地麦克风透传目标态（不提前翻转 `mic_passthrough_enabled`），返回等待提示文案。
+    /// 登记虚拟麦克风透传目标态（不提前翻转 `mic_passthrough_enabled`），开启时清理冲突的语音对讲挂起项。
     pub fn begin_mic_passthrough(&mut self, target: bool) -> &'static str {
         self.begin_mic_passthrough_at(target, Instant::now())
     }
 
-    /// 在指定时间戳登记本地麦克风透传目标态。
+    /// 在指定时间戳登记虚拟麦克风透传目标态。
     pub fn begin_mic_passthrough_at(&mut self, target: bool, now: Instant) -> &'static str {
+        if target {
+            self.pending_voice_intercom = None;
+        }
         self.pending_mic_passthrough = Some(PendingControlOp {
             target,
             sent_at: now,
         });
         if target {
-            "正在请求开启麦克风透传…"
+            "正在请求开启虚拟麦克风…"
         } else {
-            "正在请求关闭麦克风透传…"
+            "正在请求关闭虚拟麦克风…"
+        }
+    }
+
+    /// 登记扬声器语音对讲目标态（不提前翻转 `voice_intercom_enabled`），开启时清理冲突的虚拟麦克风挂起项。
+    pub fn begin_voice_intercom(&mut self, target: bool) -> &'static str {
+        self.begin_voice_intercom_at(target, Instant::now())
+    }
+
+    /// 在指定时间戳登记扬声器语音对讲目标态。
+    pub fn begin_voice_intercom_at(&mut self, target: bool, now: Instant) -> &'static str {
+        if target {
+            self.pending_mic_passthrough = None;
+        }
+        self.pending_voice_intercom = Some(PendingControlOp {
+            target,
+            sent_at: now,
+        });
+        if target {
+            "正在请求开启语音对讲…"
+        } else {
+            "正在请求关闭语音对讲…"
         }
     }
 
@@ -249,6 +277,7 @@ impl SystemControlAckTracker {
             || self.pending_remote_input_lock.is_some()
             || self.pending_host_mute.is_some()
             || self.pending_mic_passthrough.is_some()
+            || self.pending_voice_intercom.is_some()
             || self.pending_hardware_codec.is_some()
             || self.pending_virtual_display.is_some()
             || self.pending_restore_displays.is_some()
@@ -295,7 +324,16 @@ impl SystemControlAckTracker {
             self.pending_mic_passthrough = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "麦克风透传确认超时（超过 8 秒未响应），请重试",
+                "虚拟麦克风确认超时（超过 8 秒未响应），请重试",
+            ));
+        }
+        if let Some(op) = self.pending_voice_intercom
+            && is_expired(op.sent_at)
+        {
+            self.pending_voice_intercom = None;
+            outcomes.push(AckOutcome::simple(
+                BannerTone::Error,
+                "语音对讲确认超时（超过 8 秒未响应），请重试",
             ));
         }
         if let Some(op) = self.pending_hardware_codec
@@ -353,6 +391,7 @@ impl SystemControlAckTracker {
         self.pending_remote_input_lock = None;
         self.pending_host_mute = None;
         self.pending_mic_passthrough = None;
+        self.pending_voice_intercom = None;
         self.pending_hardware_codec = None;
         self.pending_virtual_display = None;
         self.pending_restore_displays = None;
@@ -368,6 +407,7 @@ impl SystemControlAckTracker {
         self.host_muted = false;
         self.remote_input_locked = false;
         self.mic_passthrough_enabled = false;
+        self.voice_intercom_enabled = false;
         self.hardware_codec_enabled = true;
         self.restore_host_audio = true;
         self.reset_pending();

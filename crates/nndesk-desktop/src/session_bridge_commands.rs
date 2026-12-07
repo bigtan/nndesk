@@ -229,6 +229,10 @@ impl SessionCommandBridge for DesktopSessionBridge {
         self.set_mic_passthrough_impl(enabled)
     }
 
+    fn set_voice_intercom(&self, enabled: bool) -> Result<(), String> {
+        self.set_voice_intercom_impl(enabled)
+    }
+
     fn set_always_on_top(&self, enabled: bool) -> Result<(), String> {
         self.set_always_on_top_impl(enabled)
     }

@@ -3,7 +3,8 @@
 //! 根因治本约束：
 //! - 彻底废除注册表持久化标志：所有 `ChangeDisplaySettingsExW` 分辨率与高刷（60/90/120/144Hz）切换
 //!   强制使用 `CDS_TYPE(0)`（`dwFlags = 0` 纯内存临时态），杜绝非提权写注册表失败与崩溃后永久污染用户注册表；
-//! - 能力探测同时覆盖已挂载虚拟屏与可握手 IddCx 驱动（MttVDD / Parsec VDD / Amyuni），消除点 `+` 前误报不可用。
+//! - 能力探测严格检查真实在线的 IddCx 管道（`\\.\pipe\MttVirtualDisplayPipe`）与在线 PnP 设备接口
+//!   （SudoVDA / Parsec VDD / Amyuni），绝不凭磁盘残留的 `vdd_settings.xml` 误报可用。
 //!
 //! @author kongweiguang
 
@@ -26,12 +27,68 @@ use windows::{
 #[cfg(windows)]
 use crate::platform::virtual_display::{
     DisplayModeCandidate, DisplayTopologyEntry, classify_virtual_driver, format_disp_change_error,
-    rank_usable_virtual_adapters, select_best_display_mode,
+    select_best_display_mode,
 };
 use crate::{
     error::InfraError,
-    platform::virtual_display::{DisplayAdapterInfo, DisplayTopologySnapshot},
+    platform::virtual_display::{
+        DisplayAdapterInfo, DisplayTopologySnapshot, rank_usable_virtual_adapters,
+    },
 };
+
+/// Windows 宿主机当前在线可握手的 IddCx 虚拟屏驱动接口快照（不含任何磁盘残留 XML 猜测）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OnlineIddInterfaces {
+    /// `\\.\pipe\MttVirtualDisplayPipe` 真实命名管道是否在线。
+    pub mtt_vdd_pipe_online: bool,
+    /// MttVDD 控制管道在线但当前令牌触发 `ERROR_ACCESS_DENIED`。
+    pub mtt_vdd_pipe_access_denied: bool,
+    /// SudoVDA（`SUDO_VDA_INTERFACE_GUID_U128`）PnP 设备接口是否在线。
+    pub sudo_vda_online: bool,
+    /// Parsec VDD PnP 设备接口是否在线。
+    pub parsec_vdd_online: bool,
+    /// Amyuni `usbmmidd_v2` PnP 设备接口是否在线。
+    pub amyuni_vdd_online: bool,
+}
+
+impl OnlineIddInterfaces {
+    /// 判断是否存在至少一个真实在线可握手的 IddCx 驱动接口。
+    pub const fn has_any_connectable(&self) -> bool {
+        self.mtt_vdd_pipe_online
+            || self.sudo_vda_online
+            || self.parsec_vdd_online
+            || self.amyuni_vdd_online
+    }
+
+    /// 按驱动优先级返回首选在线驱动的可读名称，供健康报告与 UI 卡片展示。
+    pub const fn primary_driver_label(&self) -> Option<&'static str> {
+        if self.sudo_vda_online {
+            Some("SudoVDA Virtual Display (SudoMaker)")
+        } else if self.mtt_vdd_pipe_online {
+            Some("Virtual Display Driver (MttVDD)")
+        } else if self.parsec_vdd_online {
+            Some("Parsec Virtual Display Adapter")
+        } else if self.amyuni_vdd_online {
+            Some("Amyuni Virtual Display (usbmmidd_v2)")
+        } else {
+            None
+        }
+    }
+}
+
+/// 纯函数综合评估虚拟显示器能力：仅当存在真实在线 IddCx 接口或可用虚拟显示适配器时返回 `true`。
+///
+/// 根因约束：严禁以磁盘文件（如残留 `C:\VirtualDisplayDriver\vdd_settings.xml`）作为可用依据。
+pub fn evaluate_virtual_display_capability<F>(
+    interfaces: OnlineIddInterfaces,
+    adapters: &[DisplayAdapterInfo],
+    is_usable: F,
+) -> bool
+where
+    F: FnMut(&DisplayAdapterInfo) -> bool,
+{
+    interfaces.has_any_connectable() || !rank_usable_virtual_adapters(adapters, is_usable).is_empty()
+}
 
 /// 枚举当前宿主操作系统的全部显示适配器；非 Windows 平台返回空切片。
 #[cfg(windows)]
@@ -174,26 +231,38 @@ pub(crate) fn is_windows_virtual_adapter_usable(_adapter: &DisplayAdapterInfo) -
 /// 只读探测当前 Windows 宿主机是否具备可握手激活的 IddCx 虚拟屏驱动或已就绪虚拟显示输出。
 #[cfg(windows)]
 pub(crate) fn has_usable_windows_virtual_display() -> bool {
-    if has_connectable_idd_interface() {
+    let interfaces = probe_online_idd_interfaces();
+    if interfaces.has_any_connectable() {
         return true;
     }
     enumerate_host_display_adapters()
         .map(|adapters| {
-            !rank_usable_virtual_adapters(&adapters, is_windows_virtual_adapter_usable).is_empty()
+            evaluate_virtual_display_capability(
+                interfaces,
+                &adapters,
+                is_windows_virtual_adapter_usable,
+            )
         })
         .unwrap_or(false)
 }
 
-/// 只读检查系统是否存在 MttVDD 管道/配置目录、Parsec VDD 接口或 Amyuni `usbmmidd_v2` 在线接口。
+/// 只读探测当前主机所有真实在线的 IddCx 虚拟屏驱动接口（MttVDD 命名管道 / SudoVDA / Parsec VDD / Amyuni PnP 接口）。
+///
+/// 根因修复：彻底移除对 `C:\VirtualDisplayDriver\vdd_settings.xml` 的文件存在性判断，
+/// 改用 Win32 `WaitNamedPipeW` 与 `CM_Get_Device_Interface_List_SizeW(..., PRESENT)` 核验驱动真实在线态，
+/// 彻底消除卸载驱动后残留 XML 文件导致永久误报支持虚拟屏的 Bug。
 #[cfg(windows)]
-fn has_connectable_idd_interface() -> bool {
-    use std::path::Path;
-
-    use windows::core::GUID;
+pub fn probe_online_idd_interfaces() -> OnlineIddInterfaces {
+    use windows::{
+        Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SEM_TIMEOUT, GetLastError},
+        core::GUID,
+    };
 
     use crate::platform::{
-        win_idd_driver::{AMYUNI_USBMMIDD_GUID_U128, PARSEC_VDD_ADAPTER_GUID_U128},
-        win_idd_mtt::{MTT_VDD_DEFAULT_XML_PATH, MTT_VDD_PIPE_PATH},
+        win_idd_driver::{
+            AMYUNI_USBMMIDD_GUID_U128, PARSEC_VDD_ADAPTER_GUID_U128, SUDO_VDA_INTERFACE_GUID_U128,
+        },
+        win_idd_mtt::MTT_VDD_PIPE_PATH,
     };
 
     #[link(name = "cfgmgr32")]
@@ -206,20 +275,58 @@ fn has_connectable_idd_interface() -> bool {
         ) -> u32;
     }
 
-    if Path::new(MTT_VDD_PIPE_PATH).exists() || Path::new(MTT_VDD_DEFAULT_XML_PATH).exists() {
-        return true;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WaitNamedPipeW(named_pipe_name: *const u16, timeout_ms: u32) -> i32;
     }
-    for raw_guid in [PARSEC_VDD_ADAPTER_GUID_U128, AMYUNI_USBMMIDD_GUID_U128] {
+
+    let (mtt_vdd_pipe_online, mtt_vdd_pipe_access_denied) = {
+        let wide_pipe = to_wide_null(MTT_VDD_PIPE_PATH);
+        // SAFETY: `wide_pipe` 以 NUL 结尾，传入极短超时（1ms）仅探测命名管道服务端是否真实在线，不阻塞也不打开句柄。
+        let ok = unsafe { WaitNamedPipeW(wide_pipe.as_ptr(), 1) };
+        if ok != 0 {
+            (true, false)
+        } else {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_SEM_TIMEOUT {
+                (true, false)
+            } else if err == ERROR_ACCESS_DENIED {
+                (true, true)
+            } else {
+                (false, false)
+            }
+        }
+    };
+
+    let has_pnp_interface = |raw_guid: u128| -> bool {
         let guid = GUID::from_u128(raw_guid);
         let mut len = 0u32;
-        // SAFETY: 只读查询 PnP 在线设备接口列表字符长度。
+        // SAFETY: 只读查询 PnP 在线（`CM_GET_DEVICE_INTERFACE_LIST_PRESENT = 0`）设备接口列表字符长度。
         let rc =
             unsafe { CM_Get_Device_Interface_List_SizeW(&mut len, &guid, std::ptr::null(), 0) };
-        if rc == 0 && len > 1 {
-            return true;
-        }
+        rc == 0 && len > 1
+    };
+
+    OnlineIddInterfaces {
+        mtt_vdd_pipe_online,
+        mtt_vdd_pipe_access_denied,
+        sudo_vda_online: has_pnp_interface(SUDO_VDA_INTERFACE_GUID_U128),
+        parsec_vdd_online: has_pnp_interface(PARSEC_VDD_ADAPTER_GUID_U128),
+        amyuni_vdd_online: has_pnp_interface(AMYUNI_USBMMIDD_GUID_U128),
     }
-    false
+}
+
+/// 非 Windows 平台无本地 Windows IddCx 驱动接口，返回全离线快照。
+#[cfg(not(windows))]
+pub fn probe_online_idd_interfaces() -> OnlineIddInterfaces {
+    OnlineIddInterfaces::default()
+}
+
+/// 只读检查系统是否存在真实在线的 MttVDD 管道或 SudoVDA / Parsec VDD / Amyuni `usbmmidd_v2` 在线 PnP 接口。
+#[cfg(windows)]
+#[allow(dead_code)]
+fn has_connectable_idd_interface() -> bool {
+    probe_online_idd_interfaces().has_any_connectable()
 }
 
 /// 在已附着桌面的虚拟或物理显示器上使用强制 `dwFlags = 0`（内存临时态）切换分辨率与刷新率（支持 60/90/120/144Hz）。

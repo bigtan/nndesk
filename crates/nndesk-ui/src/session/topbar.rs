@@ -63,7 +63,8 @@ pub fn render(
     let audio_enabled = view.snapshot.profile.audio_enabled && view.audio_volume > 0.0;
     let audio_cap = view.feature_capability(SessionFeature::SystemAudio);
     let mic_enabled = view.control_ack.mic_passthrough_enabled;
-    let mic_pending = view.control_ack.pending_mic_passthrough.is_some();
+    let mic_pending = view.control_ack.pending_mic_passthrough.is_some()
+        || view.control_ack.pending_voice_intercom.is_some();
     let mic_cap = view.feature_capability(SessionFeature::MicPassthrough);
     let cc_open = view.control_center.open;
     let security_open = view.security_popover_open;

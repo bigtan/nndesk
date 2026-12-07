@@ -698,6 +698,7 @@ fn capability_gating_ack_state_machine_local_display_spec_and_permission_banner_
         supports_system_audio: false,
         supports_clipboard: true,
         supports_mic_passthrough: false,
+        supports_voice_intercom: true,
         supports_display_mode_switch: true,
         supports_display_scale_switch: false,
         supports_quick_launch: false,

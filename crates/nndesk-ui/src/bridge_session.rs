@@ -192,8 +192,13 @@ pub trait SessionCommandBridge: Send + Sync {
     /// 开关被控端物理扬声器静音。
     fn set_host_muted(&self, muted: bool) -> Result<(), String>;
 
-    /// 开关本地麦克风向远端透传。
+    /// 开关本地麦克风向远端虚拟麦克风透传（供远端会议、游戏等软件收音）。
     fn set_mic_passthrough(&self, enabled: bool) -> Result<(), String>;
+
+    /// 开关本地麦克风通过被控端物理扬声器实时语音对讲（与虚拟麦克风互斥）。
+    fn set_voice_intercom(&self, _enabled: bool) -> Result<(), String> {
+        Err("当前会话不支持语音对讲".to_owned())
+    }
 
     /// 开关当前远程桌面会话窗口置顶；平台不支持时返回可读错误，绝不伪造成功态。
     fn set_always_on_top(&self, enabled: bool) -> Result<(), String>;

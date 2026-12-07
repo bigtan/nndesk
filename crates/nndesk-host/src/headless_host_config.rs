@@ -19,7 +19,7 @@ use nndesk_infrastructure::{
     SqliteDeviceRepository, SystemClipboardPort, SystemControlAdapter, TomlSettingsStore,
     UnattendedPasswordStore, create_sleep_inhibitor,
 };
-use nndesk_media::{has_audio_playback_endpoint, probe_virtual_mic_render_device};
+use nndesk_media::{has_audio_playback_endpoint, has_paired_virtual_mic_endpoint};
 use nndesk_protocol::HostPlatformCapabilities;
 use nndesk_transport::IrohTransportEndpoint;
 use tracing::{debug, warn};
@@ -32,13 +32,16 @@ use crate::{
     terminal_security::sync_thread_to_active_input_desktop,
 };
 
-/// 按当前操作系统与启用模块构建真实宿主机平台能力声明。
+/// 按当前操作系统与启用模块构建真实宿主机平台能力声明：
+/// - `supports_mic_passthrough` 严格要求存在同家族成对虚拟声卡（绝不以物理扬声器冒充）；
+/// - `supports_voice_intercom` 独立反映本机扬声器语音对讲外放能力。
 pub fn detect_host_platform_capabilities(
     supports_virtual_display: bool,
     supports_system_audio: bool,
     supports_clipboard: bool,
 ) -> HostPlatformCapabilities {
-    let mic_ok = probe_virtual_mic_render_device().is_some() || has_audio_playback_endpoint();
+    let mic_ok = has_paired_virtual_mic_endpoint();
+    let intercom_ok = has_audio_playback_endpoint();
     #[cfg(target_os = "windows")]
     {
         HostPlatformCapabilities {
@@ -50,6 +53,7 @@ pub fn detect_host_platform_capabilities(
             supports_system_audio,
             supports_clipboard,
             supports_mic_passthrough: mic_ok,
+            supports_voice_intercom: intercom_ok,
             supports_display_mode_switch: true,
             supports_display_scale_switch: true,
             supports_quick_launch: true,
@@ -69,6 +73,7 @@ pub fn detect_host_platform_capabilities(
             supports_system_audio,
             supports_clipboard,
             supports_mic_passthrough: mic_ok,
+            supports_voice_intercom: intercom_ok,
             supports_remote_terminal: true,
             ..HostPlatformCapabilities::default()
         }
@@ -85,13 +90,19 @@ pub fn detect_host_platform_capabilities(
             supports_system_audio,
             supports_clipboard,
             supports_mic_passthrough: mic_ok,
+            supports_voice_intercom: intercom_ok,
             supports_remote_terminal: true,
             ..HostPlatformCapabilities::default()
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        let _ = (supports_virtual_display, supports_system_audio, mic_ok);
+        let _ = (
+            supports_virtual_display,
+            supports_system_audio,
+            mic_ok,
+            intercom_ok,
+        );
         HostPlatformCapabilities {
             supports_clipboard,
             ..HostPlatformCapabilities::default()

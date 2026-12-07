@@ -388,6 +388,7 @@ impl HostPowerControlPort for SystemControlAdapter {
                 supports_system_audio: false,
                 supports_clipboard: true,
                 supports_mic_passthrough: false,
+                supports_voice_intercom: false,
                 supports_display_mode_switch: false,
                 supports_display_scale_switch: false,
                 supports_quick_launch: false,

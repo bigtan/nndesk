@@ -1,14 +1,17 @@
 //! 无头被控端单会话媒体热重配、单连接副屏订阅与虚拟麦克风自动路由执行器：
 //! - `UpdateProfile` 始终回发权威 `NegotiateStream`；
 //! - `SubscribeDisplay` / `UnsubscribeDisplay` 在同一会话内去重启停从属 `HostMediaRunner`；
-//! - `SetMicPassthrough` 连接 `AudioEndpointPort` 默认录音端点切换并在无虚拟声卡时提供扬声器对讲外放兜底。
+//! - `SetMicPassthrough` 与 `SetVoiceIntercom` 互斥执行：虚拟麦克风仅配对同家族虚拟声卡并拒绝公放，语音对讲明确外放且不改默认麦。
 //!
 //! @author kongweiguang
 
 #[path = "session_media_mic.rs"]
 mod mic_ops;
 
-pub(crate) use mic_ops::spawn_mic_passthrough_op;
+pub use mic_ops::open_paired_virtual_mic_with;
+pub(crate) use mic_ops::{
+    spawn_mic_passthrough_op, spawn_rebind_virtual_mic_op, spawn_voice_intercom_op,
+};
 
 use std::{
     sync::{Arc, atomic::Ordering},

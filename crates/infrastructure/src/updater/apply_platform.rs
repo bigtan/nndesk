@@ -1,5 +1,5 @@
-//! 跨平台更新载荷应用细节：Windows Inno 安装器静默/引导升级、macOS `.app` Bundle 同卷原子替换、
-//! Linux `AppImage` 原地原子替换与历史便携二进制替换。
+//! 跨平台更新载荷应用细节：Windows 管理员 Inno 安装器 UAC 提权静默升级与迁移、macOS `.app` Bundle 同卷原子替换、
+//! Linux `AppImage` 原地原子替换与 Unix 便携二进制替换。
 //!
 //! @author kongweiguang
 
@@ -12,8 +12,8 @@ use std::{
 use uuid::Uuid;
 
 #[cfg(not(windows))]
-use crate::updater::install::is_dir_writable;
-use crate::{error::InfraError, updater::staging::ExtractedUpdatePayload};
+use crate::updater::{install::is_dir_writable, staging::ExtractedUpdatePayload};
+use crate::error::InfraError;
 
 /// 构造目标文件或目录的同父级 `.old` 备份路径。
 pub(super) fn old_backup_path(target_path: &Path) -> PathBuf {
@@ -22,16 +22,20 @@ pub(super) fn old_backup_path(target_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Windows 平台写出并拉起脱离 PowerShell 协调脚本，在当前进程退出后执行 Inno Setup 安装升级。
+/// Windows 平台写出并拉起脱离 PowerShell 协调脚本，在当前进程退出后以 UAC 提权执行 Inno Setup 静默安装升级。
 ///
-/// 当 `silent_install_dir` 为 `Some` 时执行每用户无感静默覆盖升级并在退出码为 0 后拉起新版；
-/// 为 `None`（如便携运行态迁移至安装版）时拉起交互式安装向导。
+/// 设计约束与取舍：
+/// - `target_install_dir` 为 `Some`（管理员安装态）时附加 `/DIR="..."` 保持原安装目录；
+///   为 `None`（历史 `HKCU` 每用户迁移态）时不传 `/DIR`，由管理员安装程序默认迁入 `{autopf}\nnDesk` 并清理旧版；
+/// - 安装成功后由 Inno `[Run]` 配合 `/RELAUNCH` + `runasoriginaluser` 以原普通用户令牌重启 `nnDesk.exe`，
+///   严禁从提权进程拉起管理员权限 GUI，防止 Windows UIPI 阻断文件拖放；
+/// - 仅在 UAC 被取消或安装器返回非零退出码时，由普通用户权限的协调脚本重启 `fallbackExe` 恢复现场。
 #[cfg(windows)]
 pub(super) fn spawn_windows_installer_helper(
     installer_path: &Path,
     staging_dir: &Path,
     current_exe: &Path,
-    silent_install_dir: Option<&Path>,
+    target_install_dir: Option<&Path>,
     updates_root: &Path,
 ) -> Result<(), InfraError> {
     use std::os::windows::process::CommandExt;
@@ -50,7 +54,7 @@ pub(super) fn spawn_windows_installer_helper(
         installer_path,
         staging_dir,
         current_exe,
-        silent_install_dir,
+        target_install_dir,
     );
 
     fs::write(&script_path, script.as_bytes())
@@ -75,38 +79,59 @@ pub(super) fn spawn_windows_installer_helper(
     Ok(())
 }
 
-/// 生成 Windows Inno Setup 升级协调 PowerShell 脚本（纯函数，便于跨平台单测验证参数拼装）。
+/// 生成 Windows 管理员 Inno Setup 升级协调 PowerShell 脚本（纯函数，便于跨平台单测验证参数拼装）。
 ///
 /// 关键约束：
-/// - PowerShell 5.1 `Start-Process -ArgumentList` 按空格直拼命令行，不自动为含空格元素补引号；
-/// - 同时 Windows `CommandLineToArgvW` 会把路径尾部反斜杠与紧随的 `"` 解析为转义引号，
-///   因此必须先剥离非盘符根的尾部反斜杠，再用 `"/DIR=""$installDir"""` 精确包裹。
+/// - 统一通过 `Start-Process -Verb RunAs ... -Wait -PassThru` 触发一次 UAC 静默覆盖安装；
+/// - 传入 `/RELAUNCH` 交由 Inno `[Run]` 搭配 `runasoriginaluser` 以原普通用户权限重启新版 `nnDesk.exe`，
+///   脚本自身绝不在升级成功时重启 GUI，仅在失败回退时拉起 `$fallbackExe`；
+/// - PowerShell 5.1 `Start-Process -ArgumentList` 按空格直拼命令行，不自动为含空格元素补引号，
+///   同时 Windows `CommandLineToArgvW` 会把路径尾部反斜杠与紧随的 `"` 解析为转义引号，
+///   因此当 `target_install_dir` 为 `Some` 时必须先剥离非盘符根的尾部反斜杠，再用 `"/DIR=""$installDir"""` 精确包裹；
+/// - 当 `target_install_dir` 为 `None`（历史 `HKCU` 每用户迁移态）时不传 `/DIR`，由安装程序默认迁入 `{autopf}\nnDesk`。
 pub fn render_windows_installer_script(
     target_pid: u32,
     installer_path: &Path,
     staging_dir: &Path,
     current_exe: &Path,
-    silent_install_dir: Option<&Path>,
+    target_install_dir: Option<&Path>,
 ) -> String {
     let setup_exe = escape_ps(&installer_path.to_string_lossy());
     let staging = escape_ps(&staging_dir.to_string_lossy());
     let fallback_exe = escape_ps(&current_exe.to_string_lossy());
 
-    if let Some(install_dir) = silent_install_dir {
+    let (install_dir_var, arg_list_body) = if let Some(install_dir) = target_install_dir {
         let normalized_dir = normalize_windows_dir_for_inno(install_dir);
         let dir_escaped = escape_ps(&normalized_dir);
-        let launched_exe = escape_ps(
-            &Path::new(&normalized_dir)
-                .join("nnDesk.exe")
-                .to_string_lossy(),
-        );
-        format!(
-            r#"$ErrorActionPreference = 'Stop'
+        (
+            format!("$installDir = '{dir_escaped}'\n"),
+            r#"        '/VERYSILENT',
+        '/SUPPRESSMSGBOXES',
+        '/NORESTART',
+        '/SP-',
+        '/CLOSEAPPLICATIONS',
+        '/RELAUNCH',
+        "/DIR=""$installDir""""#
+                .to_owned(),
+        )
+    } else {
+        (
+            String::new(),
+            r#"        '/VERYSILENT',
+        '/SUPPRESSMSGBOXES',
+        '/NORESTART',
+        '/SP-',
+        '/CLOSEAPPLICATIONS',
+        '/RELAUNCH'"#
+                .to_owned(),
+        )
+    };
+
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
 $targetPid = {target_pid}
 $setupExe = '{setup_exe}'
-$installDir = '{dir_escaped}'
-$launchedExe = '{launched_exe}'
-$fallbackExe = '{fallback_exe}'
+{install_dir_var}$fallbackExe = '{fallback_exe}'
 $stagingDir = '{staging}'
 
 for ($i = 0; $i -lt 150; $i++) {{
@@ -116,14 +141,9 @@ for ($i = 0; $i -lt 150; $i++) {{
 
 $exitCode = 1
 try {{
-    $proc = Start-Process -FilePath $setupExe -ArgumentList @(
-        '/VERYSILENT',
-        '/SUPPRESSMSGBOXES',
-        '/NORESTART',
-        '/SP-',
-        '/CLOSEAPPLICATIONS',
-        "/DIR=""$installDir"""
-    ) -Wait -PassThru -WindowStyle Hidden
+    $proc = Start-Process -FilePath $setupExe -Verb RunAs -ArgumentList @(
+{arg_list_body}
+    ) -Wait -PassThru
     if ($null -ne $proc) {{
         $exitCode = $proc.ExitCode
     }}
@@ -131,38 +151,14 @@ try {{
     $exitCode = 1
 }}
 
-if ($exitCode -eq 0 -and (Test-Path -LiteralPath $launchedExe)) {{
-    Start-Process -FilePath $launchedExe
-}} elseif (Test-Path -LiteralPath $fallbackExe) {{
+if ($exitCode -ne 0 -and (Test-Path -LiteralPath $fallbackExe)) {{
     Start-Process -FilePath $fallbackExe
 }}
 
 Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 "#
-        )
-    } else {
-        format!(
-            r#"$ErrorActionPreference = 'Stop'
-$targetPid = {target_pid}
-$setupExe = '{setup_exe}'
-$stagingDir = '{staging}'
-
-for ($i = 0; $i -lt 150; $i++) {{
-    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
-    Start-Sleep -Milliseconds 200
-}}
-
-try {{
-    Start-Process -FilePath $setupExe -Wait
-}} catch {{
-}}
-
-Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-"#
-        )
-    }
+    )
 }
 
 /// 在 macOS 下对目标 `.app` Bundle 执行同父目录原子替换（失败自动回滚）并用 `open -n` 重启新版。
@@ -302,122 +298,6 @@ pub(super) fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(
             let _ = fs::set_permissions(&to, meta.permissions());
         }
     }
-    Ok(())
-}
-
-/// Windows 平台写出并拉起独立 PowerShell 便携二进制替换脚本（兼容历史便携包升级）。
-#[cfg(windows)]
-pub(super) fn spawn_windows_portable_apply_helper(
-    payload: &ExtractedUpdatePayload,
-    current_exe: &Path,
-    updates_root: &Path,
-) -> Result<(), InfraError> {
-    use std::os::windows::process::CommandExt;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-
-    let apply_dir = updates_root.join("apply");
-    fs::create_dir_all(&apply_dir)
-        .map_err(|error| InfraError::storage_io("create_update_apply_dir", error))?;
-
-    let pid = std::process::id();
-    let script_path = apply_dir.join(format!("apply-{pid}-{}.ps1", Uuid::new_v4()));
-    let target_exe = escape_ps(&current_exe.to_string_lossy());
-    let staged_exe = escape_ps(&payload.desktop_binary.to_string_lossy());
-    let staging_dir = escape_ps(&payload.staging_dir.to_string_lossy());
-    let target_host = current_exe
-        .parent()
-        .map(|p| escape_ps(&p.join("nndesk-host.exe").to_string_lossy()))
-        .unwrap_or_default();
-    let staged_host = payload
-        .host_binary
-        .as_ref()
-        .map(|p| escape_ps(&p.to_string_lossy()))
-        .unwrap_or_default();
-
-    let script = format!(
-        r#"$ErrorActionPreference = 'Stop'
-$targetPid = {pid}
-$targetExe = '{target_exe}'
-$stagedExe = '{staged_exe}'
-$targetHost = '{target_host}'
-$stagedHost = '{staged_host}'
-$stagingDir = '{staging_dir}'
-$backupExe = "$targetExe.old"
-
-for ($i = 0; $i -lt 150; $i++) {{
-    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
-    Start-Sleep -Milliseconds 200
-}}
-
-if (Test-Path -LiteralPath $backupExe) {{
-    Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue
-}}
-
-$movedOld = $false
-for ($attempt = 0; $attempt -lt 25; $attempt++) {{
-    try {{
-        Move-Item -LiteralPath $targetExe -Destination $backupExe -Force
-        $movedOld = $true
-        break
-    }} catch {{
-        Start-Sleep -Milliseconds 200
-    }}
-}}
-if (-not $movedOld) {{
-    exit 1
-}}
-
-try {{
-    Move-Item -LiteralPath $stagedExe -Destination $targetExe -Force
-}} catch {{
-    if (Test-Path -LiteralPath $backupExe) {{
-        Move-Item -LiteralPath $backupExe -Destination $targetExe -Force -ErrorAction SilentlyContinue
-    }}
-    exit 1
-}}
-
-if (-not [string]::IsNullOrWhiteSpace($stagedHost) -and (Test-Path -LiteralPath $stagedHost)) {{
-    try {{
-        $backupHost = "$targetHost.old"
-        if (Test-Path -LiteralPath $backupHost) {{
-            Remove-Item -LiteralPath $backupHost -Force -ErrorAction SilentlyContinue
-        }}
-        if (Test-Path -LiteralPath $targetHost) {{
-            Move-Item -LiteralPath $targetHost -Destination $backupHost -Force
-        }}
-        Move-Item -LiteralPath $stagedHost -Destination $targetHost -Force
-    }} catch {{
-        # 若无头系统服务正在占用 nndesk-host.exe，保留现有服务程序，不影响主客户端升级重启。
-    }}
-}}
-
-Start-Process -FilePath $targetExe
-Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
-"#
-    );
-
-    fs::write(&script_path, script.as_bytes())
-        .map_err(|error| InfraError::storage_io("write_windows_update_script", error))?;
-
-    Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&script_path)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
-        .map_err(|error| InfraError::Update {
-            reason: format!("启动 Windows 更新替换进程失败：{error}"),
-        })?;
-
     Ok(())
 }
 

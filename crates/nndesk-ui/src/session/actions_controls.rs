@@ -322,17 +322,20 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换本地麦克风向远端透传。
+    /// 切换本地麦克风向远端虚拟麦克风透传（与语音对讲互斥，任一通道等待回执期间禁止连点反转）。
     pub(crate) fn toggle_mic_passthrough(&mut self, cx: &mut Context<Self>) {
-        if self.control_ack.pending_mic_passthrough.is_some() {
+        if self.control_ack.pending_mic_passthrough.is_some()
+            || self.control_ack.pending_voice_intercom.is_some()
+        {
             return;
         }
         let decision = self.feature_capability(SessionFeature::MicPassthrough);
         if !decision.enabled {
             self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "远端未就绪虚拟麦克风，暂不支持麦克风透传".to_owned()),
+                decision.disabled_reason.unwrap_or_else(|| {
+                    "被控端未配置虚拟麦克风声卡，请在被控端「设置 → 常规 → 虚拟外设与驱动」配置"
+                        .to_owned()
+                }),
                 cx,
             );
             return;
@@ -341,6 +344,34 @@ impl RemoteSessionView {
         match self.bridge.set_mic_passthrough(next) {
             Ok(()) => {
                 let note = self.control_ack.begin_mic_passthrough(next);
+                self.schedule_pending_ack_timeout_check(cx);
+                self.show_banner_with_tone(BannerTone::Info, note, cx);
+            }
+            Err(err) => self.show_error_banner(err, cx),
+        }
+    }
+
+    /// 切换通过被控端扬声器实时对话的语音对讲模式（与虚拟麦克风互斥，绝不静默误切）。
+    pub(crate) fn toggle_voice_intercom(&mut self, cx: &mut Context<Self>) {
+        if self.control_ack.pending_voice_intercom.is_some()
+            || self.control_ack.pending_mic_passthrough.is_some()
+        {
+            return;
+        }
+        let decision = self.feature_capability(SessionFeature::VoiceIntercom);
+        if !decision.enabled {
+            self.show_error_banner(
+                decision
+                    .disabled_reason
+                    .unwrap_or_else(|| "被控端未检测到可用扬声器输出设备，暂不支持语音对讲".to_owned()),
+                cx,
+            );
+            return;
+        }
+        let next = !self.control_ack.voice_intercom_enabled;
+        match self.bridge.set_voice_intercom(next) {
+            Ok(()) => {
+                let note = self.control_ack.begin_voice_intercom(next);
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(BannerTone::Info, note, cx);
             }

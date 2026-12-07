@@ -21,7 +21,7 @@ use nndesk_application::ports::storage::ThemePreference;
 use crate::{
     bridge::AssistAuthMode,
     console::{
-        MainConsoleView, NoticeKind,
+        MainConsoleView, NoticeKind, settings_drivers,
         settings_tabs::{choice_button, render_keyboard_tab, render_network_tab, setting_row},
         settings_update,
     },
@@ -183,7 +183,7 @@ fn render_save_status_banner(view: &MainConsoleView, theme: ThemeTokens) -> AnyE
         .into_any_element()
 }
 
-/// 渲染「常规」分页：上方展示外观主题、减动效、开机自启、防休眠、剪贴板口令自动识别与文件接收目录，下方挂入应用内更新卡片。
+/// 渲染「常规」分页：依次展示「常规与系统集成」、「虚拟外设与驱动」与「应用更新」三张同级卡片。
 fn render_general_tab(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -364,6 +364,7 @@ fn render_general_tab(
         .flex_col()
         .gap(px(14.0))
         .child(general_card)
+        .child(settings_drivers::render_drivers_card(view, theme, cx))
         .child(settings_update::render_update_card(view, theme, cx))
         .into_any_element()
 }

@@ -56,6 +56,7 @@ pub struct RunningHostSession {
     power_guard: HostPowerSessionGuard,
     audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
     mic_passthrough_enabled: Arc<AtomicBool>,
+    voice_intercom_enabled: Arc<AtomicBool>,
     mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -90,6 +91,7 @@ impl RunningHostSession {
     pub async fn shutdown(self, deadline: ShutdownDeadline) {
         self.cancel.cancel();
         let was_mic_active = self.mic_passthrough_enabled.swap(false, Ordering::SeqCst);
+        self.voice_intercom_enabled.store(false, Ordering::SeqCst);
         *self
             .mic_player
             .lock()
@@ -266,6 +268,7 @@ pub async fn spawn_session_pumps(
     ));
     let power_guard = HostPowerSessionGuard::new(Arc::clone(&deps.system_control));
     let mic_passthrough_enabled = Arc::new(AtomicBool::new(false));
+    let voice_intercom_enabled = Arc::new(AtomicBool::new(false));
     let mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>> = Arc::new(Mutex::new(None));
     let mut tasks = Vec::new();
 
@@ -362,6 +365,7 @@ pub async fn spawn_session_pumps(
         audio_rebind_notify: Arc::clone(&audio_rebind_notify),
         clipboard_sync: Arc::clone(&clipboard_sync),
         mic_passthrough_enabled: Arc::clone(&mic_passthrough_enabled),
+        voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
         mic_player: Arc::clone(&mic_player),
         peer_capabilities: record.peer_capabilities,
         session_id: record.session_id,
@@ -370,12 +374,13 @@ pub async fn spawn_session_pumps(
         cancel_ctrl: session_cancel.clone(),
     }));
 
-    // 4. Plane 1 Datagram 接收泵（高频鼠标移动 + 相对游戏位移 + 反向麦克风透传 + 携带编码耗时的 RTT Pong）。
+    // 4. Plane 1 Datagram 接收泵（高频鼠标移动 + 相对游戏位移 + 反向虚拟麦克风/语音对讲 + 携带编码耗时的 RTT Pong）。
     tasks.push(subordinate::spawn_datagram_rx_task(
         Arc::clone(&peer),
         Arc::clone(&injector),
         Arc::clone(&media_runner),
         Arc::clone(&mic_passthrough_enabled),
+        Arc::clone(&voice_intercom_enabled),
         Arc::clone(&mic_player),
         record.granted_mode,
         session_cancel.clone(),
@@ -438,6 +443,7 @@ pub async fn spawn_session_pumps(
         power_guard,
         audio_endpoint: deps.audio_endpoint.clone(),
         mic_passthrough_enabled,
+        voice_intercom_enabled,
         mic_player,
         tasks,
     })

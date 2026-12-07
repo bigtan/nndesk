@@ -66,6 +66,20 @@ impl MainConsoleView {
         self.refresh_port_forward_rules_for(pf_target);
         self.account_snapshot = self.bridge.account_snapshot();
         self.update_status = self.bridge.update_status();
+        if self.peripheral_driver_busy.is_none() {
+            let next_drivers = self.bridge.peripheral_driver_snapshot();
+            let preserve_error = next_drivers.last_error.is_none()
+                && self.peripheral_drivers.last_error.is_some()
+                && next_drivers.virtual_display == self.peripheral_drivers.virtual_display
+                && next_drivers.virtual_audio == self.peripheral_drivers.virtual_audio;
+            if preserve_error {
+                let prev_err = self.peripheral_drivers.last_error.take();
+                self.peripheral_drivers = next_drivers;
+                self.peripheral_drivers.last_error = prev_err;
+            } else {
+                self.peripheral_drivers = next_drivers;
+            }
+        }
         if let ConsoleNav::Device(id) = self.active_nav
             && !self.devices.iter().any(|item| item.id == id)
         {
@@ -123,6 +137,8 @@ impl MainConsoleView {
         self.active_nav = nav;
         if nav == ConsoleNav::QuickAssist {
             self.permission_state = self.bridge.platform_permission_state();
+        } else if nav == ConsoleNav::Settings && self.peripheral_driver_busy.is_none() {
+            self.peripheral_drivers = self.bridge.peripheral_driver_snapshot();
         }
         self.device_menu_open = false;
         self.more_actions_open = false;
@@ -168,6 +184,9 @@ impl MainConsoleView {
             self.select_nav(fallback, cx);
         } else {
             self.update_status = self.bridge.update_status();
+            if self.peripheral_driver_busy.is_none() {
+                self.peripheral_drivers = self.bridge.peripheral_driver_snapshot();
+            }
             self.select_nav(ConsoleNav::Settings, cx);
         }
     }

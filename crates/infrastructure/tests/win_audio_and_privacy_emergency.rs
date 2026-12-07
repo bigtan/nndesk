@@ -13,8 +13,10 @@ use nndesk_domain::{AudioDeviceBrief, PrivacyScreenMode};
 use nndesk_infrastructure::{
     AudioEndpointBackend, CaptureEndpointInfo, DefaultCaptureSnapshot, InfraError,
     LLKHF_INJECTED_FLAG, PhysicalEmergencyHotkeyTracker, SystemControlAdapter,
-    SystemControlBackend, VK_LCONTROL_CODE, VK_LMENU_CODE, VK_P_CODE, WindowsAudioEndpointManager,
-    audio_endpoint_state_path, classify_virtual_microphone_rank, deduplicate_audio_device_briefs,
+    SystemControlBackend, VK_LCONTROL_CODE, VK_LMENU_CODE, VK_P_CODE, VirtualAudioFamily,
+    WindowsAudioEndpointManager, audio_endpoint_state_path, classify_virtual_audio_family,
+    classify_virtual_microphone_rank, deduplicate_audio_device_briefs,
+    resolve_paired_virtual_mic_devices,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -272,4 +274,187 @@ fn virtual_mic_wal_crash_recovery_never_leaves_physical_mic_muted() -> TestResul
         WindowsAudioEndpointManager::with_backend(only_phys_backend, dir.path().join("none.json"));
     assert!(mgr_no_vdd.activate_virtual_mic_as_default(None)?.is_none());
     Ok(())
+}
+
+/// 根因回归：验证多虚拟声卡（VB-Cable + UU远程 + Steam + VoiceMeeter）同家族成对绑定与单边残缺拒绝，
+/// 彻底杜绝注入渲染端与系统默认录音端错配导致的哑麦 Bug。
+#[test]
+fn paired_virtual_mic_strictly_binds_same_family_and_rejects_unpaired_endpoints() {
+    // 1. 家族分类准确且 VoiceMeeter 不会被误判为 VB-Cable，物理设备一律返回 None
+    assert_eq!(
+        classify_virtual_audio_family("CABLE Input (VB-Audio Virtual Cable)"),
+        Some(VirtualAudioFamily::VbCable)
+    );
+    assert_eq!(
+        classify_virtual_audio_family("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"),
+        Some(VirtualAudioFamily::Voicemeeter)
+    );
+    assert_eq!(
+        classify_virtual_audio_family("Steam Streaming Microphone"),
+        Some(VirtualAudioFamily::SteamStreaming)
+    );
+    assert_eq!(
+        classify_virtual_audio_family("麦克风 (UU远程虚拟音频设备)"),
+        Some(VirtualAudioFamily::UuRemote)
+    );
+    assert_eq!(
+        classify_virtual_audio_family("ToDesk Virtual Audio"),
+        Some(VirtualAudioFamily::ToDesk)
+    );
+    assert_eq!(
+        classify_virtual_audio_family("NNDesk Virtual Audio Device"),
+        Some(VirtualAudioFamily::Nndesk)
+    );
+    assert_eq!(
+        classify_virtual_audio_family("Speakers (Realtek(R) Audio)"),
+        None
+    );
+
+    let renders = vec![
+        AudioDeviceBrief {
+            id: "{phys-spk}".to_owned(),
+            name: "扬声器 (Realtek(R) Audio)".to_owned(),
+            is_default: true,
+            is_virtual: false,
+        },
+        AudioDeviceBrief {
+            id: "{uu-render}".to_owned(),
+            name: "扬声器 (UU远程虚拟音频设备)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{vb-render}".to_owned(),
+            name: "CABLE Input (VB-Audio Virtual Cable)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{steam-spk}".to_owned(),
+            name: "Speakers (Steam Streaming Speakers)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{steam-mic-render}".to_owned(),
+            name: "Steam Streaming Microphone".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+    ];
+    let captures = vec![
+        AudioDeviceBrief {
+            id: "{phys-mic}".to_owned(),
+            name: "Microphone Array (Realtek(R) Audio)".to_owned(),
+            is_default: true,
+            is_virtual: false,
+        },
+        AudioDeviceBrief {
+            id: "{uu-capture}".to_owned(),
+            name: "麦克风 (UU远程虚拟音频设备)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{vb-capture}".to_owned(),
+            name: "CABLE Output (VB-Audio Virtual Cable)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{steam-mic-capture}".to_owned(),
+            name: "Microphone (Steam Streaming Microphone)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+    ];
+
+    // 2. 未指定 preferred：按优先级自动选中成对 VB-Cable
+    let auto_route = resolve_paired_virtual_mic_devices(&renders, &captures, None)
+        .expect("VB-Cable 应成对匹配成功");
+    assert_eq!(auto_route.family, VirtualAudioFamily::VbCable);
+    assert_eq!(
+        auto_route.render_device_name,
+        "CABLE Input (VB-Audio Virtual Cable)"
+    );
+    assert_eq!(auto_route.capture_device_id, "{vb-capture}");
+
+    // 3. 指定 preferred 命中 UU远程：渲染端与录音端必须同时落在 UuRemote，绝不拿 VB-Cable 渲染 + UU 录音！
+    let uu_route = resolve_paired_virtual_mic_devices(&renders, &captures, Some("{uu-capture}"))
+        .expect("preferred 指向 UU 远程时必须成对命中 UuRemote");
+    assert_eq!(uu_route.family, VirtualAudioFamily::UuRemote);
+    assert_eq!(uu_route.render_device_id, "{uu-render}");
+    assert_eq!(uu_route.capture_device_id, "{uu-capture}");
+
+    // 4. 指定 preferred 命中 Steam：优先配对 Steam Streaming Microphone 渲染端而非 Speakers
+    let steam_route = resolve_paired_virtual_mic_devices(&renders, &captures, Some("Steam"))
+        .expect("preferred 指向 Steam 时必须成对命中 SteamStreaming");
+    assert_eq!(steam_route.family, VirtualAudioFamily::SteamStreaming);
+    assert_eq!(steam_route.render_device_id, "{steam-mic-render}");
+    assert_eq!(steam_route.capture_device_id, "{steam-mic-capture}");
+
+    // 5. 单边残缺（仅有虚拟扬声器但无对应录音端，或跨家族残缺）绝不误报可用虚拟麦克风
+    let only_speaker = vec![renders[0].clone(), renders[3].clone()];
+    let only_phys_mic = vec![captures[0].clone()];
+    assert!(resolve_paired_virtual_mic_devices(&only_speaker, &only_phys_mic, None).is_none());
+
+    let mismatched_render = vec![renders[2].clone()]; // VB-Cable render only
+    let mismatched_capture = vec![captures[1].clone()]; // UU Remote capture only
+    assert!(
+        resolve_paired_virtual_mic_devices(&mismatched_render, &mismatched_capture, None).is_none(),
+        "跨声卡家族的残缺单边端点绝不能拼成伪配对导致哑麦"
+    );
+
+    // 6. preferred 同时命中「首个单边残缺虚拟录音端」与「后续成对虚拟声卡」时，必须跳过单边并命中后者（不丢失偏好）
+    let renders_with_paired_todesk = vec![
+        AudioDeviceBrief {
+            id: "{vb-r}".to_owned(),
+            name: "CABLE Input (VB-Audio Virtual Cable)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{todesk-r}".to_owned(),
+            name: "ToDesk Virtual Audio".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+    ];
+    let captures_with_unpaired_first = vec![
+        AudioDeviceBrief {
+            id: "{empty-name}".to_owned(),
+            name: "   ".to_owned(),
+            is_default: false,
+            is_virtual: false,
+        },
+        // 首个命中 "virtual audio" 的录音端是单边残缺（无 GenericVirtual 渲染端）
+        AudioDeviceBrief {
+            id: "{orphan-generic-cap}".to_owned(),
+            name: "Virtual Audio Cable (Line 1)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        // 第二个命中 "virtual audio" 的是成对 ToDesk（排在 VB-Cable 之后，若漏掉偏好会误选 VB-Cable）
+        AudioDeviceBrief {
+            id: "{todesk-c}".to_owned(),
+            name: "ToDesk Virtual Audio".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+        AudioDeviceBrief {
+            id: "{vb-c}".to_owned(),
+            name: "CABLE Output (VB-Audio Virtual Cable)".to_owned(),
+            is_default: false,
+            is_virtual: true,
+        },
+    ];
+    let fallback_pref = resolve_paired_virtual_mic_devices(
+        &renders_with_paired_todesk,
+        &captures_with_unpaired_first,
+        Some("Virtual Audio"),
+    )
+    .expect("首个命中单边虚拟设备后应继续匹配第二个命中的成对偏好声卡");
+    assert_eq!(fallback_pref.family, VirtualAudioFamily::ToDesk);
+    assert_eq!(fallback_pref.render_device_id, "{todesk-r}");
+    assert_eq!(fallback_pref.capture_device_id, "{todesk-c}");
 }

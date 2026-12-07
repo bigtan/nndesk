@@ -1,0 +1,1032 @@
+//! Windows 虚拟显示器（MttVDD）与虚拟音频（Steam WHQL / VB-Cable）只读健康探测与受控运维模块。
+//!
+//! 设计原则与安全约束：
+//! - **只读探测无副作用**：`probe_driver_health()` 严格基于在线 IddCx 管道/PnP 设备接口与成对虚拟声卡枚举，
+//!   绝不以磁盘残留配置文件猜测虚拟屏可用性，也不把单边虚拟扬声器误报为虚拟麦克风；
+//! - **跨语言安全 ACL**：为 `C:\VirtualDisplayDriver` 授权本地用户读写时统一使用内置 SID `*S-1-5-32-545`
+//!   （`BUILTIN\Users`），避免中/英/日文 Windows 组名本地化差异导致授权失败；
+//! - **托管标记防误删**：仅在安装时写入 `.nndesk-managed-vdd.json` 标记，卸载时严格核验该标记与合法 `oem<N>.inf`，
+//!   绝不误删用户自行安装的第三方虚拟屏驱动；
+//! - **受控 UAC 提权白名单**：桌面普通用户态仅允许通过 `DriverSetupAction` 枚举白名单参数
+//!   （`--setup-vdd` / `--setup-steam-audio`）拉起同目录 `nndesk-host.exe`，杜绝任意命令注入；
+//! - **跨平台安全编译**：非 Windows 平台返回清晰的只读平台不支持摘要，不破坏 macOS/Linux 构建与测试。
+//!
+//! @author kongweiguang
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    error::InfraError,
+    platform::{
+        virtual_display::OnlineIddInterfaces,
+        win_audio_endpoint::PairedVirtualMicRoute,
+    },
+};
+
+/// VB-Audio Virtual Cable 官方安全 HTTPS 下载页面（仅用于打开浏览器引导，不在应用内下载未签名二进制）。
+pub const VB_CABLE_OFFICIAL_URL: &str = "https://vb-audio.com/Cable/";
+
+/// 随管理员安装包附带的虚拟显示器驱动相对目录（`{exe_dir}\drivers\vdd`）。
+pub const BUNDLED_VDD_RELATIVE_DIR: &str = "drivers/vdd";
+
+/// MttVDD 默认配置与托管标记根目录。
+pub const MTT_VDD_CONFIG_DIR: &str = r"C:\VirtualDisplayDriver";
+
+/// NNDesk 托管安装的虚拟显示器驱动标记文件名（用于卸载时安全识别，防止误删用户自有驱动）。
+pub const NNDESK_MANAGED_VDD_MARKER_FILENAME: &str = ".nndesk-managed-vdd.json";
+
+/// Windows 本地内置 Users 组通用 SID（跨所有系统语言一致）。
+pub const BUILTIN_USERS_SID: &str = "*S-1-5-32-545";
+
+/// 受控提权运维白名单参数：安装或修复随包虚拟显示器驱动并配置目录权限。
+pub const HOST_SETUP_VDD_ARG: &str = "--setup-vdd";
+
+/// 受控提权运维白名单参数：启用本机 Steam 官方 WHQL 虚拟音频驱动。
+pub const HOST_SETUP_STEAM_AUDIO_ARG: &str = "--setup-steam-audio";
+
+/// 托管标记文件当前 schema 版本号。
+pub const MANAGED_VDD_MARKER_SCHEMA_VERSION: u32 = 1;
+
+/// 虚拟显示器驱动只读健康状态（供桌面设置页与 CLI 复用）。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum VirtualDisplayDriverHealth {
+    /// 虚拟显示器驱动已就绪并可直接控制。
+    Ready { driver_name: String },
+    /// 检测到虚拟显示器驱动在线，但当前进程缺少控制管道或配置目录写权限。
+    PermissionRestricted { driver_name: String, detail: String },
+    /// 未检测到可用的虚拟显示器驱动。
+    NotInstalled,
+    /// 当前操作系统不支持 Windows 虚拟显示器驱动运维。
+    UnsupportedPlatform { detail: String },
+}
+
+/// 虚拟音频 / 虚拟麦克风驱动只读健康状态（供桌面设置页与 CLI 复用）。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum VirtualAudioDriverHealth {
+    /// 已检测到严格同家族成对可用的虚拟麦克风渲染端与录音端。
+    Ready {
+        family_name: String,
+        render_device_name: String,
+        capture_device_name: String,
+    },
+    /// 尚未启用虚拟声卡，但检测到本机 Steam 官方 WHQL 虚拟音频驱动 `.inf`，可一键启用。
+    SteamDriverAvailable { inf_paths: Vec<String> },
+    /// 未配置成对虚拟声卡（仅可使用扬声器语音对讲），提供官方 VB-Cable 获取链接。
+    NotConfigured { download_url: String },
+    /// 当前操作系统不支持 Windows 虚拟音频驱动运维。
+    UnsupportedPlatform { detail: String },
+}
+
+/// 本机虚拟外设驱动综合健康只读报告。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DriverHealthReport {
+    /// 虚拟显示器驱动状态。
+    pub virtual_display: VirtualDisplayDriverHealth,
+    /// 虚拟音频 / 虚拟麦克风驱动状态。
+    pub virtual_audio: VirtualAudioDriverHealth,
+    /// 同安装目录下是否携带包含 `.inf` 的随包虚拟屏驱动目录 `{exe_dir}\drivers\vdd`。
+    pub bundled_vdd_available: bool,
+    /// 随包虚拟屏驱动目录完整路径（若存在）。
+    pub bundled_vdd_dir: Option<String>,
+    /// `C:\VirtualDisplayDriver` 下是否存在 NNDesk 托管安装标记文件。
+    pub managed_vdd_installed: bool,
+}
+
+/// 允许通过 UAC 提权委派给 `nndesk-host.exe` 执行的受控白名单驱动运维动作。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum DriverSetupAction {
+    /// 安装或修复随包 MttVDD 驱动并配置 `C:\VirtualDisplayDriver` 目录权限。
+    SetupVdd,
+    /// 通过 `newdev.dll!DiInstallDriverW` 启用本机 Steam 官方 WHQL 虚拟音频驱动。
+    SetupSteamAudio,
+}
+
+impl DriverSetupAction {
+    /// 返回严格白名单化的 `nndesk-host.exe` 命令行参数，杜绝外部拼接任意命令。
+    pub const fn cli_arg(self) -> &'static str {
+        match self {
+            Self::SetupVdd => HOST_SETUP_VDD_ARG,
+            Self::SetupSteamAudio => HOST_SETUP_STEAM_AUDIO_ARG,
+        }
+    }
+}
+
+/// 写入 `C:\VirtualDisplayDriver\.nndesk-managed-vdd.json` 的托管安装元数据。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ManagedVddMarker {
+    pub schema_version: u32,
+    pub source_inf_name: String,
+    pub published_oem_inf: Option<String>,
+    pub installed_at_unix_ms: i64,
+}
+
+/// 纯函数健康汇总输入快照，用于将真实系统探测与状态汇总规则解耦，便于零硬件确定性单测。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DriverHealthProbeInputs {
+    /// 当前真实在线的 IddCx 驱动接口快照。
+    pub online_interfaces: OnlineIddInterfaces,
+    /// 通过显示适配器枚举识别到的可用虚拟屏驱动名称（若存在）。
+    pub usable_display_driver_name: Option<String>,
+    /// 当 MttVDD 管道在线时，`C:\VirtualDisplayDriver` 是否对当前普通用户可写。
+    pub mtt_config_dir_writable: bool,
+    /// 当前检测到的成对可用虚拟麦克风路由（若存在）。
+    pub paired_virtual_mic: Option<PairedVirtualMicRoute>,
+    /// 本机探测到的 Steam 官方 WHQL 虚拟音频 `.inf` 路径列表。
+    pub steam_audio_infs: Vec<PathBuf>,
+    /// 随包虚拟屏驱动目录路径（仅当目录存在且包含 `.inf` 时为 `Some`）。
+    pub bundled_vdd_dir: Option<PathBuf>,
+    /// 是否存在 NNDesk 托管安装的虚拟屏驱动标记。
+    pub managed_vdd_installed: bool,
+}
+
+/// 纯函数：根据探测快照汇总 `DriverHealthReport`。
+///
+/// 规则说明：
+/// - 虚拟屏：管道访问被拒或 MttVDD 配置目录不可写时明确报告 `PermissionRestricted`，避免误报已就绪后插屏失败；
+///   其次优先在线 IddCx 接口，再次已激活虚拟显示适配器，否则报告 `NotInstalled`；
+/// - 虚拟音频：存在严格成对虚拟声卡即报告 `Ready`；否则若本机存在 Steam WHQL `.inf` 报告 `SteamDriverAvailable`；
+///   其余情况报告 `NotConfigured` 并附带安全 HTTPS `VB_CABLE_OFFICIAL_URL`。
+pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthReport {
+    let virtual_display = if inputs.online_interfaces.mtt_vdd_pipe_access_denied {
+        VirtualDisplayDriverHealth::PermissionRestricted {
+            driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
+            detail: "MttVDD 控制管道拒绝访问，请以管理员身份修复驱动权限".to_owned(),
+        }
+    } else if inputs.online_interfaces.mtt_vdd_pipe_online && !inputs.mtt_config_dir_writable {
+        VirtualDisplayDriverHealth::PermissionRestricted {
+            driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
+            detail: format!("{MTT_VDD_CONFIG_DIR} 目录当前不可写，请修复驱动目录权限"),
+        }
+    } else if let Some(label) = inputs.online_interfaces.primary_driver_label() {
+        VirtualDisplayDriverHealth::Ready {
+            driver_name: label.to_owned(),
+        }
+    } else if let Some(name) = inputs
+        .usable_display_driver_name
+        .filter(|s| !s.trim().is_empty())
+    {
+        VirtualDisplayDriverHealth::Ready { driver_name: name }
+    } else {
+        VirtualDisplayDriverHealth::NotInstalled
+    };
+
+    let virtual_audio = if let Some(paired) = inputs.paired_virtual_mic {
+        VirtualAudioDriverHealth::Ready {
+            family_name: paired.family.display_name().to_owned(),
+            render_device_name: paired.render_device_name,
+            capture_device_name: paired.capture_device_name,
+        }
+    } else if !inputs.steam_audio_infs.is_empty() {
+        VirtualAudioDriverHealth::SteamDriverAvailable {
+            inf_paths: inputs
+                .steam_audio_infs
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+        }
+    } else {
+        VirtualAudioDriverHealth::NotConfigured {
+            download_url: VB_CABLE_OFFICIAL_URL.to_owned(),
+        }
+    };
+
+    let bundled_vdd_available = inputs.bundled_vdd_dir.is_some();
+    let bundled_vdd_dir = inputs
+        .bundled_vdd_dir
+        .map(|path| path.display().to_string());
+
+    DriverHealthReport {
+        virtual_display,
+        virtual_audio,
+        bundled_vdd_available,
+        bundled_vdd_dir,
+        managed_vdd_installed: inputs.managed_vdd_installed,
+    }
+}
+
+/// 纯函数：在指定 `CommonProgramFiles(x86)` 根目录下探测 Steam 官方 WHQL 虚拟音频驱动 `.inf` 文件。
+///
+/// 路径约定（对齐 `ref/Sunshine/src/platform/windows/audio.cpp`）：
+/// - `<base>\Steam\drivers\Windows10\x64\SteamStreamingSpeakers.inf`
+/// - `<base>\Steam\drivers\Windows10\x64\SteamStreamingMicrophone.inf`
+pub fn find_steam_audio_driver_infs_in(common_program_files_x86: &Path) -> Vec<PathBuf> {
+    let driver_dir = common_program_files_x86
+        .join("Steam")
+        .join("drivers")
+        .join("Windows10")
+        .join("x64");
+    const CANDIDATES: [&str; 2] = [
+        "SteamStreamingSpeakers.inf",
+        "SteamStreamingMicrophone.inf",
+    ];
+    CANDIDATES
+        .iter()
+        .map(|name| driver_dir.join(name))
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+/// 只读探测本机 `%CommonProgramFiles(x86)%\Steam\drivers\Windows10\x64\` 下存在的 Steam WHQL 虚拟音频 `.inf` 列表。
+///
+/// 非 Windows 平台直接返回空列表。
+pub fn find_steam_audio_driver_infs() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("CommonProgramFiles(x86)")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Common Files"));
+        find_steam_audio_driver_infs_in(&base)
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// 纯函数：列出指定目录中所有常规 `.inf` 驱动安装文件（大小写不敏感、排序稳定，拒绝符号链接）。
+pub fn find_inf_files_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return Vec::new();
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut infs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                return false;
+            };
+            !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("inf"))
+        })
+        .collect();
+    infs.sort();
+    infs
+}
+
+/// 纯函数：在给定可执行文件目录 `exe_dir` 下查找随包虚拟屏驱动目录 `{exe_dir}/drivers/vdd`（仅当内含 `.inf` 时返回 `Some`）。
+pub fn find_bundled_vdd_dir_near(exe_dir: &Path) -> Option<PathBuf> {
+    let candidate = exe_dir.join("drivers").join("vdd");
+    if candidate.is_dir() && !find_inf_files_in_dir(&candidate).is_empty() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// 探测当前进程可执行文件同目录下的随包虚拟屏驱动目录 `{exe_dir}\drivers\vdd`。
+pub fn find_bundled_vdd_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    find_bundled_vdd_dir_near(dir)
+}
+
+/// 纯函数：从当前可执行文件路径推导同目录 `nndesk-host.exe` 完整路径（仅当目标为真实常规文件时返回 `Some`）。
+pub fn resolve_host_exe_path_from(current_exe: &Path) -> Option<PathBuf> {
+    let parent = current_exe.parent()?;
+    let candidate = parent.join("nndesk-host.exe");
+    candidate.is_file().then_some(candidate)
+}
+
+/// 纯函数：校验驱动源 `.inf` 文件名是否合法（非空、以 `.inf` 结尾、无路径分隔符或空白字符），
+/// 防止空串或短串在卸载查询时误命中系统无关 `oem0.inf`。
+pub fn is_valid_inf_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed != name || trimmed.contains("..") {
+        return false;
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | ':')) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".inf") else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// 纯函数：从 `pnputil /enum-drivers` 输出（兼容中英文 Windows）按**精确文件名 token** 匹配对应的 `oem<N>.inf`。
+///
+/// 安全约束：先校验 `source_inf_name` 为合法 `.inf` 文件名，再按词元边界精确比对，严禁宽泛子串 `contains`，
+/// 防止被篡改或残缺标记误命中其他系统驱动并被强制卸载。
+pub fn find_oem_inf_in_pnputil_enum(enum_output: &str, source_inf_name: &str) -> Option<String> {
+    if !is_valid_inf_filename(source_inf_name) {
+        return None;
+    }
+    let target = source_inf_name.trim();
+    let mut current_oem: Option<String> = None;
+    for line in enum_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            current_oem = None;
+            continue;
+        }
+        if let Some(oem) = parse_published_oem_inf(trimmed) {
+            current_oem = Some(oem);
+            continue;
+        }
+        if let Some(ref oem) = current_oem {
+            let exact_matched = trimmed
+                .split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, ':' | '：' | ';' | ',' | '"' | '\'' | '(' | ')' | '[' | ']')
+                })
+                .any(|token| token.eq_ignore_ascii_case(target));
+            if exact_matched {
+                return Some(oem.clone());
+            }
+        }
+    }
+    None
+}
+
+/// 纯函数：校验 `oem<N>.inf` 发布驱动名称格式，防止被篡改的标记文件向 `pnputil` 注入非法参数。
+pub fn is_valid_oem_inf_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("oem") else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix(".inf") else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 纯函数：从 `pnputil /add-driver` 输出（兼容中英文 Windows 本地化文本）中提取发布的 `oem<N>.inf` 名称。
+pub fn parse_published_oem_inf(pnputil_output: &str) -> Option<String> {
+    for token in pnputil_output.split(|c: char| {
+        c.is_whitespace() || matches!(c, ':' | '：' | ';' | ',' | '"' | '\'' | '(' | ')' | '[' | ']')
+    }) {
+        let cleaned = token.trim();
+        if is_valid_oem_inf_name(cleaned) {
+            return Some(cleaned.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// 只读探测当前宿主机虚拟显示器与虚拟音频驱动健康状态。
+///
+/// 非 Windows 平台返回清晰的 `UnsupportedPlatform` 只读摘要。
+pub fn probe_driver_health() -> DriverHealthReport {
+    #[cfg(windows)]
+    {
+        use crate::platform::{
+            virtual_display::{rank_usable_virtual_adapters},
+            virtual_display_win::{
+                enumerate_host_display_adapters, is_windows_virtual_adapter_usable,
+                probe_online_idd_interfaces,
+            },
+            win_audio_endpoint::probe_paired_virtual_mic,
+        };
+
+        let online_interfaces = probe_online_idd_interfaces();
+        let usable_display_driver_name = enumerate_host_display_adapters()
+            .ok()
+            .and_then(|adapters| {
+                rank_usable_virtual_adapters(&adapters, is_windows_virtual_adapter_usable)
+                    .into_iter()
+                    .next()
+                    .and_then(|(_, adapter)| {
+                        adapter
+                            .detected_virtual_driver
+                            .map(|kind| kind.display_name().to_owned())
+                    })
+            });
+        let mtt_config_dir_writable = if online_interfaces.mtt_vdd_pipe_online {
+            is_dir_writable_probe(Path::new(MTT_VDD_CONFIG_DIR))
+        } else {
+            false
+        };
+        let paired_virtual_mic = probe_paired_virtual_mic(None);
+        let steam_audio_infs = find_steam_audio_driver_infs();
+        let bundled_vdd_dir = find_bundled_vdd_dir();
+        let managed_vdd_installed =
+            Path::new(MTT_VDD_CONFIG_DIR).join(NNDESK_MANAGED_VDD_MARKER_FILENAME).is_file();
+
+        summarize_driver_health(DriverHealthProbeInputs {
+            online_interfaces,
+            usable_display_driver_name,
+            mtt_config_dir_writable,
+            paired_virtual_mic,
+            steam_audio_infs,
+            bundled_vdd_dir,
+            managed_vdd_installed,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        DriverHealthReport {
+            virtual_display: VirtualDisplayDriverHealth::UnsupportedPlatform {
+                detail: "当前操作系统不支持 Windows 虚拟显示器驱动管理".to_owned(),
+            },
+            virtual_audio: VirtualAudioDriverHealth::UnsupportedPlatform {
+                detail: "当前操作系统不支持 Windows 虚拟音频驱动自动启用".to_owned(),
+            },
+            bundled_vdd_available: false,
+            bundled_vdd_dir: None,
+            managed_vdd_installed: false,
+        }
+    }
+}
+
+/// 安装或修复随包 MttVDD 虚拟显示器驱动：
+/// 1. 校验 `driver_dir` 内 `.inf` 并调用 `pnputil /add-driver <inf> /install`；
+/// 2. 创建 `C:\VirtualDisplayDriver` 并使用跨语言通用内置 SID `*S-1-5-32-545` 配置本地 Users 修改权限；
+/// 3. 原子写入 `.nndesk-managed-vdd.json` 托管标记，供后续卸载时安全识别。
+pub fn setup_bundled_vdd_driver(driver_dir: &Path) -> Result<String, InfraError> {
+    if !driver_dir.is_dir() {
+        return Err(InfraError::invalid_input(
+            "driver_dir",
+            format!("随包虚拟显示器驱动目录不存在：{}", driver_dir.display()),
+        ));
+    }
+    let infs = find_inf_files_in_dir(driver_dir);
+    let primary_inf = select_primary_vdd_inf(&infs).ok_or_else(|| {
+        InfraError::invalid_input(
+            "driver_dir",
+            format!("虚拟显示器驱动目录中未找到 .inf 安装文件：{}", driver_dir.display()),
+        )
+    })?;
+
+    #[cfg(windows)]
+    {
+        win_ops::setup_bundled_vdd_driver_win(&primary_inf)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = primary_inf;
+        Err(InfraError::Unsupported {
+            feature: "windows_vdd_setup",
+            reason: "当前非 Windows 平台，不支持安装 Windows 虚拟显示器驱动".to_owned(),
+        })
+    }
+}
+
+/// 安全卸载由 NNDesk 托管安装的 MttVDD 虚拟显示器驱动。
+///
+/// 安全红线：仅当 `C:\VirtualDisplayDriver\.nndesk-managed-vdd.json` 标记存在时才执行卸载，
+/// 若不存在标记则视为用户自行安装的第三方驱动并安全跳过，绝不误删用户环境。
+pub fn uninstall_managed_vdd_driver() -> Result<String, InfraError> {
+    #[cfg(windows)]
+    {
+        win_ops::uninstall_managed_vdd_driver_win()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(InfraError::Unsupported {
+            feature: "windows_vdd_uninstall",
+            reason: "当前非 Windows 平台，不支持卸载 Windows 虚拟显示器驱动".to_owned(),
+        })
+    }
+}
+
+/// 通过 `newdev.dll!DiInstallDriverW`（参照 `ref/Sunshine/src/platform/windows/audio.cpp`）启用本机 Steam 官方 WHQL 虚拟音频驱动。
+pub fn setup_steam_virtual_audio() -> Result<String, InfraError> {
+    #[cfg(windows)]
+    {
+        win_ops::setup_steam_virtual_audio_win()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(InfraError::Unsupported {
+            feature: "windows_steam_audio_setup",
+            reason: "当前非 Windows 平台，不支持启用 Steam WHQL 虚拟音频驱动".to_owned(),
+        })
+    }
+}
+
+/// 定位同目录 `nndesk-host.exe`，仅传入受控白名单参数（`--setup-vdd` / `--setup-steam-audio`），
+/// 通过 Win32 `ShellExecuteExW("runas", ...)` 触发一次 UAC 提权执行并等待子进程退出。
+pub fn launch_elevated_host_driver_setup(action: DriverSetupAction) -> Result<(), InfraError> {
+    #[cfg(windows)]
+    {
+        win_ops::launch_elevated_host_driver_setup_win(action)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = action;
+        Err(InfraError::Unsupported {
+            feature: "windows_elevated_driver_setup",
+            reason: "当前非 Windows 平台，不支持 UAC 提权驱动运维".to_owned(),
+        })
+    }
+}
+
+/// 从驱动目录 `.inf` 列表中优先选择 MttVDD 主安装描述文件。
+fn select_primary_vdd_inf(infs: &[PathBuf]) -> Option<PathBuf> {
+    infs.iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower.contains("mttvdd") || lower.contains("vdd") || lower.contains("idd")
+                })
+        })
+        .or_else(|| infs.first())
+        .cloned()
+}
+
+/// 在仅用于真实 MttVDD 在线探测时，安全核验目标配置目录是否对当前用户进程可写（使用随机 UUID 原子创建并立即清理空探针文件，避免多线程并发冲突）。
+#[cfg(windows)]
+fn is_dir_writable_probe(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".nndesk-acl-probe-{}.tmp", uuid::Uuid::new_v4()));
+    let created = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe);
+    match created {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+mod win_ops {
+    use std::{
+        fs,
+        mem::size_of,
+        os::windows::process::CommandExt,
+        path::Path,
+        process::Command,
+    };
+
+    use chrono::Utc;
+    use windows::{
+        Win32::{
+            Foundation::{
+                CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, FreeLibrary, GetLastError,
+                HANDLE, WAIT_OBJECT_0,
+            },
+            System::{
+                LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+                Threading::{GetExitCodeProcess, WaitForSingleObject},
+            },
+            UI::{
+                Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+                WindowsAndMessaging::SW_HIDE,
+            },
+        },
+        core::PCWSTR,
+    };
+
+    use super::{
+        BUILTIN_USERS_SID, DriverSetupAction, MANAGED_VDD_MARKER_SCHEMA_VERSION,
+        MTT_VDD_CONFIG_DIR, ManagedVddMarker, NNDESK_MANAGED_VDD_MARKER_FILENAME,
+        find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs, is_valid_inf_filename,
+        is_valid_oem_inf_name, parse_published_oem_inf, resolve_host_exe_path_from,
+    };
+    use crate::{
+        error::InfraError,
+        platform::win_power_win32::{is_current_process_elevated, to_wide_null},
+        storage::atomic::atomic_write_file,
+    };
+
+    /// `CREATE_NO_WINDOW` 标志：运行 `pnputil` / `icacls` 时静默隐藏控制台窗口。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    /// `pnputil` 成功但提示可能需要重启的退出码（`ERROR_SUCCESS_REBOOT_REQUIRED`）。
+    const EXIT_REBOOT_REQUIRED: i32 = 3010;
+    /// `pnputil` 驱动包已存在且最新时的退出码（`ERROR_NO_MORE_ITEMS`）。
+    const EXIT_NO_MORE_ITEMS: i32 = 259;
+    /// UAC 提权调用 `nndesk-host.exe` 的最大等待超时（120 秒）。
+    const ELEVATED_SETUP_WAIT_MS: u32 = 120_000;
+
+    /// `newdev.dll!DiInstallDriverW` 函数原型。
+    type DiInstallDriverWFn = unsafe extern "system" fn(
+        hwnd_parent: isize,
+        full_inf_path: *const u16,
+        flags: u32,
+        need_reboot: *mut i32,
+    ) -> i32;
+
+    struct OwnedHModule(windows::Win32::Foundation::HMODULE);
+    impl Drop for OwnedHModule {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: 配对释放 `LoadLibraryExW` 加载的系统 DLL 句柄。
+                let _ = unsafe { FreeLibrary(self.0) };
+            }
+        }
+    }
+
+    struct OwnedProcessHandle(HANDLE);
+    impl Drop for OwnedProcessHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: 配对释放 `ShellExecuteExW` 返回的进程句柄。
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    pub(super) fn setup_bundled_vdd_driver_win(inf_path: &Path) -> Result<String, InfraError> {
+        ensure_elevated("setup_bundled_vdd_driver", "安装虚拟显示器驱动与配置目录权限需要管理员权限")?;
+
+        let output = Command::new("pnputil.exe")
+            .arg("/add-driver")
+            .arg(inf_path)
+            .arg("/install")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|err| InfraError::VirtualDisplay {
+                reason: format!("执行 pnputil.exe 安装驱动失败：{err}"),
+            })?;
+
+        let exit_code = output.status.code().unwrap_or(-1);
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if exit_code != 0 && exit_code != EXIT_REBOOT_REQUIRED && exit_code != EXIT_NO_MORE_ITEMS {
+            return Err(InfraError::VirtualDisplay {
+                reason: format!(
+                    "pnputil 安装虚拟显示器驱动失败（退出码 {exit_code}）：{}",
+                    combined.trim()
+                ),
+            });
+        }
+
+        let published_oem_inf = parse_published_oem_inf(&combined);
+
+        let config_dir = Path::new(MTT_VDD_CONFIG_DIR);
+        fs::create_dir_all(config_dir)
+            .map_err(|err| InfraError::storage_io("创建 MttVDD 配置目录", err))?;
+
+        let grant_spec = format!("{BUILTIN_USERS_SID}:(OI)(CI)M");
+        let acl_output = Command::new("icacls.exe")
+            .args([MTT_VDD_CONFIG_DIR, "/grant", &grant_spec, "/T", "/C"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|err| InfraError::VirtualDisplay {
+                reason: format!("执行 icacls.exe 配置目录权限失败：{err}"),
+            })?;
+        if !acl_output.status.success() {
+            let acl_diag = format!(
+                "{} {}",
+                String::from_utf8_lossy(&acl_output.stdout).trim(),
+                String::from_utf8_lossy(&acl_output.stderr).trim()
+            );
+            return Err(InfraError::VirtualDisplay {
+                reason: format!(
+                    "配置 {MTT_VDD_CONFIG_DIR} Users 修改权限失败（退出码 {:?}）：{}",
+                    acl_output.status.code(),
+                    acl_diag.trim()
+                ),
+            });
+        }
+
+        let source_inf_name = inf_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("MttVDD.inf")
+            .to_owned();
+        let marker = ManagedVddMarker {
+            schema_version: MANAGED_VDD_MARKER_SCHEMA_VERSION,
+            source_inf_name: source_inf_name.clone(),
+            published_oem_inf: published_oem_inf.clone(),
+            installed_at_unix_ms: Utc::now().timestamp_millis(),
+        };
+        let marker_bytes =
+            serde_json::to_vec_pretty(&marker).map_err(|err| InfraError::VirtualDisplay {
+                reason: format!("序列化虚拟屏托管标记失败：{err}"),
+            })?;
+        let marker_path = config_dir.join(NNDESK_MANAGED_VDD_MARKER_FILENAME);
+        atomic_write_file(&marker_path, &marker_bytes)?;
+
+        let reboot_hint = if exit_code == EXIT_REBOOT_REQUIRED {
+            "（系统提示可能需要重启后生效）"
+        } else {
+            ""
+        };
+        let oem_hint = published_oem_inf
+            .as_deref()
+            .map(|oem| format!("（发布名 {oem}）"))
+            .unwrap_or_default();
+        Ok(format!(
+            "已安装虚拟显示器驱动 {source_inf_name}{oem_hint} 并配置 {MTT_VDD_CONFIG_DIR} 目录权限{reboot_hint}"
+        ))
+    }
+
+    pub(super) fn uninstall_managed_vdd_driver_win() -> Result<String, InfraError> {
+        let config_dir = Path::new(MTT_VDD_CONFIG_DIR);
+        let dir_meta = match fs::symlink_metadata(config_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(
+                    "未检测到 NNDesk 托管安装的虚拟显示器驱动标记，已跳过卸载以保护用户自有驱动"
+                        .to_owned(),
+                );
+            }
+            Err(err) => {
+                return Err(InfraError::storage_io("检查 MttVDD 配置目录元数据", err));
+            }
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            return Err(InfraError::CorruptConfiguration {
+                path: config_dir.display().to_string(),
+                reason: "检测到 MttVDD 配置目录为符号链接或非常规目录，已拒绝执行卸载".to_owned(),
+            });
+        }
+
+        let marker_path = config_dir.join(NNDESK_MANAGED_VDD_MARKER_FILENAME);
+        let marker_meta = match fs::symlink_metadata(&marker_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(
+                    "未检测到 NNDesk 托管安装的虚拟显示器驱动标记，已跳过卸载以保护用户自有驱动"
+                        .to_owned(),
+                );
+            }
+            Err(err) => {
+                return Err(InfraError::storage_io("读取虚拟屏托管标记元数据", err));
+            }
+        };
+        if marker_meta.file_type().is_symlink() || !marker_meta.file_type().is_file() {
+            return Err(InfraError::CorruptConfiguration {
+                path: marker_path.display().to_string(),
+                reason: "检测到虚拟屏托管标记为符号链接或非常规文件，已拒绝执行卸载".to_owned(),
+            });
+        }
+
+        ensure_elevated("uninstall_managed_vdd_driver", "卸载托管虚拟显示器驱动需要管理员权限")?;
+
+        let raw = fs::read_to_string(&marker_path)
+            .map_err(|err| InfraError::storage_io("读取虚拟屏托管标记文件", err))?;
+        let marker: ManagedVddMarker =
+            serde_json::from_str(&raw).map_err(|err| InfraError::CorruptConfiguration {
+                path: marker_path.display().to_string(),
+                reason: format!("解析虚拟屏托管标记失败：{err}"),
+            })?;
+        if !is_valid_inf_filename(&marker.source_inf_name) {
+            return Err(InfraError::CorruptConfiguration {
+                path: marker_path.display().to_string(),
+                reason: format!(
+                    "虚拟屏托管标记中的源驱动文件名非法（{}），已拒绝卸载以保护系统驱动",
+                    marker.source_inf_name
+                ),
+            });
+        }
+
+        let target_oem = marker
+            .published_oem_inf
+            .filter(|oem| is_valid_oem_inf_name(oem))
+            .or_else(|| find_oem_inf_by_original_name(&marker.source_inf_name));
+
+        let mut detail = String::from("已清理 NNDesk 虚拟屏托管标记");
+        if let Some(oem_inf) = target_oem {
+            let output = Command::new("pnputil.exe")
+                .args(["/delete-driver", &oem_inf, "/uninstall", "/force"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|err| InfraError::VirtualDisplay {
+                    reason: format!("执行 pnputil.exe 卸载驱动 {oem_inf} 失败：{err}"),
+                })?;
+            let exit_code = output.status.code().unwrap_or(-1);
+            if exit_code != 0 && exit_code != EXIT_REBOOT_REQUIRED {
+                let diag = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                return Err(InfraError::VirtualDisplay {
+                    reason: format!(
+                        "卸载托管虚拟显示器驱动 {oem_inf} 失败（退出码 {exit_code}）：{}",
+                        diag.trim()
+                    ),
+                });
+            }
+            detail = format!("已卸载 NNDesk 托管虚拟显示器驱动 {oem_inf}");
+        }
+
+        let _ = fs::remove_file(&marker_path);
+        Ok(detail)
+    }
+
+    pub(super) fn setup_steam_virtual_audio_win() -> Result<String, InfraError> {
+        let infs = find_steam_audio_driver_infs();
+        if infs.is_empty() {
+            return Err(InfraError::Unsupported {
+                feature: "steam_virtual_audio_missing",
+                reason: "未在本机检测到 Steam 官方 WHQL 虚拟音频驱动（请先安装 Steam 或前往获取 VB-Cable）"
+                    .to_owned(),
+            });
+        }
+        ensure_elevated(
+            "setup_steam_virtual_audio",
+            "启用 Steam WHQL 虚拟音频驱动需要管理员权限",
+        )?;
+
+        let dll_wide = to_wide_null("newdev.dll");
+        // SAFETY: 显式传入 `LOAD_LIBRARY_SEARCH_SYSTEM32` 仅从 System32 加载官方 `newdev.dll`，防止 DLL 劫持。
+        let module =
+            unsafe { LoadLibraryExW(PCWSTR(dll_wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .map_err(|err| InfraError::SystemControl {
+                    action: "setup_steam_virtual_audio",
+                    reason: format!("加载系统 newdev.dll 失败：{err}"),
+                })?;
+        let _lib_guard = OwnedHModule(module);
+
+        // SAFETY: 在已加载的 `newdev.dll` 中查找导出符号 `DiInstallDriverW`。
+        let proc_addr = unsafe { GetProcAddress(module, windows::core::s!("DiInstallDriverW")) }
+            .ok_or_else(|| InfraError::SystemControl {
+                action: "setup_steam_virtual_audio",
+                reason: "系统 newdev.dll 缺少 DiInstallDriverW 导出函数".to_owned(),
+            })?;
+        // SAFETY: `DiInstallDriverW` Win32 ABI 签名为 `BOOL WINAPI DiInstallDriverW(HWND, LPCWSTR, DWORD, PBOOL)`。
+        let di_install_driver: DiInstallDriverWFn =
+            unsafe { std::mem::transmute::<_, DiInstallDriverWFn>(proc_addr) };
+
+        let mut installed_names = Vec::with_capacity(infs.len());
+        let mut any_reboot = false;
+        for inf in &infs {
+            let wide_path = to_wide_null(&inf.to_string_lossy());
+            let mut need_reboot: i32 = 0;
+            // SAFETY: 传入有效 NUL 结尾 INF 完整路径与可写 `need_reboot` 指针。
+            let ok = unsafe { di_install_driver(0, wide_path.as_ptr(), 0, &mut need_reboot) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_ACCESS_DENIED {
+                    return Err(InfraError::PermissionDenied {
+                        action: "setup_steam_virtual_audio",
+                        reason: format!(
+                            "安装 {} 被拒绝访问（ERROR_ACCESS_DENIED）：请以管理员身份运行",
+                            inf.display()
+                        ),
+                    });
+                }
+                return Err(InfraError::SystemControl {
+                    action: "setup_steam_virtual_audio",
+                    reason: format!(
+                        "调用 DiInstallDriverW 安装 {} 失败（Win32 错误码 {}）",
+                        inf.display(),
+                        err.0
+                    ),
+                });
+            }
+            if need_reboot != 0 {
+                any_reboot = true;
+            }
+            installed_names.push(
+                inf.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("SteamAudio.inf")
+                    .to_owned(),
+            );
+        }
+
+        let reboot_note = if any_reboot {
+            "（系统提示可能需要重启后生效）"
+        } else {
+            ""
+        };
+        Ok(format!(
+            "已启用 Steam 官方 WHQL 虚拟音频驱动：{}{reboot_note}",
+            installed_names.join("、")
+        ))
+    }
+
+    pub(super) fn launch_elevated_host_driver_setup_win(
+        action: DriverSetupAction,
+    ) -> Result<(), InfraError> {
+        let current_exe = std::env::current_exe().map_err(|err| InfraError::SystemControl {
+            action: "launch_elevated_host_driver_setup",
+            reason: format!("无法定位当前可执行文件路径：{err}"),
+        })?;
+        let host_exe = resolve_host_exe_path_from(&current_exe).ok_or_else(|| {
+            InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: format!(
+                    "未在 {} 同目录中找到 nndesk-host.exe，无法发起受控提权驱动安装",
+                    current_exe.display()
+                ),
+            }
+        })?;
+
+        let verb = to_wide_null("runas");
+        let file = to_wide_null(&host_exe.to_string_lossy());
+        // 严格仅传递白名单枚举参数，绝不拼接外部自由文本。
+        let params = to_wide_null(action.cli_arg());
+        let dir = host_exe
+            .parent()
+            .map(|p| to_wide_null(&p.to_string_lossy()));
+
+        let mut exec_info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(params.as_ptr()),
+            lpDirectory: dir
+                .as_ref()
+                .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr())),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+
+        // SAFETY: 所有宽字符串缓冲在 `ShellExecuteExW` 调用期间保持有效，`cbSize` 已正确初始化。
+        if let Err(err) = unsafe { ShellExecuteExW(&mut exec_info) } {
+            let last_err = unsafe { GetLastError() };
+            if last_err == ERROR_CANCELLED {
+                return Err(InfraError::PermissionDenied {
+                    action: "launch_elevated_host_driver_setup",
+                    reason: "用户取消了管理员权限确认（UAC）".to_owned(),
+                });
+            }
+            return Err(InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: format!("提权启动 nndesk-host.exe {} 失败：{err}", action.cli_arg()),
+            });
+        }
+
+        if exec_info.hProcess.is_invalid() {
+            return Ok(());
+        }
+        let proc_guard = OwnedProcessHandle(exec_info.hProcess);
+        // SAFETY: 等待受控提权运维子进程退出（上限 120s），随后检查真实退出码。
+        let wait_rc = unsafe { WaitForSingleObject(proc_guard.0, ELEVATED_SETUP_WAIT_MS) };
+        if wait_rc != WAIT_OBJECT_0 {
+            return Err(InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: format!(
+                    "等待提权驱动维护子进程（{}）完成超时或异常（状态 {:?}）",
+                    action.cli_arg(),
+                    wait_rc
+                ),
+            });
+        }
+        let mut exit_code = 0u32;
+        if let Err(err) = unsafe { GetExitCodeProcess(proc_guard.0, &mut exit_code) } {
+            return Err(InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: format!("读取驱动维护子进程退出码失败：{err}"),
+            });
+        }
+        if exit_code != 0 {
+            return Err(InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: format!(
+                    "驱动维护子进程（nndesk-host.exe {}）执行失败，退出码 {exit_code}",
+                    action.cli_arg()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn ensure_elevated(action: &'static str, reason: &str) -> Result<(), InfraError> {
+        let elevated = is_current_process_elevated()?;
+        if !elevated {
+            return Err(InfraError::PermissionDenied {
+                action,
+                reason: reason.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// 当标记中缺少缓存的 `oem<N>.inf` 时，回退查询 `pnputil /enum-drivers` 按精确源 `.inf` 文件名 token 匹配发布名。
+    fn find_oem_inf_by_original_name(source_inf_name: &str) -> Option<String> {
+        if !is_valid_inf_filename(source_inf_name) {
+            return None;
+        }
+        let output = Command::new("pnputil.exe")
+            .arg("/enum-drivers")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        find_oem_inf_in_pnputil_enum(&stdout, source_inf_name)
+    }
+}

@@ -1,9 +1,11 @@
-//! 运行态安装形态探测模块：识别 Windows 每用户 Inno Setup 安装、macOS `.app` Bundle、
-//! Linux `AppImage`、系统包管理器（`.deb`）与便携运行态，决定应用内是否允许自动安装升级。
+//! 运行态安装形态探测模块：识别 Windows 管理员 Inno Setup 安装（`HKLM`）、历史每用户 Inno 安装（`HKCU` 迁移态）、
+//! macOS `.app` Bundle、Linux `AppImage`、系统包管理器（`.deb`）与开发/只读态，决定应用内是否允许自动安装升级。
 //!
 //! 设计原因：
-//! - Windows 每用户安装必须核验 `HKCU\...\Uninstall\{AppId}_is1\InstallLocation` 与当前运行路径一致，
-//!   防止开发目录或任意副本误触发静默覆盖；便携副本仍允许拉起交互式安装向导平滑迁移至安装版；
+//! - Windows 已统一为系统级管理员安装版（`Program Files\nnDesk`），普通用户态运行 UI 对安装目录天然无写入权限，
+//!   因此对 `WindowsInnoMachine` 绝不能用 `is_dir_writable` 拦截，而是由更新器通过 UAC 提权执行静默覆盖安装；
+//! - 保留对历史 `HKCU` 卸载注册表项的识别（`WindowsInnoLegacyUser`），使老版本用户可直接通过应用内升级平滑迁移至系统目录；
+//! - Windows 端彻底废弃便携版原地自替换，开发态或未安装副本统一降级为 `ManualOnly` 提示，避免破坏本地调试或产生多份残留；
 //! - Linux `.deb` 由系统包管理器托管，若应用内强行替换 `/usr/bin/nndesk` 会破坏 `dpkg` 状态，
 //!   因此只允许检查更新并引导至 Release 页面手动升级；
 //! - macOS 只读 DMG 挂载卷内的 `.app` 无法就地替换，提前降级为只读提示，避免下载完才失败。
@@ -17,16 +19,17 @@ use std::{
 
 use uuid::Uuid;
 
-/// NNDesk Windows 每用户 Inno Setup 固定 AppId（与 `resources/windows/nndesk.iss` 严格一致）。
+/// NNDesk Windows 管理员 Inno Setup 固定 AppId（与 `resources/windows/nndesk.iss` 严格一致）。
 pub const WINDOWS_INNO_APP_ID: &str = "{8374C7FE-C4BB-44CF-B535-1F795EB4A7BE}";
 
-/// NNDesk Windows 每用户 Inno Setup `AppMutex` 命名互斥体（与 `resources/windows/nndesk.iss` 严格一致）。
-pub const WINDOWS_INNO_APP_MUTEX: &str = r"Local\nnDesk_PerUser_Running_Mutex";
+/// NNDesk Windows 管理员 Inno Setup `AppMutex` 命名互斥体（与 `resources/windows/nndesk.iss` 严格一致）。
+/// 使用 `Global\` 命名空间确保跨会话与 UAC 提权态安装/卸载器均可准确感知运行中的 `nnDesk.exe`。
+pub const WINDOWS_INNO_APP_MUTEX: &str = r"Global\nnDesk_Running_Mutex";
 
-/// NNDesk Windows 每用户 Inno Setup 卸载注册表子键（位于 `HKEY_CURRENT_USER` 下）。
+/// NNDesk Windows Inno Setup 卸载注册表子键（正式版位于 `HKLM`，历史每用户版位于 `HKCU`）。
 pub const WINDOWS_INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8374C7FE-C4BB-44CF-B535-1F795EB4A7BE}_is1";
 
-/// Windows 每用户安装器运行互斥体 RAII 守卫：在桌面端运行（含常驻托盘）期间持有命名内核互斥体，
+/// Windows 安装器运行互斥体 RAII 守卫：在桌面端运行（含常驻托盘）期间持有全局命名内核互斥体，
 /// 进程优雅退出时关闭句柄，确保手动双击安装/卸载器准确感知运行中实例，而应用内静默升级在退出后无缝衔接。
 pub struct WindowsAppMutexGuard {
     #[cfg(windows)]
@@ -43,7 +46,7 @@ impl Drop for WindowsAppMutexGuard {
     }
 }
 
-/// 持有与 `resources/windows/nndesk.iss` 中 `AppMutex` 严格一致的每用户命名互斥体（非 Windows 返回 `None`）。
+/// 持有与 `resources/windows/nndesk.iss` 中 `AppMutex` 严格一致的全局命名互斥体（非 Windows 返回 `None`）。
 pub fn acquire_windows_installer_app_mutex() -> Option<WindowsAppMutexGuard> {
     #[cfg(windows)]
     {
@@ -72,15 +75,17 @@ pub fn acquire_windows_named_mutex(mutex_name: &str) -> Option<WindowsAppMutexGu
 /// 当前运行中的 NNDesk 安装形态，用于选择应用内升级策略或只读手动提示。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CurrentInstallKind {
-    /// Windows 每用户 Inno Setup 正式安装态，支持校验后静默覆盖升级并自动重启。
-    WindowsInnoUser { install_dir: PathBuf },
+    /// Windows 系统级管理员 Inno Setup 正式安装态（`HKLM`），通过 UAC 提权静默覆盖升级并按原用户权限重启。
+    WindowsInnoMachine { install_dir: PathBuf },
+    /// Windows 历史每用户 Inno Setup 安装态（`HKCU`），升级时提权静默迁移至系统管理员目录并清理旧版残留。
+    WindowsInnoLegacyUser { install_dir: PathBuf },
     /// macOS 可写目录内的 `.app` Bundle（如 `/Applications/nnDesk.app`），支持原子替换 Bundle 并重启。
     MacosAppBundle { bundle_path: PathBuf },
     /// Linux 可写目录内的 `AppImage` 单文件运行态，支持同目录原子替换 `$APPIMAGE` 并重启。
     LinuxAppImage { appimage_path: PathBuf },
-    /// 本地便携或开发构建目录；Windows 收到安装程序时可交互式引导安装，便携包则原地替换。
+    /// macOS / Linux 可写目录内的裸二进制运行态（Windows 已废弃便携自替换，不再返回此变体）。
     Portable { install_dir: PathBuf },
-    /// 受系统包管理器或只读挂载卷托管的形态：可检查更新但禁止应用内自替换。
+    /// 受系统包管理器、只读挂载卷托管或 Windows 开发/未安装运行态：可检查更新但禁止应用内自替换。
     ManualOnly { reason: String },
 }
 
@@ -109,8 +114,15 @@ pub fn detect_current_install_kind() -> CurrentInstallKind {
 
     #[cfg(windows)]
     {
-        let registered = read_windows_inno_install_dir();
-        detect_windows_install_kind(&current_exe, registered.as_deref())
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+        let machine_dir = read_windows_inno_install_dir_from_hive(HKEY_LOCAL_MACHINE);
+        let legacy_user_dir = read_windows_inno_install_dir_from_hive(HKEY_CURRENT_USER);
+        detect_windows_install_kind(
+            &current_exe,
+            machine_dir.as_deref(),
+            legacy_user_dir.as_deref(),
+        )
     }
     #[cfg(target_os = "macos")]
     {
@@ -139,34 +151,44 @@ pub fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
-/// 依据 `current_exe` 与可选 Inno 注册表 `InstallLocation` 判定 Windows 安装形态。
+/// 依据 `current_exe` 与 `HKLM`（系统管理员安装）及历史 `HKCU`（旧每用户安装）登记目录判定 Windows 安装形态。
+///
+/// 设计约束与取舍：
+/// - 优先匹配 `HKLM` 管理员安装态；`Program Files\nnDesk` 对普通用户态桌面端天然只读，
+///   故绝不校验 `is_dir_writable`，升级写入由 UAC 提权后的 Inno 安装程序完成；
+/// - 其次匹配历史 `HKCU` 每用户安装态（`WindowsInnoLegacyUser`），支持老用户一键提权迁移至管理员安装版；
+/// - 其余路径（如 `cargo run` 开发构建或任意拷贝副本）一律返回 `ManualOnly`，彻底移除 Windows 便携自替换分支。
 pub fn detect_windows_install_kind(
     current_exe: &Path,
-    registered_install_dir: Option<&Path>,
+    machine_install_dir: Option<&Path>,
+    legacy_user_install_dir: Option<&Path>,
 ) -> CurrentInstallKind {
-    let Some(parent) = current_exe.parent() else {
+    if current_exe.parent().is_none() {
         return CurrentInstallKind::ManualOnly {
             reason: "无法解析当前程序所在目录，请前往 GitHub Releases 手动更新".to_owned(),
         };
-    };
+    }
 
-    if let Some(reg_dir) = registered_install_dir
+    if let Some(reg_dir) = machine_install_dir
         && windows_installed_binary_matches(current_exe, reg_dir)
     {
         let resolved_dir = fs::canonicalize(reg_dir).unwrap_or_else(|_| reg_dir.to_path_buf());
-        if is_dir_writable(&resolved_dir) {
-            return CurrentInstallKind::WindowsInnoUser {
-                install_dir: strip_windows_verbatim_prefix(resolved_dir),
-            };
-        }
-        return CurrentInstallKind::ManualOnly {
-            reason: "当前安装目录无写入权限，请前往 GitHub Releases 下载最新安装程序手动升级"
-                .to_owned(),
+        return CurrentInstallKind::WindowsInnoMachine {
+            install_dir: strip_windows_verbatim_prefix(resolved_dir),
         };
     }
 
-    CurrentInstallKind::Portable {
-        install_dir: parent.to_path_buf(),
+    if let Some(reg_dir) = legacy_user_install_dir
+        && windows_installed_binary_matches(current_exe, reg_dir)
+    {
+        let resolved_dir = fs::canonicalize(reg_dir).unwrap_or_else(|_| reg_dir.to_path_buf());
+        return CurrentInstallKind::WindowsInnoLegacyUser {
+            install_dir: strip_windows_verbatim_prefix(resolved_dir),
+        };
+    }
+
+    CurrentInstallKind::ManualOnly {
+        reason: "当前为开发或未安装运行态，请运行官方安装程序安装或升级".to_owned(),
     }
 }
 
@@ -331,15 +353,18 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
-/// 从 `HKEY_CURRENT_USER` 读取 NNDesk Inno Setup 登记的 `InstallLocation`，未安装或读取失败返回 `None`。
+/// 从指定 Windows 注册表根键（`HKEY_LOCAL_MACHINE` 或 `HKEY_CURRENT_USER`）读取 Inno Setup 登记的
+/// `InstallLocation` 字符串；未安装、类型不符或超长时返回 `None`。
 #[cfg(windows)]
-fn read_windows_inno_install_dir() -> Option<PathBuf> {
+fn read_windows_inno_install_dir_from_hive(
+    hive: windows::Win32::System::Registry::HKEY,
+) -> Option<PathBuf> {
     use std::ffi::c_void;
 
     use windows::{
         Win32::{
             Foundation::ERROR_SUCCESS,
-            System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
+            System::Registry::{RRF_RT_REG_SZ, RegGetValueW},
         },
         core::PCWSTR,
     };
@@ -355,7 +380,7 @@ fn read_windows_inno_install_dir() -> Option<PathBuf> {
     // SAFETY: 指针均指向以 NUL 结尾的只读 UTF-16 缓冲；首次调用仅查询目标字符串长度。
     let status = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            hive,
             PCWSTR(subkey.as_ptr()),
             PCWSTR(value_name.as_ptr()),
             RRF_RT_REG_SZ,
@@ -376,7 +401,7 @@ fn read_windows_inno_install_dir() -> Option<PathBuf> {
     // SAFETY: 缓冲区字节容量严格等于首次查询返回的 `byte_len`，写入边界受 Win32 API 校验。
     let status = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            hive,
             PCWSTR(subkey.as_ptr()),
             PCWSTR(value_name.as_ptr()),
             RRF_RT_REG_SZ,

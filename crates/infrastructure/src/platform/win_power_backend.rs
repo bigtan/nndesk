@@ -22,6 +22,7 @@ pub fn windows_host_capabilities(
         supports_system_audio: true,
         supports_clipboard: true,
         supports_mic_passthrough: true,
+        supports_voice_intercom: true,
         supports_display_mode_switch: true,
         supports_display_scale_switch: true,
         supports_quick_launch: true,

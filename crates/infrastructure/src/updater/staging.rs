@@ -45,7 +45,7 @@ pub struct ExtractedUpdatePayload {
 /// 已通过 SHA-256 与格式/结构安全校验、等待应用安装的更新载荷。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PreparedUpdatePayload {
-    /// Windows 每用户 Inno Setup 安装程序（校验 PE 头部，无需解压）。
+    /// Windows 管理员 Inno Setup 安装程序（校验 PE 头部，无需解压）。
     WindowsInstaller {
         version: String,
         release_tag: String,
@@ -303,7 +303,7 @@ pub fn prepare_update_payload(
                 app_bundle_path,
             })
         }
-        UpdateArchiveFormat::Zip | UpdateArchiveFormat::TarGz => {
+        UpdateArchiveFormat::TarGz => {
             let extracted = extract_and_validate_binaries(artifact_path, release, staging_dir)?;
             Ok(PreparedUpdatePayload::PortableBinaries(extracted))
         }
@@ -414,12 +414,20 @@ fn reject_symlinks_recursive(dir: &Path) -> Result<(), InfraError> {
     Ok(())
 }
 
-/// 将已通过 SHA-256 校验的发布归档解压到全新子目录，严禁符号链接并精确定位目标二进制。
+/// 将已通过 SHA-256 校验的 Unix 便携发布归档（`.tar.gz`）解压到全新子目录，严禁符号链接并精确定位目标二进制。
+///
+/// 约束：Windows 已彻底废弃便携包更新路径，传入 `windows-*` 平台键直接拒绝。
 pub fn extract_and_validate_binaries(
     archive_path: &Path,
     release: &VerifiedUpdateRelease,
     staging_dir: &Path,
 ) -> Result<ExtractedUpdatePayload, InfraError> {
+    if release.platform_key.starts_with("windows-") {
+        return Err(InfraError::Update {
+            reason: "Windows 平台已统一为管理员安装版，不支持便携压缩包更新".to_owned(),
+        });
+    }
+
     let extract_dir = staging_dir.join("extracted");
     if extract_dir.exists() {
         fs::remove_dir_all(&extract_dir)
@@ -430,11 +438,7 @@ pub fn extract_and_validate_binaries(
 
     run_archive_extract(archive_path, release.archive_format, &extract_dir)?;
 
-    let (desktop_name, host_name) = if release.platform_key.starts_with("windows-") {
-        ("nnDesk.exe", "nndesk-host.exe")
-    } else {
-        ("nndesk-desktop", "nndesk-host")
-    };
+    let (desktop_name, host_name) = ("nndesk-desktop", "nndesk-host");
 
     let mut desktop_binary = None;
     let mut host_binary = None;
@@ -459,35 +463,13 @@ pub fn extract_and_validate_binaries(
     })
 }
 
-/// 调用平台原生归档工具解压已校验的更新包（Windows 使用 PowerShell `Expand-Archive`，Unix 使用 `tar -xzf`）。
+/// 调用 `tar -xzf` 解压已校验的 Unix `.tar.gz` / macOS `.app.tar.gz` 更新包。
 fn run_archive_extract(
     archive_path: &Path,
     format: UpdateArchiveFormat,
     extract_dir: &Path,
 ) -> Result<(), InfraError> {
     let output = match format {
-        UpdateArchiveFormat::Zip => {
-            #[cfg(windows)]
-            {
-                let archive = escape_ps_single_quoted(&archive_path.to_string_lossy());
-                let dest = escape_ps_single_quoted(&extract_dir.to_string_lossy());
-                let script = format!(
-                    "Expand-Archive -LiteralPath '{archive}' -DestinationPath '{dest}' -Force"
-                );
-                Command::new("powershell.exe")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                    .output()
-            }
-            #[cfg(not(windows))]
-            {
-                Command::new("unzip")
-                    .arg("-oq")
-                    .arg(archive_path)
-                    .arg("-d")
-                    .arg(extract_dir)
-                    .output()
-            }
-        }
         UpdateArchiveFormat::TarGz | UpdateArchiveFormat::MacosAppTarGz => Command::new("tar")
             .arg("-xzf")
             .arg(archive_path)
@@ -561,10 +543,4 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
-}
-
-/// 对 PowerShell 单引号字面量中的单引号进行双写转义。
-#[cfg(windows)]
-fn escape_ps_single_quoted(raw: &str) -> String {
-    raw.replace('\'', "''")
 }

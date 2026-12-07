@@ -17,9 +17,9 @@ use nndesk_domain::{
 use uuid::Uuid;
 
 use super::{
-    AccountSessionSnapshot, FsDirectoryListing, IncomingControllerSession, InstalledAppDescriptor,
-    LocalNodeStatus, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
-    TransferProgressItem, UiAppBridge, UiExtraPreferences,
+    AccountSessionSnapshot, DriverReadiness, FsDirectoryListing, IncomingControllerSession,
+    InstalledAppDescriptor, LocalNodeStatus, PeripheralDriverSnapshot, PortForwardRuleView,
+    ServerProbeResult, SessionLaunchRequest, TransferProgressItem, UiAppBridge, UiExtraPreferences,
 };
 
 #[path = "bridge_memory_ext.rs"]
@@ -476,6 +476,60 @@ impl UiAppBridge for InMemoryUiBridge {
     fn clear_finished_transfers(&self) -> Result<(), String> {
         self.with_mut(|g| {
             ext::fs::clear_finished_transfers(g);
+            Ok(())
+        })
+    }
+
+    fn peripheral_driver_snapshot(&self) -> PeripheralDriverSnapshot {
+        self.read_or_default(|g| g.peripheral_drivers.clone())
+    }
+
+    fn refresh_peripheral_drivers(&self) -> Result<PeripheralDriverSnapshot, String> {
+        self.with_mut(|guard| {
+            guard.peripheral_drivers.last_error = None;
+            Ok(guard.peripheral_drivers.clone())
+        })
+    }
+
+    fn install_virtual_display_driver(&self) -> Result<String, String> {
+        self.with_mut(|guard| {
+            if !guard.peripheral_drivers.virtual_display.can_install_bundled {
+                let err = "未检测到随包虚拟显示器驱动安装包".to_owned();
+                guard.peripheral_drivers.last_error = Some(err.clone());
+                return Err(err);
+            }
+            guard.peripheral_drivers.virtual_display.readiness = DriverReadiness::Ready;
+            guard.peripheral_drivers.virtual_display.driver_label = "MttVDD".to_owned();
+            guard.peripheral_drivers.virtual_display.detail = "已就绪 · MttVDD".to_owned();
+            guard.peripheral_drivers.virtual_display.can_install_bundled = false;
+            guard.peripheral_drivers.last_error = None;
+            Ok("虚拟显示器驱动已安装就绪".to_owned())
+        })
+    }
+
+    fn enable_steam_virtual_audio(&self) -> Result<String, String> {
+        self.with_mut(|guard| {
+            if !guard.peripheral_drivers.virtual_audio.can_enable_steam_audio {
+                let err = "本机未检测到可启用的 Steam 虚拟声卡驱动".to_owned();
+                guard.peripheral_drivers.last_error = Some(err.clone());
+                return Err(err);
+            }
+            guard.peripheral_drivers.virtual_audio.readiness = DriverReadiness::Ready;
+            guard.peripheral_drivers.virtual_audio.driver_label = "Steam 虚拟声卡".to_owned();
+            guard.peripheral_drivers.virtual_audio.detail = "已就绪 · Steam 虚拟声卡".to_owned();
+            guard.peripheral_drivers.virtual_audio.can_enable_steam_audio = false;
+            guard.peripheral_drivers.last_error = None;
+            Ok("Steam 虚拟声卡已启用就绪".to_owned())
+        })
+    }
+
+    fn open_external_driver_url(&self, url: &str) -> Result<(), String> {
+        let trimmed = url.trim();
+        if !trimmed.starts_with("https://") {
+            return Err("仅允许打开安全的 HTTPS 外部驱动页面".to_owned());
+        }
+        self.with_mut(|guard| {
+            guard.opened_driver_urls.push(trimmed.to_owned());
             Ok(())
         })
     }

@@ -22,10 +22,12 @@ use crate::{
 pub const MAX_EXTENDED_VIRTUAL_DISPLAYS: usize = 3;
 /// 宿主机活跃物理屏 + 虚拟屏总数量硬上限（5 块）。
 pub const MAX_TOTAL_ACTIVE_DISPLAYS: usize = 5;
-/// Amyuni `usbmmidd_v2` 设备接口类 GUID：`{b5ffd75f-da40-4353-8ff8-b6daf6f1d8ca}`。
+/// Amyuni `usbmmidd_v2`设备接口类 GUID：`{b5ffd75f-da40-4353-8ff8-b6daf6f1d8ca}`。
 pub const AMYUNI_USBMMIDD_GUID_U128: u128 = 0xb5ffd75f_da40_4353_8ff8_b6daf6f1d8ca;
 /// Amyuni `usbmmidd_v2` 插拔虚拟屏 `DeviceIoControl` 控制码（`0x00234004`）。
 pub const AMYUNI_IOCTL_PLUG: u32 = 0x0023_4004;
+/// SudoVDA（SudoMaker Virtual Display Adapter）设备接口 GUID：`{e5bcc234-1e0c-418a-a0d4-ef8b7501414d}`。
+pub const SUDO_VDA_INTERFACE_GUID_U128: u128 = 0xe5bcc234_1e0c_418a_a0d4_ef8b7501414d;
 /// Parsec Virtual Display Adapter 设备接口 GUID：`{00b41627-04c4-429e-a26e-0265cf50c8fa}`。
 pub const PARSEC_VDD_ADAPTER_GUID_U128: u128 = 0x00b41627_04c4_429e_a26e_0265cf50c8fa;
 /// Parsec VDD 新增虚拟显示器槽位 IOCTL。
@@ -421,6 +423,21 @@ impl IddDriverController {
                 ),
             })
         }
+    }
+
+    /// 在 PnP 到达并激活虚拟显示适配器后，将实际 `\\.\DISPLAY#` 设备名回填到对应活跃槽位。
+    ///
+    /// 设计原因：插屏握手瞬间操作系统尚未分配 GDI 设备名，原实现将槽位 `device_name` 滞空；
+    /// 激活成功后立即回填，保证控制器内存态与 `virtual_display_state.json` 持久化状态单一数据源一致。
+    pub fn bind_slot_device_name(&self, slot: u8, device_name: impl Into<String>) -> bool {
+        let name = device_name.into();
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(entry) = guard.active_slots.iter_mut().find(|item| item.slot == slot)
+        {
+            entry.device_name = name;
+            return true;
+        }
+        false
     }
 
     /// 返回当前活跃的驱动槽位列表与 Parsec 心跳运行状态。

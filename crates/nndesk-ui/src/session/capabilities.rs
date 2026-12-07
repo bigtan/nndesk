@@ -32,6 +32,7 @@ pub enum SessionFeature {
     SystemAudio,
     Clipboard,
     MicPassthrough,
+    VoiceIntercom,
     DisplayModeSwitch,
     DisplayScaleSwitch,
     QuickLaunch,
@@ -125,7 +126,7 @@ pub fn evaluate_feature_capability(
             if remote_os == Some(DeviceOs::Windows) {
                 ControlCapabilityDecision::disabled_with_badge(
                     "需虚拟屏驱动",
-                    "Windows 被控端尚未安装签名 IddCx 虚拟屏驱动（如 MttVDD / Parsec VDD / Amyuni），安装后即可启用扩展虚拟屏与超级屏",
+                    "Windows 被控端尚未安装签名 IddCx 虚拟屏驱动，请在被控端「设置 → 常规 → 虚拟外设与驱动」一键安装后启用超级屏与扩展虚拟屏",
                 )
             } else {
                 ControlCapabilityDecision::disabled(format!(
@@ -147,8 +148,16 @@ pub fn evaluate_feature_capability(
             ControlCapabilityDecision::disabled(format!("{os_name} 被控端未启用双向剪贴板同步"))
         }
         SessionFeature::MicPassthrough if !caps.supports_mic_passthrough => {
+            ControlCapabilityDecision::disabled_with_badge(
+                "需虚拟声卡",
+                format!(
+                    "{os_name} 被控端未配置虚拟麦克风声卡，请在被控端「设置 → 常规 → 虚拟外设与驱动」配置后启用{missing_hint}"
+                ),
+            )
+        }
+        SessionFeature::VoiceIntercom if !caps.supports_voice_intercom => {
             ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端未就绪虚拟麦克风，暂不支持麦克风透传{missing_hint}"
+                "{os_name} 被控端未检测到可用扬声器输出设备，暂不支持语音对讲{missing_hint}"
             ))
         }
         SessionFeature::DisplayModeSwitch if !caps.supports_display_mode_switch => {

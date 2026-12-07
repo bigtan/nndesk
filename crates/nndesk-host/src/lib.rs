@@ -24,6 +24,7 @@ pub use headless_host::{
     detect_host_platform_capabilities,
 };
 pub use service_runner::{VirtualDisplayRestoreGuard, execute_cli, resolve_layout};
+pub use session_media_reconfig::open_paired_virtual_mic_with;
 pub use supervisor::{Session0Supervisor, SupervisorConfig, SupervisorMetricsSnapshot};
 pub use terminal_ipc::{RemoteTerminalBackend, run_terminal_helper_pipe_server};
 pub use terminal_security::{

@@ -213,6 +213,7 @@ fn new_platform_capabilities_and_input_capture_forwarding_work() {
         supports_system_audio: true,
         supports_clipboard: true,
         supports_mic_passthrough: false,
+        supports_voice_intercom: true,
         supports_display_mode_switch: false,
         supports_display_scale_switch: false,
         supports_quick_launch: false,

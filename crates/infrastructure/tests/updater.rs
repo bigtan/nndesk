@@ -17,12 +17,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
 use nndesk_infrastructure::updater::{
     ALLOWED_DOWNLOAD_URL_PREFIX, CurrentInstallKind, PreparedUpdatePayload, SignedEnvelopeV1,
-    UpdateArchiveFormat, UpdateManifestV1, UpdatePlatformAsset, cleanup_stale_update_files,
-    decode_windows_registry_dir, detect_linux_install_kind, detect_macos_install_kind,
-    detect_windows_install_kind, download_and_verify_archive, fetch_signed_manifest,
-    parse_and_validate_manifest, parse_and_verify_envelope, prepare_update_payload,
-    render_windows_installer_script, resolve_macos_app_bundle_path, unix_relaunch_wait_script,
-    verifying_key_from_base64,
+    UpdateArchiveFormat, UpdateManifestV1, UpdatePlatformAsset, WINDOWS_INNO_APP_MUTEX,
+    cleanup_stale_update_files, decode_windows_registry_dir, detect_linux_install_kind,
+    detect_macos_install_kind, detect_windows_install_kind, download_and_verify_archive,
+    fetch_signed_manifest, parse_and_validate_manifest, parse_and_verify_envelope,
+    prepare_update_payload, render_windows_installer_script, resolve_macos_app_bundle_path,
+    unix_relaunch_wait_script, verifying_key_from_base64,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -185,42 +185,85 @@ fn manifest_policy_enforces_semver_pause_formats_and_url_allowlist() {
     assert!(
         parse_and_validate_manifest(&mismatch_bytes, "0.1.1", "windows-x86_64", prefix).is_err()
     );
+
+    // Windows 端已彻底废弃便携 .zip 更新包，清单若声明 zip 必须被拒绝。
+    let mut legacy_zip: UpdateManifestV1 = serde_json::from_slice(&newer).unwrap();
+    legacy_zip
+        .platforms
+        .get_mut("windows-x86_64")
+        .unwrap()
+        .archive_format = "zip".to_owned();
+    let legacy_zip_bytes = serde_json::to_vec(&legacy_zip).unwrap();
+    assert!(
+        parse_and_validate_manifest(&legacy_zip_bytes, "0.1.1", "windows-x86_64", prefix).is_err()
+    );
 }
 
 #[test]
 fn install_kind_detection_handles_windows_inno_macos_bundle_and_linux_deb_vs_appimage() {
     let temp = tempfile::tempdir().expect("tempdir");
 
-    // 1) Windows 每用户 Inno 注册表路径与实际目录一致时识别为 WindowsInnoUser。
-    let win_dir = temp.path().join("Programs").join("nnDesk");
-    fs::create_dir_all(&win_dir).unwrap();
-    let win_exe = win_dir.join("nnDesk.exe");
-    fs::write(&win_exe, b"MZ").unwrap();
-    let detected_inno = detect_windows_install_kind(&win_exe, Some(&win_dir));
-    assert!(matches!(
-        detected_inno,
-        CurrentInstallKind::WindowsInnoUser { .. }
-    ));
-    assert!(detected_inno.can_self_install());
+    // 0) 校验全局互斥体名称与 nndesk.iss 严格一致。
+    assert_eq!(WINDOWS_INNO_APP_MUTEX, r"Global\nnDesk_Running_Mutex");
 
-    // 开发目录即使同名也不会误判为已注册安装目录。
+    // 1) Windows 系统级管理员 Inno 安装（HKLM）识别为 WindowsInnoMachine，且允许应用内提权升级。
+    let machine_dir = temp.path().join("Program Files").join("nnDesk");
+    fs::create_dir_all(&machine_dir).unwrap();
+    let machine_exe = machine_dir.join("nnDesk.exe");
+    fs::write(&machine_exe, b"MZ").unwrap();
+    let detected_machine = detect_windows_install_kind(&machine_exe, Some(&machine_dir), None);
+    assert!(matches!(
+        detected_machine,
+        CurrentInstallKind::WindowsInnoMachine { .. }
+    ));
+    assert!(detected_machine.can_self_install());
+
+    // 历史每用户 Inno 安装（HKCU）识别为 WindowsInnoLegacyUser，支持应用内提权迁移至管理员安装版。
+    let legacy_user_dir = temp.path().join("LocalAppData").join("Programs").join("nnDesk");
+    fs::create_dir_all(&legacy_user_dir).unwrap();
+    let legacy_user_exe = legacy_user_dir.join("nnDesk.exe");
+    fs::write(&legacy_user_exe, b"MZ").unwrap();
+    let detected_legacy =
+        detect_windows_install_kind(&legacy_user_exe, Some(&machine_dir), Some(&legacy_user_dir));
+    assert!(matches!(
+        detected_legacy,
+        CurrentInstallKind::WindowsInnoLegacyUser { .. }
+    ));
+    assert!(detected_legacy.can_self_install());
+
+    // 同时存在 HKLM 与 HKCU 指向同一路径时，优先判定为正式管理员安装态 WindowsInnoMachine。
+    let detected_prefer_machine =
+        detect_windows_install_kind(&machine_exe, Some(&machine_dir), Some(&machine_dir));
+    assert!(matches!(
+        detected_prefer_machine,
+        CurrentInstallKind::WindowsInnoMachine { .. }
+    ));
+
+    // Windows 开发目录或未安装便携副本必须返回 ManualOnly，彻底废弃 Windows Portable 自替换。
     let dev_dir = temp.path().join("target").join("debug");
     fs::create_dir_all(&dev_dir).unwrap();
     let dev_exe = dev_dir.join("nndesk-desktop.exe");
     fs::write(&dev_exe, b"MZ").unwrap();
-    let detected_portable = detect_windows_install_kind(&dev_exe, Some(&win_dir));
+    let detected_dev =
+        detect_windows_install_kind(&dev_exe, Some(&machine_dir), Some(&legacy_user_dir));
     assert!(matches!(
-        detected_portable,
-        CurrentInstallKind::Portable { .. }
+        detected_dev,
+        CurrentInstallKind::ManualOnly { .. }
     ));
+    assert!(!detected_dev.can_self_install());
+    assert!(
+        detected_dev
+            .manual_update_reason()
+            .is_some_and(|reason| reason.contains("官方安装程序"))
+    );
 
     // UTF-16LE 注册表字符串解码（带引号与 NUL 终止符）。
-    let quoted: Vec<u16> = "\"C:\\Users\\demo\\AppData\\Local\\Programs\\nnDesk\\\"\0"
+    let quoted: Vec<u16> = "\"C:\\Program Files\\nnDesk\\\"\0"
         .encode_utf16()
         .collect();
     assert_eq!(
         decode_windows_registry_dir(&quoted),
-        Some(Path::new(r"C:\Users\demo\AppData\Local\Programs\nnDesk\").to_path_buf())
+        Some(Path::new(r"C:\Program Files\nnDesk\").to_path_buf())
     );
     let broken_quote: Vec<u16> = "\"C:\\broken\0".encode_utf16().collect();
     assert_eq!(decode_windows_registry_dir(&broken_quote), None);
@@ -301,33 +344,47 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         PreparedUpdatePayload::LinuxAppImage { .. }
     ));
 
-    // Windows 含空格与尾部反斜杠安装目录必须剥离尾斜杠并用双引号包裹 /DIR，防参数分裂与 \" 吃引号。
-    let silent_script = render_windows_installer_script(
+    // Windows 管理员安装态：使用 -Verb RunAs 提权静默升级 + /RELAUNCH 交由 Inno runasoriginaluser 重启，
+    // 含空格与尾部反斜杠安装目录必须剥离尾斜杠并用双引号包裹 /DIR，且仅在失败回退时重启 fallbackExe。
+    let machine_script = render_windows_installer_script(
         4242,
         Path::new(r"C:\tmp\setup.exe"),
         Path::new(r"C:\tmp\staging"),
-        Path::new(r"C:\Users\John Doe\AppData\Local\Programs\nnDesk\nnDesk.exe"),
-        Some(Path::new(
-            r"C:\Users\John Doe\AppData\Local\Programs\nnDesk\",
-        )),
+        Path::new(r"C:\Program Files\nnDesk\nnDesk.exe"),
+        Some(Path::new(r"C:\Program Files\nnDesk\")),
     );
-    assert!(silent_script.contains("'/VERYSILENT'"));
-    assert!(silent_script.contains("'/CLOSEAPPLICATIONS'"));
-    assert!(silent_script.contains("\"/DIR=\"\"$installDir\"\"\""));
-    assert!(
-        silent_script.contains(r"$installDir = 'C:\Users\John Doe\AppData\Local\Programs\nnDesk'")
-    );
-    assert!(!silent_script.contains(r"nnDesk\'"));
+    assert!(machine_script.contains("-Verb RunAs"));
+    assert!(machine_script.contains("'/VERYSILENT'"));
+    assert!(machine_script.contains("'/SUPPRESSMSGBOXES'"));
+    assert!(machine_script.contains("'/NORESTART'"));
+    assert!(machine_script.contains("'/SP-'"));
+    assert!(machine_script.contains("'/CLOSEAPPLICATIONS'"));
+    assert!(machine_script.contains("'/RELAUNCH'"));
+    assert!(machine_script.contains("\"/DIR=\"\"$installDir\"\"\""));
+    assert!(machine_script.contains("-Wait -PassThru"));
+    assert!(machine_script.contains(r"$installDir = 'C:\Program Files\nnDesk'"));
+    assert!(!machine_script.contains(r"nnDesk\'"));
+    // 严禁在成功分支由脚本重启新版（防提权 GUI / 双实例），仅在非 0 退出码时回退重启 fallbackExe。
+    assert!(!machine_script.contains("$launchedExe"));
+    assert!(machine_script.contains("if ($exitCode -ne 0 -and (Test-Path -LiteralPath $fallbackExe))"));
 
-    let guided_script = render_windows_installer_script(
+    // 历史每用户安装迁移态：同样 UAC 提权静默安装并带 /RELAUNCH，但不传 /DIR 以便迁入默认 Program Files\nnDesk。
+    let legacy_migrate_script = render_windows_installer_script(
         4242,
         Path::new(r"C:\tmp\setup.exe"),
         Path::new(r"C:\tmp\staging"),
-        Path::new(r"D:\portable\nnDesk.exe"),
+        Path::new(r"C:\Users\demo\AppData\Local\Programs\nnDesk\nnDesk.exe"),
         None,
     );
-    assert!(!guided_script.contains("'/VERYSILENT'"));
-    assert!(guided_script.contains("Start-Process -FilePath $setupExe -Wait"));
+    assert!(legacy_migrate_script.contains("-Verb RunAs"));
+    assert!(legacy_migrate_script.contains("'/VERYSILENT'"));
+    assert!(legacy_migrate_script.contains("'/RELAUNCH'"));
+    assert!(legacy_migrate_script.contains("-Wait -PassThru"));
+    assert!(!legacy_migrate_script.contains("/DIR="));
+    assert!(
+        legacy_migrate_script
+            .contains("if ($exitCode -ne 0 -and (Test-Path -LiteralPath $fallbackExe))")
+    );
 
     // Unix 脱离等待重启脚本必须先等待旧 PID 退出再以位置参数 $2 启动新版，杜绝新旧并发竞态与路径注入。
     let mac_relaunch = unix_relaunch_wait_script(true);
@@ -400,12 +457,34 @@ fn prepare_macos_app_tar_gz_validates_bundle_structure_and_rejects_incomplete_bu
 fn windows_app_mutex_guard_creates_and_releases_named_kernel_mutex() {
     use nndesk_infrastructure::updater::acquire_windows_named_mutex;
 
-    let unique_name = format!("Local\\nnDesk_Test_Mutex_{}", uuid::Uuid::new_v4());
-    let guard = acquire_windows_named_mutex(&unique_name).expect("create named mutex");
-    // 同一进程持有期间再次打开同名互斥体应成功返回有效句柄，Drop 后无泄漏。
-    let second = acquire_windows_named_mutex(&unique_name).expect("reopen existing mutex");
+    let unique_name = format!("Global\\nnDesk_Test_Mutex_{}", uuid::Uuid::new_v4());
+    let guard = acquire_windows_named_mutex(&unique_name).expect("create global named mutex");
+    // 同一进程持有期间再次打开同名全局互斥体应成功返回有效句柄，Drop 后无泄漏。
+    let second = acquire_windows_named_mutex(&unique_name).expect("reopen existing global mutex");
     drop(second);
     drop(guard);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rejects_portable_binary_self_replacement() {
+    use nndesk_infrastructure::updater::{
+        ExtractedUpdatePayload, apply_extracted_update_and_relaunch,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let exe = temp.path().join("nnDesk.exe");
+    fs::write(&exe, b"MZ").unwrap();
+    let payload = ExtractedUpdatePayload {
+        version: "0.2.0".to_owned(),
+        release_tag: "v0.2.0".to_owned(),
+        staging_dir: temp.path().join("staging"),
+        desktop_binary: temp.path().join("new.exe"),
+        host_binary: None,
+    };
+    let err = apply_extracted_update_and_relaunch(&payload, &exe, temp.path())
+        .expect_err("Windows must reject portable binary self replacement");
+    assert!(err.to_string().contains("管理员安装版"));
 }
 
 #[tokio::test]

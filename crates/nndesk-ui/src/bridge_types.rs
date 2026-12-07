@@ -164,3 +164,70 @@ impl Default for UiExtraPreferences {
         }
     }
 }
+
+/// 虚拟外设驱动的本机就绪度分层，用于在设置页如实表达就绪、可一键安装/启用或不支持态。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DriverReadiness {
+    /// 驱动或成对虚拟外设已安装并可立即投入远控会话使用。
+    Ready,
+    /// 驱动尚未安装或未配置，需引导安装或获取外部驱动。
+    #[default]
+    NeedsInstall,
+    /// 检测到本机已具备可一键启用或修复的官方驱动条件（如 Steam 官方 WHQL 虚拟声卡）。
+    ActionAvailable,
+    /// 当前操作系统或运行形态暂不支持该外设驱动管理。
+    Unsupported,
+}
+
+/// 虚拟显示器驱动状态摘要（如 MttVDD / SudoVDA / Parsec / Amyuni）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VirtualDisplayDriverSummary {
+    pub readiness: DriverReadiness,
+    pub driver_label: String,
+    pub detail: String,
+    pub can_install_bundled: bool,
+}
+
+impl Default for VirtualDisplayDriverSummary {
+    /// 返回默认的未安装虚拟显示器驱动摘要，提示安装后可解锁超级屏与无头远控。
+    fn default() -> Self {
+        Self {
+            readiness: DriverReadiness::NeedsInstall,
+            driver_label: "未安装".to_owned(),
+            detail: "启用后可使用超级屏与无头远控".to_owned(),
+            can_install_bundled: false,
+        }
+    }
+}
+
+/// 虚拟麦克风（成对渲染+录音虚拟声卡）驱动状态摘要。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VirtualAudioDriverSummary {
+    pub readiness: DriverReadiness,
+    pub driver_label: String,
+    pub detail: String,
+    pub can_enable_steam_audio: bool,
+    pub vb_cable_url: Option<String>,
+}
+
+impl Default for VirtualAudioDriverSummary {
+    /// 返回默认的未配置虚拟麦克风摘要，明确告知仍可使用扬声器语音对讲。
+    fn default() -> Self {
+        Self {
+            readiness: DriverReadiness::NeedsInstall,
+            driver_label: "未配置".to_owned(),
+            detail: "仅可使用扬声器对讲".to_owned(),
+            can_enable_steam_audio: false,
+            vb_cable_url: Some("https://vb-audio.com/Cable/".to_owned()),
+        }
+    }
+}
+
+/// 本机虚拟外设与驱动状态聚合快照（含虚拟显示器、虚拟麦克风及最近一次操作反馈）。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PeripheralDriverSnapshot {
+    pub virtual_display: VirtualDisplayDriverSummary,
+    pub virtual_audio: VirtualAudioDriverSummary,
+    pub busy_action: Option<String>,
+    pub last_error: Option<String>,
+}

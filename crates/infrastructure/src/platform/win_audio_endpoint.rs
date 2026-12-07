@@ -21,9 +21,10 @@ use nndesk_domain::AudioDeviceBrief;
 
 pub use crate::platform::win_audio_state::{
     AUDIO_ENDPOINT_STATE_FILENAME, AUDIO_ENDPOINT_STATE_SCHEMA_VERSION, CaptureEndpointInfo,
-    DefaultCaptureSnapshot, PersistedAudioEndpointState, audio_endpoint_state_path,
-    classify_virtual_microphone_rank, deduplicate_audio_device_briefs,
-    is_virtual_render_endpoint_name, select_best_virtual_microphone,
+    DefaultCaptureSnapshot, PairedVirtualMicRoute, PersistedAudioEndpointState, VirtualAudioFamily,
+    audio_endpoint_state_path, classify_virtual_audio_family, classify_virtual_microphone_rank,
+    deduplicate_audio_device_briefs, is_virtual_render_endpoint_name,
+    resolve_paired_virtual_mic_devices, select_best_virtual_microphone,
 };
 use crate::{
     error::InfraError,
@@ -149,6 +150,29 @@ impl WindowsAudioEndpointManager {
     /// 列出本机所有活跃录音端点（含虚拟麦标记）。
     pub fn list_capture_endpoints(&self) -> Result<Vec<CaptureEndpointInfo>, InfraError> {
         self.backend.list_active_capture_endpoints()
+    }
+
+    /// 通过当前后端同时枚举在线渲染与录音端点，解析严格同家族成对可用的虚拟麦克风路由。
+    pub fn probe_paired_virtual_mic(
+        &self,
+        preferred: Option<&str>,
+    ) -> Result<Option<PairedVirtualMicRoute>, InfraError> {
+        let renders = deduplicate_audio_device_briefs(self.backend.list_active_render_endpoints()?);
+        let captures = deduplicate_audio_device_briefs(
+            self.backend
+                .list_active_capture_endpoints()?
+                .into_iter()
+                .map(|ep| AudioDeviceBrief {
+                    id: ep.id,
+                    name: ep.friendly_name,
+                    is_default: false,
+                    is_virtual: ep.is_virtual_mic,
+                })
+                .collect(),
+        );
+        Ok(resolve_paired_virtual_mic_devices(
+            &renders, &captures, preferred,
+        ))
     }
 
     /// 进程冷启动或 Session 0 看门狗自检入口：若磁盘残留上次崩溃未还原的 `audio_endpoint_state.json`，立即还原用户物理麦克风。
@@ -445,4 +469,29 @@ impl Drop for VirtualMicRouteGuard {
 pub fn recover_audio_endpoint_on_startup(config_root: &Path) -> Result<bool, InfraError> {
     let mgr = WindowsAudioEndpointManager::new(audio_endpoint_state_path(config_root));
     mgr.recover_on_cold_start()
+}
+
+/// 只读探测当前 Windows 主机是否存在严格同家族成对可用的虚拟麦克风渲染+录音端点（非 Windows 返回 `None`）。
+pub fn probe_paired_virtual_mic(preferred: Option<&str>) -> Option<PairedVirtualMicRoute> {
+    let backend = WindowsPolicyConfigBackend;
+    let renders = deduplicate_audio_device_briefs(backend.list_active_render_endpoints().ok()?);
+    let captures = deduplicate_audio_device_briefs(
+        backend
+            .list_active_capture_endpoints()
+            .ok()?
+            .into_iter()
+            .map(|ep| AudioDeviceBrief {
+                id: ep.id,
+                name: ep.friendly_name,
+                is_default: false,
+                is_virtual: ep.is_virtual_mic,
+            })
+            .collect(),
+    );
+    resolve_paired_virtual_mic_devices(&renders, &captures, preferred)
+}
+
+/// 只读探测当前 Windows 主机是否存在严格成对可用的虚拟麦克风端点，供能力上报与驱动健康卡片共用。
+pub fn has_paired_virtual_mic_endpoint() -> bool {
+    probe_paired_virtual_mic(None).is_some()
 }

@@ -31,9 +31,10 @@ mod types;
 pub use memory::InMemoryUiBridge;
 pub use session::{AudioDeviceItem, SessionCommandBridge};
 pub use types::{
-    AccountSessionSnapshot, AssistAuthMode, FsDirectoryListing, IncomingControllerSession,
-    LocalNodeStatus, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
-    SystemControlAck, TransferProgressItem, UiExtraPreferences,
+    AccountSessionSnapshot, AssistAuthMode, DriverReadiness, FsDirectoryListing,
+    IncomingControllerSession, LocalNodeStatus, PeripheralDriverSnapshot, PortForwardRuleView,
+    ServerProbeResult, SessionLaunchRequest, SystemControlAck, TransferProgressItem,
+    UiExtraPreferences, VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。
@@ -440,6 +441,31 @@ pub trait UiAppBridge: Send + Sync {
     /// 在系统默认浏览器中打开官方 GitHub Releases 发布页。
     fn open_releases_page(&self) -> Result<(), String> {
         Err("当前构建暂不支持直接打开系统浏览器".to_owned())
+    }
+
+    /// 读取本机虚拟显示器与虚拟麦克风驱动的只读健康状态快照。
+    fn peripheral_driver_snapshot(&self) -> PeripheralDriverSnapshot {
+        PeripheralDriverSnapshot::default()
+    }
+
+    /// 主动重新探测本机虚拟外设驱动状态并返回最新快照。
+    fn refresh_peripheral_drivers(&self) -> Result<PeripheralDriverSnapshot, String> {
+        Ok(self.peripheral_driver_snapshot())
+    }
+
+    /// 安装或修复随包附带的签名虚拟显示器驱动，返回可读中文结果摘要。
+    fn install_virtual_display_driver(&self) -> Result<String, String> {
+        Err("当前构建暂不支持一键安装虚拟显示器驱动".to_owned())
+    }
+
+    /// 启用本机已安装的 Steam 官方 WHQL 虚拟音频驱动，返回可读中文结果摘要。
+    fn enable_steam_virtual_audio(&self) -> Result<String, String> {
+        Err("当前构建暂不支持启用 Steam 虚拟声卡".to_owned())
+    }
+
+    /// 在系统默认浏览器中安全打开受控的外部驱动获取链接（如 VB-Cable 官方页）。
+    fn open_external_driver_url(&self, _url: &str) -> Result<(), String> {
+        Err("当前构建暂不支持直接打开外部驱动页面".to_owned())
     }
 
     /// 在远端设备指定父目录下新建子文件夹。

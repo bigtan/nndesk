@@ -336,6 +336,8 @@ async fn host_filters_expired_pin_and_blocks_all_view_only_mutations() {
         ControlMessage::PrivacyScreen { enabled: true },
         ControlMessage::LockRemoteInput { locked: true },
         ControlMessage::MuteHostAudio { muted: true },
+        ControlMessage::SetMicPassthrough { enabled: true },
+        ControlMessage::SetVoiceIntercom { enabled: true },
         ControlMessage::PowerAction(RemotePowerAction::LockScreen),
         ControlMessage::ClipboardUpdate(ClipboardPayload::Text("blocked".to_owned())),
     ];

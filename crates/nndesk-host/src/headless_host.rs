@@ -35,7 +35,7 @@ use nndesk_infrastructure::{
 };
 use nndesk_media::{
     CaptureFactory, InputInjectorFactory, has_audio_capture_endpoint, has_audio_playback_endpoint,
-    probe_local_codecs, probe_virtual_mic_render_device,
+    has_paired_virtual_mic_endpoint, probe_local_codecs,
 };
 use nndesk_transport::{
     EndpointConfig, IrohPeerTransport, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
@@ -230,8 +230,8 @@ impl HeadlessHostRuntime {
             caps.supports_system_audio =
                 config.enable_audio_capture && has_audio_capture_endpoint();
             caps.supports_clipboard = clipboard.is_some();
-            caps.supports_mic_passthrough =
-                probe_virtual_mic_render_device().is_some() || has_audio_playback_endpoint();
+            caps.supports_mic_passthrough = has_paired_virtual_mic_endpoint();
+            caps.supports_voice_intercom = has_audio_playback_endpoint();
             caps.supports_remote_terminal = terminal_enabled;
             if caps.missing_permissions.is_empty() {
                 caps.missing_permissions = create_permission_checker()

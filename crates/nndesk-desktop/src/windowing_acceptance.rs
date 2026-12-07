@@ -21,7 +21,7 @@ use nndesk_domain::{
 use nndesk_infrastructure::CONFIG_ROOT_ENV_VAR;
 use nndesk_media::{
     CaptureFactory, FrameBufferPool, has_audio_capture_endpoint, has_audio_playback_endpoint,
-    probe_virtual_mic_render_device,
+    has_paired_virtual_mic_endpoint,
 };
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint, build_share_ticket};
 use tracing::{info, warn};
@@ -110,9 +110,9 @@ impl AcceptanceLoopbackHost {
             );
             let mut platform_caps = power_control.capabilities();
             platform_caps.supports_system_audio = has_audio_capture_endpoint();
-            // 对齐桌面组合根：支持虚拟声卡直通与无虚拟声卡时的物理扬声器语音对讲兜底。
-            platform_caps.supports_mic_passthrough =
-                probe_virtual_mic_render_device().is_some() || has_audio_playback_endpoint();
+            // 对齐桌面组合根：严格拆分同家族成对虚拟声卡直通能力与物理扬声器语音对讲能力。
+            platform_caps.supports_mic_passthrough = has_paired_virtual_mic_endpoint();
+            platform_caps.supports_voice_intercom = has_audio_playback_endpoint();
             platform_caps.supports_clipboard = true;
             platform_caps.supports_remote_terminal = true;
             if platform_caps.missing_permissions.is_empty() {

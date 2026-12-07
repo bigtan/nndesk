@@ -240,6 +240,7 @@ impl HostPowerControlPort for SlowMockPowerControl {
             supports_system_audio: false,
             supports_clipboard: true,
             supports_mic_passthrough: false,
+            supports_voice_intercom: false,
             supports_display_mode_switch: true,
             supports_display_scale_switch: true,
             supports_quick_launch: true,

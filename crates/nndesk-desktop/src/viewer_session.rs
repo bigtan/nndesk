@@ -68,6 +68,7 @@ pub type TransportReadyHook =
 pub type RemoteHostNameHook = Arc<dyn Fn(EndpointIdentity, Option<DeviceOs>, String) + Send + Sync>;
 
 pub use lifecycle::ActiveViewerPipelines;
+pub use mic::should_keep_local_mic_capture;
 pub(crate) type SharedIrohTransportSlot = Arc<Mutex<Option<Arc<IrohPeerTransport>>>>;
 
 /// 单个主控端远程桌面连接绑定的实时会话运行时（支持单连接多屏独立拆窗共享同一实例）。
@@ -93,6 +94,8 @@ pub struct LiveViewerSession {
     pub(crate) host_mute_tracker: Mutex<HostMuteTracker>,
     pub(crate) mic_passthrough: AtomicBool,
     pub(crate) mic_requested: AtomicBool,
+    pub(crate) voice_intercom: AtomicBool,
+    pub(crate) voice_intercom_requested: AtomicBool,
     pub(crate) mic_device_cmd_tx: Mutex<Option<crossbeam_channel::Sender<Option<String>>>>,
     pub(crate) mic_task: Mutex<Option<JoinHandle<()>>>,
     pub(crate) mic_cancel: Mutex<Option<CancellationToken>>,
@@ -181,6 +184,8 @@ impl LiveViewerSession {
             host_mute_tracker: Mutex::new(HostMuteTracker::default()),
             mic_passthrough: AtomicBool::new(false),
             mic_requested: AtomicBool::new(false),
+            voice_intercom: AtomicBool::new(false),
+            voice_intercom_requested: AtomicBool::new(false),
             mic_device_cmd_tx: Mutex::new(None),
             mic_task: Mutex::new(None),
             mic_cancel: Mutex::new(None),

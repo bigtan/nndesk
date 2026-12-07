@@ -123,6 +123,35 @@ def main() -> None:
         )
         assert failed.returncode != 0, "missing companion .deb must fail when --require-installers is set"
 
+        # 恢复 .deb，删除 Windows setup.exe 仅保留历史便携 .zip，必须拒绝生成（Windows 已废弃便携版）。
+        (dist / f"nnDesk-{tag}-linux-x86_64.deb").write_bytes(b"fake-linux-deb")
+        (dist / f"nnDesk-{tag}-windows-x86_64-setup.exe").unlink()
+        (dist / f"nnDesk-{tag}-windows-x86_64.zip").write_bytes(b"PK-legacy-portable-zip")
+        failed_portable_zip = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--version",
+                "0.2.0",
+                "--release-tag",
+                tag,
+                "--dist",
+                str(dist),
+                "--private-key",
+                str(priv_key),
+                "--public-key-base64",
+                pub_b64,
+                "--output",
+                str(tmp_path / "should-fail-win-zip.json"),
+            ],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert (
+            failed_portable_zip.returncode != 0
+        ), "legacy Windows portable .zip must not satisfy windows-setup-exe artifact requirement"
+
     print("create-update-manifest.py self-tests passed.")
 
 

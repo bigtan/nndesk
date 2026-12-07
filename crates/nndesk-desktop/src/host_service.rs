@@ -36,7 +36,7 @@ use nndesk_domain::{EndpointIdentity, SessionId};
 use nndesk_infrastructure::create_host_power_control;
 use nndesk_media::{
     CaptureFactory, FrameBufferPool, InputInjectorFactory, has_audio_playback_endpoint,
-    probe_virtual_mic_render_device,
+    has_paired_virtual_mic_endpoint,
 };
 use nndesk_transport::{IrohPeerTransport, IrohTransportEndpoint};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
@@ -137,8 +137,8 @@ impl HostRuntimeService {
     pub fn start(runtime: &tokio::runtime::Handle, deps: HostRuntimeDeps) -> Arc<Self> {
         if deps.enable_audio_capture || deps.audio_endpoint.is_some() {
             let mut caps = deps.orchestrator.platform_capabilities();
-            caps.supports_mic_passthrough =
-                probe_virtual_mic_render_device().is_some() || has_audio_playback_endpoint();
+            caps.supports_mic_passthrough = has_paired_virtual_mic_endpoint();
+            caps.supports_voice_intercom = has_audio_playback_endpoint();
             deps.orchestrator.set_platform_capabilities(caps);
         }
 

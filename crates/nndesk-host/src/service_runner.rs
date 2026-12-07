@@ -11,8 +11,9 @@ use nndesk_application::{
 use nndesk_infrastructure::{
     DataDirLayout, InfraError, ServiceDispatchHooks, SystemVirtualDisplayPort,
     WindowsServiceConfig, WindowsSessionSupervisorBackend, create_audio_endpoint_port,
-    create_persistent_terminal_port, install_windows_service, run_windows_service_dispatcher,
-    uninstall_windows_service, virtual_display_state_path,
+    create_persistent_terminal_port, find_bundled_vdd_dir, install_windows_service,
+    run_windows_service_dispatcher, setup_bundled_vdd_driver, setup_steam_virtual_audio,
+    uninstall_managed_vdd_driver, uninstall_windows_service, virtual_display_state_path,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -81,6 +82,34 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
         HostRunMode::UninstallService => {
             uninstall_windows_service(&options.service_name)?;
             info!(service = %options.service_name, "Windows 宿主服务已卸载");
+            Ok(())
+        }
+        HostRunMode::SetupVdd { driver_dir } => {
+            let resolved_dir = match driver_dir {
+                Some(dir) => dir,
+                None => find_bundled_vdd_dir().ok_or_else(|| {
+                    AppError::from(InfraError::InvalidInput {
+                        field: "driver_dir",
+                        reason: "未在安装目录同级 drivers\\vdd 下找到随包虚拟显示器驱动"
+                            .to_owned(),
+                    })
+                })?,
+            };
+            let summary = setup_bundled_vdd_driver(&resolved_dir)?;
+            info!(driver_dir = %resolved_dir.display(), %summary, "虚拟显示器驱动安装/修复完成");
+            println!("{summary}");
+            Ok(())
+        }
+        HostRunMode::UninstallVdd => {
+            let summary = uninstall_managed_vdd_driver()?;
+            info!(%summary, "托管虚拟显示器驱动卸载流程完成");
+            println!("{summary}");
+            Ok(())
+        }
+        HostRunMode::SetupSteamAudio => {
+            let summary = setup_steam_virtual_audio()?;
+            info!(%summary, "Steam 虚拟音频驱动启用流程完成");
+            println!("{summary}");
             Ok(())
         }
         HostRunMode::RunConsole => run_headless_until_signal(options, None, None, false),

@@ -19,12 +19,18 @@ use nndesk_application::{
 };
 use nndesk_infrastructure::{
     DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot,
+    DriverHealthProbeInputs, DriverSetupAction, HOST_SETUP_STEAM_AUDIO_ARG, HOST_SETUP_VDD_ARG,
     HardwareEncodeGpuBinding, IddDriverController, IddDriverProtocol, IddDriverTransport,
-    InfraError, MttVddOpError, PluggedIddSlot, ResolutionDpiMemory, SystemVirtualDisplayPort,
-    VirtualDisplayDiagKind, VirtualDisplayDiagnostic, VirtualDisplayDriverBackend,
+    InfraError, MttVddOpError, OnlineIddInterfaces, PairedVirtualMicRoute, PluggedIddSlot,
+    ResolutionDpiMemory, SUDO_VDA_INTERFACE_GUID_U128, SystemVirtualDisplayPort,
+    VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth, VirtualAudioFamily, VirtualDisplayDiagKind,
+    VirtualDisplayDiagnostic, VirtualDisplayDriverBackend, VirtualDisplayDriverHealth,
     VirtualDisplayMountMode, encode_amyuni_plug_packet, encode_parsec_remove_buffer,
-    recommended_dpi_for_resolution, render_mtt_vdd_settings_xml, requires_virtual_display_fallback,
-    select_closest_physical_mode, select_preferred_encode_gpu, virtual_display_state_path,
+    find_bundled_vdd_dir_near, find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs_in,
+    is_valid_inf_filename, is_valid_oem_inf_name, parse_published_oem_inf,
+    recommended_dpi_for_resolution, render_mtt_vdd_settings_xml,
+    requires_virtual_display_fallback, resolve_host_exe_path_from, select_closest_physical_mode,
+    select_preferred_encode_gpu, summarize_driver_health, virtual_display_state_path,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -433,5 +439,179 @@ fn physical_mode_rejects_mismatch_and_persists_per_resolution_dpi_memory() -> Te
     let reloaded = ResolutionDpiMemory::load_from_path(&dpi_path)?;
     assert_eq!(reloaded.resolve_scale_for(3840, 2160), 175);
     assert_eq!(reloaded.resolve_scale_for(2560, 1440), 100);
+    Ok(())
+}
+
+/// 验证 `IddDriverController::bind_slot_device_name` 及时回填激活后的 `\\.\DISPLAY#` 设备名，消除槽位滞空问题，
+/// 并校验 `SUDO_VDA_INTERFACE_GUID_U128` 常量准确无误。
+#[test]
+fn idd_controller_binds_slot_device_name_and_exposes_sudo_vda_guid() -> TestResult {
+    assert_eq!(
+        SUDO_VDA_INTERFACE_GUID_U128,
+        0xe5bcc234_1e0c_418a_a0d4_ef8b7501414d
+    );
+
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport);
+
+    let (proto, _) = ctrl
+        .plug_in_slot(1, 2560, 1440, 120, VirtualDisplayMountMode::Extended)
+        .map_err(|d| d.message)?;
+    assert_eq!(proto, IddDriverProtocol::MttVdd);
+    assert!(ctrl.bind_slot_device_name(1, "\\\\.\\DISPLAY5"));
+    assert!(!ctrl.bind_slot_device_name(2, "\\\\.\\DISPLAY6"));
+
+    let (slots, _) = ctrl.active_slots_and_heartbeat();
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].slot, 1);
+    assert_eq!(slots[0].device_name, "\\\\.\\DISPLAY5");
+    Ok(())
+}
+
+/// 验证 `DriverHealthReport` 纯函数汇总规则、Steam/随包路径探测、`oem<N>.inf` 解析及提权白名单参数安全约束。
+#[test]
+fn driver_health_summary_and_setup_path_helpers_cover_all_states() -> TestResult {
+    // 1. 全未配置 + 无 Steam + 无随包驱动 -> NotInstalled + NotConfigured(VB-Cable HTTPS URL)
+    let empty_report = summarize_driver_health(DriverHealthProbeInputs::default());
+    assert_eq!(
+        empty_report.virtual_display,
+        VirtualDisplayDriverHealth::NotInstalled
+    );
+    assert_eq!(
+        empty_report.virtual_audio,
+        VirtualAudioDriverHealth::NotConfigured {
+            download_url: VB_CABLE_OFFICIAL_URL.to_owned(),
+        }
+    );
+    assert!(!empty_report.bundled_vdd_available);
+    assert!(!empty_report.managed_vdd_installed);
+
+    // 2. MttVDD 管道在线但配置目录不可写 -> PermissionRestricted；有 Steam INF -> SteamDriverAvailable
+    let restricted_report = summarize_driver_health(DriverHealthProbeInputs {
+        online_interfaces: OnlineIddInterfaces {
+            mtt_vdd_pipe_online: true,
+            ..Default::default()
+        },
+        mtt_config_dir_writable: false,
+        steam_audio_infs: vec![std::path::PathBuf::from(
+            r"C:\Program Files (x86)\Common Files\Steam\drivers\Windows10\x64\SteamStreamingSpeakers.inf",
+        )],
+        bundled_vdd_dir: Some(std::path::PathBuf::from(r"C:\Program Files\nnDesk\drivers\vdd")),
+        managed_vdd_installed: true,
+        ..Default::default()
+    });
+    assert!(matches!(
+        restricted_report.virtual_display,
+        VirtualDisplayDriverHealth::PermissionRestricted { .. }
+    ));
+    assert!(matches!(
+        restricted_report.virtual_audio,
+        VirtualAudioDriverHealth::SteamDriverAvailable { ref inf_paths } if inf_paths.len() == 1
+    ));
+    assert!(restricted_report.bundled_vdd_available);
+    assert!(restricted_report.managed_vdd_installed);
+
+    // 3. MttVDD 管道在线且目录可写 + 成对 VB-Cable 就绪 -> 双 Ready
+    let ready_report = summarize_driver_health(DriverHealthProbeInputs {
+        online_interfaces: OnlineIddInterfaces {
+            mtt_vdd_pipe_online: true,
+            ..Default::default()
+        },
+        mtt_config_dir_writable: true,
+        paired_virtual_mic: Some(PairedVirtualMicRoute {
+            family: VirtualAudioFamily::VbCable,
+            render_device_id: "{vb-in}".to_owned(),
+            render_device_name: "CABLE Input (VB-Audio Virtual Cable)".to_owned(),
+            capture_device_id: "{vb-out}".to_owned(),
+            capture_device_name: "CABLE Output (VB-Audio Virtual Cable)".to_owned(),
+        }),
+        ..Default::default()
+    });
+    assert_eq!(
+        ready_report.virtual_display,
+        VirtualDisplayDriverHealth::Ready {
+            driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
+        }
+    );
+    assert_eq!(
+        ready_report.virtual_audio,
+        VirtualAudioDriverHealth::Ready {
+            family_name: "VB-Cable 虚拟声卡".to_owned(),
+            render_device_name: "CABLE Input (VB-Audio Virtual Cable)".to_owned(),
+            capture_device_name: "CABLE Output (VB-Audio Virtual Cable)".to_owned(),
+        }
+    );
+
+    // 4. Steam INF、随包 VDD 目录与同目录 nndesk-host.exe 纯函数路径探测
+    let temp = tempfile::tempdir()?;
+    let steam_x64 = temp
+        .path()
+        .join("Steam")
+        .join("drivers")
+        .join("Windows10")
+        .join("x64");
+    std::fs::create_dir_all(&steam_x64)?;
+    std::fs::write(steam_x64.join("SteamStreamingSpeakers.inf"), "[Version]\n")?;
+    std::fs::write(steam_x64.join("SteamStreamingMicrophone.inf"), "[Version]\n")?;
+    let found_steam = find_steam_audio_driver_infs_in(temp.path());
+    assert_eq!(found_steam.len(), 2);
+
+    let app_dir = temp.path().join("app");
+    let vdd_dir = app_dir.join("drivers").join("vdd");
+    std::fs::create_dir_all(&vdd_dir)?;
+    assert_eq!(find_bundled_vdd_dir_near(&app_dir), None);
+    std::fs::write(vdd_dir.join("MttVDD.inf"), "[Version]\n")?;
+    assert_eq!(find_bundled_vdd_dir_near(&app_dir), Some(vdd_dir));
+
+    let fake_gui = app_dir.join("nnDesk.exe");
+    let fake_host = app_dir.join("nndesk-host.exe");
+    std::fs::write(&fake_gui, b"gui")?;
+    assert_eq!(resolve_host_exe_path_from(&fake_gui), None);
+    std::fs::write(&fake_host, b"host")?;
+    assert_eq!(resolve_host_exe_path_from(&fake_gui), Some(fake_host));
+
+    // 5. pnputil 中英文输出解析与防注入 oem<N>.inf 校验 + 提权白名单参数
+    assert_eq!(
+        parse_published_oem_inf("Published Name: oem42.inf\nDriver package added successfully."),
+        Some("oem42.inf".to_owned())
+    );
+    assert_eq!(
+        parse_published_oem_inf("发布名称：OEM108.INF\n已成功添加驱动程序包。"),
+        Some("oem108.inf".to_owned())
+    );
+    assert!(is_valid_oem_inf_name("oem7.inf"));
+    assert!(!is_valid_oem_inf_name("oem7.inf /force"));
+    assert!(!is_valid_oem_inf_name("../oem7.inf"));
+    assert!(is_valid_inf_filename("MttVDD.inf"));
+    assert!(!is_valid_inf_filename(""));
+    assert!(!is_valid_inf_filename("vdd"));
+    assert!(!is_valid_inf_filename("../MttVDD.inf"));
+    assert!(!is_valid_inf_filename("MttVDD.inf /force"));
+
+    // 6. pnputil /enum-drivers 精确文件名匹配：严禁空串或短子串误命中 oem0.inf 等系统无关驱动
+    let enum_sample = "\
+Published Name:     oem0.inf
+Original Name:      nv_dispig.inf
+Provider Name:      NVIDIA
+
+发布名称：          oem42.inf
+原始名称：          MttVDD.inf
+提供程序名称：      VirtualDrivers
+";
+    assert_eq!(
+        find_oem_inf_in_pnputil_enum(enum_sample, "MttVDD.inf"),
+        Some("oem42.inf".to_owned())
+    );
+    assert_eq!(find_oem_inf_in_pnputil_enum(enum_sample, ""), None);
+    assert_eq!(find_oem_inf_in_pnputil_enum(enum_sample, "inf"), None);
+    assert_eq!(find_oem_inf_in_pnputil_enum(enum_sample, "vdd.inf"), None);
+    assert_eq!(find_oem_inf_in_pnputil_enum(enum_sample, "nv.inf"), None);
+
+    assert_eq!(DriverSetupAction::SetupVdd.cli_arg(), HOST_SETUP_VDD_ARG);
+    assert_eq!(
+        DriverSetupAction::SetupSteamAudio.cli_arg(),
+        HOST_SETUP_STEAM_AUDIO_ARG
+    );
     Ok(())
 }

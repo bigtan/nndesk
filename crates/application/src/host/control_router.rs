@@ -302,6 +302,9 @@ impl HostSessionOrchestrator {
             ControlMessage::SetMicPassthrough { .. } => {
                 require_full_control(entry.record.granted_mode, "切换麦克风透传")
             }
+            ControlMessage::SetVoiceIntercom { .. } => {
+                require_full_control(entry.record.granted_mode, "切换语音对讲")
+            }
             ControlMessage::SetDisplayMode { .. } => {
                 require_full_control(entry.record.granted_mode, "调整被控端显示器分辨率")
             }

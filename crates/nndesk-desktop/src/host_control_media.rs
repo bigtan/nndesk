@@ -2,15 +2,18 @@
 //! - **M1 闭环**：`UpdateProfile` 始终向主控端回发权威 `ControlMessage::NegotiateStream(clamped)`，彻底根除
 //!   修改帧率/音频开关或被主控端 240ms 快照覆盖导致的 UI 假状态；
 //! - **M2 单连接多屏**：`SubscribeDisplay` / `UnsubscribeDisplay` 在单会话内去重启停从属 `HostMediaRunner`；
-//! - **M4 虚拟麦克风自动路由**：优先打开虚拟声卡输出并通过 `AudioEndpointPort` 自动切换系统默认录音端点，
-//!   未装虚拟声卡时支持扬声器语音对讲外放兜底与清晰中文状态回传。
+//! - **M4 虚拟麦克风与语音对讲拆分**：虚拟麦克风严格校验同家族成对虚拟声卡并拒绝静默公放，
+//!   扬声器语音对讲独立外放且与虚拟麦克风互斥。
 //!
 //! @author kongweiguang
 
 #[path = "host_control_mic.rs"]
 mod mic_ops;
 
-pub(super) use mic_ops::spawn_mic_passthrough_op;
+pub use mic_ops::open_paired_virtual_mic_with;
+pub(super) use mic_ops::{
+    spawn_mic_passthrough_op, spawn_rebind_virtual_mic_op, spawn_voice_intercom_op,
+};
 
 use std::{
     sync::{Arc, atomic::Ordering},

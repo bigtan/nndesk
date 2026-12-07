@@ -20,24 +20,22 @@ pub const OFFICIAL_RELEASES_PAGE_URL: &str = "https://github.com/kongweiguang/nn
 /// 单个发布归档最大允许字节数（512 MiB）。
 pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// 受支持的发布包产物格式（涵盖三平台原生安装版自更新包与兼容历史便携归档）。
+/// 受支持的发布包产物格式（Windows 仅允许管理员安装程序 `windows-setup-exe`，保留 macOS/Linux 原有格式）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateArchiveFormat {
     WindowsSetupExe,
     MacosAppTarGz,
     LinuxAppImage,
-    Zip,
     TarGz,
 }
 
 impl UpdateArchiveFormat {
-    /// 解析清单中的产物格式字符串并强制校验其与目标平台键一致，拒绝跨平台混配。
+    /// 解析清单中的产物格式字符串并强制校验其与目标平台键一致，拒绝跨平台混配及已废弃的 Windows 便携 `.zip`。
     fn parse_for_platform(raw: &str, platform_key: &str) -> Result<Self, InfraError> {
         let parsed = match raw {
             "windows-setup-exe" => Self::WindowsSetupExe,
             "macos-app-tar-gz" => Self::MacosAppTarGz,
             "linux-app-image" => Self::LinuxAppImage,
-            "zip" => Self::Zip,
             "tar.gz" => Self::TarGz,
             other => {
                 return Err(InfraError::Update {
@@ -46,7 +44,7 @@ impl UpdateArchiveFormat {
             }
         };
         let allowed = if platform_key.starts_with("windows-") {
-            matches!(parsed, Self::WindowsSetupExe | Self::Zip)
+            matches!(parsed, Self::WindowsSetupExe)
         } else if platform_key.starts_with("macos-") {
             matches!(parsed, Self::MacosAppTarGz | Self::TarGz)
         } else if platform_key.starts_with("linux-") {
@@ -68,7 +66,6 @@ impl UpdateArchiveFormat {
             Self::WindowsSetupExe => "exe",
             Self::MacosAppTarGz => "app.tar.gz",
             Self::LinuxAppImage => "AppImage",
-            Self::Zip => "zip",
             Self::TarGz => "tar.gz",
         }
     }
@@ -79,7 +76,6 @@ impl UpdateArchiveFormat {
             Self::WindowsSetupExe => format!("nnDesk-{release_tag}-{platform_key}-setup.exe"),
             Self::MacosAppTarGz => format!("nnDesk-{release_tag}-{platform_key}.app.tar.gz"),
             Self::LinuxAppImage => format!("nnDesk-{release_tag}-{platform_key}.AppImage"),
-            Self::Zip => format!("nnDesk-{release_tag}-{platform_key}.zip"),
             Self::TarGz => format!("nnDesk-{release_tag}-{platform_key}.tar.gz"),
         }
     }

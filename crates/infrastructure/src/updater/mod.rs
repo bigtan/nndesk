@@ -1,7 +1,7 @@
 //! NNDesk 应用内签名自更新基础设施模块：
 //! - Ed25519 签名信封（`SignedEnvelopeV1`）严格验签，始终基于原始解码字节验签而非二次序列化 JSON；
 //! - SemVer 版本比较、发布暂停态门控、官方 GitHub Release 下载源前缀校验与 SHA-256/文件大小双校验；
-//! - 跨平台安装形态探测（Windows 每用户 Inno Setup / macOS `.app` / Linux `AppImage` 与 `.deb`）；
+//! - 跨平台安装形态探测（Windows 管理员 Inno Setup / 历史每用户迁移 / macOS `.app` / Linux `AppImage` 与 `.deb`）；
 //! - 隔离暂存目录流式下载、可取消、结构安全校验与原生安装升级重启调度。
 //!
 //! @author kongweiguang

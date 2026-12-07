@@ -41,16 +41,17 @@ pub fn render_mic_toggle_button(
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let clickable = supported && !pending;
-    let fallback_reason =
-        disabled_reason.unwrap_or_else(|| "被控端未就绪虚拟麦克风，暂不支持麦克风透传".to_owned());
+    let fallback_reason = disabled_reason.unwrap_or_else(|| {
+        "被控端未配置虚拟麦克风声卡，请在被控端「设置 → 常规 → 虚拟外设与驱动」配置".to_owned()
+    });
     let tip = SharedString::from(if !supported {
         fallback_reason.clone()
     } else if pending {
-        "正在等待被控端确认麦克风透传…".to_owned()
+        "正在等待被控端确认虚拟麦克风…".to_owned()
     } else if enabled {
-        "麦克风透传（已开启）".to_owned()
+        "虚拟麦克风（已开启）".to_owned()
     } else {
-        "麦克风透传（已关闭）".to_owned()
+        "虚拟麦克风（已关闭）".to_owned()
     });
 
     div()
@@ -76,7 +77,7 @@ pub fn render_mic_toggle_button(
             if clickable {
                 view.toggle_mic_passthrough(cx);
             } else if pending {
-                view.show_banner_with_tone(BannerTone::Info, "正在等待被控端确认麦克风透传…", cx);
+                view.show_banner_with_tone(BannerTone::Info, "正在等待被控端确认虚拟麦克风…", cx);
             } else {
                 view.show_banner_with_tone(BannerTone::Info, fallback_reason.clone(), cx);
             }
@@ -186,9 +187,9 @@ pub fn render_display_picker_popover(
             );
     } else {
         let badge = vd_cap.badge_or_default();
-        let r1 = vd_cap
-            .disabled_reason
-            .unwrap_or_else(|| "远端不支持虚拟显示器".to_owned());
+        let r1 = vd_cap.disabled_reason.unwrap_or_else(|| {
+            "远端尚未安装虚拟屏驱动，请在被控端「设置 → 常规 → 虚拟外设与驱动」一键安装".to_owned()
+        });
         let r2 = r1.clone();
         panel = panel
             .child(submenu_option_row_disabled_with_badge(

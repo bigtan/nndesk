@@ -36,6 +36,7 @@ pub(crate) fn spawn_datagram_rx_task(
     injector_dgram: Arc<Mutex<Box<dyn InputInjector>>>,
     runner_dgram: Arc<Mutex<Option<HostMediaRunner>>>,
     mic_enabled_dgram: Arc<AtomicBool>,
+    intercom_enabled_dgram: Arc<AtomicBool>,
     mic_player_dgram: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
     granted_mode: AccessMode,
     cancel_dgram: CancellationToken,
@@ -72,7 +73,8 @@ pub(crate) fn spawn_datagram_rx_task(
                     frame_ms,
                     payload,
                 } if granted_mode == AccessMode::FullControl
-                    && mic_enabled_dgram.load(Ordering::Relaxed) =>
+                    && (mic_enabled_dgram.load(Ordering::Relaxed)
+                        || intercom_enabled_dgram.load(Ordering::Relaxed)) =>
                 {
                     let frame = AudioFrame {
                         seq,

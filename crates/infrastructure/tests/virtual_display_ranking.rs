@@ -29,10 +29,19 @@ fn make_adapter(
     }
 }
 
-/// 验证虚拟显示器驱动按 `NndeskIdd > IddSampleOrMttVdd > ParsecVdd > GameViewerVdd > OrayVdd > ThirdPartyVirtualDisplay`
+/// 验证虚拟显示器驱动按 `NndeskIdd > SudoVda > IddSampleOrMttVdd > ParsecVdd > GameViewerVdd > OrayVdd > ThirdPartyVirtualDisplay`
 /// 严格排序，并自动跳过零可用模式的未插屏空壳适配器（如 `USB Mobile Monitor Virtual Display`）。
 #[test]
 fn virtual_display_ranking_prioritizes_drivers_and_skips_modeless_usb_dummy() {
+    assert!(
+        VirtualDisplayDriverKind::NndeskIdd.priority_rank()
+            < VirtualDisplayDriverKind::SudoVda.priority_rank()
+    );
+    assert!(
+        VirtualDisplayDriverKind::SudoVda.priority_rank()
+            < VirtualDisplayDriverKind::IddSampleOrMttVdd.priority_rank()
+    );
+
     let adapters = vec![
         make_adapter(
             "\\\\.\\DISPLAY1",
@@ -69,11 +78,19 @@ fn virtual_display_ranking_prioritizes_drivers_and_skips_modeless_usb_dummy() {
         ),
         make_adapter(
             "\\\\.\\DISPLAY4",
-            "SudoMaker Virtual Display Driver",
+            "MttVDD Virtual Display Driver",
             "ROOT\\MTTVDD",
             false,
             false,
             Some(VirtualDisplayDriverKind::IddSampleOrMttVdd),
+        ),
+        make_adapter(
+            "\\\\.\\DISPLAY8",
+            "SudoMaker SudoVDA Virtual Display",
+            "ROOT\\SUDOMAKER\\SUDOVDA",
+            false,
+            false,
+            Some(VirtualDisplayDriverKind::SudoVda),
         ),
         make_adapter(
             "\\\\.\\DISPLAY3",
@@ -105,6 +122,7 @@ fn virtual_display_ranking_prioritizes_drivers_and_skips_modeless_usb_dummy() {
         ordered_names,
         vec![
             "\\\\.\\DISPLAY3", // NndeskIdd
+            "\\\\.\\DISPLAY8", // SudoVda
             "\\\\.\\DISPLAY4", // IddSampleOrMttVdd
             "\\\\.\\DISPLAY5", // ParsecVdd
             "\\\\.\\DISPLAY6", // GameViewerVdd

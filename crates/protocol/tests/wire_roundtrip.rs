@@ -292,6 +292,7 @@ fn control_messages_v3_roundtrip_multi_display_dpi_relay_and_audio_devices() {
                 supports_system_audio: true,
                 supports_clipboard: true,
                 supports_mic_passthrough: true,
+                supports_voice_intercom: true,
                 supports_display_mode_switch: true,
                 supports_display_scale_switch: true,
                 supports_quick_launch: true,
@@ -445,4 +446,147 @@ fn bulk_persistent_terminal_frames_roundtrip_and_enforce_session_cap() {
     assert_eq!(origin.to_pixel(2560, 1440), (0, 0));
     let corner = NormalizedCoord::from_unit_f32(1.5, 1.0);
     assert_eq!(corner.to_pixel(2560, 1440), (2559, 1439));
+}
+
+/// 验证 `SetVoiceIntercom`、`SystemControlKind::VoiceIntercom` 线协议往返编解码，
+/// 以及缺少 `supports_voice_intercom` 的旧版 `HostPlatformCapabilities` 结构体按 `#[serde(default)]` 向后兼容反序列化。
+#[test]
+fn voice_intercom_wire_roundtrip_and_capabilities_missing_field_compat() {
+    use serde::{
+        Deserialize,
+        de::{self, IntoDeserializer, MapAccess, Visitor},
+    };
+    use std::fmt;
+
+    // 1. 线协议往返：覆盖语音对讲开/关、虚拟麦克风开关与 VoiceIntercom 回执
+    let voice_messages = vec![
+        ControlMessage::SetMicPassthrough { enabled: true },
+        ControlMessage::SetMicPassthrough { enabled: false },
+        ControlMessage::SetVoiceIntercom { enabled: true },
+        ControlMessage::SetVoiceIntercom { enabled: false },
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::VoiceIntercom,
+            accepted: true,
+            detail: Some("已开启扬声器语音对讲".to_owned()),
+        },
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::VoiceIntercom,
+            accepted: false,
+            detail: Some("未检测到可用扬声器播放端点".to_owned()),
+        },
+    ];
+    for msg in voice_messages {
+        let encoded = encode_control_frame(&msg).expect("encode voice control frame");
+        assert!(
+            try_decode_control_frame(&encoded[..encoded.len() - 1])
+                .expect("partial frame should return None")
+                .is_none()
+        );
+        let decoded = decode_control_frame(&encoded).expect("decode voice control frame");
+        assert_eq!(decoded, msg);
+    }
+
+    // 2. 自描述映射反序列化器（零额外测试依赖）：模拟旧版载荷缺少 `supports_voice_intercom` 等带 default 字段
+    #[derive(Clone)]
+    enum FieldVal {
+        Bool(bool),
+        StrVec(Vec<&'static str>),
+    }
+
+    #[derive(Debug)]
+    struct MapDeError(String);
+    impl fmt::Display for MapDeError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl std::error::Error for MapDeError {}
+    impl de::Error for MapDeError {
+        fn custom<T: fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    struct ValDe(FieldVal);
+    impl<'de> de::Deserializer<'de> for ValDe {
+        type Error = MapDeError;
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            match self.0 {
+                FieldVal::Bool(b) => visitor.visit_bool(b),
+                FieldVal::StrVec(items) => {
+                    let seq = de::value::SeqDeserializer::new(items.into_iter());
+                    visitor.visit_seq(seq)
+                }
+            }
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    struct LegacyCapsMap<'a>(&'a [(&'static str, FieldVal)]);
+    struct LegacyMapAccess<'a> {
+        entries: &'a [(&'static str, FieldVal)],
+        idx: usize,
+    }
+    impl<'de> MapAccess<'de> for LegacyMapAccess<'de> {
+        type Error = MapDeError;
+        fn next_key_seed<K: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            if self.idx >= self.entries.len() {
+                return Ok(None);
+            }
+            let key = self.entries[self.idx].0;
+            seed.deserialize(key.into_deserializer()).map(Some)
+        }
+        fn next_value_seed<V: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            let val = self.entries[self.idx].1.clone();
+            self.idx += 1;
+            seed.deserialize(ValDe(val))
+        }
+    }
+    impl<'de> de::Deserializer<'de> for LegacyCapsMap<'de> {
+        type Error = MapDeError;
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_map(LegacyMapAccess {
+                entries: self.0,
+                idx: 0,
+            })
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    // 故意省略 `supports_voice_intercom`（以及其他 `#[serde(default)]` 增量字段）
+    let legacy_entries = [
+        ("supports_privacy_screen", FieldVal::Bool(true)),
+        ("supports_lock_input", FieldVal::Bool(true)),
+        ("supports_host_mute", FieldVal::Bool(true)),
+        ("supports_virtual_display", FieldVal::Bool(false)),
+        ("supports_ctrl_alt_del", FieldVal::Bool(true)),
+        ("supports_system_audio", FieldVal::Bool(true)),
+        ("supports_clipboard", FieldVal::Bool(true)),
+        ("supports_mic_passthrough", FieldVal::Bool(true)),
+        ("missing_permissions", FieldVal::StrVec(vec!["Audio"])),
+    ];
+    let decoded_caps =
+        HostPlatformCapabilities::deserialize(LegacyCapsMap(&legacy_entries))
+            .expect("legacy HostPlatformCapabilities without supports_voice_intercom must decode");
+    assert!(decoded_caps.supports_mic_passthrough);
+    assert!(
+        !decoded_caps.supports_voice_intercom,
+        "缺失 supports_voice_intercom 字段时必须向后兼容默认 false"
+    );
+    assert!(!decoded_caps.supports_display_mode_switch);
+    assert_eq!(decoded_caps.missing_permissions, vec!["Audio".to_owned()]);
 }

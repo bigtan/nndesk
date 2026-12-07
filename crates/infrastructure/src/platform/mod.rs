@@ -61,6 +61,8 @@ pub(crate) mod win_display_ccd_scale;
 #[cfg(feature = "desktop")]
 pub mod win_display_mode;
 #[cfg(feature = "desktop")]
+pub mod win_driver_setup;
+#[cfg(feature = "desktop")]
 pub mod win_idd_driver;
 #[cfg(feature = "desktop")]
 pub(crate) mod win_idd_ioctl;
@@ -139,13 +141,14 @@ pub use unsupported::UnsupportedHostPlatformAdapter;
 #[cfg(feature = "desktop")]
 pub use virtual_display::{
     DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot,
-    OsProbeOnlyDisplayBackend, SystemVirtualDisplayPort, TopologyRestoreOp, TopologyRestorePlan,
-    VIRTUAL_DISPLAY_STATE_FILENAME, VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION,
+    OnlineIddInterfaces, OsProbeOnlyDisplayBackend, SystemVirtualDisplayPort, TopologyRestoreOp,
+    TopologyRestorePlan, VIRTUAL_DISPLAY_STATE_FILENAME, VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION,
     VirtualDisplayDriverBackend, VirtualDisplayDriverKind, VirtualDisplayProbeReport,
     WindowsDisplayBackend, classify_virtual_driver, compute_primary_switch_shifts,
-    device_name_from_token, format_disp_change_error, is_device_currently_attached,
-    is_virtual_topology_entry, plan_primary_detach_promotion, plan_topology_restore,
-    probe_from_adapters, rank_usable_virtual_adapters, select_best_display_mode, slot_from_token,
+    device_name_from_token, evaluate_virtual_display_capability, format_disp_change_error,
+    is_device_currently_attached, is_virtual_topology_entry, plan_primary_detach_promotion,
+    plan_topology_restore, probe_from_adapters, probe_online_idd_interfaces,
+    rank_usable_virtual_adapters, select_best_display_mode, slot_from_token,
     virtual_display_state_path,
 };
 #[cfg(feature = "desktop")]
@@ -156,11 +159,26 @@ pub use win_apps::{
 #[cfg(feature = "desktop")]
 pub use win_audio_endpoint::{
     AUDIO_ENDPOINT_STATE_FILENAME, AUDIO_ENDPOINT_STATE_SCHEMA_VERSION, AudioEndpointBackend,
-    CaptureEndpointInfo, DefaultCaptureSnapshot, PersistedAudioEndpointState, VirtualMicRouteGuard,
+    CaptureEndpointInfo, DefaultCaptureSnapshot, PairedVirtualMicRoute,
+    PersistedAudioEndpointState, VirtualAudioFamily, VirtualMicRouteGuard,
     WindowsAudioEndpointManager, WindowsPolicyConfigBackend, audio_endpoint_state_path,
-    classify_virtual_microphone_rank, deduplicate_audio_device_briefs,
-    is_virtual_render_endpoint_name, recover_audio_endpoint_on_startup,
-    select_best_virtual_microphone,
+    classify_virtual_audio_family, classify_virtual_microphone_rank,
+    deduplicate_audio_device_briefs, has_paired_virtual_mic_endpoint,
+    is_virtual_render_endpoint_name, probe_paired_virtual_mic, recover_audio_endpoint_on_startup,
+    resolve_paired_virtual_mic_devices, select_best_virtual_microphone,
+};
+#[cfg(feature = "desktop")]
+pub use win_driver_setup::{
+    BUILTIN_USERS_SID, BUNDLED_VDD_RELATIVE_DIR, DriverHealthProbeInputs, DriverHealthReport,
+    DriverSetupAction, HOST_SETUP_STEAM_AUDIO_ARG, HOST_SETUP_VDD_ARG,
+    MANAGED_VDD_MARKER_SCHEMA_VERSION, MTT_VDD_CONFIG_DIR, ManagedVddMarker,
+    NNDESK_MANAGED_VDD_MARKER_FILENAME, VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth,
+    VirtualDisplayDriverHealth, find_bundled_vdd_dir, find_bundled_vdd_dir_near,
+    find_inf_files_in_dir, find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs,
+    find_steam_audio_driver_infs_in, is_valid_inf_filename, is_valid_oem_inf_name,
+    launch_elevated_host_driver_setup, parse_published_oem_inf, probe_driver_health,
+    resolve_host_exe_path_from, setup_bundled_vdd_driver, setup_steam_virtual_audio,
+    summarize_driver_health, uninstall_managed_vdd_driver,
 };
 #[cfg(feature = "desktop")]
 pub use win_display_mode::{
@@ -178,9 +196,9 @@ pub use win_idd_driver::{
     IddDriverTransport, MAX_EXTENDED_VIRTUAL_DISPLAYS, MAX_TOTAL_ACTIVE_DISPLAYS,
     PARSEC_KEEPALIVE_INTERVAL, PARSEC_VDD_ADAPTER_GUID_U128, PARSEC_VDD_IOCTL_ADD,
     PARSEC_VDD_IOCTL_REMOVE, PARSEC_VDD_IOCTL_UPDATE, PARSEC_VDD_IOCTL_VERSION, PluggedIddSlot,
-    VirtualDisplayDiagKind, VirtualDisplayDiagnostic, VirtualDisplayMountMode,
-    WindowsIddDriverTransport, encode_amyuni_plug_packet, encode_parsec_remove_buffer,
-    validate_virtual_slot_quota,
+    SUDO_VDA_INTERFACE_GUID_U128, VirtualDisplayDiagKind, VirtualDisplayDiagnostic,
+    VirtualDisplayMountMode, WindowsIddDriverTransport, encode_amyuni_plug_packet,
+    encode_parsec_remove_buffer, validate_virtual_slot_quota,
 };
 #[cfg(feature = "desktop")]
 pub use win_idd_mtt::{

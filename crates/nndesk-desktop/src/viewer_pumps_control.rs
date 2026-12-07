@@ -125,13 +125,35 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     }
                     if action == nndesk_application::SystemControlKind::MicPassthrough {
                         if accepted && args.session.is_mic_requested() {
-                            args.session.confirm_and_start_mic_capture(detail).await;
+                            args.session
+                                .confirm_and_start_voice_capture(
+                                    nndesk_application::SystemControlKind::MicPassthrough,
+                                    detail,
+                                )
+                                .await;
                             continue;
                         }
-                        args.session.stop_mic_capture_stream();
+                        args.session.mic_passthrough.store(false, Ordering::Release);
                         if !accepted {
                             args.session.set_mic_requested(false);
                         }
+                        args.session.stop_mic_capture_if_idle();
+                    }
+                    if action == nndesk_application::SystemControlKind::VoiceIntercom {
+                        if accepted && args.session.is_voice_intercom_requested() {
+                            args.session
+                                .confirm_and_start_voice_capture(
+                                    nndesk_application::SystemControlKind::VoiceIntercom,
+                                    detail,
+                                )
+                                .await;
+                            continue;
+                        }
+                        args.session.voice_intercom.store(false, Ordering::Release);
+                        if !accepted {
+                            args.session.set_voice_intercom_requested(false);
+                        }
+                        args.session.stop_mic_capture_if_idle();
                     }
                     if action == nndesk_application::SystemControlKind::HardwareCodec && accepted {
                         let prefer_hw = args.session.prefer_hardware_decoder();
@@ -183,7 +205,7 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
             && !args.cancel.is_cancelled()
         {
             args.cancel.cancel();
-            args.session.stop_mic_capture_stream();
+            args.session.reset_voice_state();
             let cleanup_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
             let mut runners: Vec<ViewerMediaRunner> = args
                 .secondary_decoders

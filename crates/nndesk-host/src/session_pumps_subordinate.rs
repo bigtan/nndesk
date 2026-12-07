@@ -416,6 +416,7 @@ pub(super) fn spawn_datagram_rx_task(
     injector: Arc<Mutex<Box<dyn InputInjector>>>,
     media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     mic_passthrough_enabled: Arc<AtomicBool>,
+    voice_intercom_enabled: Arc<AtomicBool>,
     mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
     granted_mode: AccessMode,
     cancel: CancellationToken,
@@ -452,7 +453,8 @@ pub(super) fn spawn_datagram_rx_task(
                     frame_ms,
                     payload,
                 } if granted_mode == AccessMode::FullControl
-                    && mic_passthrough_enabled.load(Ordering::Relaxed) =>
+                    && (mic_passthrough_enabled.load(Ordering::Relaxed)
+                        || voice_intercom_enabled.load(Ordering::Relaxed)) =>
                 {
                     let frame = AudioFrame {
                         seq,

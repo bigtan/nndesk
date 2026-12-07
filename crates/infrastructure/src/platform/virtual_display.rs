@@ -18,6 +18,9 @@ pub use crate::platform::{
         plan_topology_restore, probe_from_adapters, rank_usable_virtual_adapters,
         select_best_display_mode, slot_from_token, virtual_display_state_path,
     },
+    virtual_display_win::{
+        OnlineIddInterfaces, evaluate_virtual_display_capability, probe_online_idd_interfaces,
+    },
 };
 use crate::{
     error::InfraError,
@@ -40,6 +43,7 @@ const IDD_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(1200);
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum VirtualDisplayDriverKind {
     NndeskIdd,
+    SudoVda,
     GameViewerVdd,
     IddSampleOrMttVdd,
     ParsecVdd,
@@ -52,8 +56,9 @@ impl VirtualDisplayDriverKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::NndeskIdd => "NNDesk Virtual Display (IddCx)",
+            Self::SudoVda => "SudoVDA Virtual Display (SudoMaker)",
             Self::GameViewerVdd => "GameViewer / UU Remote Virtual Display",
-            Self::IddSampleOrMttVdd => "Virtual Display Driver (IddCx/MttVDD/SudoMaker)",
+            Self::IddSampleOrMttVdd => "Virtual Display Driver (IddCx/MttVDD)",
             Self::ParsecVdd => "Parsec Virtual Display Adapter",
             Self::OrayVdd => "Oray / ToDesk Virtual Display",
             Self::ThirdPartyVirtualDisplay => "第三方虚拟显示器驱动 (Amyuni/Spacedesk)",
@@ -61,14 +66,18 @@ impl VirtualDisplayDriverKind {
     }
 
     /// 返回驱动选择优先级（数值越小优先级越高）。
+    ///
+    /// 设计取舍：将 `SudoVda` 从 `IddSampleOrMttVdd` 中独立出来并排在 `NndeskIdd` 之后、
+    /// `IddSampleOrMttVdd` 之前，便于同时安装多套虚拟屏驱动时优先利用原生动态分辨率协议。
     pub fn priority_rank(self) -> u8 {
         match self {
             Self::NndeskIdd => 0,
-            Self::IddSampleOrMttVdd => 1,
-            Self::ParsecVdd => 2,
-            Self::GameViewerVdd => 3,
-            Self::OrayVdd => 4,
-            Self::ThirdPartyVirtualDisplay => 5,
+            Self::SudoVda => 1,
+            Self::IddSampleOrMttVdd => 2,
+            Self::ParsecVdd => 3,
+            Self::GameViewerVdd => 4,
+            Self::OrayVdd => 5,
+            Self::ThirdPartyVirtualDisplay => 6,
         }
     }
 }
@@ -348,6 +357,9 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
                             let _ = self.idd_controller.unplug_slot(slot);
                             return Err(err);
                         }
+                        let _ = self
+                            .idd_controller
+                            .bind_slot_device_name(slot, adapter.device_name.clone());
                         let record = PluggedIddSlot {
                             slot,
                             protocol,

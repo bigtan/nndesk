@@ -1,6 +1,8 @@
 //! 主控端麦克风采集、WebRTC AEC3 回声消除参考流绑定与本地音频设备热切换子模块：
 //! - 将当前会话播放线程输出的 `AudioRenderReferenceTap` 精确传入 `AudioCapturerFactory::create_microphone_input_with_aec`，
 //!   通过纯 Rust `sonora-aec3` 彻底滤除外放远端声音对本地麦克风的回声与啸叫；
+//! - 统一托管「虚拟麦克风（`MicPassthrough`）」与「语音对讲（`VoiceIntercom`）」两条互斥语音模式的本地采集推流：
+//!   任一模式开启即保持本地 Opus 采集推流，仅在两路均关闭时停止采集，杜绝“开语音对讲没声音”或互斥切换时误停流；
 //! - 支持会话中免停机热切换本地播放声卡与本地麦克风输入设备。
 //!
 //! @author kongweiguang
@@ -21,15 +23,89 @@ use tracing::warn;
 use super::LiveViewerSession;
 use crate::viewer_pumps::ViewerAudioCommand;
 
+/// 纯函数：根据虚拟麦克风与语音对讲的请求/活跃状态，判断主控端是否应保持本地麦克风 Opus 采集推流。
+///
+/// 设计原因：两条远端播放通道复用同一条主控端本地麦克风采集推流链路；
+/// 仅当两路均未请求且均未激活时才允许停止本地采集，避免互斥切换时误断流或开启语音对讲无声。
+pub const fn should_keep_local_mic_capture(
+    mic_requested: bool,
+    mic_active: bool,
+    intercom_requested: bool,
+    intercom_active: bool,
+) -> bool {
+    mic_requested || mic_active || intercom_requested || intercom_active
+}
+
 impl LiveViewerSession {
-    /// 记录用户是否已请求开启本地麦克风透传。
+    /// 记录用户是否已请求开启虚拟麦克风直通。
     pub(crate) fn set_mic_requested(&self, requested: bool) {
         self.mic_requested.store(requested, Ordering::Release);
     }
 
-    /// 查询当前是否处于期待开启本地麦克风透传的状态。
+    /// 查询当前是否处于期待开启虚拟麦克风直通的状态。
     pub(crate) fn is_mic_requested(&self) -> bool {
         self.mic_requested.load(Ordering::Acquire)
+    }
+
+    /// 记录用户是否已请求开启扬声器语音对讲。
+    pub(crate) fn set_voice_intercom_requested(&self, requested: bool) {
+        self.voice_intercom_requested
+            .store(requested, Ordering::Release);
+    }
+
+    /// 查询当前是否处于期待开启扬声器语音对讲的状态。
+    pub(crate) fn is_voice_intercom_requested(&self) -> bool {
+        self.voice_intercom_requested.load(Ordering::Acquire)
+    }
+
+    /// 按动作种类查询对应语音模式当前是否仍处于期待开启态。
+    pub(crate) fn is_voice_kind_requested(&self, kind: SystemControlKind) -> bool {
+        match kind {
+            SystemControlKind::MicPassthrough => self.is_mic_requested(),
+            SystemControlKind::VoiceIntercom => self.is_voice_intercom_requested(),
+            _ => false,
+        }
+    }
+
+    /// 判断虚拟麦克风或语音对讲是否至少有一路处于请求或激活态。
+    pub(crate) fn is_any_voice_requested_or_active(&self) -> bool {
+        should_keep_local_mic_capture(
+            self.mic_requested.load(Ordering::Acquire),
+            self.mic_passthrough.load(Ordering::Acquire),
+            self.voice_intercom_requested.load(Ordering::Acquire),
+            self.voice_intercom.load(Ordering::Acquire),
+        )
+    }
+
+    /// 仅当虚拟麦克风与语音对讲两路均已关闭时才停止本地麦克风 Opus 采集推流，防止互斥切模式时误关流。
+    pub(crate) fn stop_mic_capture_if_idle(&self) {
+        if !self.is_any_voice_requested_or_active() {
+            self.stop_mic_capture_stream();
+        }
+    }
+
+    /// 清空全部语音模式状态并无条件停止本地麦克风采集（供会话建链、重连与断开时调用）。
+    pub(crate) fn reset_voice_state(&self) {
+        self.mic_requested.store(false, Ordering::Release);
+        self.voice_intercom_requested.store(false, Ordering::Release);
+        self.stop_mic_capture_stream();
+    }
+
+    /// 检查本地麦克风 Opus 采集发送任务是否仍在活跃运行。
+    fn is_mic_capture_running(&self) -> bool {
+        let cancel_alive = self
+            .mic_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|c| !c.is_cancelled());
+        let task_alive = self
+            .mic_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|h| !h.is_finished());
+        cancel_alive && task_alive
     }
 
     /// 列出本机所有可用播放输出设备（首项固定为「跟随系统默认扬声器」）。
@@ -97,7 +173,7 @@ impl LiveViewerSession {
             .clone()
     }
 
-    /// 热切换本地麦克风透传使用的采集设备（保持 AEC3 滤波器与 Opus 编码器不断流）。
+    /// 热切换本地麦克风透传/语音对讲使用的采集设备（保持 AEC3 滤波器与 Opus 编码器不断流）。
     pub fn select_local_audio_input_device(&self, device_id: Option<String>) -> Result<(), String> {
         let normalized = device_id
             .map(|s| s.trim().to_owned())
@@ -117,19 +193,39 @@ impl LiveViewerSession {
         Ok(())
     }
 
-    /// 在被控端确认开启麦克风透传后启动本机带 WebRTC AEC3 参考流的真 Opus 麦克风采集与 Plane 1 推送任务。
-    pub(crate) async fn confirm_and_start_mic_capture(self: &Arc<Self>, detail: Option<String>) {
-        self.stop_mic_capture_stream();
+    /// 在被控端确认开启虚拟麦克风或语音对讲后，确保本机带 WebRTC AEC3 参考流的真 Opus 麦克风采集与 Plane 1 推流处于运行态。
+    ///
+    /// 防呆取舍：若当前另一语音模式已拉起本地采集推流，互斥切模式时直接平滑复用既有采集流并原子切换模式位，
+    /// 既避免重复开麦卡顿，也彻底根治互斥切换瞬间误停本地推流的缺陷。
+    pub(crate) async fn confirm_and_start_voice_capture(
+        self: &Arc<Self>,
+        action: SystemControlKind,
+        detail: Option<String>,
+    ) {
         let Some(transport) = self.active_transport() else {
-            self.mic_requested.store(false, Ordering::Release);
+            self.clear_voice_kind_state(action);
+            self.stop_mic_capture_if_idle();
+            let mode_name = voice_mode_label(action);
             self.push_system_control_ack(SystemControlAck {
-                action: SystemControlKind::MicPassthrough,
+                action,
                 accepted: false,
-                detail: Some("当前会话未连接，无法开启麦克风透传".to_owned()),
+                detail: Some(format!("当前会话未连接，无法开启{mode_name}")),
             });
             return;
         };
 
+        // 互斥切换热复用：若本机麦克风采集流已在运行，直接平滑接管模式状态并确认，不中断采集。
+        if self.is_mic_capture_running() {
+            self.commit_exclusive_voice_active(action);
+            self.push_system_control_ack(SystemControlAck {
+                action,
+                accepted: true,
+                detail,
+            });
+            return;
+        }
+
+        self.stop_mic_capture_stream();
         let selected_dev = self.selected_local_audio_input_device();
         let aec_tap = Arc::clone(&self.aec_reference_tap);
         let open_res = tokio::task::spawn_blocking(move || {
@@ -143,20 +239,24 @@ impl LiveViewerSession {
         let mut capturer = match open_res {
             Ok(Ok(cap)) => cap,
             Ok(Err(err)) => {
-                self.fail_mic_startup(&transport, format!("打开本机麦克风失败：{err}"))
+                self.fail_voice_startup(action, &transport, format!("打开本机麦克风失败：{err}"))
                     .await;
                 return;
             }
             Err(err) => {
-                self.fail_mic_startup(&transport, format!("初始化本机麦克风线程异常：{err}"))
-                    .await;
+                self.fail_voice_startup(
+                    action,
+                    &transport,
+                    format!("初始化本机麦克风线程异常：{err}"),
+                )
+                .await;
                 return;
             }
         };
 
-        if !self.is_mic_requested() || self.active_transport().is_none() {
+        if !self.is_voice_kind_requested(action) || self.active_transport().is_none() {
             drop(capturer);
-            self.mic_passthrough.store(false, Ordering::Relaxed);
+            self.clear_voice_kind_active(action);
             return;
         }
 
@@ -214,19 +314,28 @@ impl LiveViewerSession {
                     })
                     .await
                 {
-                    warn!("发送麦克风 Datagram 失败，停止麦克风透传：{err}");
+                    warn!("发送语音 Datagram 失败，停止本地麦克风采集：{err}");
                     send_cancel.cancel();
-                    failure_detail = Some(format!("麦克风音频发送中断：{err}"));
+                    failure_detail = Some(format!("语音音频发送中断：{err}"));
                     break;
                 }
             }
             send_cancel.cancel();
             if let Some(session) = session_weak.upgrade() {
-                session.mic_passthrough.store(false, Ordering::Relaxed);
+                let was_intercom = session.voice_intercom.swap(false, Ordering::SeqCst);
+                let _was_mic = session.mic_passthrough.swap(false, Ordering::SeqCst);
                 if let Some(detail) = failure_detail {
                     session.mic_requested.store(false, Ordering::Release);
+                    session
+                        .voice_intercom_requested
+                        .store(false, Ordering::Release);
+                    let failed_action = if was_intercom {
+                        SystemControlKind::VoiceIntercom
+                    } else {
+                        SystemControlKind::MicPassthrough
+                    };
                     session.push_system_control_ack(SystemControlAck {
-                        action: SystemControlKind::MicPassthrough,
+                        action: failed_action,
                         accepted: false,
                         detail: Some(detail),
                     });
@@ -240,33 +349,81 @@ impl LiveViewerSession {
             .unwrap_or_else(|p| p.into_inner()) = Some(dev_cmd_tx);
         *self.mic_cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(cancel);
         *self.mic_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(send_task);
-        self.mic_passthrough.store(true, Ordering::Relaxed);
+        self.commit_exclusive_voice_active(action);
         self.push_system_control_ack(SystemControlAck {
-            action: SystemControlKind::MicPassthrough,
+            action,
             accepted: true,
             detail,
         });
     }
 
-    /// 麦克风启动失败时回滚状态、通知被控端关闭透传并向 UI 投递明确失败原因。
-    async fn fail_mic_startup(
+    /// 原子提交当前激活的语音模式并互斥清除另一模式的请求与活跃标记。
+    fn commit_exclusive_voice_active(&self, action: SystemControlKind) {
+        match action {
+            SystemControlKind::MicPassthrough => {
+                self.voice_intercom.store(false, Ordering::SeqCst);
+                self.voice_intercom_requested.store(false, Ordering::SeqCst);
+                self.mic_passthrough.store(true, Ordering::SeqCst);
+            }
+            SystemControlKind::VoiceIntercom => {
+                self.mic_passthrough.store(false, Ordering::SeqCst);
+                self.mic_requested.store(false, Ordering::SeqCst);
+                self.voice_intercom.store(true, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
+
+    /// 清除指定语音模式的请求态与活跃态。
+    fn clear_voice_kind_state(&self, action: SystemControlKind) {
+        match action {
+            SystemControlKind::MicPassthrough => {
+                self.mic_requested.store(false, Ordering::Release);
+                self.mic_passthrough.store(false, Ordering::Release);
+            }
+            SystemControlKind::VoiceIntercom => {
+                self.voice_intercom_requested.store(false, Ordering::Release);
+                self.voice_intercom.store(false, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+
+    /// 仅清除指定语音模式的活跃态。
+    fn clear_voice_kind_active(&self, action: SystemControlKind) {
+        match action {
+            SystemControlKind::MicPassthrough => {
+                self.mic_passthrough.store(false, Ordering::Release);
+            }
+            SystemControlKind::VoiceIntercom => {
+                self.voice_intercom.store(false, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+
+    /// 本地麦克风启动失败时回滚对应语音模式、通知被控端关闭并向 UI 投递明确失败原因。
+    async fn fail_voice_startup(
         &self,
+        action: SystemControlKind,
         transport: &Arc<dyn nndesk_application::ports::transport::PeerTransport>,
         reason: String,
     ) {
-        self.mic_requested.store(false, Ordering::Release);
-        self.mic_passthrough.store(false, Ordering::Relaxed);
+        self.clear_voice_kind_state(action);
+        self.stop_mic_capture_if_idle();
         self.push_system_control_ack(SystemControlAck {
-            action: SystemControlKind::MicPassthrough,
+            action,
             accepted: false,
             detail: Some(reason),
         });
-        let _ = transport
-            .send_control(&ControlMessage::SetMicPassthrough { enabled: false })
-            .await;
+        let close_msg = match action {
+            SystemControlKind::VoiceIntercom => ControlMessage::SetVoiceIntercom { enabled: false },
+            _ => ControlMessage::SetMicPassthrough { enabled: false },
+        };
+        let _ = transport.send_control(&close_msg).await;
     }
 
-    /// 立即停止并回收本机麦克风采集与发送任务。
+    /// 立即停止并回收本机麦克风采集与发送任务，并清空两路语音活跃标记。
     pub fn stop_mic_capture_stream(&self) {
         *self
             .mic_device_cmd_tx
@@ -288,7 +445,8 @@ impl LiveViewerSession {
         {
             handle.abort();
         }
-        self.mic_passthrough.store(false, Ordering::Relaxed);
+        self.mic_passthrough.store(false, Ordering::SeqCst);
+        self.voice_intercom.store(false, Ordering::SeqCst);
     }
 
     /// 设置控制端远端音频播放音量（夹紧至 `0.0..=1.0`）。
@@ -305,5 +463,12 @@ impl LiveViewerSession {
     /// 读取控制端远端音频播放音量。
     pub fn audio_volume(&self) -> f32 {
         f32::from_bits(self.audio_volume.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+}
+
+fn voice_mode_label(action: SystemControlKind) -> &'static str {
+    match action {
+        SystemControlKind::VoiceIntercom => "语音对讲",
+        _ => "虚拟麦克风",
     }
 }
