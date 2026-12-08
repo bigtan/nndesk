@@ -36,7 +36,7 @@ use nndesk_media::{
 };
 use nndesk_transport::IrohPeerTransport;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::warn;
 
 use crate::{
     cloud_sync::{HOST_ACCOUNT_SESSION_VAULT_KEY, StoredHostAccountSession},
@@ -67,6 +67,7 @@ pub async fn run_host_control_pipe_server(
             create_host_control_pipe_server, read_host_ipc_frame, verify_host_control_pipe_client,
             write_host_ipc_frame,
         };
+        use tracing::{debug, info};
 
         let mut next_server = create_host_control_pipe_server(pipe_name, true)?;
         info!(%pipe_name, "系统服务控制面命名管道已就绪");

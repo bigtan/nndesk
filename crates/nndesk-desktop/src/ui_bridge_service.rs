@@ -17,7 +17,6 @@ use nndesk_infrastructure::{
     launch_elevated_host_driver_setup, query_windows_service_status,
 };
 use nndesk_ui::HostServiceStatusSnapshot;
-use tracing::{info, warn};
 
 use super::DesktopUiBridge;
 use crate::runtime::WindowCommand;
@@ -197,6 +196,7 @@ fn schedule_self_relaunch_and_quit(
         use std::os::windows::process::CommandExt;
         use std::path::PathBuf;
         use std::process::{Command, Stdio};
+        use tracing::{info, warn};
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
