@@ -194,15 +194,16 @@ pub fn apply_low_latency_codec_api_with_hint(
     let vbv_bytes = ((mean_bps / 8) / 2).clamp(65_536, 16_000_000);
     // 60 秒长 GOP：在按需 `RequestIdr` 保障下避免每 2 秒平白强插大 I 帧制造清晰↔模糊呼吸效应。
     let gop_size = fps.saturating_mul(60).clamp(300, 7_200);
-    // 高码率/4:4:4/10-bit 偏重极致锐度（70），标准与中继低码率采用均衡偏清晰档位（55）提升文字清晰度。
-    let quality_vs_speed = if cfg.chroma == ChromaSubsampling::Yuv444
-        || cfg.color_depth == ColorDepth::Bit10
-        || cfg.bitrate_kbps >= 20_000
-    {
-        70u32
-    } else {
-        55u32
-    };
+    // `CODECAPI_AVEncCommonQualityVsSpeed` 取值 0(最快/最低延迟)..100(最慢/最高压缩率)：
+    // - 常规 4:2:0 8-bit 远控采用 33（均衡偏速，对应 QSV TU4 / AMF Balanced），避免局域网高码率下误入 70 档
+    //   触发 AMD AMF Quality 或 Intel QSV TU2/TU3 慢编码（单帧平白多耗 8~18ms）；
+    // - 仅在显式请求 4:4:4 或 10-bit HDR 高精模式时抬升至 50（均衡档），兼顾细文字锐度与实时性。
+    let quality_vs_speed =
+        if cfg.chroma == ChromaSubsampling::Yuv444 || cfg.color_depth == ColorDepth::Bit10 {
+            50u32
+        } else {
+            33u32
+        };
 
     let _ = codec_api_set_bool(api, &CODECAPI_AVLowLatencyMode, true);
     let _ = codec_api_set_bool(api, &CODECAPI_AVEncCommonLowLatency, true);

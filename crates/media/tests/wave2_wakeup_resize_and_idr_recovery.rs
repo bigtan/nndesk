@@ -499,3 +499,155 @@ fn viewer_runner_retries_on_idr_needed_every_500ms_on_orphan_none_until_idr_deco
         .shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(2)))
         .expect("clean shutdown");
 }
+
+/// 可控门闸记录解码器：首帧进入后阻塞等待测试线程放行，同时记录实际送入 `decode()` 的全部帧序号。
+struct GatedRecordingDecoder {
+    first_entered: Arc<AtomicBool>,
+    release_first: Arc<AtomicBool>,
+    decoded_seqs: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+impl VideoDecoder for GatedRecordingDecoder {
+    fn kind(&self) -> VideoCodecKind {
+        VideoCodecKind::H264
+    }
+
+    fn is_hardware(&self) -> bool {
+        true
+    }
+
+    fn decode(&mut self, packet: &EncodedFrame) -> Result<Option<DecodedFrame>, AppError> {
+        let seq = packet.header.frame_seq;
+        if seq == 1 {
+            self.first_entered.store(true, Ordering::Release);
+            while !self.release_first.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        self.decoded_seqs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(seq);
+        Ok(Some(DecodedFrame {
+            frame_seq: seq,
+            capture_timestamp_us: packet.header.capture_timestamp_us,
+            decode_time_us: 500,
+            width: 320,
+            height: 192,
+            stride: 320 * 4,
+            pixel_format: PixelFormat::Bgra8,
+            data: vec![0u8; 320 * 192 * 4],
+        }))
+    }
+
+    fn flush(&mut self) {}
+}
+
+/// 回归测试：验证 `ViewerMediaRunner` 在队列积压出更新的 IDR 关键帧时自动跳过前方注定被覆写的旧 P 帧（0ms 追平），
+/// 而在队列内无更新 IDR 时严格保序解码每一帧 P 帧，绝不破坏参考链。
+#[test]
+fn viewer_runner_fast_forwards_to_queued_idr_while_preserving_in_order_p_frames() {
+    let first_entered = Arc::new(AtomicBool::new(false));
+    let release_first = Arc::new(AtomicBool::new(false));
+    let decoded_seqs = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let mut viewer = ViewerMediaRunner::spawn(
+        Box::new(GatedRecordingDecoder {
+            first_entered: Arc::clone(&first_entered),
+            release_first: Arc::clone(&release_first),
+            decoded_seqs: Arc::clone(&decoded_seqs),
+        }),
+        8,
+        None,
+    )
+    .expect("spawn ViewerMediaRunner");
+
+    let mk_pkt = |seq: u64, is_idr: bool| {
+        let mut flags = FrameFlags::empty().with(FrameFlags::END_OF_ACCESS_UNIT);
+        if is_idr {
+            flags = flags.with(FrameFlags::KEY_FRAME);
+        }
+        let payload = if is_idr {
+            vec![0, 0, 0, 1, 0x65, 0x88]
+        } else {
+            vec![0, 0, 0, 1, 0x41, 0x9A]
+        };
+        EncodedFrame {
+            header: VideoFrameHeader::new(
+                seq,
+                seq * 16_000,
+                0,
+                WireVideoCodec::H264,
+                flags,
+                payload.len() as u32,
+            ),
+            payload,
+        }
+    };
+
+    // 1. 送入首帧 1 并等待解码线程进入阻塞门闸，模拟窗口缩放/渲染瞬时卡顿。
+    assert!(viewer.try_submit_encoded(mk_pkt(1, true)));
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !first_entered.load(Ordering::Acquire) {
+        assert!(Instant::now() < wait_deadline, "解码线程未在超时内进入首帧");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // 2. 在首帧阻塞期间向队列堆积 P2, P3, P4 与更新的 IDR5 + P6，然后放行。
+    assert!(viewer.try_submit_encoded(mk_pkt(2, false)));
+    assert!(viewer.try_submit_encoded(mk_pkt(3, false)));
+    assert!(viewer.try_submit_encoded(mk_pkt(4, false)));
+    assert!(viewer.try_submit_encoded(mk_pkt(5, true)));
+    assert!(viewer.try_submit_encoded(mk_pkt(6, false)));
+    release_first.store(true, Ordering::Release);
+
+    let wait_p6 = Instant::now() + Duration::from_secs(2);
+    loop {
+        let seen = decoded_seqs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if seen.last() == Some(&6) {
+            assert_eq!(
+                seen,
+                vec![1, 5, 6],
+                "积压队列中存在更新 IDR5 时应跳过过时的 P2/P3/P4 直接解码 IDR5 与后续 P6"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < wait_p6,
+            "等待追平至 P6 超时，已解：{seen:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // 3. 无新 IDR 时连续送入 P7/P8/P9，必须逐帧保序解码，绝不漏帧。
+    assert!(viewer.try_submit_encoded(mk_pkt(7, false)));
+    assert!(viewer.try_submit_encoded(mk_pkt(8, false)));
+    assert!(viewer.try_submit_encoded(mk_pkt(9, false)));
+    let wait_p9 = Instant::now() + Duration::from_secs(2);
+    loop {
+        let seen = decoded_seqs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if seen.last() == Some(&9) {
+            assert_eq!(
+                seen,
+                vec![1, 5, 6, 7, 8, 9],
+                "队列中无更新 IDR 时所有连续 P 帧必须严格保序解码"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < wait_p9,
+            "等待连续 P 帧解码超时，已解：{seen:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    viewer
+        .shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(2)))
+        .expect("clean shutdown");
+}

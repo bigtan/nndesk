@@ -25,8 +25,8 @@ use windows::{
         MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
         MFCreateMediaType, MFMediaType_Video, MFT_MESSAGE_COMMAND_FLUSH,
         MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_OUTPUT_DATA_BUFFER, MFVideoArea, MFVideoFormat_AYUV, MFVideoFormat_NV12,
-        MFVideoFormat_P010, MFVideoInterlace_Progressive,
+        MFT_OUTPUT_DATA_BUFFER, MFVideoArea, MFVideoFormat_AYUV, MFVideoFormat_I420,
+        MFVideoFormat_IYUV, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
     },
     core::Interface,
 };
@@ -42,13 +42,14 @@ use crate::{
         },
         win_mf_d3d::{
             DecodedSurfaceLayout, MfD3d11Context, StagingTextureCache, codec_api_set_bool,
-            copy_dxgi_surface_to_scratch, copy_packed_rows_strided, copy_semiplanar_strided,
-            try_attach_d3d11_manager, try_convert_dxgi_nv12_direct_to_bgra,
+            copy_dxgi_surface_to_scratch, copy_i420_planar_strided, copy_packed_rows_strided,
+            copy_semiplanar_strided, try_attach_d3d11_manager,
+            try_convert_dxgi_nv12_direct_to_bgra,
         },
     },
     color::{
-        AyuvLayout, ColorSpace, Nv12Layout, P010Layout, ayuv_to_bgra_into,
-        nv12_planes_to_bgra_into, p010_to_bgra_into,
+        AyuvLayout, ColorSpace, I420Layout, Nv12Layout, P010Layout, ayuv_to_bgra_into,
+        i420_to_bgra_into, nv12_planes_to_bgra_into, p010_to_bgra_into,
     },
 };
 
@@ -61,21 +62,17 @@ enum DecoderPixelFormat {
     Nv12,
     P010,
     Ayuv,
+    I420,
 }
 
 impl DecoderPixelFormat {
     /// 返回有效像素宽对应的单行字节数。
     const fn row_bytes(self, width: u32) -> u32 {
         match self {
-            Self::Nv12 => width,
+            Self::Nv12 | Self::I420 => width,
             Self::P010 => width.saturating_mul(2),
             Self::Ayuv => width.saturating_mul(4),
         }
-    }
-
-    /// 返回是否为 Y + 交错 UV 双平面布局（NV12 / P010）。
-    const fn is_semiplanar(self) -> bool {
-        matches!(self, Self::Nv12 | Self::P010)
     }
 
     /// 构造对应的紧凑回读表面布局元数据。
@@ -84,6 +81,7 @@ impl DecoderPixelFormat {
             Self::Nv12 => DecodedSurfaceLayout::Nv12 { stride_bytes },
             Self::P010 => DecodedSurfaceLayout::P010 { stride_bytes },
             Self::Ayuv => DecodedSurfaceLayout::Ayuv { stride_bytes },
+            Self::I420 => DecodedSurfaceLayout::I420 { stride_bytes },
         }
     }
 }
@@ -411,6 +409,22 @@ impl MfHardwareDecoder {
                         &mut bgra,
                     )?;
                 }
+                DecodedSurfaceLayout::I420 { stride_bytes } => {
+                    let i420_layout = I420Layout::with_strides(
+                        width,
+                        height,
+                        stride_bytes,
+                        stride_bytes / 2,
+                        stride_bytes / 2,
+                    )?;
+                    i420_to_bgra_into(
+                        &self.surface_scratch,
+                        i420_layout,
+                        ColorSpace::Bt709Limited,
+                        bgra_stride,
+                        &mut bgra,
+                    )?;
+                }
             }
         }
 
@@ -492,14 +506,28 @@ impl MfHardwareDecoder {
                 .map_err(|err| AppError::Media(format!("IMFMediaBuffer::Lock 失败：{err}")))?;
         }
         let stride = (self.output_format.stride as usize).max(row_bytes);
-        let needed = if fmt.is_semiplanar() {
-            stride.checked_mul(coded_h as usize).and_then(|y| {
-                stride
-                    .checked_mul(height as usize / 2)
+        let needed = match fmt {
+            DecoderPixelFormat::Nv12 | DecoderPixelFormat::P010 => {
+                stride.checked_mul(coded_h as usize).and_then(|y| {
+                    stride
+                        .checked_mul(height as usize / 2)
+                        .and_then(|uv| y.checked_add(uv))
+                })
+            }
+            DecoderPixelFormat::I420 => stride.checked_mul(coded_h as usize).and_then(|y| {
+                let uv_stride = stride / 2;
+                let coded_uv_rows = (coded_h as usize) / 2;
+                let active_uv_rows = (height as usize) / 2;
+                uv_stride
+                    .checked_mul(coded_uv_rows)
+                    .and_then(|u_plane| {
+                        uv_stride
+                            .checked_mul(active_uv_rows)
+                            .and_then(|v| u_plane.checked_add(v))
+                    })
                     .and_then(|uv| y.checked_add(uv))
-            })
-        } else {
-            stride.checked_mul(height as usize)
+            }),
+            DecoderPixelFormat::Ayuv => stride.checked_mul(height as usize),
         };
         let result = if !raw_ptr.is_null()
             && let Some(min_bytes) = needed
@@ -541,12 +569,22 @@ unsafe fn copy_decoder_surface_bytes(
     height: usize,
     dst_bytes: &mut Vec<u8>,
 ) {
-    // SAFETY: 转发至已校验边界的半平面或打包行拷贝辅助函数。
+    // SAFETY: 转发至已校验边界的半平面、三平面 I420 或打包行拷贝辅助函数。
     unsafe {
-        if fmt.is_semiplanar() {
-            copy_semiplanar_strided(src_base, src_stride, coded_h, row_bytes, height, dst_bytes);
-        } else {
-            copy_packed_rows_strided(src_base, src_stride, row_bytes, height, dst_bytes);
+        match fmt {
+            DecoderPixelFormat::Nv12 | DecoderPixelFormat::P010 => {
+                copy_semiplanar_strided(
+                    src_base, src_stride, coded_h, row_bytes, height, dst_bytes,
+                );
+            }
+            DecoderPixelFormat::I420 => {
+                copy_i420_planar_strided(
+                    src_base, src_stride, coded_h, row_bytes, height, dst_bytes,
+                );
+            }
+            DecoderPixelFormat::Ayuv => {
+                copy_packed_rows_strided(src_base, src_stride, row_bytes, height, dst_bytes);
+            }
         }
     }
 }
@@ -625,71 +663,80 @@ fn configure_decoder_input_type(
     Ok(())
 }
 
-/// 从解码器可用输出类型列表中按驱动首选顺序匹配 `P010` / `AYUV` / `NV12`，并解析实际编码尺寸、可见裁剪区与行步长。
+/// 从解码器可用输出类型列表中按驱动首选顺序优先匹配 `P010` / `AYUV` / `NV12`，
+/// 若在虚拟机、无 D3D11VA 或老旧驱动下均不可用，则二次扫描透明回退 `IYUV / I420`。
 fn select_decoder_output_type(transform: &IMFTransform) -> Result<OutputFormatInfo, AppError> {
     let mut last_error = String::new();
-    // SAFETY: 遍历 MFT 输出类型，优先遵循驱动上报顺序（如 10-bit HEVC 触发 STREAM_CHANGE 后首选 P010）。
+    // SAFETY: 第一轮仅尝试主流硬件零拷贝格式（P010/AYUV/NV12），第二轮兜底 IYUV/I420 兼容老旧环境。
     unsafe {
-        let mut idx = 0u32;
-        loop {
-            let Ok(candidate) = transform.GetOutputAvailableType(0, idx) else {
-                break;
-            };
-            idx += 1;
-            let Ok(subtype) = candidate.GetGUID(&MF_MT_SUBTYPE) else {
-                continue;
-            };
-            let pixel_format = if subtype == MFVideoFormat_P010 {
-                DecoderPixelFormat::P010
-            } else if subtype == MFVideoFormat_AYUV {
-                DecoderPixelFormat::Ayuv
-            } else if subtype == MFVideoFormat_NV12 {
-                DecoderPixelFormat::Nv12
-            } else {
-                continue;
-            };
+        for allow_i420_fallback in [false, true] {
+            let mut idx = 0u32;
+            loop {
+                let Ok(candidate) = transform.GetOutputAvailableType(0, idx) else {
+                    break;
+                };
+                idx += 1;
+                let Ok(subtype) = candidate.GetGUID(&MF_MT_SUBTYPE) else {
+                    continue;
+                };
+                let pixel_format = if !allow_i420_fallback {
+                    if subtype == MFVideoFormat_P010 {
+                        DecoderPixelFormat::P010
+                    } else if subtype == MFVideoFormat_AYUV {
+                        DecoderPixelFormat::Ayuv
+                    } else if subtype == MFVideoFormat_NV12 {
+                        DecoderPixelFormat::Nv12
+                    } else {
+                        continue;
+                    }
+                } else if subtype == MFVideoFormat_IYUV || subtype == MFVideoFormat_I420 {
+                    DecoderPixelFormat::I420
+                } else {
+                    continue;
+                };
 
-            if let Err(err) = transform.SetOutputType(0, &candidate, 0) {
-                last_error = format!("{pixel_format:?}: {err}");
-                continue;
+                if let Err(err) = transform.SetOutputType(0, &candidate, 0) {
+                    last_error = format!("{pixel_format:?}: {err}");
+                    continue;
+                }
+                let active = transform.GetOutputCurrentType(0).unwrap_or(candidate);
+                let active_attrs = active.cast().map_err(|err| {
+                    AppError::Media(format!("转换输出媒体类型 IMFAttributes 失败：{err}"))
+                })?;
+                let (coded_width, coded_height) =
+                    get_attr_u64(&active_attrs, &MF_MT_FRAME_SIZE).map_or((0, 0), unpack_u64);
+                let (display_width, display_height) =
+                    get_attr_struct::<MFVideoArea>(&active_attrs, &MF_MT_MINIMUM_DISPLAY_APERTURE)
+                        .map_or((coded_width, coded_height), |area| {
+                            (
+                                (area.Area.cx.max(0) as u32).min(coded_width.max(1)),
+                                (area.Area.cy.max(0) as u32).min(coded_height.max(1)),
+                            )
+                        });
+                let min_stride = pixel_format.row_bytes(coded_width);
+                let stride = get_attr_u32(&active_attrs, &MF_MT_DEFAULT_STRIDE)
+                    .map(|raw| (raw as i32).unsigned_abs())
+                    .filter(|&s| s >= min_stride)
+                    .unwrap_or(min_stride);
+                return Ok(OutputFormatInfo {
+                    pixel_format,
+                    coded_height,
+                    display_width: if display_width == 0 {
+                        coded_width
+                    } else {
+                        display_width
+                    },
+                    display_height: if display_height == 0 {
+                        coded_height
+                    } else {
+                        display_height
+                    },
+                    stride,
+                });
             }
-            let active = transform.GetOutputCurrentType(0).unwrap_or(candidate);
-            let active_attrs = active.cast().map_err(|err| {
-                AppError::Media(format!("转换输出媒体类型 IMFAttributes 失败：{err}"))
-            })?;
-            let (coded_width, coded_height) =
-                get_attr_u64(&active_attrs, &MF_MT_FRAME_SIZE).map_or((0, 0), unpack_u64);
-            let (display_width, display_height) =
-                get_attr_struct::<MFVideoArea>(&active_attrs, &MF_MT_MINIMUM_DISPLAY_APERTURE)
-                    .map_or((coded_width, coded_height), |area| {
-                        (
-                            (area.Area.cx.max(0) as u32).min(coded_width.max(1)),
-                            (area.Area.cy.max(0) as u32).min(coded_height.max(1)),
-                        )
-                    });
-            let min_stride = pixel_format.row_bytes(coded_width);
-            let stride = get_attr_u32(&active_attrs, &MF_MT_DEFAULT_STRIDE)
-                .map(|raw| (raw as i32).unsigned_abs())
-                .filter(|&s| s >= min_stride)
-                .unwrap_or(min_stride);
-            return Ok(OutputFormatInfo {
-                pixel_format,
-                coded_height,
-                display_width: if display_width == 0 {
-                    coded_width
-                } else {
-                    display_width
-                },
-                display_height: if display_height == 0 {
-                    coded_height
-                } else {
-                    display_height
-                },
-                stride,
-            });
         }
     }
     Err(AppError::Media(format!(
-        "硬件解码器未提供兼容的 NV12 / P010 / AYUV 输出媒体类型（{last_error}）"
+        "硬件解码器未提供兼容的 NV12 / P010 / AYUV / IYUV 输出媒体类型（{last_error}）"
     )))
 }

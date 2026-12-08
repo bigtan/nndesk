@@ -35,9 +35,10 @@ use crate::{
         win_d3d11_vp::D3d11VideoColorConverter,
         win_mf_tuning::{D3d11VideoScalingConverter, NegotiatedInputFormat},
         win_nvenc_config::{
-            NvencBuildSpec, NvencSessionHandle, build_nvenc_configs, compute_rate_control_budget,
-            create_nvidia_d3d11_device, create_registered_input_texture, negotiate_nvenc_format,
-            open_nvenc_session, query_encode_cap, session_supports_codec_guid,
+            NvencBuildSpec, NvencSessionHandle, NvencTuningProfile, build_nvenc_configs,
+            compute_rate_control_budget, create_nvidia_d3d11_device,
+            create_registered_input_texture, negotiate_nvenc_format, open_nvenc_session,
+            query_encode_cap, session_supports_codec_guid,
         },
         win_nvenc_ffi::{
             NV_ENC_CAPS_HEIGHT_MAX, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE, NV_ENC_CAPS_SUPPORT_CABAC,
@@ -231,7 +232,7 @@ impl NvencNativeEncoder {
 
         let (negotiated, nv_buffer_format) =
             negotiate_nvenc_format(codec, &config, h264_profile_hint, caps_444, caps_10bit);
-        let spec = NvencBuildSpec {
+        let mut spec = NvencBuildSpec {
             codec,
             encode_guid,
             cfg: &config,
@@ -239,12 +240,27 @@ impl NvencNativeEncoder {
             h264_profile_hint,
             caps_cabac,
             caps_custom_vbv,
+            tuning_profile: NvencTuningProfile::PrimarySharpLowLatency,
         };
-        let (enc_cfg, mut init_params) = build_nvenc_configs(api, session, &spec)?;
+        let (mut enc_cfg, mut init_params) = build_nvenc_configs(api, session, &spec)?;
         init_params.write_ptr(88, enc_cfg.as_ptr());
 
         // SAFETY: `init_params` 与 `enc_cfg` 版本、尺寸与对齐均严格符合 NVENC v12.0 ABI。
-        let init_status = unsafe { (api.initialize_encoder)(session, init_params.as_mut_ptr()) };
+        let mut init_status =
+            unsafe { (api.initialize_encoder)(session, init_params.as_mut_ptr()) };
+        if init_status != NV_ENC_SUCCESS {
+            warn!(
+                ?codec,
+                status = init_status,
+                "原生 NVENC P4 双遍锐度档初始化被驱动拒绝，自动回退通用 P1 单遍超低延迟兼容档重试"
+            );
+            spec.tuning_profile = NvencTuningProfile::UniversalCompatUltraLowLatency;
+            let (compat_cfg, mut compat_params) = build_nvenc_configs(api, session, &spec)?;
+            compat_params.write_ptr(88, compat_cfg.as_ptr());
+            init_status = unsafe { (api.initialize_encoder)(session, compat_params.as_mut_ptr()) };
+            enc_cfg = compat_cfg;
+            init_params = compat_params;
+        }
         if init_status != NV_ENC_SUCCESS {
             return Err(nvenc_err(
                 api,

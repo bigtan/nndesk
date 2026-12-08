@@ -6,6 +6,7 @@
 //! @author kongweiguang
 
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -268,6 +269,48 @@ struct ViewerLoopContext {
     counters: Arc<SharedViewerCounters>,
 }
 
+/// 合并当前解码线程待处理指令队列，在严格不破坏 P 帧参考链的前提下实现 0ms 追平：
+/// - 出现 `Stop` 时立即丢弃前方未解码帧，保证会话关闭瞬间退出；
+/// - 出现 `Flush` 时丢弃最后一个 `Flush` 之前的所有旧包，并对 `Flush` 之后的积压包继续执行 IDR 快进；
+/// - 存在更新的 IDR 关键帧时跳过其前面注定被覆写的旧 P/I 帧，避免窗口缩放/卡顿后浪费多帧硬解与 BGRA 转色开销；
+/// - 无 `Stop`/`Flush`/更新 IDR 时保持严格 FIFO 顺序，绝不误丢在途参考 P 帧。
+fn coalesce_pending_viewer_commands(pending: &mut VecDeque<ViewerCommand>) {
+    if pending.len() <= 1 {
+        return;
+    }
+    if pending.iter().any(|cmd| matches!(cmd, ViewerCommand::Stop)) {
+        pending.clear();
+        pending.push_back(ViewerCommand::Stop);
+        return;
+    }
+    let start_offset = if let Some(last_flush) = pending
+        .iter()
+        .rposition(|cmd| matches!(cmd, ViewerCommand::Flush))
+    {
+        if last_flush > 0 {
+            pending.drain(..last_flush);
+        }
+        1usize
+    } else {
+        0usize
+    };
+    if let Some(last_idr) = pending
+        .iter()
+        .enumerate()
+        .skip(start_offset)
+        .rev()
+        .find_map(|(idx, cmd)| match cmd {
+            ViewerCommand::Packet(pkt) if (pkt.header.flags & FrameFlags::KEY_FRAME) != 0 => {
+                Some(idx)
+            }
+            _ => None,
+        })
+        && last_idr > start_offset
+    {
+        pending.drain(start_offset..last_idr);
+    }
+}
+
 fn run_viewer_loop(ctx: ViewerLoopContext) {
     let ViewerLoopContext {
         mut decoder,
@@ -285,14 +328,37 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
     let mut consecutive_errors: u32 = 0;
     let mut param_cache = ParameterSetCache::new();
     let mut idr_guard = ViewerIdrRecoveryState::default();
+    let mut pending_cmds: VecDeque<ViewerCommand> = VecDeque::with_capacity(16);
 
     while !stop_flag.load(Ordering::Acquire) {
         if input_drop_flag.swap(false, Ordering::AcqRel) {
             idr_guard.mark_idr_needed(&needs_idr, &on_idr_needed, Instant::now());
         }
-        match input_rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(ViewerCommand::Stop) => break,
-            Ok(ViewerCommand::Flush) => {
+        while let Ok(cmd) = input_rx.try_recv() {
+            pending_cmds.push_back(cmd);
+        }
+        if pending_cmds.is_empty() {
+            match input_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(cmd) => {
+                    pending_cmds.push_back(cmd);
+                    while let Ok(more) = input_rx.try_recv() {
+                        pending_cmds.push_back(more);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    idr_guard.poll_periodic_retry(&needs_idr, &on_idr_needed, Instant::now());
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        coalesce_pending_viewer_commands(&mut pending_cmds);
+        let Some(next_cmd) = pending_cmds.pop_front() else {
+            continue;
+        };
+        match next_cmd {
+            ViewerCommand::Stop => break,
+            ViewerCommand::Flush => {
                 consecutive_errors = 0;
                 idr_guard.on_flush(Instant::now());
                 decoder.flush();
@@ -302,7 +368,7 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
                     pool.recycle(old.data);
                 }
             }
-            Ok(ViewerCommand::Packet(packet)) => {
+            ViewerCommand::Packet(packet) => {
                 let pkt_codec = packet
                     .header
                     .codec_kind()
@@ -416,10 +482,6 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
                 }
                 idr_guard.poll_periodic_retry(&needs_idr, &on_idr_needed, Instant::now());
             }
-            Err(RecvTimeoutError::Timeout) => {
-                idr_guard.poll_periodic_retry(&needs_idr, &on_idr_needed, Instant::now());
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     latest_slot.close();

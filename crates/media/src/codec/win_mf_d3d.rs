@@ -295,12 +295,13 @@ impl Default for StagingTextureCache {
     }
 }
 
-/// 硬件解码器回读到暂存缓冲后的像素布局元数据（同时支持 NV12、10-bit P010 与 4:4:4 AYUV）。
+/// 硬件解码器回读到暂存缓冲后的像素布局元数据（同时支持 NV12、10-bit P010、4:4:4 AYUV 与兼容回退 I420）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodedSurfaceLayout {
     Nv12 { stride_bytes: u32 },
     P010 { stride_bytes: u32 },
     Ayuv { stride_bytes: u32 },
+    I420 { stride_bytes: u32 },
 }
 
 /// 按源纹理描述按需懒创建/重建单层 CPU 可读 `D3D11_USAGE_STAGING` 纹理，供回读路径复用。
@@ -603,6 +604,60 @@ pub(crate) unsafe fn copy_packed_rows_strided(
                 src_base.add(row * src_stride),
                 dst_bytes.as_mut_ptr().add(row * row_bytes),
                 row_bytes,
+            );
+        }
+    }
+}
+
+/// 将带行步长与编码对齐高度的三平面 I420 / IYUV（Y + U + V）紧凑拷贝至目标切片，
+/// 保障虚拟机/无 D3D11VA/老旧驱动仅输出 IYUV 时的兼容解码与正确去绿边。
+///
+/// # Safety
+/// 调用方必须确保 `src_base` 非空且可读内存覆盖至少
+/// `src_stride * src_coded_height + (src_stride / 2) * (src_coded_height / 2) * 2` 字节。
+pub(crate) unsafe fn copy_i420_planar_strided(
+    src_base: *const u8,
+    src_stride: usize,
+    src_coded_height: usize,
+    row_bytes: usize,
+    height: usize,
+    dst_bytes: &mut Vec<u8>,
+) {
+    let y_len = row_bytes * height;
+    let uv_row_bytes = row_bytes / 2;
+    let uv_rows = height / 2;
+    let uv_plane_len = uv_row_bytes * uv_rows;
+    let src_uv_stride = src_stride / 2;
+    let src_coded_uv_rows = src_coded_height / 2;
+    let total = y_len + uv_plane_len * 2;
+    dst_bytes.resize(total, 0);
+
+    let (dst_y, dst_rest) = dst_bytes.split_at_mut(y_len);
+    let (dst_u, dst_v) = dst_rest.split_at_mut(uv_plane_len);
+
+    // SAFETY: 调用方已校验 `src_base` 非空且三平面总内存覆盖 Y/U/V 全量有效行。
+    unsafe {
+        for row in 0..height {
+            ptr::copy_nonoverlapping(
+                src_base.add(row * src_stride),
+                dst_y.as_mut_ptr().add(row * row_bytes),
+                row_bytes,
+            );
+        }
+        let u_base = src_base.add(src_coded_height * src_stride);
+        for row in 0..uv_rows {
+            ptr::copy_nonoverlapping(
+                u_base.add(row * src_uv_stride),
+                dst_u.as_mut_ptr().add(row * uv_row_bytes),
+                uv_row_bytes,
+            );
+        }
+        let v_base = u_base.add(src_coded_uv_rows * src_uv_stride);
+        for row in 0..uv_rows {
+            ptr::copy_nonoverlapping(
+                v_base.add(row * src_uv_stride),
+                dst_v.as_mut_ptr().add(row * uv_row_bytes),
+                uv_row_bytes,
             );
         }
     }

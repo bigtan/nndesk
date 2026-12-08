@@ -157,6 +157,16 @@ impl Drop for NvencSessionHandle {
     }
 }
 
+/// 原生 NVENC 预设调优档位：优先启用 P4 + 低延迟四分之一分辨率双遍码控（极致文字锐度），
+/// 若老旧显卡（Maxwell/Pascal/MX 或 Baseline 驱动组合）拒绝初始化，则自动回退通用 P1 单遍超低延迟档位。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NvencTuningProfile {
+    /// 首选档位：P4 + LOW_LATENCY + Two-Pass Quarter-Res + Spatial AQ（零重排，RTX 20/30/40/50 锐度最优）。
+    PrimarySharpLowLatency,
+    /// 通用兼容兜底档位：P1 + ULTRA_LOW_LATENCY + Single-Pass（兼容老旧 NVENC 硬件与受限驱动）。
+    UniversalCompatUltraLowLatency,
+}
+
 /// 构建 NVENC 初始化配置所需的参数包。
 pub(crate) struct NvencBuildSpec<'a> {
     pub(crate) codec: VideoCodecKind,
@@ -166,6 +176,7 @@ pub(crate) struct NvencBuildSpec<'a> {
     pub(crate) h264_profile_hint: H264ProfileHint,
     pub(crate) caps_cabac: bool,
     pub(crate) caps_custom_vbv: bool,
+    pub(crate) tuning_profile: NvencTuningProfile,
 }
 
 static CACHED_NVENC_CAPS: OnceLock<Option<NativeNvencCapabilities>> = OnceLock::new();
@@ -405,13 +416,19 @@ pub(crate) fn build_nvenc_configs(
         h264_profile_hint,
         caps_cabac,
         caps_custom_vbv,
+        tuning_profile,
     } = *spec;
-    // 采用 P4 + LOW_LATENCY（显式锁定零 B 帧、零 lookahead、zeroReorderDelay=1）：
-    // 相比 ULTRA_LOW_LATENCY（强行将首帧 IDR 压进极小单帧预算导致关键帧发糊），LOW_LATENCY 在保持
-    // 相同 ~2.5ms 零重排单帧延迟的同时，允许 IDR 关键帧与复杂滚屏充分动用 VBV 水库输出高锐度画面。
-    let _ = (NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
-    let preset_guid = NV_ENC_PRESET_P4_GUID;
-    let tuning = NV_ENC_TUNING_INFO_LOW_LATENCY;
+    let (preset_guid, tuning) = match tuning_profile {
+        // 首选 P4 + LOW_LATENCY（显式锁定零 B 帧、零 lookahead、zeroReorderDelay=1）：
+        // 在保持零重排超低延迟的同时，允许 IDR 关键帧与复杂滚屏充分动用 VBV 水库输出高锐度画面。
+        NvencTuningProfile::PrimarySharpLowLatency => {
+            (NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO_LOW_LATENCY)
+        }
+        // 老旧显卡/受限驱动兼容兜底：P1 + ULTRA_LOW_LATENCY + 单遍码控，确保原生显存零拷贝不轻易降级。
+        NvencTuningProfile::UniversalCompatUltraLowLatency => {
+            (NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY)
+        }
+    };
 
     let mut preset_cfg = NvEncBuf::<5128>::with_version(NV_ENC_PRESET_CONFIG_VER);
     preset_cfg.write_u32(8, NV_ENC_CONFIG_VER);
@@ -460,11 +477,9 @@ pub(crate) fn build_nvenc_configs(
     enc_cfg.write_u32(20, gop_length);
     enc_cfg.write_i32(24, 1);
 
-    // 采用 CBR + 0.5s VBV 水库 + 四分之一分辨率双遍码控 + 空间自适应量化（与 Sunshine 推荐远控画质一致）：
-    // - 实测 RTX 5080 下 CBR + Two-Pass Quarter-Res + Spatial AQ 能在 5 帧内把 1080p 细文字洗至 ~50 dB 准无损锐度，
-    //   同时把首帧 IDR 体积稳控在 ~65 KB 避免网络微突发丢包（而 VBR 在 ULL/LL 下 P 帧偏保守不愿花码率收敛）；
-    // - 严格保持 enableLookahead=0 与 zeroReorderDelay=1 确保零重排超低延迟。
-    let _ = (NV_ENC_PARAMS_RC_VBR, NV_ENC_MULTI_PASS_DISABLED);
+    // 首选档位采用 CBR + 0.5s VBV 水库 + 四分之一分辨率双遍码控 + 空间自适应量化（细文字锐度最优）；
+    // 通用兼容档位切为单遍无 AQ，兼容老旧 Maxwell/Pascal/MX 显卡与受限 Baseline 驱动，始终锁定零重排。
+    let _ = NV_ENC_PARAMS_RC_VBR;
     enc_cfg.write_u32(44, NV_ENC_PARAMS_RC_CBR);
     enc_cfg.write_u32(60, mean_bps);
     enc_cfg.write_u32(64, max_bps);
@@ -472,12 +487,22 @@ pub(crate) fn build_nvenc_configs(
         enc_cfg.write_u32(68, vbv_bits);
         enc_cfg.write_u32(72, vbv_bits);
     }
-    // `NV_ENC_RC_PARAMS` 位域字（偏移 76）：
-    // bit 3 (0x0008)=enableAQ=1, bit 5 (0x0020)=enableLookahead=0,
-    // bit 9 (0x0200)=zeroReorderDelay=1, bits 12..15 (0xF000)=aqStrength=8。
-    enc_cfg.update_bits_u32(76, 0x0000_F228, 0x0000_8208);
-    enc_cfg.write_u8(132, 2);
-    enc_cfg.write_u32(140, NV_ENC_TWO_PASS_QUARTER_RESOLUTION);
+    match tuning_profile {
+        NvencTuningProfile::PrimarySharpLowLatency => {
+            // `NV_ENC_RC_PARAMS` 位域字（偏移 76）：
+            // bit 3 (0x0008)=enableAQ=1, bit 5 (0x0020)=enableLookahead=0,
+            // bit 9 (0x0200)=zeroReorderDelay=1, bits 12..15 (0xF000)=aqStrength=8。
+            enc_cfg.update_bits_u32(76, 0x0000_F228, 0x0000_8208);
+            enc_cfg.write_u8(132, 2);
+            enc_cfg.write_u32(140, NV_ENC_TWO_PASS_QUARTER_RESOLUTION);
+        }
+        NvencTuningProfile::UniversalCompatUltraLowLatency => {
+            // 关闭 AQ 与 Lookahead，仅保留 zeroReorderDelay=1，单遍码控最大程度兼容全代 NVIDIA 显卡。
+            enc_cfg.update_bits_u32(76, 0x0000_F228, 0x0000_0200);
+            enc_cfg.write_u8(132, 0);
+            enc_cfg.write_u32(140, NV_ENC_MULTI_PASS_DISABLED);
+        }
+    }
 
     match codec {
         VideoCodecKind::H264 => {
