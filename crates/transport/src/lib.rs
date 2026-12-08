@@ -38,6 +38,7 @@ pub use endpoint::{
     ValidatedRelayMode, diagnose_connect_failure, inspect_relay_connection,
     parse_relay_policy_urls, validate_relay_policy,
 };
+pub use endpoint_builder::default_congestion_controller_factory;
 pub use multiplexer::IrohPeerTransport;
 pub use nndesk_application::ports::transport::{
     BulkStream, DiscoveredLanPeer, IncomingVideoFrame, LanDiscovery, PeerAddress,

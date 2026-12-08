@@ -21,6 +21,7 @@ use nndesk_media::{
 };
 use nndesk_protocol::{DatagramPacket, FrameFlags};
 use nndesk_transport::VideoRecvEvent;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -196,28 +197,87 @@ pub(super) fn update_frame_encode_timing(
     }
 }
 
-/// 为解码线程挂载即时 `on_idr_needed` 回调，在解码报错瞬间 0ms 异步索要对应屏幕的 IDR 关键帧。
-pub(super) fn bind_decoder_idr_callback(
-    runner: &ViewerMediaRunner,
-    session: &Arc<LiveViewerSession>,
-    secondary_display_id: Option<u16>,
-) {
-    let sess = Arc::clone(session);
-    runner.set_on_idr_needed(Arc::new(move || {
-        let s = Arc::clone(&sess);
-        sess.runtime.spawn(async move {
-            match secondary_display_id {
-                Some(did) => {
-                    let _ = s
-                        .orchestrator
-                        .request_idr_for_display(did, IdrReason::DecoderReset)
-                        .await;
+/// 主控端会话级有界合并 `RequestIdr` 异步派发器：
+/// - 按 `Option<u16>`（主屏/各拆出副屏）原地合并待发 IDR 请求，内存严格有界且零逐次 `tokio::spawn`；
+/// - 由单会话唯一后台协程串行调用 `request_idr`，仅在消息间隙响应 `cancel`，
+///   绝不在 `SendStream::write_all` 途中取消破坏 Plane 0 帧边界，彻底消除跨平面死锁与断连半帧。
+#[derive(Clone, Default)]
+pub(super) struct IdrRequestDispatcher {
+    pending: Arc<Mutex<HashMap<Option<u16>, IdrReason>>>,
+    notify: Arc<Notify>,
+}
+
+impl IdrRequestDispatcher {
+    /// 创建空白合并 IDR 派发器。
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 非阻塞登记一次主屏或指定副屏的 IDR 请求（同屏重复请求原地合并）。
+    pub(super) fn request(&self, display_id: Option<u16>, reason: IdrReason) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(display_id, reason);
+        self.notify.notify_one();
+    }
+
+    /// 启动本会话唯一顺序 IDR 发送协程，由调用方纳入 `ActiveViewerPipelines::tasks` 统一回收。
+    pub(super) fn spawn_worker(
+        &self,
+        session: Arc<LiveViewerSession>,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let pending = Arc::clone(&self.pending);
+        let notify = Arc::clone(&self.notify);
+        tokio::spawn(async move {
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let batch: Vec<(Option<u16>, IdrReason)> = {
+                    let mut guard = pending.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.drain().collect()
+                };
+                if batch.is_empty() {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = notified => continue,
+                    }
                 }
-                None => {
-                    let _ = s.orchestrator.request_idr(IdrReason::DecoderReset).await;
+                for (display_id, reason) in batch {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let res = match display_id {
+                        Some(did) => {
+                            session
+                                .orchestrator
+                                .request_idr_for_display(did, reason)
+                                .await
+                        }
+                        None => session.orchestrator.request_idr(reason).await,
+                    };
+                    if res.is_err() && cancel.is_cancelled() {
+                        return;
+                    }
                 }
             }
-        });
+        })
+    }
+}
+
+/// 为解码线程挂载即时 `on_idr_needed` 回调，在解码报错瞬间经统一合并派发器 `0ms` 索要 IDR 关键帧。
+pub(super) fn bind_decoder_idr_callback(
+    runner: &ViewerMediaRunner,
+    idr_dispatcher: &IdrRequestDispatcher,
+    secondary_display_id: Option<u16>,
+) {
+    let dispatcher = idr_dispatcher.clone();
+    runner.set_on_idr_needed(Arc::new(move || {
+        dispatcher.request(secondary_display_id, IdrReason::DecoderReset);
     }));
 }
 
@@ -251,6 +311,7 @@ pub(super) async fn dispatch_to_secondary_decoder(
     secondary_gates: &mut HashMap<u16, ViewerFrameRecoveryGate>,
     active_negotiated: &Arc<Mutex<nndesk_application::StreamNegotiation>>,
     dispatch: SecondaryFrameDispatch,
+    idr_dispatcher: &IdrRequestDispatcher,
 ) {
     let SecondaryFrameDispatch {
         display_id,
@@ -269,7 +330,7 @@ pub(super) async fn dispatch_to_secondary_decoder(
             .selected_codec;
         let prefer_hw = session.prefer_hardware_decoder();
         if let Ok((_, runner)) = spawn_decoder_runner_blocking(codec, prefer_hw).await {
-            bind_decoder_idr_callback(&runner, session, Some(display_id));
+            bind_decoder_idr_callback(&runner, idr_dispatcher, Some(display_id));
             session.bind_display_slot(display_id, runner.latest_frame_slot());
             secondary_decoders
                 .lock()
@@ -313,10 +374,7 @@ pub(super) async fn dispatch_to_secondary_decoder(
         }
     }
     if req_idr {
-        let _ = session
-            .orchestrator
-            .request_idr_for_display(display_id, IdrReason::PacketLoss)
-            .await;
+        idr_dispatcher.request(Some(display_id), IdrReason::PacketLoss);
     }
 }
 
@@ -330,6 +388,7 @@ pub(super) struct TelemetryTaskArgs {
     pub(super) last_rtt_us: Arc<AtomicU64>,
     pub(super) last_encode_us: Arc<AtomicU32>,
     pub(super) last_decoded_activity_us: Arc<AtomicU64>,
+    pub(super) idr_dispatcher: IdrRequestDispatcher,
     pub(super) generation: nndesk_domain::SessionGeneration,
     pub(super) cancel: CancellationToken,
 }
@@ -378,7 +437,7 @@ pub(super) fn spawn_telemetry_and_watchdog_task(
                     {
                         last_handled_interaction_us = interaction_us;
                         last_watchdog_idr_at = Some(Instant::now());
-                        let _ = args.session.orchestrator.request_idr(IdrReason::PacketLoss).await;
+                        args.idr_dispatcher.request(None, IdrReason::PacketLoss);
                     }
                 }
                 _ = telemetry_tick.tick() => {
@@ -414,7 +473,7 @@ pub(super) fn spawn_telemetry_and_watchdog_task(
                             .is_none_or(|prev| prev.elapsed() >= Duration::from_secs(1))
                         {
                             last_dec_err_idr_at = Some(Instant::now());
-                            let _ = args.session.orchestrator.request_idr(IdrReason::DecoderReset).await;
+                            args.idr_dispatcher.request(None, IdrReason::DecoderReset);
                         }
                     }
                     let delta_frames = decoded_total.saturating_sub(last_decoded_frames);

@@ -33,7 +33,7 @@ pub use control::ViewerAudioCommand;
 use control::{ViewerControlRxArgs, spawn_viewer_audio_worker, spawn_viewer_control_rx};
 pub use telemetry::{FrameRecoveryDecision, ViewerFrameRecoveryGate, resolve_measured_rtt_ms};
 use telemetry::{
-    SecondaryFrameDispatch, TelemetryTaskArgs, bind_decoder_idr_callback,
+    IdrRequestDispatcher, SecondaryFrameDispatch, TelemetryTaskArgs, bind_decoder_idr_callback,
     dispatch_to_secondary_decoder, recv_next_video_event, spawn_decoder_runner_blocking,
     spawn_telemetry_and_watchdog_task, update_frame_encode_timing,
 };
@@ -60,10 +60,12 @@ pub(crate) async fn start_viewer_pipelines(
         .clone()
         .ok_or_else(|| AppError::InvalidState("会话建链后缺少流协商参数".to_owned()))?;
 
+    let cancel = CancellationToken::new();
+    let idr_dispatcher = IdrRequestDispatcher::new();
     let (is_hw_decoder, runner) =
         spawn_decoder_runner_blocking(negotiated.selected_codec, session.prefer_hardware_decoder())
             .await?;
-    bind_decoder_idr_callback(&runner, session, None);
+    bind_decoder_idr_callback(&runner, &idr_dispatcher, None);
     let hw_decoder = Arc::new(AtomicBool::new(is_hw_decoder));
     session.bind_latest_slot(runner.latest_frame_slot());
 
@@ -86,7 +88,6 @@ pub(crate) async fn start_viewer_pipelines(
         Arc::new(Mutex::new(HashMap::new()));
     let active_negotiated = Arc::new(Mutex::new(negotiated));
     let reset_recovery_gate = Arc::new(AtomicBool::new(false));
-    let cancel = CancellationToken::new();
     let generation = snapshot.generation;
     let rx_bytes_counter = Arc::new(AtomicU64::new(0));
     let last_rtt_us = Arc::new(AtomicU64::new(0));
@@ -94,7 +95,7 @@ pub(crate) async fn start_viewer_pipelines(
     let clock_synced = Arc::new(AtomicBool::new(false));
     let last_encode_us = Arc::new(AtomicU32::new(0));
     let last_decoded_activity_us = Arc::new(AtomicU64::new(now_unix_us()));
-    let mut tasks = Vec::new();
+    let mut tasks = vec![idr_dispatcher.spawn_worker(Arc::clone(session), cancel.clone())];
 
     let iroh_peer = session.current_iroh_transport();
     if let Some(ref peer) = iroh_peer {
@@ -114,8 +115,8 @@ pub(crate) async fn start_viewer_pipelines(
     let offset_video = Arc::clone(&clock_offset_us);
     let synced_video = Arc::clone(&clock_synced);
     let enc_us_video = Arc::clone(&last_encode_us);
-    let decoded_ts_video = Arc::clone(&last_decoded_activity_us);
     let reset_gate_video = Arc::clone(&reset_recovery_gate);
+    let idr_video = idr_dispatcher.clone();
     let c_video = cancel.clone();
     tasks.push(tokio::spawn(async move {
         let mut primary_gate = ViewerFrameRecoveryGate::new();
@@ -150,10 +151,7 @@ pub(crate) async fn start_viewer_pipelines(
                             primary_gate.on_submit_dropped(rtt_ms, now)
                         };
                     if should_req {
-                        let _ = sess_video
-                            .orchestrator
-                            .request_idr_for_display(target_id, IdrReason::PacketLoss)
-                            .await;
+                        idr_video.request(Some(target_id), IdrReason::PacketLoss);
                     }
                     continue;
                 }
@@ -203,6 +201,7 @@ pub(crate) async fn start_viewer_pipelines(
                         &mut secondary_gates,
                         &neg_video,
                         disp,
+                        &idr_video,
                     )
                     .await;
                 } else {
@@ -218,6 +217,7 @@ pub(crate) async fn start_viewer_pipelines(
                         &mut secondary_gates,
                         &neg_video,
                         disp,
+                        &idr_video,
                     )
                     .await;
                     continue;
@@ -248,17 +248,12 @@ pub(crate) async fn start_viewer_pipelines(
                             payload: incoming.payload,
                         })
                     });
-                if submitted {
-                    decoded_ts_video.store(now_unix_us(), Ordering::Release);
-                } else {
+                if !submitted {
                     request_idr |= primary_gate.on_submit_dropped(rtt_ms, now);
                 }
             }
             if request_idr {
-                let _ = sess_video
-                    .orchestrator
-                    .request_idr(IdrReason::PacketLoss)
-                    .await;
+                idr_video.request(None, IdrReason::PacketLoss);
             }
         }
     }));
@@ -274,6 +269,7 @@ pub(crate) async fn start_viewer_pipelines(
         last_rtt_us: Arc::clone(&last_rtt_us),
         clock_offset_us: Arc::clone(&clock_offset_us),
         clock_synced: Arc::clone(&clock_synced),
+        idr_dispatcher: idr_dispatcher.clone(),
         generation,
         cancel: cancel.clone(),
     }));
@@ -401,6 +397,7 @@ pub(crate) async fn start_viewer_pipelines(
         last_rtt_us,
         last_encode_us,
         last_decoded_activity_us,
+        idr_dispatcher,
         generation,
         cancel: cancel.clone(),
     }));

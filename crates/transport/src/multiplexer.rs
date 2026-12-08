@@ -39,7 +39,7 @@ use crate::{
     control_plane::{
         AbrMetricsCursor, BULK_STREAM_PRIORITY, CONTROL_STREAM_PRIORITY, ControlPlane,
         STREAM_TAG_CONTROL, await_or_abort_tasks, build_throttled_recv_reset_hook,
-        run_bi_stream_router, truncate_utf8_bytes,
+        run_async_control_writer, run_bi_stream_router, truncate_utf8_bytes,
     },
     stats::ConnectionStatsTracker,
     video_queue::{QueuedVideoFrame, VideoFrameBacklog, VideoQueueConfig, VideoQueueMetrics},
@@ -48,6 +48,7 @@ use crate::{
 };
 
 const BULK_ACCEPT_QUEUE_CAPACITY: usize = 32;
+const CONTROL_ASYNC_TX_CAPACITY: usize = 64;
 const CONTROL_CLOSE_FLUSH_BUDGET: Duration = Duration::from_millis(250);
 const MAX_CLOSE_REASON_BYTES: usize = 512;
 
@@ -56,6 +57,7 @@ pub struct IrohPeerTransport {
     conn: Connection,
     remote_id: EndpointIdentity,
     control: Arc<ControlPlane>,
+    control_async_tx: mpsc::Sender<ControlMessage>,
     video_backlog: Arc<StdMutex<VideoFrameBacklog>>,
     video_notify: Arc<Notify>,
     preempt_notify: Arc<Notify>,
@@ -126,8 +128,14 @@ impl IrohPeerTransport {
         let receiver_reset_cb: Arc<StdRwLock<Option<IdrNeededCallback>>> =
             Arc::new(StdRwLock::new(None));
         let (bulk_tx, bulk_rx) = mpsc::channel(BULK_ACCEPT_QUEUE_CAPACITY);
+        let (control_async_tx, control_async_rx) = mpsc::channel(CONTROL_ASYNC_TX_CAPACITY);
         let shutdown = CancellationToken::new();
 
+        let control_write_task = tokio::spawn(run_async_control_writer(
+            Arc::clone(&control),
+            control_async_rx,
+            shutdown.clone(),
+        ));
         let bi_task = tokio::spawn(run_bi_stream_router(
             conn.clone(),
             Arc::clone(&control),
@@ -169,6 +177,7 @@ impl IrohPeerTransport {
             conn,
             remote_id,
             control,
+            control_async_tx,
             video_backlog,
             video_notify,
             preempt_notify,
@@ -180,8 +189,22 @@ impl IrohPeerTransport {
             stats_tracker,
             abr_cursor: StdMutex::new(AbrMetricsCursor::default()),
             shutdown,
-            tasks: Mutex::new(vec![bi_task, video_send_task, video_recv_task]),
+            tasks: Mutex::new(vec![
+                control_write_task,
+                bi_task,
+                video_send_task,
+                video_recv_task,
+            ]),
         })
+    }
+
+    /// 非阻塞有序入队一条 Plane 0 控制消息，交由本连接唯一顺序写协程原子写出：
+    /// 供接收泵异步回复 `Pong`、`SystemControlAck` 与 UIPI 边沿通知，消除跨平面死锁、乱序与无界任务堆积。
+    pub fn try_enqueue_control(&self, message: ControlMessage) -> bool {
+        if self.shutdown.is_cancelled() || self.conn.close_reason().is_some() {
+            return false;
+        }
+        self.control_async_tx.try_send(message).is_ok()
     }
 
     /// 绑定发送端 GoP 断链自愈回调：当发送循环因 P 帧或关键帧超时 Reset、建流超时或队列丢帧进入

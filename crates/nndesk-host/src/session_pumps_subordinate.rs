@@ -436,7 +436,7 @@ pub(super) fn spawn_datagram_rx_task(
                         let mut inj = injector.lock().unwrap_or_else(|p| p.into_inner());
                         inj.inject_mouse_move(display_id, x_norm, y_norm)
                     };
-                    sync_uipi_blocked_edge(&peer, &input_uipi_blocked, res).await;
+                    sync_uipi_blocked_edge(&peer, &input_uipi_blocked, res);
                 }
                 DatagramPacket::MouseRelative { dx, dy, .. }
                     if granted_mode == AccessMode::FullControl =>
@@ -445,7 +445,7 @@ pub(super) fn spawn_datagram_rx_task(
                         let mut inj = injector.lock().unwrap_or_else(|p| p.into_inner());
                         inj.inject_mouse_relative(dx, dy)
                     };
-                    sync_uipi_blocked_edge(&peer, &input_uipi_blocked, res).await;
+                    sync_uipi_blocked_edge(&peer, &input_uipi_blocked, res);
                 }
                 DatagramPacket::MicAudio {
                     seq,
@@ -491,8 +491,9 @@ pub(super) fn spawn_datagram_rx_task(
     })
 }
 
-/// 边缘同步无头被控端输入注入的 UIPI 提权拦截态：仅在 `正常 <-> 被拦截` 切换瞬间上报一次通知，零刷屏。
-async fn sync_uipi_blocked_edge(
+/// 非阻塞保序同步无头被控端输入注入的 UIPI 提权拦截态：通过连接级 FIFO 控制队列在状态边沿上报一次通知，
+/// 杜绝 Plane 1 Datagram 接收循环阻塞、边沿乱序与无界任务堆积。
+fn sync_uipi_blocked_edge(
     peer: &IrohPeerTransport,
     uipi_blocked: &AtomicBool,
     result: Result<(), AppError>,
@@ -500,24 +501,20 @@ async fn sync_uipi_blocked_edge(
     match result {
         Ok(()) => {
             if uipi_blocked.swap(false, Ordering::AcqRel) {
-                let _ = peer
-                    .send_control(&ControlMessage::SystemControlAck {
-                        action: SystemControlKind::InputElevationRequired,
-                        accepted: true,
-                        detail: None,
-                    })
-                    .await;
+                let _ = peer.try_enqueue_control(ControlMessage::SystemControlAck {
+                    action: SystemControlKind::InputElevationRequired,
+                    accepted: true,
+                    detail: None,
+                });
             }
         }
         Err(AppError::PermissionDenied(reason)) => {
             if !uipi_blocked.swap(true, Ordering::AcqRel) {
-                let _ = peer
-                    .send_control(&ControlMessage::SystemControlAck {
-                        action: SystemControlKind::InputElevationRequired,
-                        accepted: false,
-                        detail: Some(reason),
-                    })
-                    .await;
+                let _ = peer.try_enqueue_control(ControlMessage::SystemControlAck {
+                    action: SystemControlKind::InputElevationRequired,
+                    accepted: false,
+                    detail: Some(reason),
+                });
             }
         }
         Err(_) => {}

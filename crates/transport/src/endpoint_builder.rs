@@ -1,4 +1,4 @@
-//! Iroh 底层端点构造、`RelayPolicy` 协议校验、Home Relay 连接诊断与 BBRv3 QUIC 传输参数模块。
+//! Iroh 底层端点构造、`RelayPolicy` 协议校验、Home Relay 连接诊断与低延迟 CUBIC QUIC 传输参数模块。
 //!
 //! @author kongweiguang
 
@@ -397,8 +397,19 @@ pub(crate) fn spawn_bounded_endpoint_close(endpoint: Endpoint) {
     });
 }
 
-/// 构造适配远程桌面四平面并发与高频 Datagram 的低延迟 BBRv3 QUIC 传输参数：
-/// - `initial_rtt(30ms)` 替代 RFC 默认 `333ms`，加速局域网与常规链路首帧/BBR 探测收敛；
+/// 返回生产环境默认 QUIC 拥塞控制工厂（RFC 8312/9438 `CubicConfig`），
+/// 供 `build_quic_transport_config` 与回归测试共享单一真值，防止回退至存在静置塌缩缺陷的实验性 `Bbr3Config`。
+pub fn default_congestion_controller_factory()
+-> std::sync::Arc<dyn noq_proto::congestion::ControllerFactory + Send + Sync> {
+    std::sync::Arc::new(noq_proto::congestion::CubicConfig::default())
+}
+
+/// 构造适配远程桌面四平面并发与高频 Datagram 的低延迟 QUIC 传输参数：
+/// - 选用生产稳定的 RFC 8312/9438 `CubicConfig` 替代 `noq-proto 1.5` 实验性 `Bbr3Config`：
+///   `Bbr3::on_end_acks` 的 `else if app_limited` 缺陷会在后台静置低速率保活（500ms Ping / 750ms 静帧）期间
+///   将 `is_app_limited` 误清零并覆写 `max_bw_filter`，导致 12 秒内 `pacing_rate` 塌缩数千倍、切回前台时画面与点击卡死；
+///   CUBIC 在 `app_limited` 期间严格保持窗口不衰减且由 `cwnd / srtt` 稳定驱动平滑 pacing；
+/// - `initial_rtt(30ms)` 替代 RFC 默认 `333ms`，加速局域网与常规链路首帧收敛；
 /// - `AckFrequencyConfig(max_ack_delay = 2ms)` 将对端延迟 ACK 上限从默认 `25ms` 收紧至 `2ms`，
 ///   消除局域网低包率与控制交互路径上多余的 25ms QUIC Delayed ACK 惩罚。
 fn build_quic_transport_config() -> QuicTransportConfig {
@@ -408,9 +419,7 @@ fn build_quic_transport_config() -> QuicTransportConfig {
         .max_ack_delay(Some(Duration::from_millis(2)));
 
     let mut builder = QuicTransportConfig::builder()
-        .congestion_controller_factory(std::sync::Arc::new(
-            noq_proto::congestion::Bbr3Config::default(),
-        ))
+        .congestion_controller_factory(default_congestion_controller_factory())
         .initial_rtt(Duration::from_millis(30))
         .ack_frequency_config(Some(ack_freq))
         .receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW_BYTES))

@@ -19,7 +19,7 @@ use nndesk_domain::{
 };
 use tracing::warn;
 
-use super::{ControlRxContext, send_system_control_ack};
+use super::{ControlRxContext, enqueue_system_control_ack};
 use crate::host_control_os::{
     spawn_attach_virtual_display_op, spawn_detach_virtual_display_op, spawn_restore_displays_op,
     spawn_virtual_display_op,
@@ -191,7 +191,7 @@ fn push_unique_reason(reasons: &mut Vec<String>, reason: &str) {
 }
 
 /// 拦截会触发底层虚拟屏驱动阻塞调用的消息，直接下沉至独立后台任务以保证 Plane 0 零阻塞。
-pub(super) async fn try_intercept_blocking_display_msg(
+pub(super) fn try_intercept_blocking_display_msg(
     ctx: &Arc<ControlRxContext>,
     msg: &ControlMessage,
 ) -> bool {
@@ -203,13 +203,12 @@ pub(super) async fn try_intercept_blocking_display_msg(
             make_primary,
         } => {
             if ctx.granted_mode == AccessMode::ViewOnly {
-                send_system_control_ack(
+                enqueue_system_control_ack(
                     &ctx.peer_ctrl,
                     SystemControlKind::VirtualDisplay,
                     false,
                     Some("观看模式会话禁止变更远端显示器拓扑".to_owned()),
-                )
-                .await;
+                );
             } else {
                 spawn_virtual_display_op(
                     Arc::clone(ctx),
@@ -229,13 +228,12 @@ pub(super) async fn try_intercept_blocking_display_msg(
             mode,
         } => {
             if ctx.granted_mode == AccessMode::ViewOnly {
-                send_system_control_ack(
+                enqueue_system_control_ack(
                     &ctx.peer_ctrl,
                     SystemControlKind::VirtualDisplay,
                     false,
                     Some("观看模式会话禁止挂载远端虚拟显示器".to_owned()),
-                )
-                .await;
+                );
             } else {
                 spawn_attach_virtual_display_op(
                     Arc::clone(ctx),
@@ -250,13 +248,12 @@ pub(super) async fn try_intercept_blocking_display_msg(
         }
         ControlMessage::DetachVirtualDisplay { display_id } => {
             if ctx.granted_mode == AccessMode::ViewOnly {
-                send_system_control_ack(
+                enqueue_system_control_ack(
                     &ctx.peer_ctrl,
                     SystemControlKind::VirtualDisplay,
                     false,
                     Some("观看模式会话禁止卸载远端虚拟显示器".to_owned()),
-                )
-                .await;
+                );
             } else {
                 spawn_detach_virtual_display_op(Arc::clone(ctx), *display_id);
             }
@@ -264,13 +261,12 @@ pub(super) async fn try_intercept_blocking_display_msg(
         }
         ControlMessage::RestoreDisplays => {
             if ctx.granted_mode == AccessMode::ViewOnly {
-                send_system_control_ack(
+                enqueue_system_control_ack(
                     &ctx.peer_ctrl,
                     SystemControlKind::RestoreDisplays,
                     false,
                     Some("观看模式会话禁止还原远端显示器拓扑".to_owned()),
-                )
-                .await;
+                );
             } else {
                 spawn_restore_displays_op(Arc::clone(ctx));
             }

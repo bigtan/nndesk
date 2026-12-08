@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use nndesk_application::AppError;
-use nndesk_protocol::BulkChannelKind;
+use nndesk_protocol::{BulkChannelKind, ControlMessage, encode_control_frame};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -105,6 +105,39 @@ impl ControlPlane {
                     }
                 }
             }
+        }
+    }
+}
+
+/// 单连接唯一顺序 Plane 0 非阻塞异步发送协程：
+/// 消费 `try_enqueue_control` 投递的有界 FIFO 队列并严格原子写完每条长度前缀帧，
+/// 既保证 `Pong` / `SystemControlAck` / UIPI 状态边沿严格保序且零并发抢锁，又杜绝半帧取消破坏线缆帧边界。
+pub(crate) async fn run_async_control_writer(
+    control: Arc<ControlPlane>,
+    mut rx: mpsc::Receiver<ControlMessage>,
+    shutdown: CancellationToken,
+) {
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            maybe = rx.recv() => match maybe {
+                Some(msg) => msg,
+                None => break,
+            },
+        };
+        if !control.wait_ready().await.unwrap_or(false) {
+            break;
+        }
+        let Ok(encoded) = encode_control_frame(&msg) else {
+            continue;
+        };
+        let mut guard = control.send.lock().await;
+        let Some(send) = guard.as_mut() else {
+            break;
+        };
+        if send.write_all(&encoded).await.is_err() {
+            break;
         }
     }
 }

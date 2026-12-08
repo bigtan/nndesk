@@ -12,22 +12,79 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError, ControlMessage, IdrReason, ShutdownDeadline, StreamNegotiation,
-    ports::media::{AudioFrame, AudioPlayer},
+    AppError, ClipboardPayload, ControlMessage, IdrReason, ShutdownDeadline, StreamNegotiation,
+    ports::{
+        media::{AudioFrame, AudioPlayer},
+        system::ClipboardPort,
+    },
 };
 use nndesk_media::{
     CpalAudioPlayer, DEFAULT_FRAME_POOL_MAX_BYTES, DecoderFactory, FrameBufferPool,
     ViewerMediaRunner, audio::AudioRenderReferenceTap,
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use super::VIEWER_DECODE_QUEUE_DEPTH;
+use super::{VIEWER_DECODE_QUEUE_DEPTH, telemetry::IdrRequestDispatcher};
 use crate::{
     shared_peer::{is_access_denied_or_uac_reason, now_unix_us},
     viewer_session::LiveViewerSession,
 };
+
+/// 主控端 Plane 0 收到远端剪贴板时异步写入本机剪贴板的有界超时，避免阻塞控制流接收循环。
+const VIEWER_CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// 单会话有界“最新值覆盖”本机剪贴板写入器：
+/// - 仅保留最新待写载荷，彻底杜绝并发多任务乱序覆盖旧剪贴板与多 MB 大图并发滞留内存；
+/// - 绑定会话 `cancel`，断开后不再向本机剪贴板写入残留远端数据。
+#[derive(Clone, Default)]
+struct LatestClipboardWriter {
+    latest: Arc<Mutex<Option<ClipboardPayload>>>,
+    notify: Arc<Notify>,
+}
+
+impl LatestClipboardWriter {
+    /// 非阻塞提交最新远端剪贴板载荷（覆盖尚未落盘的旧值）。
+    fn submit(&self, payload: ClipboardPayload) {
+        *self.latest.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload);
+        self.notify.notify_one();
+    }
+
+    /// 启动唯一受 `cancel` 约束的有界串行剪贴板写入协程。
+    fn spawn_worker(
+        &self,
+        clip: Arc<dyn ClipboardPort>,
+        cancel: CancellationToken,
+    ) -> JoinHandle<()> {
+        let latest = Arc::clone(&self.latest);
+        let notify = Arc::clone(&self.notify);
+        tokio::spawn(async move {
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let payload = latest.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let Some(payload) = payload else {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = notified => continue,
+                    }
+                };
+                if cancel.is_cancelled() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::timeout(VIEWER_CLIPBOARD_WRITE_TIMEOUT, clip.write(&payload)) => {}
+                }
+            }
+        })
+    }
+}
 
 /// 投递至独立音频播放线程的控制与音频帧指令。
 pub enum ViewerAudioCommand {
@@ -49,6 +106,7 @@ pub(super) struct ViewerControlRxArgs {
     pub(super) last_rtt_us: Arc<AtomicU64>,
     pub(super) clock_offset_us: Arc<AtomicI64>,
     pub(super) clock_synced: Arc<AtomicBool>,
+    pub(super) idr_dispatcher: IdrRequestDispatcher,
     pub(super) generation: nndesk_domain::SessionGeneration,
     pub(super) cancel: CancellationToken,
 }
@@ -56,6 +114,11 @@ pub(super) struct ViewerControlRxArgs {
 /// 生成主控端 Plane 0 控制消息接收任务，完整处理剪贴板、显示器拓扑、光标形状、热切解码器与异常断线收尾。
 pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let clip_writer = args.session.clipboard.clone().map(|clip| {
+            let writer = LatestClipboardWriter::default();
+            let handle = writer.spawn_worker(clip, args.cancel.clone());
+            (writer, handle)
+        });
         let mut remote_disconnect_reason: Option<String> = None;
         loop {
             let msg = tokio::select! {
@@ -75,9 +138,9 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
             match msg {
                 ControlMessage::ClipboardUpdate(payload) => {
                     if args.session.clipboard_sync.load(Ordering::Relaxed)
-                        && let Some(clip) = &args.session.clipboard
+                        && let Some((ref writer, _)) = clip_writer
                     {
-                        let _ = clip.write(&payload).await;
+                        writer.submit(payload);
                     }
                 }
                 ControlMessage::HostInfo {
@@ -206,6 +269,9 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
             }
         }
 
+        if let Some((_, handle)) = clip_writer {
+            handle.abort();
+        }
         if let Some(reason) = remote_disconnect_reason
             && !args.cancel.is_cancelled()
         {
@@ -361,22 +427,15 @@ async fn rebuild_viewer_decoder(
                 return;
             }
             let new_slot = new_runner.latest_frame_slot();
-            super::telemetry::bind_decoder_idr_callback(&new_runner, &args.session, None);
+            super::telemetry::bind_decoder_idr_callback(&new_runner, &args.idr_dispatcher, None);
             args.session.bind_latest_slot(new_slot);
             *args.runner_arc.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_runner);
             args.hw_decoder.store(is_hw, Ordering::Relaxed);
             args.reset_recovery_gate.store(true, Ordering::Release);
-            let _ = args
-                .session
-                .orchestrator
-                .request_idr(IdrReason::DecoderReset)
-                .await;
+            args.idr_dispatcher.request(None, IdrReason::DecoderReset);
             for did in args.session.detached_display_ids() {
-                let _ = args
-                    .session
-                    .orchestrator
-                    .request_idr_for_display(did, IdrReason::DecoderReset)
-                    .await;
+                args.idr_dispatcher
+                    .request(Some(did), IdrReason::DecoderReset);
             }
         }
         Ok(Err(err)) => warn!(?codec, "主控端热重建解码器失败：{err}"),

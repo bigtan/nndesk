@@ -196,18 +196,15 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             };
 
             if let ControlMessage::Ping { seq, client_ts_us } = msg {
-                let _ = ctx
-                    .peer_ctrl
-                    .send_control(&ControlMessage::Pong {
-                        seq,
-                        client_ts_us,
-                        host_rx_us: now_unix_us(),
-                    })
-                    .await;
+                let _ = ctx.peer_ctrl.try_enqueue_control(ControlMessage::Pong {
+                    seq,
+                    client_ts_us,
+                    host_rx_us: now_unix_us(),
+                });
                 continue;
             }
 
-            if try_intercept_blocking_display_msg(&ctx, &msg).await {
+            if try_intercept_blocking_display_msg(&ctx, &msg) {
                 continue;
             }
 
@@ -224,13 +221,12 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             match handle_res {
                 Ok(()) => {
                     if is_input_msg && ctx.input_uipi_blocked.swap(false, Ordering::AcqRel) {
-                        send_system_control_ack(
+                        enqueue_system_control_ack(
                             &ctx.peer_ctrl,
                             SystemControlKind::InputElevationRequired,
                             true,
                             None,
-                        )
-                        .await;
+                        );
                     }
                     dispatch_authorized_side_effects(&ctx, msg);
                 }
@@ -241,21 +237,19 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
                         && matches!(err, nndesk_application::AppError::PermissionDenied(_))
                         && !ctx.input_uipi_blocked.swap(true, Ordering::AcqRel)
                     {
-                        send_system_control_ack(
+                        enqueue_system_control_ack(
                             &ctx.peer_ctrl,
                             SystemControlKind::InputElevationRequired,
                             false,
                             Some(err.to_string()),
-                        )
-                        .await;
+                        );
                     } else if let Some(action) = system_control_kind_for(&msg) {
-                        send_system_control_ack(
+                        enqueue_system_control_ack(
                             &ctx.peer_ctrl,
                             action,
                             false,
                             Some(err.to_string()),
-                        )
-                        .await;
+                        );
                     }
                 }
             }
@@ -316,6 +310,21 @@ fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemControlKind> {
         ControlMessage::SetHardwareCodec { .. } => Some(SystemControlKind::HardwareCodec),
         _ => None,
     }
+}
+
+/// 非阻塞有序入队 `ControlMessage::SystemControlAck` 至单连接唯一 FIFO 写协程，
+/// 杜绝 Plane 0 接收主循环背压死锁、状态边沿乱序与并发无界任务堆积。
+pub(crate) fn enqueue_system_control_ack(
+    peer: &IrohPeerTransport,
+    action: SystemControlKind,
+    accepted: bool,
+    detail: Option<String>,
+) {
+    let _ = peer.try_enqueue_control(ControlMessage::SystemControlAck {
+        action,
+        accepted,
+        detail,
+    });
 }
 
 /// 向主控端发送权威 `ControlMessage::SystemControlAck`。
