@@ -470,4 +470,14 @@ impl DesktopSessionBridge {
         })
         .map_err(|err| format!("发送打开独立副屏窗口指令失败：{err}"))
     }
+
+    /// 通过 Plane 0 向被控端发送 `ControlMessage::RequestInputElevation`，请求启用高权限系统服务接管输入注入。
+    ///
+    /// 设计约束：复用异步 `spawn_control` 通道与 `SystemControlKind::InputElevationRequired` 回执分类，确保 GPUI 主线程 0ms 返回且发送失败时自动生成诚实失败回执。
+    pub(super) fn request_input_elevation_impl(&self) -> Result<(), String> {
+        self.spawn_control(
+            ControlMessage::RequestInputElevation,
+            "request_input_elevation",
+        )
+    }
 }

@@ -134,6 +134,21 @@ fn spawn_serialized_voice_capture_start(
     });
 }
 
+/// 判定一条被拒绝的 `InputElevationRequired` 回执是否代表真实键鼠 `SendInput / UIPI` 注入拦截：
+/// - 键鼠热路径被动上报的 `SendInput / UIPI` 阻断（或无附加说明的底层阻断）需点亮顶缘 `uac_warning` 横幅；
+/// - 主动请求启用系统服务被拒绝（如观看模式无权限、非 Windows 平台或用户取消 UAC）不误将非 UIPI 会话置为 `uac_warning = true`。
+fn should_activate_uac_warning_for_rejection(detail: Option<&str>) -> bool {
+    match detail.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(text) => {
+            !text.contains("观看模式")
+                && !text.contains("系统服务")
+                && !text.contains("提权")
+                && (text.contains("UIPI") || text.contains("SendInput"))
+        }
+    }
+}
+
 /// 生成主控端 Plane 0 控制消息接收任务，完整处理剪贴板、显示器拓扑、光标形状、热切解码器与异常断线收尾。
 pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -207,9 +222,11 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     detail,
                 } => {
                     if action == nndesk_application::SystemControlKind::InputElevationRequired {
-                        args.session.uac_warning.store(!accepted, Ordering::Relaxed);
-                        args.session.notify_all_session_windows();
-                        continue;
+                        if accepted {
+                            args.session.uac_warning.store(false, Ordering::Relaxed);
+                        } else if should_activate_uac_warning_for_rejection(detail.as_deref()) {
+                            args.session.uac_warning.store(true, Ordering::Relaxed);
+                        }
                     }
                     if action == nndesk_application::SystemControlKind::MuteHostAudio {
                         args.session.apply_host_mute_ack(accepted);

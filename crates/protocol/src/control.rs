@@ -445,6 +445,8 @@ pub enum ControlMessage {
     SetVoiceIntercom {
         enabled: bool,
     },
+    /// 请求被控端安装或启用高权限系统服务以解除 UIPI / 安全桌面键鼠输入拦截（回执复用 `SystemControlKind::InputElevationRequired`）。
+    RequestInputElevation,
 }
 
 /// 将 `ControlMessage` 编码为带 4 字节大端长度前缀的线缆帧，并强制检查上限。

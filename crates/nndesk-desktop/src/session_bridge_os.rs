@@ -70,7 +70,7 @@ pub(super) fn decrement_hidden_cursor_owners() -> usize {
         .unwrap_or(0)
 }
 
-/// 将需要被控端回执的 `ControlMessage` 映射到对应 `SystemControlKind`。
+/// 将需要被控端回执的 `ControlMessage` 映射到对应 `SystemControlKind`（供指令发送失败本地兜底回执使用）。
 pub(super) fn control_message_to_system_kind(
     message: &ControlMessage,
 ) -> Option<SystemControlKind> {
@@ -93,6 +93,7 @@ pub(super) fn control_message_to_system_kind(
         }
         ControlMessage::LaunchRemoteApp { .. } => Some(SystemControlKind::LaunchApp),
         ControlMessage::SetHardwareCodec { .. } => Some(SystemControlKind::HardwareCodec),
+        ControlMessage::RequestInputElevation => Some(SystemControlKind::InputElevationRequired),
         _ => None,
     }
 }

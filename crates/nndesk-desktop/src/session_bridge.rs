@@ -9,6 +9,8 @@
 mod commands;
 #[path = "session_bridge_ext.rs"]
 mod ext;
+#[path = "mouse_coalescer.rs"]
+pub mod mouse_coalescer;
 #[path = "session_bridge_os.rs"]
 mod os_state;
 
@@ -24,6 +26,7 @@ use nndesk_ui::{SystemControlAck, UiAppBridge};
 use tokio::sync::mpsc;
 use tracing::warn;
 
+pub use mouse_coalescer::{CoalescedMouseEvent, MouseMoveCoalescer};
 use os_state::{control_message_to_system_kind, decrement_hidden_cursor_owners};
 pub use os_state::{
     hidden_cursor_owner_count, is_gui_thread, is_real_gui_thread, record_gui_thread,
@@ -41,23 +44,10 @@ use crate::{
 };
 
 const RELIABLE_INPUT_QUEUE_CAPACITY: usize = 512;
-const MOUSE_MOVE_QUEUE_CAPACITY: usize = 128;
 
 pub(super) enum ReliableInputQueueItem {
     Input(ReliableInputEvent),
     ReleaseAllModifiers,
-}
-
-pub(super) enum MouseMoveQueueItem {
-    Absolute {
-        display_id: u16,
-        x_norm: u16,
-        y_norm: u16,
-    },
-    Relative {
-        dx: i16,
-        dy: i16,
-    },
 }
 
 /// 实现 `SessionCommandBridge`，驱动单会话或单连接副屏窗口的输入、窗口控制、多屏拆窗与工具路由。
@@ -70,7 +60,7 @@ pub struct DesktopSessionBridge {
     pub(super) ui_bridge: Option<Arc<dyn UiAppBridge>>,
     pub(super) window_target: Mutex<Option<SessionWindowTarget>>,
     pub(super) reliable_input_tx: mpsc::Sender<ReliableInputQueueItem>,
-    pub(super) mouse_move_tx: mpsc::Sender<MouseMoveQueueItem>,
+    pub(super) mouse_coalescer: Arc<MouseMoveCoalescer>,
     pub(super) pending_release_all: Arc<AtomicBool>,
     pub(super) keyboard_hook: KeyboardHookHandle,
     pub(super) pointer_lock: PointerLockHandle,
@@ -177,20 +167,20 @@ impl DesktopSessionBridge {
             }
         });
 
-        let (mouse_tx, mut mouse_rx) =
-            mpsc::channel::<MouseMoveQueueItem>(MOUSE_MOVE_QUEUE_CAPACITY);
+        let mouse_coalescer = Arc::new(MouseMoveCoalescer::new());
+        let coalescer_for_pump = Arc::clone(&mouse_coalescer);
         let mouse_orch = Arc::clone(&session.orchestrator);
         session.runtime.spawn(async move {
-            while let Some(item) = mouse_rx.recv().await {
+            while let Some(item) = coalescer_for_pump.recv().await {
                 match item {
-                    MouseMoveQueueItem::Absolute {
+                    CoalescedMouseEvent::Absolute {
                         display_id,
                         x_norm,
                         y_norm,
                     } => {
                         let _ = mouse_orch.send_mouse_move(display_id, x_norm, y_norm).await;
                     }
-                    MouseMoveQueueItem::Relative { dx, dy } => {
+                    CoalescedMouseEvent::Relative { dx, dy } => {
                         let _ = mouse_orch.send_mouse_relative(dx, dy).await;
                     }
                 }
@@ -207,14 +197,14 @@ impl DesktopSessionBridge {
             }),
         );
 
-        let raw_mouse_tx = mouse_tx.clone();
+        let raw_mouse_coalescer = Arc::clone(&mouse_coalescer);
         let sess_for_raw = Arc::clone(&session);
         let pointer_lock = new_pointer_lock_handle_with_callback(Arc::new(move |dx, dy| {
             if sess_for_raw.snapshot().access_mode != AccessMode::FullControl {
                 return;
             }
             sess_for_raw.record_user_interaction();
-            let _ = raw_mouse_tx.try_send(MouseMoveQueueItem::Relative { dx, dy });
+            raw_mouse_coalescer.push_relative(dx, dy);
         }));
 
         Arc::new(Self {
@@ -226,7 +216,7 @@ impl DesktopSessionBridge {
             ui_bridge,
             window_target: Mutex::new(None),
             reliable_input_tx: tx,
-            mouse_move_tx: mouse_tx,
+            mouse_coalescer,
             pending_release_all,
             keyboard_hook,
             pointer_lock,
@@ -284,8 +274,10 @@ impl DesktopSessionBridge {
 }
 
 impl Drop for DesktopSessionBridge {
+    /// 销毁会话桥接句柄时关闭锁鼠、低级键盘钩子与鼠标合并器后台协程，并按引用计数恢复系统光标可见性。
     fn drop(&mut self) {
         self.pointer_lock.set_active(false);
+        self.mouse_coalescer.close();
         self.keyboard_hook.update_state(false, false);
         if let Some(ref target) = *self.window_target.lock().unwrap_or_else(|p| p.into_inner()) {
             clear_saved_mini_window_rect(target);

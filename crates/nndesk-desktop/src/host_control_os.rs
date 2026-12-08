@@ -5,14 +5,23 @@
 //!
 //! @author kongweiguang
 
+#[path = "host_control_elevation.rs"]
+mod elevation;
 #[path = "host_control_topology.rs"]
 mod topology;
 
+pub use elevation::{
+    PHYSICAL_DISPLAY_FALLBACK_USER_HINT, execute_input_elevation_with,
+    is_physical_display_mode_mismatch,
+};
+pub(crate) use elevation::{
+    spawn_list_display_modes_op, spawn_list_installed_apps_op, spawn_request_input_elevation_op,
+    spawn_set_display_scale_op,
+};
+
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
-use nndesk_application::{
-    AppError, ControlMessage, SystemControlKind, ports::transport::PeerTransport,
-};
+use nndesk_application::{AppError, ControlMessage, SystemControlKind};
 use nndesk_domain::{PrivacyScreenMode, VirtualDisplayMode};
 use tracing::warn;
 
@@ -126,6 +135,60 @@ pub(crate) fn spawn_attach_virtual_display_op(
     );
 }
 
+/// 在已持有 `ctx.display_op_lock` 的前提下执行虚拟显示器挂载、轮询对齐真实 DXGI `display_id` 并广播最新拓扑与指定 `ack_kind` 成功回执。
+///
+/// 设计原因与约束：
+/// - 供显式挂载虚拟屏（`SystemControlKind::VirtualDisplay`）与物理分辨率超上限自动回退超级屏（`SystemControlKind::DisplayMode`）复用同一闭环；
+/// - 调用方必须已获取 `ctx.display_op_lock`，内部严禁再次获取该锁以免发生非重入异步互斥锁死锁。
+async fn attach_virtual_display_locked(
+    ctx: &Arc<ControlRxContext>,
+    width: u32,
+    height: u32,
+    req_msg: ControlMessage,
+    ack_kind: SystemControlKind,
+) -> Result<(), String> {
+    let prev_names: HashSet<String> = ctx
+        .orchestrator
+        .displays()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+
+    let orch = Arc::clone(&ctx.orchestrator);
+    let inj = Arc::clone(&ctx.injector_for_ctrl);
+    let sid = ctx.session_id;
+    run_blocking_bounded("挂载虚拟显示器", move || {
+        let mut inj_guard = inj.lock().unwrap_or_else(|p| p.into_inner());
+        orch.handle_control_message(sid, &req_msg, &mut **inj_guard)
+    })
+    .await?;
+
+    if ctx.cancel_ctrl.is_cancelled() {
+        return Ok(());
+    }
+
+    let handle_display_id = ctx.orchestrator.active_display_id(sid).unwrap_or(0);
+    let (real_dxgi_id, refreshed) =
+        poll_dxgi_virtual_display(&prev_names, handle_display_id, width, height).await;
+
+    if real_dxgi_id != handle_display_id {
+        let mut inj_guard = ctx
+            .injector_for_ctrl
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _ = ctx.orchestrator.handle_control_message(
+            sid,
+            &ControlMessage::SwitchDisplay {
+                display_id: real_dxgi_id,
+            },
+            &mut **inj_guard,
+        );
+    }
+
+    switch_runner_and_broadcast_topology(ctx, Some(real_dxgi_id), refreshed, ack_kind).await;
+    Ok(())
+}
+
 fn run_virtual_display_attach_task(
     ctx: Arc<ControlRxContext>,
     width: u32,
@@ -134,23 +197,16 @@ fn run_virtual_display_attach_task(
 ) {
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
-        let prev_names: HashSet<String> = ctx
-            .orchestrator
-            .displays()
-            .into_iter()
-            .map(|d| d.name)
-            .collect();
-
-        let orch = Arc::clone(&ctx.orchestrator);
-        let inj = Arc::clone(&ctx.injector_for_ctrl);
-        let sid = ctx.session_id;
-        if let Err(reason) = run_blocking_bounded("挂载虚拟显示器", move || {
-            let mut inj_guard = inj.lock().unwrap_or_else(|p| p.into_inner());
-            orch.handle_control_message(sid, &req_msg, &mut **inj_guard)
-        })
+        if let Err(reason) = attach_virtual_display_locked(
+            &ctx,
+            width,
+            height,
+            req_msg,
+            SystemControlKind::VirtualDisplay,
+        )
         .await
         {
-            warn!(session_id = %sid, "挂载虚拟显示器失败：{reason}");
+            warn!(session_id = %ctx.session_id, "挂载虚拟显示器失败：{reason}");
             send_system_control_ack(
                 &ctx.peer_ctrl,
                 SystemControlKind::VirtualDisplay,
@@ -158,34 +214,7 @@ fn run_virtual_display_attach_task(
                 Some(reason),
             )
             .await;
-            return;
         }
-
-        let handle_display_id = ctx.orchestrator.active_display_id(sid).unwrap_or(0);
-        let (real_dxgi_id, refreshed) =
-            poll_dxgi_virtual_display(&prev_names, handle_display_id, width, height).await;
-
-        if real_dxgi_id != handle_display_id {
-            let mut inj_guard = ctx
-                .injector_for_ctrl
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let _ = ctx.orchestrator.handle_control_message(
-                sid,
-                &ControlMessage::SwitchDisplay {
-                    display_id: real_dxgi_id,
-                },
-                &mut **inj_guard,
-            );
-        }
-
-        switch_runner_and_broadcast_topology(
-            &ctx,
-            Some(real_dxgi_id),
-            refreshed,
-            SystemControlKind::VirtualDisplay,
-        )
-        .await;
     });
 }
 
@@ -301,29 +330,10 @@ pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlRxContext>) {
     });
 }
 
-/// 异步派发 `ListDisplayModes`。
-pub(crate) fn spawn_list_display_modes_op(ctx: Arc<ControlRxContext>, display_id: u16) {
-    tokio::spawn(async move {
-        let sys = Arc::clone(&ctx.system_control);
-        let modes = match run_blocking_bounded("枚举显示器分辨率档位", move || {
-            sys.list_display_modes(display_id)
-        })
-        .await
-        {
-            Ok(list) => list,
-            Err(reason) => {
-                warn!(session_id = %ctx.session_id, display_id, "{reason}");
-                Vec::new()
-            }
-        };
-        let _ = ctx
-            .peer_ctrl
-            .send_control(&ControlMessage::DisplayModesList { display_id, modes })
-            .await;
-    });
-}
-
-/// 异步派发 `SetDisplayMode`。
+/// 异步派发 `SetDisplayMode`：
+/// - 物理屏支持目标模式时直接切换并标记 `power_guard` 以便断开时复原；
+/// - 遇到物理屏上限/任意尺寸不匹配（`physical_display_mode_mismatch`）时，自动无感回退挂载独占超级屏承载目标分辨率；
+/// - 若被控端尚未安装虚拟屏驱动导致超级屏回退亦失败，返回干净人性化的中文引导，绝不向用户裸露 `physical_display_mode_mismatch` 内部码。
 pub(crate) fn spawn_set_display_mode_op(
     ctx: Arc<ControlRxContext>,
     display_id: u16,
@@ -354,6 +364,39 @@ pub(crate) fn spawn_set_display_mode_op(
                 )
                 .await;
             }
+            Err(reason) if is_physical_display_mode_mismatch(&reason) => {
+                let fallback_msg = ControlMessage::RequestVirtualDisplay {
+                    width,
+                    height,
+                    refresh_hz: refresh_hz.max(60),
+                    make_primary: true,
+                };
+                if let Err(fallback_err) = attach_virtual_display_locked(
+                    &ctx,
+                    width,
+                    height,
+                    fallback_msg,
+                    SystemControlKind::DisplayMode,
+                )
+                .await
+                {
+                    warn!(
+                        session_id = %ctx.session_id,
+                        display_id,
+                        width,
+                        height,
+                        refresh_hz,
+                        "物理屏不支持请求分辨率且自动回退独占超级屏不可用：{fallback_err}"
+                    );
+                    send_system_control_ack(
+                        &ctx.peer_ctrl,
+                        SystemControlKind::DisplayMode,
+                        false,
+                        Some(PHYSICAL_DISPLAY_FALLBACK_USER_HINT.to_owned()),
+                    )
+                    .await;
+                }
+            }
             Err(reason) => {
                 send_system_control_ack(
                     &ctx.peer_ctrl,
@@ -364,68 +407,5 @@ pub(crate) fn spawn_set_display_mode_op(
                 .await;
             }
         }
-    });
-}
-
-/// 异步派发 `SetDisplayScale` / `SetDisplayDpiScale`。
-pub(crate) fn spawn_set_display_scale_op(
-    ctx: Arc<ControlRxContext>,
-    display_id: u16,
-    scale_percent: u16,
-) {
-    tokio::spawn(async move {
-        let _display_guard = ctx.display_op_lock.lock().await;
-        let sys = Arc::clone(&ctx.system_control);
-        match run_blocking_bounded("调整系统 DPI 缩放", move || {
-            sys.set_display_scale(display_id, scale_percent)
-        })
-        .await
-        {
-            Ok(()) => {
-                ctx.power_guard.mark_display_mode_modified(true);
-                if ctx.cancel_ctrl.is_cancelled() {
-                    restore_power_guard_bounded(ctx.power_guard.clone()).await;
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                let refreshed = enumerate_displays_blocking().await;
-                switch_runner_and_broadcast_topology(
-                    &ctx,
-                    None,
-                    refreshed,
-                    SystemControlKind::DisplayScale,
-                )
-                .await;
-            }
-            Err(reason) => {
-                send_system_control_ack(
-                    &ctx.peer_ctrl,
-                    SystemControlKind::DisplayScale,
-                    false,
-                    Some(reason),
-                )
-                .await;
-            }
-        }
-    });
-}
-
-/// 异步派发 `ListInstalledApps`。
-pub(crate) fn spawn_list_installed_apps_op(ctx: Arc<ControlRxContext>) {
-    tokio::spawn(async move {
-        let sys = Arc::clone(&ctx.system_control);
-        let apps =
-            match run_blocking_bounded("枚举已安装应用", move || sys.list_installed_apps()).await
-            {
-                Ok(list) => list,
-                Err(reason) => {
-                    warn!(session_id = %ctx.session_id, "{reason}");
-                    Vec::new()
-                }
-            };
-        let _ = ctx
-            .peer_ctrl
-            .send_control(&ControlMessage::InstalledAppsList { apps })
-            .await;
     });
 }

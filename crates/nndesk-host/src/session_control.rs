@@ -289,6 +289,7 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
     })
 }
 
+/// 将需要回执的 `ControlMessage` 映射到对应的 `SystemControlKind`。
 fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemControlKind> {
     match msg {
         ControlMessage::PrivacyScreen { .. } | ControlMessage::SetPrivacyMode { .. } => {
@@ -309,6 +310,7 @@ fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemControlKind> {
         }
         ControlMessage::LaunchRemoteApp { .. } => Some(SystemControlKind::LaunchApp),
         ControlMessage::SetHardwareCodec { .. } => Some(SystemControlKind::HardwareCodec),
+        ControlMessage::RequestInputElevation => Some(SystemControlKind::InputElevationRequired),
         _ => None,
     }
 }
@@ -526,6 +528,15 @@ fn dispatch_authorized_control_side_effects(
                 "远程启动桌面应用",
                 |_| {},
                 move || control.launch_remote_app(&name, &executable_path, &args),
+            );
+        }
+        ControlMessage::RequestInputElevation => {
+            ctx.input_uipi_blocked.store(false, Ordering::Release);
+            enqueue_system_control_ack(
+                &ctx.peer,
+                SystemControlKind::InputElevationRequired,
+                true,
+                Some("被控端已运行于系统服务高权限模式".to_owned()),
             );
         }
         _ => {}

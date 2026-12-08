@@ -2,10 +2,15 @@
 //!
 //! @author kongweiguang
 
+#[path = "host_control_dispatch.rs"]
+mod dispatch;
 #[path = "host_control_guard.rs"]
 mod guard_ops;
 #[path = "host_control_media.rs"]
 pub(crate) mod media_ops;
+
+use dispatch::{dispatch_authorized_side_effects, system_control_kind_for};
+pub(crate) use dispatch::{enqueue_system_control_ack, send_system_control_ack};
 
 pub use guard_ops::HostPowerSessionGuard;
 use guard_ops::try_intercept_blocking_display_msg;
@@ -45,21 +50,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use media_ops::{
-    spawn_hardware_codec_toggle_op, spawn_hot_profile_update_op, spawn_mic_passthrough_op,
-    spawn_rebind_virtual_mic_op, spawn_subscribe_display_op, spawn_unsubscribe_display_op,
-    spawn_voice_intercom_op,
-};
-
 use crate::{
-    host_control_os::{
-        spawn_bounded_system_ack_op, spawn_list_display_modes_op, spawn_list_installed_apps_op,
-        spawn_privacy_mode_op, spawn_set_display_mode_op, spawn_set_display_scale_op,
-    },
-    host_pumps::subordinate::SubordinateDisplayMap,
-    host_service::HostRuntimeDeps,
-    shared_peer::now_unix_us,
-    viewer_pumps::LatestClipboardWriter,
+    host_pumps::subordinate::SubordinateDisplayMap, host_service::HostRuntimeDeps,
+    shared_peer::now_unix_us, viewer_pumps::LatestClipboardWriter,
 };
 
 /// Plane 0 控制流接收泵构造参数。
@@ -132,6 +125,7 @@ pub(crate) struct ControlRxContext {
     pub runner_op_lock: AsyncMutex<()>,
     pub voice_op_lock: Arc<AsyncMutex<()>>,
     pub input_uipi_blocked: Arc<AtomicBool>,
+    pub elevation_in_progress: Arc<AtomicBool>,
 }
 
 impl From<ControlRxArgs> for ControlRxContext {
@@ -177,6 +171,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             runner_op_lock: AsyncMutex::new(()),
             voice_op_lock: args.voice_op_lock,
             input_uipi_blocked: args.input_uipi_blocked,
+            elevation_in_progress: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -304,244 +299,4 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             .await;
         restore_power_guard_bounded(ctx.power_guard.clone()).await;
     })
-}
-
-fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemControlKind> {
-    match msg {
-        ControlMessage::PrivacyScreen { .. } | ControlMessage::SetPrivacyMode { .. } => {
-            Some(SystemControlKind::PrivacyScreen)
-        }
-        ControlMessage::LockRemoteInput { .. } => Some(SystemControlKind::LockRemoteInput),
-        ControlMessage::MuteHostAudio { .. } => Some(SystemControlKind::MuteHostAudio),
-        ControlMessage::RequestVirtualDisplay { .. }
-        | ControlMessage::AttachVirtualDisplay { .. }
-        | ControlMessage::DetachVirtualDisplay { .. } => Some(SystemControlKind::VirtualDisplay),
-        ControlMessage::RestoreDisplays => Some(SystemControlKind::RestoreDisplays),
-        ControlMessage::PowerAction(action) => Some(SystemControlKind::PowerAction(*action)),
-        ControlMessage::SetMicPassthrough { .. } => Some(SystemControlKind::MicPassthrough),
-        ControlMessage::SetVoiceIntercom { .. } => Some(SystemControlKind::VoiceIntercom),
-        ControlMessage::SetDisplayMode { .. } => Some(SystemControlKind::DisplayMode),
-        ControlMessage::SetDisplayScale { .. } | ControlMessage::SetDisplayDpiScale { .. } => {
-            Some(SystemControlKind::DisplayScale)
-        }
-        ControlMessage::LaunchRemoteApp { .. } => Some(SystemControlKind::LaunchApp),
-        ControlMessage::SetHardwareCodec { .. } => Some(SystemControlKind::HardwareCodec),
-        _ => None,
-    }
-}
-
-/// 非阻塞有序入队 `ControlMessage::SystemControlAck` 至单连接唯一 FIFO 写协程，
-/// 杜绝 Plane 0 接收主循环背压死锁、状态边沿乱序与并发无界任务堆积。
-pub(crate) fn enqueue_system_control_ack(
-    peer: &IrohPeerTransport,
-    action: SystemControlKind,
-    accepted: bool,
-    detail: Option<String>,
-) {
-    let _ = peer.try_enqueue_control(ControlMessage::SystemControlAck {
-        action,
-        accepted,
-        detail,
-    });
-}
-
-/// 向主控端发送权威 `ControlMessage::SystemControlAck`。
-pub(crate) async fn send_system_control_ack(
-    peer: &IrohPeerTransport,
-    action: SystemControlKind,
-    accepted: bool,
-    detail: Option<String>,
-) {
-    let _ = peer
-        .send_control(&ControlMessage::SystemControlAck {
-            action,
-            accepted,
-            detail,
-        })
-        .await;
-}
-
-fn dispatch_authorized_side_effects(
-    ctx: &Arc<ControlRxContext>,
-    clip_writer: Option<&LatestClipboardWriter>,
-    msg: ControlMessage,
-) {
-    match msg {
-        ControlMessage::RequestIdr { display_id, .. } => {
-            let hit_sub = ctx.subordinate_runners.request_idr_for(display_id);
-            let active_id = ctx.orchestrator.active_display_id(ctx.session_id);
-            if (!hit_sub || active_id == Some(display_id))
-                && let Some(runner) = ctx
-                    .runner_for_ctrl
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .as_ref()
-            {
-                runner.request_idr();
-            }
-        }
-        ControlMessage::UpdateProfile(profile) if !ctx.video_free && profile.validate().is_ok() => {
-            spawn_hot_profile_update_op(Arc::clone(ctx), profile);
-        }
-        ControlMessage::SwitchDisplay { display_id } if !ctx.video_free => {
-            let c_switch = Arc::clone(ctx);
-            tokio::spawn(async move {
-                c_switch
-                    .subordinate_runners
-                    .unsubscribe_display(display_id)
-                    .await;
-                if let Some(runner) = c_switch
-                    .runner_for_ctrl
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .as_ref()
-                {
-                    let _ = runner.switch_display(display_id);
-                    runner.request_idr();
-                }
-            });
-        }
-        ControlMessage::SubscribeDisplay {
-            display_id,
-            profile,
-        } if !ctx.video_free => {
-            spawn_subscribe_display_op(Arc::clone(ctx), display_id, profile);
-        }
-        ControlMessage::UnsubscribeDisplay { display_id } => {
-            spawn_unsubscribe_display_op(Arc::clone(ctx), display_id);
-        }
-        ControlMessage::SetRestoreHostAudio {
-            restore_on_disconnect,
-        } if ctx.granted_mode == AccessMode::FullControl => {
-            ctx.power_guard
-                .set_restore_host_audio_on_disconnect(restore_on_disconnect);
-        }
-        ControlMessage::SelectAudioOutputDevice { device_id }
-            if ctx.granted_mode == AccessMode::FullControl =>
-        {
-            *ctx.selected_output_device
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = device_id;
-            ctx.audio_rebind_notify.notify_one();
-        }
-        ControlMessage::SelectAudioInputDevice { device_id }
-            if ctx.granted_mode == AccessMode::FullControl =>
-        {
-            *ctx.selected_input_device
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = device_id.clone();
-            if ctx.mic_passthrough_enabled.load(Ordering::SeqCst)
-                && !ctx.voice_intercom_enabled.load(Ordering::SeqCst)
-            {
-                spawn_rebind_virtual_mic_op(Arc::clone(ctx), device_id);
-            }
-        }
-        ControlMessage::SetHardwareCodec { enabled } if !ctx.video_free => {
-            spawn_hardware_codec_toggle_op(Arc::clone(ctx), enabled);
-        }
-        ControlMessage::SetMicPassthrough { enabled }
-            if ctx.granted_mode == AccessMode::FullControl =>
-        {
-            spawn_mic_passthrough_op(Arc::clone(ctx), enabled);
-        }
-        ControlMessage::SetVoiceIntercom { enabled }
-            if ctx.granted_mode == AccessMode::FullControl =>
-        {
-            spawn_voice_intercom_op(Arc::clone(ctx), enabled);
-        }
-        ControlMessage::ClipboardUpdate(payload)
-            if ctx.granted_mode == AccessMode::FullControl
-                && ctx.clipboard_sync.load(Ordering::Relaxed) =>
-        {
-            if let Some(writer) = clip_writer {
-                writer.submit(payload);
-            }
-        }
-        ControlMessage::PowerAction(action) if ctx.granted_mode == AccessMode::FullControl => {
-            let sys = Arc::clone(&ctx.system_control);
-            spawn_bounded_system_ack_op(
-                Arc::clone(ctx),
-                SystemControlKind::PowerAction(action),
-                "执行远端电源或安全组合键",
-                move || sys.execute_power_action(action),
-                |_| {},
-            );
-        }
-        ControlMessage::LockRemoteInput { locked }
-            if ctx.granted_mode == AccessMode::FullControl =>
-        {
-            let sys = Arc::clone(&ctx.system_control);
-            spawn_bounded_system_ack_op(
-                Arc::clone(ctx),
-                SystemControlKind::LockRemoteInput,
-                "切换远端物理键鼠锁定状态",
-                move || sys.set_input_locked(locked),
-                move |guard| guard.mark_input_locked(locked),
-            );
-        }
-        ControlMessage::PrivacyScreen { enabled }
-            if ctx.granted_mode == AccessMode::FullControl =>
-        {
-            let sys = Arc::clone(&ctx.system_control);
-            spawn_bounded_system_ack_op(
-                Arc::clone(ctx),
-                SystemControlKind::PrivacyScreen,
-                "切换远端隐私防窥黑屏",
-                move || sys.set_privacy_screen(enabled),
-                move |guard| guard.mark_privacy_screen(enabled),
-            );
-        }
-        ControlMessage::SetPrivacyMode { mode } if ctx.granted_mode == AccessMode::FullControl => {
-            spawn_privacy_mode_op(Arc::clone(ctx), mode);
-        }
-        ControlMessage::MuteHostAudio { muted } if ctx.granted_mode == AccessMode::FullControl => {
-            let sys = Arc::clone(&ctx.system_control);
-            spawn_bounded_system_ack_op(
-                Arc::clone(ctx),
-                SystemControlKind::MuteHostAudio,
-                "切换被控端物理扬声器静音",
-                move || sys.set_host_audio_muted(muted),
-                move |guard| guard.set_host_audio_muted_state(muted),
-            );
-        }
-        ControlMessage::ListDisplayModes { display_id } => {
-            spawn_list_display_modes_op(Arc::clone(ctx), display_id);
-        }
-        ControlMessage::SetDisplayMode {
-            display_id,
-            width,
-            height,
-            refresh_hz,
-        } if ctx.granted_mode == AccessMode::FullControl => {
-            spawn_set_display_mode_op(Arc::clone(ctx), display_id, width, height, refresh_hz);
-        }
-        ControlMessage::SetDisplayScale {
-            display_id,
-            scale_percent,
-        }
-        | ControlMessage::SetDisplayDpiScale {
-            display_id,
-            scale_percent,
-        } if ctx.granted_mode == AccessMode::FullControl => {
-            spawn_set_display_scale_op(Arc::clone(ctx), display_id, scale_percent);
-        }
-        ControlMessage::ListInstalledApps => {
-            spawn_list_installed_apps_op(Arc::clone(ctx));
-        }
-        ControlMessage::LaunchRemoteApp {
-            name,
-            executable_path,
-            args,
-        } if ctx.granted_mode == AccessMode::FullControl => {
-            let sys = Arc::clone(&ctx.system_control);
-            spawn_bounded_system_ack_op(
-                Arc::clone(ctx),
-                SystemControlKind::LaunchApp,
-                "远程启动桌面应用",
-                move || sys.launch_remote_app(&name, &executable_path, &args),
-                |_| {},
-            );
-        }
-        _ => {}
-    }
 }

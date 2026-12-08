@@ -320,6 +320,7 @@ impl HostSessionOrchestrator {
             ControlMessage::ClipboardUpdate(_) => {
                 require_full_control(entry.record.granted_mode, "写入被控端剪贴板")
             }
+            ControlMessage::RequestInputElevation => Ok(()),
             _ => Ok(()),
         }
     }

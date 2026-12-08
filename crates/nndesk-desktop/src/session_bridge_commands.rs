@@ -20,39 +20,37 @@ use tokio::sync::mpsc;
 use tracing::warn;
 use uuid::Uuid;
 
-use super::{
-    DesktopSessionBridge, MouseMoveQueueItem, ReliableInputQueueItem,
-    os_state::HIDDEN_CURSOR_OWNERS,
-};
+use super::{DesktopSessionBridge, ReliableInputQueueItem, os_state::HIDDEN_CURSOR_OWNERS};
 use crate::runtime::WindowCommand;
 
 impl SessionCommandBridge for DesktopSessionBridge {
+    /// 投递 Plane 0 可靠键鼠事件；若为 `MouseButton`，先清空尚未发出的陈旧绝对移动以防 Plane 1 旧位移覆盖权威点击坐标。
     fn send_reliable_input(&self, event: ReliableInputEvent) -> Result<(), String> {
         self.session.record_user_interaction();
+        if matches!(event, ReliableInputEvent::MouseButton { .. }) {
+            self.mouse_coalescer.clear_pending_absolute();
+        }
         self.reliable_input_tx
             .try_send(ReliableInputQueueItem::Input(event))
             .map_err(|_| "可靠输入发送队列已满或会话已关闭".to_owned())
     }
 
+    /// 覆写当前会话（或独立副屏窗口目标屏）的最新归一化鼠标绝对坐标，实现零排队滞后与 100% 停点保留。
     fn send_mouse_move(&self, display_id: u16, x_norm: u16, y_norm: u16) -> Result<(), String> {
         self.session.record_user_interaction();
         let target_display = self.secondary_display_id.unwrap_or(display_id);
-        let _ = self.mouse_move_tx.try_send(MouseMoveQueueItem::Absolute {
-            display_id: target_display,
-            x_norm,
-            y_norm,
-        });
+        self.mouse_coalescer
+            .push_absolute(target_display, x_norm, y_norm);
         Ok(())
     }
 
+    /// 在非原生硬件原始位移接管路径下将相对位移饱和累加进合并器。
     fn send_mouse_relative(&self, dx: i16, dy: i16) -> Result<(), String> {
         self.session.record_user_interaction();
         if self.pointer_lock.delivers_hardware_deltas() {
             return Ok(());
         }
-        let _ = self
-            .mouse_move_tx
-            .try_send(MouseMoveQueueItem::Relative { dx, dy });
+        self.mouse_coalescer.push_relative(dx, dy);
         Ok(())
     }
 
@@ -465,5 +463,10 @@ impl SessionCommandBridge for DesktopSessionBridge {
 
     fn set_mini_window_mode(&self, enabled: bool) -> Result<(), String> {
         self.set_mini_window_mode_impl(enabled)
+    }
+
+    /// 请求被控端启用或安装高权限系统服务以解除 UIPI / 安全桌面输入拦截。
+    fn request_input_elevation(&self) -> Result<(), String> {
+        self.request_input_elevation_impl()
     }
 }

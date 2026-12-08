@@ -484,6 +484,12 @@ fn voice_intercom_wire_roundtrip_and_capabilities_missing_field_compat() {
             accepted: true,
             detail: None,
         },
+        ControlMessage::RequestInputElevation,
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::InputElevationRequired,
+            accepted: true,
+            detail: Some("被控端已运行于系统服务高权限模式".to_owned()),
+        },
     ];
     for msg in voice_messages {
         let encoded = encode_control_frame(&msg).expect("encode voice control frame");

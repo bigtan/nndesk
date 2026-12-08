@@ -112,7 +112,9 @@ fn try_claim_intercepted_events(
 }
 
 /// Windows `WH_KEYBOARD_LL` 低级键盘钩子回调：
-/// 必须极速返回，跳过 `nCode < 0`、注入事件（`LLKHF_INJECTED`）、非活跃状态与非本进程前台窗口。
+/// - 必须极速无阻塞返回，跳过 `nCode < 0`、非活跃捕获状态与非本进程前台窗口；
+/// - 双重防自环回过滤：同时拦截系统 `LLKHF_INJECTED` 标志与 NNDesk 自注入标记 `dwExtraInfo == 0x4E4E_4453`（`"NNDS"`），
+///   防止特定驱动/本机环回场景下自注入按键被钩子二次捕获造成死循环。
 unsafe extern "system" fn low_level_keyboard_proc(
     ncode: i32,
     wparam: WPARAM,
@@ -131,8 +133,11 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
     // SAFETY: 当 `ncode >= 0` 且 `lparam != 0` 时，Windows 保证 `lparam` 指向有效的 `KBDLLHOOKSTRUCT`。
     let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-    // 严禁拦截注入按键，彻底杜绝自环回（尤其是本机环回自测场景）。
-    if (kb.flags & LLKHF_INJECTED) != 0 || !is_foreground_window_in_current_process() {
+    // 双重防自环回：既检查 Win32 `LLKHF_INJECTED` 亦核对 NNDesk 注入特征码 `0x4E4E_4453`，且仅在本进程前台时接管。
+    if (kb.flags & LLKHF_INJECTED) != 0
+        || kb.dwExtraInfo == 0x4E4E_4453
+        || !is_foreground_window_in_current_process()
+    {
         return unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) };
     }
 
