@@ -133,9 +133,8 @@ fn spawn_serialized_voice_capture_start(
 }
 
 /// 判定一条被拒绝的 `InputElevationRequired` 回执是否代表真实键鼠 `SendInput / UIPI` 注入拦截：
-/// - 键鼠热路径被动上报的 `SendInput / UIPI` 阻断（含生产原文 `"管理员提权窗口"`，或无附加说明的底层阻断）必须点亮顶缘 `uac_warning` 横幅；
-/// - 主动请求启用系统服务被拒绝（如含 `"观看模式"` 或 `"系统服务"`）不误将非 UIPI 会话置为 `uac_warning = true`；
-/// - 约束：严禁排除 `"提权"` 子串，因 `win_sendinput_worker.rs` 真实生产 UIPI 错误包含 `"管理员提权窗口"`。
+/// 保留此兼容辅助函数以兼容旧版远端与单测；新版协议已将主动提权与服务托管切换拆分为
+/// `SystemControlKind::EnableHostService` / `HostServiceTakeover`，不再依赖脆弱的中文子串猜测。
 pub fn should_activate_uac_warning_for_rejection(detail: Option<&str>) -> bool {
     match detail.map(str::trim).filter(|s| !s.is_empty()) {
         None => true,
@@ -147,8 +146,7 @@ pub fn should_activate_uac_warning_for_rejection(detail: Option<&str>) -> bool {
     }
 }
 
-/// 判定一条已接受的 `InputElevationRequired` 回执是否代表被控端即将自重启切入 `NNDeskHostService` 服务托管态：
-/// 命中后主控端在旧非服务宿主退出断线时自动触发后台有界重连，实现一键提权 + 服务托管 + 自动重连闭环。
+/// 判定一条 `SystemControlAck` 是否代表被控端即将自重启切入 `NNDeskHostService` 服务托管态（兼容旧版文案回退与新版结构化枚举）。
 pub fn should_auto_reconnect_for_service_takeover(detail: Option<&str>) -> bool {
     detail.is_some_and(|text| text.contains("自动切换至服务托管"))
 }
@@ -226,15 +224,25 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     accepted,
                     detail,
                 } => {
-                    if action == nndesk_application::SystemControlKind::InputElevationRequired {
-                        if accepted {
-                            args.session.uac_warning.store(false, Ordering::Relaxed);
-                            if should_auto_reconnect_for_service_takeover(detail.as_deref()) {
-                                auto_reconnect_on_service_takeover = true;
+                    match action {
+                        nndesk_application::SystemControlKind::InputElevationRequired => {
+                            if accepted {
+                                args.session.uac_warning.store(false, Ordering::Relaxed);
+                                if should_auto_reconnect_for_service_takeover(detail.as_deref()) {
+                                    auto_reconnect_on_service_takeover = true;
+                                }
+                            } else if should_activate_uac_warning_for_rejection(detail.as_deref()) {
+                                args.session.uac_warning.store(true, Ordering::Relaxed);
                             }
-                        } else if should_activate_uac_warning_for_rejection(detail.as_deref()) {
-                            args.session.uac_warning.store(true, Ordering::Relaxed);
                         }
+                        nndesk_application::SystemControlKind::EnableHostService if accepted => {
+                            args.session.uac_warning.store(false, Ordering::Relaxed);
+                        }
+                        nndesk_application::SystemControlKind::HostServiceTakeover if accepted => {
+                            args.session.uac_warning.store(false, Ordering::Relaxed);
+                            auto_reconnect_on_service_takeover = true;
+                        }
+                        _ => {}
                     }
                     if action == nndesk_application::SystemControlKind::MuteHostAudio {
                         args.session.apply_host_mute_ack(accepted);
@@ -359,14 +367,26 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
             {
                 let is_uac = is_access_denied_or_uac_reason(&reason);
                 args.session.uac_warning.store(is_uac, Ordering::Relaxed);
-                *args
-                    .session
-                    .remote_failure
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = Some((closed_snap.generation, reason));
-                args.session.notify_all_session_windows();
-                if auto_reconnect_on_service_takeover {
-                    spawn_service_takeover_auto_reconnect(Arc::clone(&args.session));
+                if auto_reconnect_on_service_takeover
+                    && !args.session.closed_by_user.load(Ordering::Acquire)
+                {
+                    // 服务托管切换期间进入非破坏 `Reconnecting` 态保留最后一帧，不写入 `remote_failure` 闪现全屏大红框。
+                    args.session
+                        .service_takeover_reconnecting
+                        .store(true, Ordering::Release);
+                    args.session.notify_all_session_windows();
+                    spawn_service_takeover_auto_reconnect(
+                        Arc::clone(&args.session),
+                        closed_snap.generation,
+                    );
+                } else {
+                    *args
+                        .session
+                        .remote_failure
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) =
+                        Some((closed_snap.generation, reason));
+                    args.session.notify_all_session_windows();
                 }
             }
         }

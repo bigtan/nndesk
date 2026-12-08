@@ -43,6 +43,7 @@ use terminals::{open_or_focus_terminal_window, refresh_all_window_themes};
 use crate::{
     runtime::{DesktopRuntime, WindowCommand},
     session_bridge::{record_gui_thread, sync_system_cursor_visibility},
+    single_instance::SingleInstanceShutdownHandle,
     tray::{DesktopTray, TrayAction},
 };
 
@@ -78,7 +79,10 @@ pub(crate) struct WindowRegistry {
 }
 
 /// 启动原生 GPUI 事件循环，打开主控制台窗口并持续响应多窗口命令与托盘事件。
-pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
+pub fn run_native_windows(
+    desktop_runtime: Arc<DesktopRuntime>,
+    single_instance_shutdown: Option<SingleInstanceShutdownHandle>,
+) {
     record_gui_thread();
     let acceptance_mode = resolve_isolated_acceptance_mode();
     let loopback_host = if acceptance_mode.as_deref() == Some("session-loopback") {
@@ -129,6 +133,7 @@ pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
         let reg_for_loop = Rc::clone(&registry);
         let quit_for_loop = Rc::clone(&quitting);
         let tray_for_loop = tray.clone();
+        let si_shutdown_for_loop = single_instance_shutdown.clone();
         cx.spawn(async move |app| {
             loop {
                 app.background_executor()
@@ -139,6 +144,7 @@ pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
                         let rt = Arc::clone(&rt_for_windows);
                         let reg = Rc::clone(&reg_for_loop);
                         let quit_flag = Rc::clone(&quit_for_loop);
+                        let si_handle = si_shutdown_for_loop.clone();
                         app.update(|cx| match action {
                             TrayAction::ShowConsole => {
                                 cx.activate(true);
@@ -151,6 +157,9 @@ pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
                                 );
                             }
                             TrayAction::Quit => {
+                                if let Some(h) = &si_handle {
+                                    h.begin_shutdown();
+                                }
                                 quit_flag.set(true);
                                 cx.quit();
                             }
@@ -162,8 +171,17 @@ pub fn run_native_windows(desktop_runtime: Arc<DesktopRuntime>) {
                         let rt = Arc::clone(&rt_for_windows);
                         let reg = Rc::clone(&reg_for_loop);
                         let quit_flag = Rc::clone(&quit_for_loop);
+                        let si_handle = si_shutdown_for_loop.clone();
                         app.update(|cx| {
-                            handle_window_command(cmd, rt, &reg, &quit_flag, tray_active, cx)
+                            handle_window_command(
+                                cmd,
+                                rt,
+                                &reg,
+                                &quit_flag,
+                                tray_active,
+                                si_handle.as_ref(),
+                                cx,
+                            )
                         });
                     }
                 }
@@ -304,6 +322,7 @@ fn handle_window_command(
     registry: &Rc<RefCell<WindowRegistry>>,
     quitting: &Rc<Cell<bool>>,
     tray_active: bool,
+    single_instance_shutdown: Option<&SingleInstanceShutdownHandle>,
     cx: &mut App,
 ) {
     match cmd {
@@ -466,6 +485,9 @@ fn handle_window_command(
             }
         }
         WindowCommand::QuitApplication => {
+            if let Some(h) = single_instance_shutdown {
+                h.begin_shutdown();
+            }
             quitting.set(true);
             cx.quit();
         }

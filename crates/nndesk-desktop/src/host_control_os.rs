@@ -366,10 +366,29 @@ pub(crate) fn spawn_set_display_mode_op(
                 .await;
             }
             Err(reason) if is_physical_display_mode_mismatch(&reason) => {
+                // 若当前目标本身已是虚拟屏/超级屏，严禁触发 `make_primary: true` 覆盖式回退以免拆毁扩展虚拟屏或造成物理屏反复闪烁。
+                let target_is_virtual = ctx
+                    .orchestrator
+                    .displays()
+                    .into_iter()
+                    .find(|d| d.id == display_id)
+                    .is_some_and(|d| d.is_virtual);
+                if target_is_virtual {
+                    send_system_control_ack(
+                        &ctx.peer_ctrl,
+                        SystemControlKind::DisplayMode,
+                        false,
+                        Some(format!(
+                            "当前虚拟显示器暂不支持 {width}×{height}，请在虚拟屏支持的分辨率档位中选择"
+                        )),
+                    )
+                    .await;
+                    return;
+                }
                 let fallback_msg = ControlMessage::RequestVirtualDisplay {
                     width,
                     height,
-                    refresh_hz: refresh_hz.max(60),
+                    refresh_hz: if refresh_hz == 0 { 60 } else { refresh_hz },
                     make_primary: true,
                 };
                 if let Err(fallback_err) = attach_virtual_display_locked(
@@ -389,11 +408,18 @@ pub(crate) fn spawn_set_display_mode_op(
                         refresh_hz,
                         "物理屏不支持请求分辨率且自动回退独占超级屏不可用：{fallback_err}"
                     );
+                    let detail = if fallback_err.contains("正在使用虚拟屏")
+                        || fallback_err.contains("冲突")
+                    {
+                        fallback_err
+                    } else {
+                        PHYSICAL_DISPLAY_FALLBACK_USER_HINT.to_owned()
+                    };
                     send_system_control_ack(
                         &ctx.peer_ctrl,
                         SystemControlKind::DisplayMode,
                         false,
-                        Some(PHYSICAL_DISPLAY_FALLBACK_USER_HINT.to_owned()),
+                        Some(detail),
                     )
                     .await;
                 }

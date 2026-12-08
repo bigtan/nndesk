@@ -135,6 +135,12 @@ pub struct LiveViewerSession {
     pub(crate) last_rendered_image: Mutex<Option<Arc<gpui_pre::RenderImage>>>,
     pub(crate) last_rendered_frame: Mutex<Option<DecodedFrame>>,
     pub(crate) connect_cancel: Mutex<CancellationToken>,
+    /// 用户是否已显式关闭/销毁该会话：为 `true` 后彻底禁止后台服务切换自动重连再次建链（杜绝关窗后僵尸连接）。
+    pub(crate) closed_by_user: AtomicBool,
+    /// 后台服务托管自动重连单飞守卫，防止多个断线通知并发启动重复重连循环。
+    pub(crate) auto_reconnect_in_flight: AtomicBool,
+    /// 被控端正在切换高权限系统服务托管重连态：期间 `snapshot()` 映射为 `Reconnecting` 保留最后一帧而非全屏大红框失败卡。
+    pub(crate) service_takeover_reconnecting: AtomicBool,
     pub(crate) lifecycle_lock: AsyncMutex<()>,
     pub(crate) active_pipelines: AsyncMutex<Option<ActiveViewerPipelines>>,
 }
@@ -226,6 +232,9 @@ impl LiveViewerSession {
             last_rendered_image: Mutex::new(None),
             last_rendered_frame: Mutex::new(None),
             connect_cancel: Mutex::new(CancellationToken::new()),
+            closed_by_user: AtomicBool::new(false),
+            auto_reconnect_in_flight: AtomicBool::new(false),
+            service_takeover_reconnecting: AtomicBool::new(false),
             lifecycle_lock: AsyncMutex::new(()),
             active_pipelines: AsyncMutex::new(None),
         }))
@@ -430,16 +439,20 @@ impl LiveViewerSession {
             snap.profile.target_fps = neg.target_fps;
             snap.profile.audio_enabled = neg.audio_enabled;
         }
-        if snap.phase == SessionPhase::Closed
-            && let Some((failed_gen, reason)) = self
+        if snap.phase == SessionPhase::Closed {
+            if self.service_takeover_reconnecting.load(Ordering::Acquire) {
+                snap.phase = SessionPhase::Reconnecting { attempt: 1 };
+                snap.last_error = Some("被控端正在切换高权限系统服务，正在自动重连…".to_owned());
+            } else if let Some((failed_gen, reason)) = self
                 .remote_failure
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
-            && *failed_gen == snap.generation
-        {
-            snap.phase = SessionPhase::Failed;
-            snap.last_error = Some(reason.clone());
+                && *failed_gen == snap.generation
+            {
+                snap.phase = SessionPhase::Failed;
+                snap.last_error = Some(reason.clone());
+            }
         }
         snap
     }

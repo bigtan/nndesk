@@ -442,11 +442,13 @@ async fn desktop_host_set_display_mode_mismatch_falls_back_to_super_screen_or_cl
     h_a.teardown().await;
     assert!(!should_activate_uac_warning_for_rejection(Some("普通拒绝")));
 
-    // 场景 B：观看模式请求远程高权限接管时不弹 UAC、通过 poll_system_control_acks 回传中文拒绝详情且不误置 uac_warning
+    // 场景 B：观看模式请求远程高权限接管时不弹 UAC、通过 EnableHostService 回传中文拒绝详情且不误置 uac_warning
     let h_vo = DesktopLoopbackHarness::start(None, AccessMode::ViewOnly).await;
     assert!(!h_vo.viewer.uac_warning());
     h_vo.bridge.request_input_elevation().unwrap();
-    let elev_ack = h_vo.wait_for_ack(kind_elev).await;
+    let elev_ack = h_vo
+        .wait_for_ack(SystemControlKind::EnableHostService)
+        .await;
     assert!(!elev_ack.accepted);
     assert!(elev_ack.detail.unwrap_or_default().contains("观看模式"));
     assert!(!h_vo.viewer.uac_warning());

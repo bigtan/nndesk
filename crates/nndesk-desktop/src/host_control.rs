@@ -87,6 +87,7 @@ pub(crate) struct ControlRxArgs {
     pub cancel_ctrl: CancellationToken,
     pub voice_op_lock: Arc<AsyncMutex<()>>,
     pub input_uipi_blocked: Arc<AtomicBool>,
+    pub elevation_in_progress: Arc<AtomicBool>,
     pub window_cmd_tx: Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>,
 }
 
@@ -173,7 +174,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             runner_op_lock: AsyncMutex::new(()),
             voice_op_lock: args.voice_op_lock,
             input_uipi_blocked: args.input_uipi_blocked,
-            elevation_in_progress: Arc::new(AtomicBool::new(false)),
+            elevation_in_progress: args.elevation_in_progress,
             window_cmd_tx: args.window_cmd_tx,
         }
     }

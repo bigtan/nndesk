@@ -124,13 +124,20 @@ impl MouseMoveCoalescer {
         guard.pending_absolute = None;
     }
 
+    /// 清空尚未发出的相对位移累加器（用于退出锁鼠模式切回绝对坐标前，防止残留相对增量拉偏光标）。
+    pub fn clear_pending_relative(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.acc_dx = 0;
+        guard.acc_dy = 0;
+    }
+
     /// 非阻塞同步弹出下一条合并后的鼠标事件（无待发事件时返回 `None`，供消费循环与确定性单测直接调用）。
     pub fn try_pop(&self) -> Option<CoalescedMouseEvent> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.pop_next()
     }
 
-    /// 异步等待并取出下一条合并后的鼠标事件；当合并器已关闭且所有积存状态排空后返回 `None`。
+    /// 异步等待并取出下一条合并后的鼠标事件；调用 `close()` 清空积存状态后立即返回 `None`。
     ///
     /// 并发约束：在加锁检查状态前先调用 `notified.as_mut().enable()` 登记等待位，彻底消除 `close()` `notify_waiters()` 漏唤醒竞态。
     pub async fn recv(&self) -> Option<CoalescedMouseEvent> {

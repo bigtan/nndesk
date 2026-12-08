@@ -85,12 +85,16 @@ async fn finalize_elevation_success_flushes_ack_before_relaunch_and_skips_in_iso
         true,
         "静态回退说明".to_owned(),
         flush_delay,
-        move |detail| async move {
-            assert_eq!(detail, AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL);
-            ev_ack
-                .lock()
-                .expect("events lock")
-                .push(("ack_sent".to_owned(), Instant::now()));
+        move |kind, detail| {
+            let ev_ack = Arc::clone(&ev_ack);
+            async move {
+                assert_eq!(kind, SystemControlKind::HostServiceTakeover);
+                assert_eq!(detail, AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL);
+                ev_ack
+                    .lock()
+                    .expect("events lock")
+                    .push(("ack_sent".to_owned(), Instant::now()));
+            }
         },
         move || {
             ev_relaunch
@@ -116,19 +120,48 @@ async fn finalize_elevation_success_flushes_ack_before_relaunch_and_skips_in_iso
         "必须在发送回执并让步刷出 QUIC 帧后才触发自重启退出"
     );
 
-    // 2. 隔离或无窗口通道模式（can_auto_relaunch = false）：仅发送静态成功文案，严禁触发自重启
+    // 2. 隔离或无窗口通道模式（can_auto_relaunch = false）：仅发送 EnableHostService 静态成功文案，严禁触发自重启
     let fallback = "被控端后台系统服务已安装并启动".to_owned();
     let skipped = finalize_elevation_success_with(
         false,
         fallback.clone(),
         AUTO_SWITCH_QUIC_FLUSH_DELAY,
-        move |detail| async move {
-            assert_eq!(detail, fallback);
+        move |kind, detail| {
+            let fallback = fallback.clone();
+            async move {
+                assert_eq!(kind, SystemControlKind::EnableHostService);
+                assert_eq!(detail, fallback);
+            }
         },
         || panic!("隔离模式严禁触发自重启"),
     )
     .await;
     assert!(!skipped);
+
+    // 3. 生产模式但自重启调度失败（relaunch_fn 返回 false）：必须立即补发 EnableHostService 静态引导回执而非静默吞错
+    let failed_kinds: Arc<Mutex<Vec<SystemControlKind>>> = Arc::new(Mutex::new(Vec::new()));
+    let fk = Arc::clone(&failed_kinds);
+    let failed_relaunch = finalize_elevation_success_with(
+        true,
+        "请手动重启 nnDesk".to_owned(),
+        Duration::ZERO,
+        move |kind, _detail| {
+            let fk = Arc::clone(&fk);
+            async move {
+                fk.lock().expect("fk").push(kind);
+            }
+        },
+        || false,
+    )
+    .await;
+    assert!(!failed_relaunch);
+    assert_eq!(
+        *failed_kinds.lock().expect("fk"),
+        vec![
+            SystemControlKind::HostServiceTakeover,
+            SystemControlKind::EnableHostService
+        ]
+    );
 }
 
 /// 在共享 `IrohTransportEndpoint`（模拟同一持久化 `host_seed` 移交前后）构造被控端 `HostRuntimeService`。
@@ -245,21 +278,24 @@ async fn viewer_automatically_reconnects_when_elevated_host_restarts_into_servic
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // 模拟被控端确认 NNDeskHostService 已启动：通过 finalize_elevation_success_with 先发回执、刷出 QUIC 帧后再退出旧内嵌宿主
+    // 模拟被控端确认 NNDeskHostService 已启动：通过 finalize_elevation_success_with 先发结构化 HostServiceTakeover 回执再退出旧内嵌宿主
     let host_for_ack = Arc::clone(&host_svc_embedded);
     finalize_elevation_success_with(
         true,
         String::new(),
         Duration::from_millis(60),
-        |detail| async move {
-            let sent = host_for_ack
-                .broadcast_control_to_active_sessions(&ControlMessage::SystemControlAck {
-                    action: SystemControlKind::InputElevationRequired,
-                    accepted: true,
-                    detail: Some(detail),
-                })
-                .await;
-            assert_eq!(sent, 1);
+        move |kind, detail| {
+            let host_for_ack = Arc::clone(&host_for_ack);
+            async move {
+                let sent = host_for_ack
+                    .broadcast_control_to_active_sessions(&ControlMessage::SystemControlAck {
+                        action: kind,
+                        accepted: true,
+                        detail: Some(detail),
+                    })
+                    .await;
+                assert_eq!(sent, 1);
+            }
         },
         || win_tx.send(WindowCommand::QuitApplication).is_ok(),
     )
@@ -269,13 +305,13 @@ async fn viewer_automatically_reconnects_when_elevated_host_restarts_into_servic
         Ok(WindowCommand::QuitApplication)
     ));
 
-    // 主控端桥接队列必须收到自动切换成功回执
+    // 主控端桥接队列必须收到结构化 HostServiceTakeover 切换成功回执
     let ack_deadline = Instant::now() + Duration::from_secs(3);
     let received_ack = loop {
         if let Some(ack) = bridge
             .poll_system_control_acks()
             .into_iter()
-            .find(|a| a.action == SystemControlKind::InputElevationRequired)
+            .find(|a| a.action == SystemControlKind::HostServiceTakeover)
         {
             break ack;
         }
@@ -295,12 +331,18 @@ async fn viewer_automatically_reconnects_when_elevated_host_restarts_into_servic
         .await;
     host_svc_embedded.shutdown(sd).await.expect("stop embedded");
 
+    // 服务交接断线瞬间不得闪现 Failed 全屏大红框（应平稳过渡至 Reconnecting 或直接恢复 Streaming）
     let host_svc_service = start_loopback_host(&host_ep, &temp, secret, None);
 
     // 不调用任何手动 bridge.reconnect()，断言主控端自动完成重连并以更高 generation 恢复 Streaming！
     let reconnect_deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let snap = viewer.snapshot();
+        assert_ne!(
+            snap.phase,
+            SessionPhase::Failed,
+            "服务托管切换自动重连期间绝不得闪现全屏连接失败红框：{snap:?}"
+        );
         if snap.phase == SessionPhase::Streaming && snap.generation != initial_gen {
             break;
         }

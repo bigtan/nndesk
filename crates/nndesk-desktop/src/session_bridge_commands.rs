@@ -24,10 +24,11 @@ use super::{DesktopSessionBridge, ReliableInputQueueItem, os_state::HIDDEN_CURSO
 use crate::runtime::WindowCommand;
 
 impl SessionCommandBridge for DesktopSessionBridge {
-    /// 投递 Plane 0 可靠键鼠事件；若为 `MouseButton`，先清空尚未发出的陈旧绝对移动以防 Plane 1 旧位移覆盖权威点击坐标。
+    /// 投递 Plane 0 可靠键鼠事件：仅在携带权威点击坐标的 `MouseButton { pos: Some(..), .. }` 前清空陈旧待发绝对移动，
+    /// 避免覆盖滚轮或锁鼠无坐标点击前尚未发出的有效移动。
     fn send_reliable_input(&self, event: ReliableInputEvent) -> Result<(), String> {
         self.session.record_user_interaction();
-        if matches!(event, ReliableInputEvent::MouseButton { .. }) {
+        if matches!(event, ReliableInputEvent::MouseButton { pos: Some(_), .. }) {
             self.mouse_coalescer.clear_pending_absolute();
         }
         self.reliable_input_tx
@@ -453,7 +454,11 @@ impl SessionCommandBridge for DesktopSessionBridge {
             .update_state(canvas_active, capture_system_combos);
     }
 
+    /// 切换锁鼠模式：退出锁鼠时同步清空残留的相对位移累加器，防止切回绝对模式后光标被旧相对增量拉偏。
     fn set_pointer_lock_active(&self, active: bool) {
+        if !active {
+            self.mouse_coalescer.clear_pending_relative();
+        }
         self.pointer_lock.set_active(active);
     }
 

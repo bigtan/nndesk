@@ -347,7 +347,9 @@ impl SystemControlAckTracker {
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
-            SystemControlKind::InputElevationRequired => self.apply_input_elevation_ack(ack, false),
+            SystemControlKind::InputElevationRequired
+            | SystemControlKind::EnableHostService
+            | SystemControlKind::HostServiceTakeover => self.apply_input_elevation_ack(ack, false),
             SystemControlKind::PowerAction(power) => {
                 let action_label = match power {
                     RemotePowerAction::LockScreen => "远端锁屏",

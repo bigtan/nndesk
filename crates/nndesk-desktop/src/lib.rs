@@ -138,7 +138,10 @@ fn run_as_primary(layout: DataDirLayout, single_instance: Option<SingleInstanceG
         "NNDesk 桌面端组合根就绪，进入 GPUI 原生事件循环"
     );
 
-    windowing::run_native_windows(std::sync::Arc::clone(&desktop_runtime));
+    let shutdown_handle = single_instance
+        .as_ref()
+        .map(SingleInstanceGuard::shutdown_handle);
+    windowing::run_native_windows(std::sync::Arc::clone(&desktop_runtime), shutdown_handle);
 
     if let Some(guard) = &single_instance {
         guard.begin_shutdown();

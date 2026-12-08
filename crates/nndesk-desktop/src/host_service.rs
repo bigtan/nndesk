@@ -132,6 +132,7 @@ pub struct HostRuntimeService {
     pub(super) pre_handshake_hook: StdMutex<Option<PreHandshakeHook>>,
     pub(super) drop_target_resolver: StdMutex<Option<DropTargetDirResolver>>,
     pub(super) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
+    pub(super) elevation_in_progress: Arc<AtomicBool>,
     pub(super) window_cmd_tx:
         StdMutex<Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>>,
 }
@@ -157,6 +158,7 @@ impl HostRuntimeService {
             pre_handshake_hook: StdMutex::new(None),
             drop_target_resolver: StdMutex::new(None),
             preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
+            elevation_in_progress: Arc::new(AtomicBool::new(false)),
             window_cmd_tx: StdMutex::new(None),
         });
 
@@ -181,6 +183,7 @@ impl HostRuntimeService {
             pre_handshake_hook: StdMutex::new(None),
             drop_target_resolver: StdMutex::new(None),
             preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
+            elevation_in_progress: Arc::new(AtomicBool::new(false)),
             window_cmd_tx: StdMutex::new(None),
         })
     }
@@ -298,9 +301,12 @@ impl HostRuntimeService {
             &self.cancel,
             record.clone(),
             Arc::clone(&peer),
-            drop_target_resolver,
-            Arc::clone(&self.preferred_virtual_mic),
-            window_cmd_tx,
+            crate::host_pumps::SessionPumpHooks {
+                drop_target_resolver,
+                preferred_virtual_mic: Arc::clone(&self.preferred_virtual_mic),
+                elevation_in_progress: Arc::clone(&self.elevation_in_progress),
+                window_cmd_tx,
+            },
         )
         .await
         {

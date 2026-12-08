@@ -151,16 +151,28 @@ impl RunningHostSession {
     }
 }
 
+/// 单会话入站管线共享的桌面宿主回调与跨会话并发守卫参数包（避免超长参数列表并保持调用点自解释）。
+pub struct SessionPumpHooks {
+    pub drop_target_resolver: Option<DropTargetDirResolver>,
+    pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
+    pub elevation_in_progress: Arc<AtomicBool>,
+    pub window_cmd_tx: Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>,
+}
+
 /// 为通过鉴权的单个入站会话拉起受管任务（自动识别免视频流轻量 Plane 0+3 会话与全量多屏桌面会话）。
 pub async fn spawn_session_pumps(
     deps: &HostRuntimeDeps,
     parent_cancel: &CancellationToken,
     mut record: HostSessionRecord,
     peer: Arc<IrohPeerTransport>,
-    drop_target_resolver: Option<DropTargetDirResolver>,
-    preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
-    window_cmd_tx: Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>,
+    hooks: SessionPumpHooks,
 ) -> Result<RunningHostSession, AppError> {
+    let SessionPumpHooks {
+        drop_target_resolver,
+        preferred_virtual_mic,
+        elevation_in_progress,
+        window_cmd_tx,
+    } = hooks;
     let session_cancel = parent_cancel.child_token();
     let video_free = record.peer_capabilities.supported_codecs.is_empty();
     if !video_free && !deps.prefer_hardware_encoder {
@@ -375,6 +387,7 @@ pub async fn spawn_session_pumps(
         mic_player: Arc::clone(&mic_player),
         voice_op_lock: Arc::clone(&voice_op_lock),
         input_uipi_blocked: Arc::clone(&input_uipi_blocked),
+        elevation_in_progress,
         window_cmd_tx,
         peer_capabilities: record.peer_capabilities,
         session_id: record.session_id,

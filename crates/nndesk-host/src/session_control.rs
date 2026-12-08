@@ -272,12 +272,8 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             let mut inj = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
             let _ = inj.release_all_modifiers();
         }
-        restore_system_control_bounded(
-            Arc::clone(&ctx.system_control),
-            Arc::clone(&ctx.control_state),
-        )
-        .await;
-
+        // 必须先 `disconnect_session` 释放虚拟屏/超级屏并重新点亮物理显示器，再还原物理屏原始分辨率与 DPI，
+        // 避免超级屏停用物理屏期间 `ChangeDisplaySettingsExW` / CCD 还原失败导致原分辨率永久残留。
         let _ = ctx
             .orchestrator
             .disconnect_session(
@@ -286,6 +282,12 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
                 ShutdownDeadline::from_timeout(Duration::from_secs(2)),
             )
             .await;
+
+        restore_system_control_bounded(
+            Arc::clone(&ctx.system_control),
+            Arc::clone(&ctx.control_state),
+        )
+        .await;
     })
 }
 
@@ -310,7 +312,7 @@ fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemControlKind> {
         }
         ControlMessage::LaunchRemoteApp { .. } => Some(SystemControlKind::LaunchApp),
         ControlMessage::SetHardwareCodec { .. } => Some(SystemControlKind::HardwareCodec),
-        ControlMessage::RequestInputElevation => Some(SystemControlKind::InputElevationRequired),
+        ControlMessage::RequestInputElevation => Some(SystemControlKind::EnableHostService),
         _ => None,
     }
 }
@@ -531,13 +533,22 @@ fn dispatch_authorized_control_side_effects(
             );
         }
         ControlMessage::RequestInputElevation => {
-            ctx.input_uipi_blocked.store(false, Ordering::Release);
-            enqueue_system_control_ack(
-                &ctx.peer,
-                SystemControlKind::InputElevationRequired,
-                true,
-                Some("被控端已运行于系统服务高权限模式".to_owned()),
-            );
+            if ctx.granted_mode == AccessMode::FullControl {
+                ctx.input_uipi_blocked.store(false, Ordering::Release);
+                enqueue_system_control_ack(
+                    &ctx.peer,
+                    SystemControlKind::EnableHostService,
+                    true,
+                    Some("被控端已运行于系统服务高权限模式".to_owned()),
+                );
+            } else {
+                enqueue_system_control_ack(
+                    &ctx.peer,
+                    SystemControlKind::EnableHostService,
+                    false,
+                    Some("观看模式会话禁止请求启用被控端高权限系统服务".to_owned()),
+                );
+            }
         }
         _ => {}
     }

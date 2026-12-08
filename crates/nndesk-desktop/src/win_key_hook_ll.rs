@@ -133,9 +133,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
     // SAFETY: 当 `ncode >= 0` 且 `lparam != 0` 时，Windows 保证 `lparam` 指向有效的 `KBDLLHOOKSTRUCT`。
     let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-    // 双重防自环回：既检查 Win32 `LLKHF_INJECTED` 亦核对 NNDesk 注入特征码 `0x4E4E_4453`，且仅在本进程前台时接管。
+    // 双重防自环回：既检查 Win32 `LLKHF_INJECTED` 亦核对 NNDesk 注入特征码，且仅在本进程前台时接管。
     if (kb.flags & LLKHF_INJECTED) != 0
-        || kb.dwExtraInfo == 0x4E4E_4453
+        || kb.dwExtraInfo == nndesk_media::input::NNDESK_INJECTED_EXTRA_INFO
         || !is_foreground_window_in_current_process()
     {
         return unsafe { CallNextHookEx(std::ptr::null_mut(), ncode, wparam, lparam) };

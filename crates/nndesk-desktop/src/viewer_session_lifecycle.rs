@@ -88,11 +88,34 @@ impl ActiveViewerPipelines {
 }
 
 impl LiveViewerSession {
-    /// 准备建链取消令牌并在可抢占的前提下获取 `lifecycle_lock`，避免慢速打洞期间取消/关闭窗口被互斥锁卡死。
+    /// 准备建链取消令牌并在可抢占的前提下获取 `lifecycle_lock`：
+    /// 严禁在获取 `lifecycle_lock` 前覆盖旧 `connect_cancel` 令牌，防止冲掉并发 `disconnect_and_stop` 发出的用户关闭取消信号；
+    /// 持锁后复检 `closed_by_user`，杜绝窗口关闭后后台重连任务拉起僵尸连接。
     async fn prepare_cancellable_connect(
         &self,
         reset_token: bool,
     ) -> Result<(CancellationToken, tokio::sync::MutexGuard<'_, ()>), AppError> {
+        if self.closed_by_user.load(Ordering::Acquire) {
+            return Err(AppError::Transport("会话已关闭".to_owned()));
+        }
+        let existing_token = self
+            .connect_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let guard = tokio::select! {
+            biased;
+            _ = existing_token.cancelled() => {
+                if !reset_token || self.closed_by_user.load(Ordering::Acquire) {
+                    return Err(AppError::Transport("用户取消连接".to_owned()));
+                }
+                self.lifecycle_lock.lock().await
+            }
+            guard = self.lifecycle_lock.lock() => guard,
+        };
+        if self.closed_by_user.load(Ordering::Acquire) {
+            return Err(AppError::Transport("会话已关闭".to_owned()));
+        }
         let token = {
             let mut slot = self
                 .connect_cancel
@@ -100,14 +123,12 @@ impl LiveViewerSession {
                 .unwrap_or_else(|p| p.into_inner());
             if reset_token {
                 *slot = CancellationToken::new();
+            } else if slot.is_cancelled() {
+                return Err(AppError::Transport("用户取消连接".to_owned()));
             }
             slot.clone()
         };
-        tokio::select! {
-            biased;
-            _ = token.cancelled() => Err(AppError::Transport("用户取消连接".to_owned())),
-            guard = self.lifecycle_lock.lock() => Ok((token, guard)),
-        }
+        Ok((token, guard))
     }
 
     /// 执行真实 Iroh QUIC 建链、鉴权（含 6 位数字无人值守密码回退）、流协商并启动解码与四平面接收泵；
@@ -149,6 +170,8 @@ impl LiveViewerSession {
         deadline: ShutdownDeadline,
     ) -> Result<ViewerSessionSnapshot, AppError> {
         let (connect_token, _lifecycle_guard) = self.prepare_cancellable_connect(true).await?;
+        self.service_takeover_reconnecting
+            .store(false, Ordering::Release);
         self.clear_remote_failure();
         self.reset_host_mute_state();
         self.reset_voice_state();
@@ -265,6 +288,9 @@ impl LiveViewerSession {
         reason: &str,
         deadline: ShutdownDeadline,
     ) -> Result<ViewerSessionSnapshot, AppError> {
+        self.closed_by_user.store(true, Ordering::Release);
+        self.service_takeover_reconnecting
+            .store(false, Ordering::Release);
         self.connect_cancel
             .lock()
             .unwrap_or_else(|p| p.into_inner())

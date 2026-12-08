@@ -46,7 +46,7 @@ pub(super) fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemCont
         }
         ControlMessage::LaunchRemoteApp { .. } => Some(SystemControlKind::LaunchApp),
         ControlMessage::SetHardwareCodec { .. } => Some(SystemControlKind::HardwareCodec),
-        ControlMessage::RequestInputElevation => Some(SystemControlKind::InputElevationRequired),
+        ControlMessage::RequestInputElevation => Some(SystemControlKind::EnableHostService),
         _ => None,
     }
 }
@@ -270,7 +270,7 @@ pub(super) fn dispatch_authorized_side_effects(
             } else {
                 enqueue_system_control_ack(
                     &ctx.peer_ctrl,
-                    SystemControlKind::InputElevationRequired,
+                    SystemControlKind::EnableHostService,
                     false,
                     Some("观看模式会话禁止请求启用被控端高权限系统服务".to_owned()),
                 );

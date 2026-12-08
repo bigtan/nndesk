@@ -81,8 +81,12 @@ impl RemoteSessionView {
     /// - `DisplayMode` 与 `VirtualDisplay` 回执成功时提交目标模式至最新活跃屏，拒绝时立即精确回滚至切换前模式；
     /// - 收到 `displays_restored` 时重置分辨率模式至 `FollowRemote` 并标记待下一帧物理拓扑到达时刷新基线分辨率。
     pub fn apply_system_control_ack(&mut self, ack: SystemControlAck, cx: &mut Context<Self>) {
-        let outcome = if ack.action == nndesk_application::SystemControlKind::InputElevationRequired
-        {
+        let outcome = if matches!(
+            ack.action,
+            nndesk_application::SystemControlKind::InputElevationRequired
+                | nndesk_application::SystemControlKind::EnableHostService
+                | nndesk_application::SystemControlKind::HostServiceTakeover
+        ) {
             if ack.accepted {
                 self.uac_secure_desktop_warning = false;
                 self.uac_warning_dismissed = false;

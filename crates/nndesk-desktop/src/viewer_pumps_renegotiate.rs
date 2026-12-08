@@ -8,7 +8,7 @@ use std::{
 };
 
 use nndesk_application::{AppError, IdrReason, ShutdownDeadline, StreamNegotiation};
-use nndesk_domain::SessionPhase;
+use nndesk_domain::{SessionGeneration, SessionPhase};
 use nndesk_media::{
     DEFAULT_FRAME_POOL_MAX_BYTES, DecoderFactory, FrameBufferPool, ViewerMediaRunner,
 };
@@ -20,22 +20,59 @@ use crate::{
     viewer_session::LiveViewerSession,
 };
 
-/// 被控端回发“高权限系统服务已就绪，正在自动切换至服务托管并重连…”并主动退出旧宿主交接身份期间，
-/// 在独立后台任务中按递增退避有界自动重连（兼顾环回快速交接与生产 1.2s 延迟重启 + `AdoptAndSync` 管道移交窗口）。
+/// 后台服务托管自动重连单飞 RAII 守卫，确保退出或取消时必然归零。
+struct AutoReconnectFlightGuard(Arc<LiveViewerSession>);
+
+impl Drop for AutoReconnectFlightGuard {
+    /// 退出自动重连循环时释放单飞守卫并清除过渡重连态。
+    fn drop(&mut self) {
+        self.0
+            .auto_reconnect_in_flight
+            .store(false, Ordering::Release);
+        self.0
+            .service_takeover_reconnecting
+            .store(false, Ordering::Release);
+    }
+}
+
+/// 被控端回发 `HostServiceTakeover` 并主动退出旧宿主交接身份期间，
+/// 在独立后台任务中以单飞守卫和递增退避执行无破坏自动重连（保留最后一帧 + 顶缘重连条，绝不闪现大红框失败卡）。
 ///
 /// 设计原因、约束与取舍：
-/// - 必须在 `spawn_viewer_control_rx` 尾部以独立任务异步发起，避免在 `stop_active_pipelines` 等待旧接收协程句柄时自等待死锁；
-/// - 若用户已主动关闭窗口（`SessionPhase::Closed`）或连接已恢复推流（`SessionPhase::Streaming`），立即停止；
-/// - 若遇到明确鉴权失败（`AppError::AuthFailed`，如一次性临时验证码已轮换），立即停止重试并刷新界面提示。
-pub(super) fn spawn_service_takeover_auto_reconnect(session: Arc<LiveViewerSession>) {
+/// - 通过 `auto_reconnect_in_flight` 防止重复启动多个并发重连协程；
+/// - 若用户已关闭窗口（`closed_by_user`）或连接已处于活跃/手动建链中（`Streaming | ConnectingTransport | Authenticating | NegotiatingStream`），立即退让绝不强拆正常会话；
+/// - 若遇 `AppError::AuthFailed` 或 6 轮退避（共 ~10.4s）全部失败，才显式落回 `remote_failure` 并通知界面展示可操作重试。
+pub(super) fn spawn_service_takeover_auto_reconnect(
+    session: Arc<LiveViewerSession>,
+    failed_generation: SessionGeneration,
+) {
+    if session
+        .auto_reconnect_in_flight
+        .swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
     tokio::spawn(async move {
-        const RETRY_DELAYS_MS: [u64; 5] = [350, 1150, 1600, 2200, 2800];
+        let _guard = AutoReconnectFlightGuard(Arc::clone(&session));
+        const RETRY_DELAYS_MS: [u64; 6] = [400, 1000, 1500, 2000, 2500, 3000];
+        let mut last_err: Option<String> = None;
+
         for delay_ms in RETRY_DELAYS_MS {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            let phase = session.snapshot().phase;
-            if matches!(phase, SessionPhase::Closed | SessionPhase::Streaming) {
+            if session.closed_by_user.load(Ordering::Acquire) {
                 return;
             }
+            let raw_phase = session.orchestrator.snapshot().phase;
+            if matches!(
+                raw_phase,
+                SessionPhase::Streaming
+                    | SessionPhase::ConnectingTransport
+                    | SessionPhase::Authenticating
+                    | SessionPhase::NegotiatingStream
+            ) {
+                return;
+            }
+
             let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(6));
             match session
                 .reconnect_and_restart("被控端切换至高权限系统服务托管自动重连", deadline)
@@ -43,18 +80,52 @@ pub(super) fn spawn_service_takeover_auto_reconnect(session: Arc<LiveViewerSessi
             {
                 Ok(_) => {
                     info!("被控端切入高权限系统服务托管后主控端自动重连成功");
+                    session
+                        .service_takeover_reconnecting
+                        .store(false, Ordering::Release);
                     session.notify_all_session_windows();
                     return;
                 }
                 Err(AppError::AuthFailed(err)) => {
                     warn!("被控端切入系统服务后自动重连需重新鉴权：{err}");
-                    session.notify_all_session_windows();
-                    return;
+                    last_err = Some(format!(
+                        "被控端已切入高权限系统服务，请重新验证后重连：{err}"
+                    ));
+                    break;
                 }
-                Err(_) => {
+                Err(err) => {
+                    if session.closed_by_user.load(Ordering::Acquire) {
+                        return;
+                    }
+                    last_err = Some(err.to_string());
+                    // 单轮重试失败期间继续保持非破坏 `Reconnecting` 态等待下一轮退避。
+                    session
+                        .service_takeover_reconnecting
+                        .store(true, Ordering::Release);
                     session.notify_all_session_windows();
                 }
             }
+        }
+
+        if !session.closed_by_user.load(Ordering::Acquire)
+            && session.orchestrator.snapshot().phase == SessionPhase::Closed
+        {
+            session
+                .service_takeover_reconnecting
+                .store(false, Ordering::Release);
+            let final_gen = session
+                .orchestrator
+                .snapshot()
+                .generation
+                .max(failed_generation);
+            let reason = last_err.unwrap_or_else(|| {
+                "被控端切换高权限系统服务后自动重连超时，请点击重连重试".to_owned()
+            });
+            *session
+                .remote_failure
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some((final_gen, reason));
+            session.notify_all_session_windows();
         }
     });
 }

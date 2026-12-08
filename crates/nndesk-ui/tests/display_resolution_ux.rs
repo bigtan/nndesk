@@ -305,15 +305,26 @@ fn uipi_elevation_bridge_default_and_active_vs_passive_ack_feedback_work() {
     assert!(tracker.apply_ack(&prod_passive_ack).message.is_empty());
     assert!(tracker.apply_ack(&uipi_ack(true, None)).message.is_empty());
 
-    // 2. 用户主动点击「启用高权限控制」后的成功与取消回执给出清晰中文反馈
+    // 2. 用户主动点击「启用高权限控制」后的结构化 EnableHostService 成功与取消回执给出清晰中文反馈
     let active_ok = tracker.apply_input_elevation_ack(
-        &uipi_ack(true, Some("被控端已运行于系统服务高权限模式")),
+        &SystemControlAck {
+            action: SystemControlKind::EnableHostService,
+            accepted: true,
+            detail: Some("被控端已运行于系统服务高权限模式".to_owned()),
+        },
         true,
     );
     assert_eq!(active_ok.tone, BannerTone::Success);
     assert_eq!(active_ok.message, "被控端已运行于系统服务高权限模式");
 
-    let active_cancel = tracker.apply_input_elevation_ack(&uipi_ack(false, None), true);
+    let active_cancel = tracker.apply_input_elevation_ack(
+        &SystemControlAck {
+            action: SystemControlKind::EnableHostService,
+            accepted: false,
+            detail: None,
+        },
+        true,
+    );
     assert_eq!(active_cancel.tone, BannerTone::Error);
     assert!(active_cancel.message.contains("后台系统服务"));
 }
@@ -417,7 +428,7 @@ fn uipi_active_elevation_ignores_passive_mouse_probes_and_auto_resets_after_30s(
     let g1 = tracker.begin(t0);
     assert!(tracker.is_pending());
 
-    // 16ms 后鼠标滑过远端任务管理器触发真实生产全文被动 UIPI 阻断包（含“管理员提权窗口”）：严禁消费在途态、严禁弹红色报错
+    // 16ms 后鼠标滑过远端任务管理器触发真实生产全文被动 UIPI 阻断包，或短暂移出 1px 触发被动恢复包：均严禁消费在途态、严禁误报成功或失败
     let passive_probe = uipi_ack(false, Some(PROD_PASSIVE_UIPI_DETAIL));
     assert!(is_passive_uipi_block_probe(&passive_probe));
     assert!(tracker.consume_ack(&passive_probe).message.is_empty());
@@ -425,25 +436,39 @@ fn uipi_active_elevation_ignores_passive_mouse_probes_and_auto_resets_after_30s(
         tracker.is_pending(),
         "被动 UIPI 探测包绝不能清掉主动提权在途标志"
     );
+    let passive_recovery = uipi_ack(true, None);
+    assert!(tracker.consume_ack(&passive_recovery).message.is_empty());
+    assert!(
+        tracker.is_pending(),
+        "等待 UAC 期间鼠标短暂移出高权限窗口触发的被动 UIPI 恢复绝不能谎报提权成功"
+    );
 
-    // 远端用户点击取消 UAC 的主动回执：立即消费清除在途态并给出中文错误引导
-    let cancel_ack = uipi_ack(false, Some("远端用户取消了系统服务提权确认"));
+    // 远端用户点击取消 UAC 的结构化 EnableHostService 主动回执：立即消费清除在途态并给出中文错误引导
+    let cancel_ack = SystemControlAck {
+        action: SystemControlKind::EnableHostService,
+        accepted: false,
+        detail: Some("远端用户取消了系统服务提权确认".to_owned()),
+    };
     assert!(!is_passive_uipi_block_probe(&cancel_ack));
     let cancel_out = tracker.consume_ack(&cancel_ack);
     assert_eq!(cancel_out.tone, BannerTone::Error);
     assert!(cancel_out.message.contains("系统服务"));
     assert!(!tracker.is_pending());
 
-    // 再次点击发起第 2 轮请求：旧代次 g1 定时器不误清，29s 不提前超时，到达 30s 自动复位按钮
+    // 再次点击发起第 2 轮请求：旧代次 g1 定时器不误清，超时前 1s 不提前复位，到达 95s 自动复位按钮
     let g2 = tracker.begin(t0 + Duration::from_secs(5));
     assert!(
         tracker
-            .expire_generation(g1, t0 + Duration::from_secs(40))
+            .expire_generation(g1, t0 + Duration::from_secs(120))
             .is_none()
     );
     assert!(
         tracker
-            .expire_generation(g2, t0 + Duration::from_secs(34))
+            .expire_generation(
+                g2,
+                t0 + Duration::from_secs(5) + INPUT_ELEVATION_REQUEST_TIMEOUT
+                    - Duration::from_secs(1),
+            )
             .is_none()
     );
     let expired = tracker
@@ -451,7 +476,7 @@ fn uipi_active_elevation_ignores_passive_mouse_probes_and_auto_resets_after_30s(
             g2,
             t0 + Duration::from_secs(5) + INPUT_ELEVATION_REQUEST_TIMEOUT,
         )
-        .expect("must auto-reset at 30s timeout");
+        .expect("must auto-reset at aligned timeout");
     assert!(!tracker.is_pending() && expired.message.contains("超时"));
 }
 

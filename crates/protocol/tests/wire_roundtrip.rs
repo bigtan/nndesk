@@ -486,9 +486,14 @@ fn voice_intercom_wire_roundtrip_and_capabilities_missing_field_compat() {
         },
         ControlMessage::RequestInputElevation,
         ControlMessage::SystemControlAck {
-            action: SystemControlKind::InputElevationRequired,
+            action: SystemControlKind::EnableHostService,
             accepted: true,
             detail: Some("被控端已运行于系统服务高权限模式".to_owned()),
+        },
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::HostServiceTakeover,
+            accepted: true,
+            detail: Some("被控端高权限系统服务已就绪，正在自动切换至服务托管并重连…".to_owned()),
         },
     ];
     for msg in voice_messages {

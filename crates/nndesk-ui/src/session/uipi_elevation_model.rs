@@ -22,16 +22,16 @@ use crate::{
     },
 };
 
-/// 主动请求被控端启用后台系统服务的最长在途等待时长（30 秒，兼顾远端人工输入 UAC 凭据耗时）。
-pub const INPUT_ELEVATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// 主动请求被控端启用后台系统服务的最长在途等待时长（95 秒，与被控端 90 秒 UAC 确认上限及网络往返预算对齐）。
+pub const INPUT_ELEVATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(95);
 
 /// 判定一条 `SystemControlAck` 是否属于被控端键鼠注入热路径被动上报的 `SendInput / UIPI` 阻断探测包。
 ///
 /// 设计原因与约束：
-/// - 生产环境真实被动 UIPI 错误全文为 `"权限受限：SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面、系统截屏覆盖层或管理员提权窗口）"`，
-///   其中包含 `"管理员提权窗口"` 子串，因此严禁以 `!text.contains("提权")` 排除；
-/// - 只要包含 `"SendInput"` 或 `"UIPI"`，且不属于 `"系统服务"` 或 `"观看模式"` 主动提权回执，即判定为被动阻断探测包，
-///   仅用于点亮顶缘 UIPI 横幅，绝不消费主动提权在途标志、绝不弹出底部红色错误 Toast。
+/// - 新版协议已将主动提权与服务切换拆分为 `EnableHostService` / `HostServiceTakeover`，
+///   因此 `InputElevationRequired` 本身即代表被动 UIPI 状态通知（`accepted == false` 为阻断，`accepted == true` 为恢复）；
+/// - 保留对旧版远端主动拒绝文案（含 `"系统服务"` / `"观看模式"`）的兼容兜底；对 `detail: None` 与生产 UIPI 文案统一返回 `true`，
+///   与桌面端 `should_activate_uac_warning_for_rejection` 语义 100% 对齐。
 pub fn is_passive_uipi_block_probe(ack: &SystemControlAck) -> bool {
     if ack.action != SystemControlKind::InputElevationRequired || ack.accepted {
         return false;
@@ -42,16 +42,12 @@ pub fn is_passive_uipi_block_probe(ack: &SystemControlAck) -> bool {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     match detail {
-        None => false,
-        Some(text) => {
-            (text.contains("SendInput") || text.contains("UIPI"))
-                && !text.contains("系统服务")
-                && !text.contains("观看模式")
-        }
+        None => true,
+        Some(text) => !text.contains("系统服务") && !text.contains("观看模式"),
     }
 }
 
-/// 判定一条 `SystemControlAck` 是否属于无附带业务说明的被动 UIPI 恢复通知（如远端焦点移回普通窗口）。
+/// 判定一条 `SystemControlAck` 是否属于被动 UIPI 恢复通知（如远端焦点移回普通窗口）。
 pub fn is_passive_uipi_recovery_probe(ack: &SystemControlAck) -> bool {
     ack.action == SystemControlKind::InputElevationRequired
         && ack.accepted
@@ -92,11 +88,12 @@ impl InputElevationRequestTracker {
         self.pending_since = None;
     }
 
-    /// 消费一条 `InputElevationRequired` 回执：
-    /// - 若为被动 `SendInput / UIPI` 阻断探测包，保持 `pending_since` 原样不变并返回空消息静默；
-    /// - 否则取出并清除在途标志，委托 `evaluate_input_elevation_outcome` 生成中文成功或引导反馈。
+    /// 消费一条提权相关回执（`InputElevationRequired` / `EnableHostService` / `HostServiceTakeover`）：
+    /// - 被动 UIPI 阻断或被动 UIPI 恢复探测包（远端光标移出任务管理器 1px）均绝不消费主动提权在途标志，
+    ///   根治等待 UAC 确认期间提前误报“已启用高权限控制”的缺陷；
+    /// - 主动 `EnableHostService` / `HostServiceTakeover` 或旧版带明确业务文案的回执才消费在途标志并生成反馈。
     pub fn consume_ack(&mut self, ack: &SystemControlAck) -> AckOutcome {
-        if is_passive_uipi_block_probe(ack) {
+        if is_passive_uipi_block_probe(ack) || is_passive_uipi_recovery_probe(ack) {
             return AckOutcome::simple(BannerTone::Info, "");
         }
         let was_requested = self.pending_since.take().is_some();
@@ -137,17 +134,23 @@ pub fn evaluate_input_elevation_outcome(
     ack: &SystemControlAck,
     was_explicitly_requested: bool,
 ) -> AckOutcome {
-    if is_passive_uipi_block_probe(ack)
-        || (!was_explicitly_requested && is_passive_uipi_recovery_probe(ack))
-    {
+    if is_passive_uipi_block_probe(ack) || is_passive_uipi_recovery_probe(ack) {
         return AckOutcome::simple(BannerTone::Info, "");
     }
+    let _ = was_explicitly_requested;
 
     let custom_detail = ack
         .detail
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    if ack.action == SystemControlKind::HostServiceTakeover && ack.accepted {
+        return AckOutcome::simple(
+            BannerTone::Info,
+            custom_detail.unwrap_or("被控端高权限系统服务已就绪，正在自动切换至服务托管并重连…"),
+        );
+    }
 
     if ack.accepted {
         AckOutcome::simple(
@@ -178,7 +181,8 @@ impl RemoteSessionView {
     /// 设计原因与约束：
     /// - 当 `active` 从 `true` 恢复为 `false`（远端切回普通窗口或高权限系统服务已接管）时，必须同步将 `uac_warning_dismissed`
     ///   归零为 `false`，确保下次远端再次进入高权限窗口时提示横幅能重新触发；
-    /// - 若此前用户主动点击过「启用高权限控制」且宿主通过 `uac_warning = false` 反馈了提权恢复，立即给出清晰中文确认。
+    /// - 绝不在被动 `uac_warning = false` 边沿清空 `uipi_elevation` 在途状态或误报“已启用高权限控制”，
+    ///   主动提权结果只由结构化 `EnableHostService` / `HostServiceTakeover` 回执驱动。
     pub fn set_uac_secure_desktop_warning(&mut self, active: bool, cx: &mut Context<Self>) {
         let was_active = self.uac_secure_desktop_warning;
         if !active {
@@ -186,11 +190,6 @@ impl RemoteSessionView {
         }
         if was_active != active {
             self.uac_secure_desktop_warning = active;
-            if was_active && !active && self.uipi_elevation.is_pending() {
-                self.uipi_elevation.reset();
-                self.show_banner_note("被控端已启用系统服务高权限控制", cx);
-                return;
-            }
             cx.notify();
         }
     }

@@ -353,13 +353,13 @@ async fn headless_host_set_display_mode_auto_mounts_super_screen_and_handles_ele
     let (host, viewer_ep, transport) =
         start_headless_host_session(layout, Arc::clone(&vdd)).await?;
 
-    // 1. 验证 RequestInputElevation 即时返回高权限确认
+    // 1. 验证 RequestInputElevation 即时返回结构化 EnableHostService 高权限确认
     transport
         .send_control(&ControlMessage::RequestInputElevation)
         .await?;
     let elev_detail = recv_matching_control(&transport, Duration::from_secs(3), |msg| match msg {
         ControlMessage::SystemControlAck {
-            action: SystemControlKind::InputElevationRequired,
+            action: SystemControlKind::EnableHostService,
             accepted: true,
             detail,
         } => Some(detail.unwrap_or_default()),

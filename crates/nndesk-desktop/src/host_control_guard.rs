@@ -25,7 +25,8 @@ use crate::host_control_os::{
     spawn_virtual_display_op,
 };
 
-const CONTROL_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
+/// 断开会话时还原物理显示器分辨率/DPI 与系统音频/防窥保护的阻塞超时上限（3s，留足物理屏刚从超级屏点亮后切回原始分辨率与 DPI 的时间）。
+const CONTROL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 单会话系统安全与音频覆盖守卫：按原子脏标记追踪本会话实际改动过的状态，断开或退出时仅精准还原被本会话修改过的项目。
 #[derive(Clone)]

@@ -411,10 +411,29 @@ pub(crate) fn spawn_set_display_mode_op(
                 .await;
             }
             Err(reason) if reason.contains(PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE) => {
+                // 若目标显示器本身已是虚拟屏/超级屏，严禁触发 `make_primary: true` 覆盖式回退拆毁扩展虚拟屏。
+                let target_is_virtual = ctx
+                    .orchestrator
+                    .displays()
+                    .into_iter()
+                    .find(|d| d.id == display_id)
+                    .is_some_and(|d| d.is_virtual);
+                if target_is_virtual {
+                    send_system_control_ack(
+                        &ctx.peer,
+                        SystemControlKind::DisplayMode,
+                        false,
+                        Some(format!(
+                            "当前虚拟显示器暂不支持 {width}×{height}，请在虚拟屏支持的分辨率档位中选择"
+                        )),
+                    )
+                    .await;
+                    return;
+                }
                 let fallback_msg = ControlMessage::RequestVirtualDisplay {
                     width,
                     height,
-                    refresh_hz: refresh_hz.max(60),
+                    refresh_hz: if refresh_hz == 0 { 60 } else { refresh_hz },
                     make_primary: true,
                 };
                 if let Err(fallback_err) = attach_virtual_display_locked(
@@ -425,9 +444,20 @@ pub(crate) fn spawn_set_display_mode_op(
                 .await
                 {
                     warn!(session_id = %ctx.session_id, width, height, "自动回退独占超级屏不可用：{fallback_err}");
-                    let hint = Some(PHYSICAL_DISPLAY_FALLBACK_USER_HINT.to_owned());
-                    send_system_control_ack(&ctx.peer, SystemControlKind::DisplayMode, false, hint)
-                        .await;
+                    let detail = if fallback_err.contains("正在使用虚拟屏")
+                        || fallback_err.contains("冲突")
+                    {
+                        fallback_err
+                    } else {
+                        PHYSICAL_DISPLAY_FALLBACK_USER_HINT.to_owned()
+                    };
+                    send_system_control_ack(
+                        &ctx.peer,
+                        SystemControlKind::DisplayMode,
+                        false,
+                        Some(detail),
+                    )
+                    .await;
                 }
             }
             Err(reason) => {
@@ -443,6 +473,7 @@ pub(crate) fn spawn_set_display_mode_op(
     });
 }
 
+/// 异步执行系统 DPI 缩放修改并等待 Windows 完成通知落盘后刷新显示器拓扑广播。
 pub(crate) fn spawn_set_display_scale_op(
     ctx: Arc<ControlContext>,
     display_id: u16,
@@ -457,6 +488,7 @@ pub(crate) fn spawn_set_display_scale_op(
         .await
         {
             Ok(()) => {
+                tokio::time::sleep(Duration::from_millis(120)).await;
                 commit_physical_display_mutation(
                     &ctx,
                     display_id,

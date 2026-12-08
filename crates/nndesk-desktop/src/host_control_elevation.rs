@@ -95,52 +95,59 @@ where
 ///
 /// 设计原因、约束与取舍：
 /// - 生产环境（`can_auto_relaunch == true`，即 `!is_isolated_runtime()` 且持有 `window_cmd_tx`）确认
-///   `NNDeskHostService` 进入 `Running | StartPending` 后，必须**先发送** `AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL`
-///   回执并让步 `flush_delay`（300ms）刷出 QUIC 帧，随后再拉起延迟自重启并退出旧非服务宿主进程，从而把 `host_seed`
-///   平滑移交给系统服务并触发主控端自动重连；
-/// - 隔离测试环境或无窗口控制通道时仅回发静态成功文案，绝不误触发测试运行器自重启。
+///   `NNDeskHostService` 进入 `Running | StartPending` 后，先下发结构化 `HostServiceTakeover` 通知并让步 `flush_delay` 刷出 QUIC 帧，
+///   随后调度等待旧 PID 退出的自重启交接；若自重启调度失败则立即补发 `EnableHostService` 静态引导回执，绝不吞错让主控端干等；
+/// - 隔离测试环境或无窗口控制通道时仅回发 `EnableHostService` 静态成功文案，绝不误触发测试运行器自重启。
 pub async fn finalize_elevation_success_with<S, F, R>(
     can_auto_relaunch: bool,
     fallback_detail: String,
     flush_delay: Duration,
-    send_ack: S,
+    mut send_ack: S,
     relaunch_fn: R,
 ) -> bool
 where
-    S: FnOnce(String) -> F,
+    S: FnMut(SystemControlKind, String) -> F,
     F: Future<Output = ()>,
     R: FnOnce() -> bool,
 {
     if can_auto_relaunch {
-        send_ack(AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL.to_owned()).await;
+        send_ack(
+            SystemControlKind::HostServiceTakeover,
+            AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL.to_owned(),
+        )
+        .await;
         if !flush_delay.is_zero() {
             tokio::time::sleep(flush_delay).await;
         }
-        relaunch_fn()
+        if relaunch_fn() {
+            return true;
+        }
+        send_ack(SystemControlKind::EnableHostService, fallback_detail).await;
+        false
     } else {
-        send_ack(fallback_detail).await;
+        send_ack(SystemControlKind::EnableHostService, fallback_detail).await;
         false
     }
 }
 
-/// RAII 并发防重入守卫：确保被控端单会话同时最多只拉起一个 UAC 提权流程，任务结束或取消时自动归零。
+/// RAII 并发防重入守卫：移入 `spawn_blocking` 阻塞线程内部持有，确保 90s 等待超时不会提前释放单飞位而并发弹出第二个 UAC 窗。
 struct ElevationInProgressGuard(Arc<AtomicBool>);
 
 impl Drop for ElevationInProgressGuard {
-    /// 退出提权任务时释放进行中原子位，允许后续重试。
+    /// 阻塞安装/提权调用真正返回后释放进程级单飞原子位，允许后续重试。
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
 }
 
 /// 异步派发 `ControlMessage::RequestInputElevation`（仅限 `FullControl` 会话）：
-/// 在有界阻塞任务中检测 `NNDeskHostService` 状态并按需拉起受控 UAC 服务安装，完成后回发 `InputElevationRequired` 回执。
+/// 在有界阻塞任务中检测 `NNDeskHostService` 状态并按需拉起受控 UAC 服务安装，完成后回发结构化 `EnableHostService` 或 `HostServiceTakeover`。
 pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
     if ctx.elevation_in_progress.swap(true, Ordering::AcqRel) {
         tokio::spawn(async move {
             send_system_control_ack(
                 &ctx.peer_ctrl,
-                SystemControlKind::InputElevationRequired,
+                SystemControlKind::EnableHostService,
                 false,
                 Some(
                     "被控端正在等待启用高权限系统服务的管理员权限确认（UAC），请先在被控端完成确认"
@@ -154,8 +161,9 @@ pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
 
     let flag_guard = ElevationInProgressGuard(Arc::clone(&ctx.elevation_in_progress));
     tokio::spawn(async move {
-        let _hold = flag_guard;
-        let blocking = tokio::task::spawn_blocking(|| {
+        // 将单飞守卫移入阻塞线程内部：即使外部 90s 超时返回，只要被控端 UAC 弹窗尚未关闭就不会放行并发重复弹窗。
+        let blocking = tokio::task::spawn_blocking(move || {
+            let _hold = flag_guard;
             execute_input_elevation_with(
                 cfg!(windows),
                 || query_windows_service_status(NNDESK_SERVICE_NAME),
@@ -180,18 +188,15 @@ pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
                     .then(|| ctx.window_cmd_tx.clone())
                     .flatten();
                 let peer_ctrl = Arc::clone(&ctx.peer_ctrl);
-                finalize_elevation_success_with(
+                let _ = finalize_elevation_success_with(
                     relaunch_tx.is_some(),
                     fallback_detail,
                     AUTO_SWITCH_QUIC_FLUSH_DELAY,
-                    |detail| async move {
-                        send_system_control_ack(
-                            &peer_ctrl,
-                            SystemControlKind::InputElevationRequired,
-                            true,
-                            Some(detail),
-                        )
-                        .await;
+                    move |kind, detail| {
+                        let peer_ctrl = Arc::clone(&peer_ctrl);
+                        async move {
+                            send_system_control_ack(&peer_ctrl, kind, true, Some(detail)).await;
+                        }
                     },
                     move || {
                         relaunch_tx
@@ -205,7 +210,7 @@ pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
                 warn!(session_id = %ctx.session_id, "远程请求启用高权限系统服务未成功：{reason}");
                 send_system_control_ack(
                     &ctx.peer_ctrl,
-                    SystemControlKind::InputElevationRequired,
+                    SystemControlKind::EnableHostService,
                     false,
                     Some(reason),
                 )

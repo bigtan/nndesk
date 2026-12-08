@@ -93,7 +93,7 @@ pub(super) fn control_message_to_system_kind(
         }
         ControlMessage::LaunchRemoteApp { .. } => Some(SystemControlKind::LaunchApp),
         ControlMessage::SetHardwareCodec { .. } => Some(SystemControlKind::HardwareCodec),
-        ControlMessage::RequestInputElevation => Some(SystemControlKind::InputElevationRequired),
+        ControlMessage::RequestInputElevation => Some(SystemControlKind::EnableHostService),
         _ => None,
     }
 }

@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -27,12 +27,15 @@ struct HookSessionEntry {
     send_input: InputSender,
 }
 
-/// 进程级键盘钩子注册表与快速通路状态。
+/// 进程级键盘钩子注册表与快速通路状态（按独立窗口注册句柄 ID 索引，避免单连接多屏拆窗覆盖主窗口钩子）。
 struct HookRegistry {
-    sessions: HashMap<SessionId, HookSessionEntry>,
+    sessions: HashMap<u64, HookSessionEntry>,
     #[cfg(windows)]
     intercepted_down: HashMap<u32, u16>,
 }
+
+/// 全局单调递增的键盘钩子注册句柄 ID 生成器，确保同 `SessionId` 的主会话窗与拆出副屏窗独立注册、互不覆盖。
+static NEXT_HOOK_REGISTRATION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 全局注册表互斥锁（所有临界区仅做极短内存读写，绝不持锁调用外部回调或阻塞）。
 static REGISTRY: OnceLock<Mutex<HookRegistry>> = OnceLock::new();
@@ -86,9 +89,9 @@ fn dispatch_non_modifier_releases(sender: &InputSender, drained_keys: &[(u32, u1
     }
 }
 
-/// 远控会话持有的系统快捷键钩子句柄；Drop 时自动从全局注册表注销，防止悬空回调与远端卡键。
+/// 远控会话窗口持有的系统快捷键钩子句柄；Drop 时仅注销本窗口对应句柄，防止副屏关闭误删主窗钩子。
 pub struct KeyboardHookHandle {
-    session_id: SessionId,
+    registration_id: u64,
 }
 
 impl KeyboardHookHandle {
@@ -104,7 +107,7 @@ impl KeyboardHookHandle {
                 #[cfg(windows)]
                 let mut displaced_sender: Option<InputSender> = None;
                 for (&other_id, entry) in reg.sessions.iter_mut() {
-                    if other_id != self.session_id {
+                    if other_id != self.registration_id {
                         #[cfg(windows)]
                         if entry.canvas_active && entry.capture_system_combos {
                             displaced_sender = Some(Arc::clone(&entry.send_input));
@@ -126,7 +129,7 @@ impl KeyboardHookHandle {
             #[cfg(windows)]
             let mut self_sender: Option<InputSender> = None;
 
-            if let Some(entry) = reg.sessions.get_mut(&self.session_id) {
+            if let Some(entry) = reg.sessions.get_mut(&self.registration_id) {
                 #[cfg(windows)]
                 {
                     was_active = entry.canvas_active && entry.capture_system_combos;
@@ -163,7 +166,7 @@ impl Drop for KeyboardHookHandle {
         let mut pending_release: Option<(InputSender, Vec<(u32, u16)>)> = None;
 
         if let Ok(mut reg) = registry().lock() {
-            let removed = reg.sessions.remove(&self.session_id);
+            let removed = reg.sessions.remove(&self.registration_id);
             #[cfg(windows)]
             if let Some(entry) = removed
                 && entry.canvas_active
@@ -186,20 +189,22 @@ impl Drop for KeyboardHookHandle {
     }
 }
 
-/// 为指定远控会话注册系统组合键低级钩子回调；Windows 下首次调用懒启动专用消息泵线程。
+/// 为指定远控会话窗口注册独立的系统组合键低级钩子句柄；Windows 下首次调用懒启动专用消息泵线程。
 pub fn register_session_keyboard_hook(
     session_id: SessionId,
     send_input: Arc<dyn Fn(ReliableInputEvent) + Send + Sync>,
 ) -> KeyboardHookHandle {
+    let _ = session_id;
     #[cfg(windows)]
     ensure_windows_hook_thread();
 
     #[cfg(not(windows))]
     let _ = send_input;
 
+    let registration_id = NEXT_HOOK_REGISTRATION_ID.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut reg) = registry().lock() {
         reg.sessions.insert(
-            session_id,
+            registration_id,
             HookSessionEntry {
                 canvas_active: false,
                 capture_system_combos: false,
@@ -210,7 +215,7 @@ pub fn register_session_keyboard_hook(
         refresh_active_flag(&reg);
     }
 
-    KeyboardHookHandle { session_id }
+    KeyboardHookHandle { registration_id }
 }
 
 /// 纯函数判定指定虚拟键码与修饰键组合是否应由低级钩子拦截并映射为远端 HID Usage ID：

@@ -289,8 +289,12 @@ pub enum SystemControlKind {
     HardwareCodec,
     /// 切换被控端物理/默认扬声器语音对讲（与虚拟麦克风直通互斥）。
     VoiceIntercom,
-    /// 被控端键鼠注入遭遇系统 UIPI 提权拦截（`accepted == false`）或已恢复正常（`accepted == true`）。
+    /// 被控端键鼠注入遭遇系统 UIPI 提权拦截（`accepted == false`）或已恢复正常（`accepted == true`）的被动状态通知。
     InputElevationRequired,
+    /// 主动请求启用被控端高权限系统服务（`ControlMessage::RequestInputElevation`）的明确执行回执。
+    EnableHostService,
+    /// 被控端高权限系统服务已就绪、旧非服务桌面进程即将退出移交托管的显式通知（主控端据此进入无破坏自动重连）。
+    HostServiceTakeover,
 }
 
 /// Plane 0 可靠控制消息枚举，使用 4 字节大端长度前缀 + `postcard` 编码。
@@ -445,7 +449,8 @@ pub enum ControlMessage {
     SetVoiceIntercom {
         enabled: bool,
     },
-    /// 请求被控端安装或启用高权限系统服务以解除 UIPI / 安全桌面键鼠输入拦截（回执复用 `SystemControlKind::InputElevationRequired`）。
+    /// 请求被控端安装或启用高权限系统服务以解除 UIPI / 安全桌面键鼠输入拦截
+    /// （回执使用结构化 `SystemControlKind::EnableHostService` 或 `SystemControlKind::HostServiceTakeover`）。
     RequestInputElevation,
 }
 

@@ -55,6 +55,22 @@ pub enum SingleInstanceOutcome {
     AlreadyRunningUnreachable,
 }
 
+/// 可跨线程克隆的单实例退出前信号句柄，供 GPUI 事件循环在执行 `cx.quit()` 前抢先标记 `ShuttingDown`。
+#[derive(Clone, Debug)]
+pub struct SingleInstanceShutdownHandle(Arc<ListenerSharedState>);
+
+impl SingleInstanceShutdownHandle {
+    /// 立即将单实例 IPC 状态机切换至 `ShuttingDown`，确保自重启新进程自动等待旧实例退出而绝不误判“已唤醒”。
+    pub fn begin_shutdown(&self) {
+        let mut guard = self
+            .0
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = WakeupLifecycle::ShuttingDown;
+    }
+}
+
 /// 主实例生命周期 RAII 守卫：持有内核级单实例锁与本机唤醒监听线程。
 #[derive(Debug)]
 pub struct SingleInstanceGuard {
@@ -166,12 +182,12 @@ impl SingleInstanceGuard {
     /// 标记主实例已离开事件循环并进入优雅回收阶段：此后收到合法令牌探测时回复 `SHUTTING_DOWN`，
     /// 让刚点击重启的新进程自动等待旧实例彻底收尾后无缝接管，而非误判已激活并消失。
     pub fn begin_shutdown(&self) {
-        let mut guard = self
-            .state
-            .lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = WakeupLifecycle::ShuttingDown;
+        self.shutdown_handle().begin_shutdown();
+    }
+
+    /// 获取可传入窗口事件循环的轻量退出前信号句柄。
+    pub fn shutdown_handle(&self) -> SingleInstanceShutdownHandle {
+        SingleInstanceShutdownHandle(Arc::clone(&self.state))
     }
 
     /// 返回当前主实例本机唤醒监听端口（供诊断日志与集成测试校验）。

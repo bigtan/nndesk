@@ -280,6 +280,8 @@ pub(crate) fn schedule_self_relaunch_and_quit(
             .join("v1.0")
             .join("powershell.exe");
 
+        let current_pid = std::process::id().to_string();
+        // 显式等待旧 PID 退出后再以可执行文件所在目录为工作目录拉起新实例，彻底消除 1.2s 盲睡导致的单实例竞态双杀。
         match Command::new(&ps_exe)
             .args([
                 "-NoProfile",
@@ -287,8 +289,9 @@ pub(crate) fn schedule_self_relaunch_and_quit(
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                "Start-Sleep -Milliseconds 1200; Start-Process -FilePath $env:NNDESK_RELAUNCH_EXE",
+                "Wait-Process -Id ([int]$env:NNDESK_OLD_PID) -Timeout 12 -ErrorAction SilentlyContinue; $wd = Split-Path -Parent $env:NNDESK_RELAUNCH_EXE; Start-Process -FilePath $env:NNDESK_RELAUNCH_EXE -WorkingDirectory $wd",
             ])
+            .env("NNDESK_OLD_PID", &current_pid)
             .env("NNDESK_RELAUNCH_EXE", &exe_path)
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
             .stdin(Stdio::null())
