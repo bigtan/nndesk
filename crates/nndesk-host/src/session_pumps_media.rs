@@ -13,7 +13,7 @@ use std::{
 use nndesk_application::{
     AppError, CodecCapabilities,
     ports::{
-        media::{CursorInfo, EncodedFrame, EncoderConfig},
+        media::{CursorInfo, EncoderConfig},
         transport::PeerTransport,
     },
     resolve_h264_profile_hint,
@@ -34,7 +34,7 @@ use tracing::debug;
 #[cfg(windows)]
 use tracing::{info, warn};
 
-use super::SessionPumpDeps;
+use super::{SessionPumpDeps, subordinate::SubordinateDisplayMap};
 
 /// 在后台阻塞线程拉起无头被控端媒体运行器（Windows NVENC 零拷贝 -> MF 零拷贝 -> 标准编码工厂）。
 pub(crate) async fn start_host_media_runner(
@@ -126,10 +126,11 @@ pub(crate) async fn start_host_media_runner(
     .map_err(|err| AppError::Internal(format!("后台启动无头被控端媒体管线异常：{err}")))?
 }
 
-/// 为单个 `HostMediaRunner` 挂载编码帧与光标增量桥接任务。
+/// 为单个 `HostMediaRunner` 挂载零拷贝直连视频入队与光标增量桥接任务。
 pub(crate) fn spawn_runner_bridges(
     runner: &HostMediaRunner,
-    video_tx: mpsc::Sender<EncodedFrame>,
+    peer: Arc<IrohPeerTransport>,
+    subordinate_runners: SubordinateDisplayMap,
     cursor_tx: mpsc::Sender<CursorInfo>,
     bridge_cancel: CancellationToken,
 ) -> (JoinHandle<()>, JoinHandle<()>) {
@@ -140,7 +141,12 @@ pub(crate) fn spawn_runner_bridges(
         while !video_cancel.is_cancelled() {
             match encoded_rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(frame) => {
-                    if video_tx.blocking_send(frame).is_err() {
+                    if let Err(err) = subordinate_runners.send_sequenced_video_frame_owned(
+                        &peer,
+                        frame.header,
+                        frame.payload,
+                    ) {
+                        debug!("无头被控端视频发送流结束：{err}");
                         break;
                     }
                 }

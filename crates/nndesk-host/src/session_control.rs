@@ -22,7 +22,7 @@ use std::{
 use nndesk_application::{
     CodecCapabilities, ControlMessage, HostSessionOrchestrator, ShutdownDeadline,
     ports::{
-        media::{AudioPlayer, CursorInfo, EncodedFrame, EncoderConfig, InputInjector},
+        media::{AudioPlayer, CursorInfo, EncoderConfig, InputInjector},
         system::{ClipboardPort, HostPowerControlPort},
         transport::PeerTransport,
     },
@@ -73,7 +73,6 @@ pub(crate) struct ControlRxArgs {
     pub(crate) media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     pub(crate) subordinate_runners: SubordinateDisplayMap,
     pub(crate) runner_bridge_cancel: Arc<Mutex<CancellationToken>>,
-    pub(crate) video_tx: mpsc::Sender<EncodedFrame>,
     pub(crate) cursor_tx: mpsc::Sender<CursorInfo>,
     pub(crate) injector: Arc<Mutex<Box<dyn InputInjector>>>,
     pub(crate) abr: Arc<Mutex<AbrController>>,
@@ -107,7 +106,6 @@ pub(crate) struct ControlContext {
     pub(crate) media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     pub(crate) subordinate_runners: SubordinateDisplayMap,
     pub(crate) runner_bridge_cancel: Arc<Mutex<CancellationToken>>,
-    pub(crate) video_tx: mpsc::Sender<EncodedFrame>,
     pub(crate) cursor_tx: mpsc::Sender<CursorInfo>,
     pub(crate) injector: Arc<Mutex<Box<dyn InputInjector>>>,
     pub(crate) abr: Arc<Mutex<AbrController>>,
@@ -153,7 +151,6 @@ impl From<ControlRxArgs> for ControlContext {
             media_runner: args.media_runner,
             subordinate_runners: args.subordinate_runners,
             runner_bridge_cancel: args.runner_bridge_cancel,
-            video_tx: args.video_tx,
             cursor_tx: args.cursor_tx,
             injector: args.injector,
             abr: args.abr,

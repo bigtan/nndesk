@@ -289,10 +289,11 @@ pub async fn spawn_session_pumps(
     let mut tasks = Vec::new();
 
     if !video_free {
-        // 1. Plane 2 主屏视频帧发送泵。
-        let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(4);
+        // 1. Plane 2 主屏视频帧零拷贝直连入队泵（消除中间 mpsc(4) 隐藏缓冲与二次异步跳转）。
         let video_bridge_cancel = session_cancel.clone();
         let encoded_slot_bridge = Arc::clone(&encoded_rx_slot);
+        let peer_video = Arc::clone(&peer);
+        let seq_video = subordinate_runners.clone();
         tasks.push(tokio::task::spawn_blocking(move || {
             while !video_bridge_cancel.is_cancelled() {
                 let rx = encoded_slot_bridge
@@ -301,32 +302,18 @@ pub async fn spawn_session_pumps(
                     .clone();
                 match rx.recv_timeout(Duration::from_millis(25)) {
                     Ok(frame) => {
-                        if video_tx.blocking_send(frame).is_err() {
+                        if let Err(err) = seq_video.send_sequenced_video_frame_owned(
+                            &peer_video,
+                            frame.header,
+                            frame.payload,
+                        ) {
+                            debug!("被控端发送视频帧结束：{err}");
                             break;
                         }
                     }
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                         std::thread::sleep(Duration::from_millis(25));
-                    }
-                }
-            }
-        }));
-        let peer_video = Arc::clone(&peer);
-        let seq_video = subordinate_runners.clone();
-        let cancel_video = session_cancel.clone();
-        tasks.push(tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel_video.cancelled() => break,
-                    maybe_frame = video_rx.recv() => match maybe_frame {
-                        Some(frame) => {
-                            if let Err(err) = seq_video.send_sequenced_video_frame(&peer_video, frame.header, &frame.payload).await {
-                                debug!("被控端发送视频帧结束：{err}");
-                                break;
-                            }
-                        }
-                        None => break,
                     }
                 }
             }

@@ -483,7 +483,8 @@ async fn rebuild_media_runner(
         .clone();
     let _ = spawn_runner_bridges(
         &new_runner,
-        ctx.video_tx.clone(),
+        Arc::clone(&ctx.peer),
+        ctx.subordinate_runners.clone(),
         ctx.cursor_tx.clone(),
         new_bridge_cancel,
     );

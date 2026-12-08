@@ -38,7 +38,6 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
 
 use subordinate::{NoopInputInjector, SubordinateDisplayMap, spawn_datagram_rx_task};
 
@@ -261,9 +260,9 @@ pub async fn spawn_session_pumps(
         intra_refresh: true,
     };
 
-    let (video_tx, mut video_rx) = mpsc::channel(4);
     let (cursor_tx, mut cursor_rx) = mpsc::channel(16);
     let initial_bridge_cancel = session_cancel.child_token();
+    let subordinate_runners = SubordinateDisplayMap::new();
     let mut tasks = Vec::new();
 
     let (media_runner, injector) = if video_free {
@@ -295,7 +294,8 @@ pub async fn spawn_session_pumps(
         runner.request_idr();
         let (video_bridge, cursor_bridge) = spawn_runner_bridges(
             &runner,
-            video_tx.clone(),
+            Arc::clone(&peer),
+            subordinate_runners.clone(),
             cursor_tx.clone(),
             initial_bridge_cancel.clone(),
         );
@@ -305,7 +305,6 @@ pub async fn spawn_session_pumps(
         (Arc::new(Mutex::new(Some(runner))), inj)
     };
 
-    let subordinate_runners = SubordinateDisplayMap::new();
     if !video_free {
         let primary_idr = Arc::clone(&media_runner);
         let sub_idr = subordinate_runners.clone();
@@ -340,26 +339,6 @@ pub async fn spawn_session_pumps(
     let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
 
     if !video_free {
-        let peer_video = Arc::clone(&peer);
-        let seq_video = subordinate_runners.clone();
-        let cancel_video = session_cancel.clone();
-        tasks.push(tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel_video.cancelled() => break,
-                    maybe_frame = video_rx.recv() => match maybe_frame {
-                        Some(frame) => {
-                            if let Err(err) = seq_video.send_sequenced_video_frame(&peer_video, frame.header, &frame.payload).await {
-                                debug!("无头被控端视频发送流结束：{err}");
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }));
-
         let peer_cursor = Arc::clone(&peer);
         let cancel_cursor = session_cancel.clone();
         tasks.push(tokio::spawn(async move {
@@ -403,7 +382,6 @@ pub async fn spawn_session_pumps(
         media_runner: Arc::clone(&media_runner),
         subordinate_runners: subordinate_runners.clone(),
         runner_bridge_cancel,
-        video_tx,
         cursor_tx,
         injector: Arc::clone(&injector),
         abr: Arc::clone(&abr),

@@ -27,8 +27,9 @@ use crate::{
 
 const MAX_CONCURRENT_VIDEO_RECEIVERS: usize = 16;
 const MAX_BUFFERED_INCOMING_VIDEO_FRAMES: usize = 6;
-/// 跨流（如新旧 GoP 切换或旧版对端）轻微乱序到达时的最大重排宽限（20ms）。
-const INCOMING_REORDER_GRACE: Duration = Duration::from_millis(20);
+/// 跨流（如新旧 GoP 切换或旧版对端）轻微乱序到达时的最大重排宽限（8ms）：
+/// 同流 QUIC Uni-Stream 天然严格保序，新 GoP 首帧 IDR 直接绕过宽限，收紧至 8ms 可在保留跨流容忍的同时将缺口卡顿缩减 60%。
+const INCOMING_REORDER_GRACE: Duration = Duration::from_millis(8);
 
 /// 单条入站视频 GoP Uni-Stream 读取结束的显式分类结果。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

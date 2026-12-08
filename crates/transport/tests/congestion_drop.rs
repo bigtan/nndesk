@@ -641,3 +641,63 @@ async fn backward_idr_seq_resets_incoming_queue_cursor_for_subsequent_deltas()
     host_ep.shutdown(close_deadline).await?;
     Ok(())
 }
+
+/// 回归测试：验证 `IrohPeerTransport::try_enqueue_video_frame_owned` 零拷贝同步入队能无损送达常规帧与保活帧，
+/// 并精确计入 `sent_keepalive_frames`（不破坏 ABR 静态空闲感知）。
+#[tokio::test]
+async fn try_enqueue_video_frame_owned_delivers_zero_copy_and_tracks_keepalive()
+-> Result<(), Box<dyn std::error::Error>> {
+    let host_ep = IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?;
+    let viewer_ep = IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?;
+    let host_addr = host_ep.local_peer_address()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    let (viewer_res, host_res) = tokio::join!(
+        viewer_ep.connect_peer(host_addr, deadline),
+        host_ep.accept_peer()
+    );
+    let viewer = viewer_res?;
+    let host = host_res?;
+
+    let recv_task = tokio::spawn(async move {
+        let mut received = Vec::with_capacity(2);
+        for _ in 0..2 {
+            match tokio::time::timeout(Duration::from_secs(3), viewer.recv_video_frame()).await {
+                Ok(Ok(Some(frame))) => received.push(frame),
+                _ => break,
+            }
+        }
+        (viewer, received)
+    });
+
+    let idr_payload = vec![0xA5u8; 2048];
+    let idr_hdr = make_video_header(1, true, idr_payload.len());
+    host.try_enqueue_video_frame_owned(idr_hdr, idr_payload.clone(), false)?;
+
+    let ka_payload = vec![0x5Au8; 256];
+    let mut ka_hdr = make_video_header(2, false, ka_payload.len());
+    ka_hdr.flags |= FrameFlags::STILL_KEEPALIVE;
+    host.try_enqueue_video_frame_owned(ka_hdr, ka_payload.clone(), true)?;
+
+    let (viewer, received) = recv_task.await?;
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[0].header.frame_seq, 1);
+    assert_eq!(received[0].payload, idr_payload);
+    assert_eq!(received[1].header.frame_seq, 2);
+    assert_eq!(received[1].payload, ka_payload);
+
+    let metrics = host.video_queue_metrics();
+    assert_eq!(metrics.sent_frames, 2);
+    assert_eq!(metrics.sent_keepalive_frames, 1);
+    assert_eq!(metrics.regular_sent_frames(), 1);
+
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    viewer
+        .close("owned enqueue test done", close_deadline)
+        .await?;
+    host.close("owned enqueue test done", close_deadline)
+        .await?;
+    viewer_ep.shutdown(close_deadline).await?;
+    host_ep.shutdown(close_deadline).await?;
+    Ok(())
+}

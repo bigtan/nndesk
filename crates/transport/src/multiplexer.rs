@@ -284,13 +284,19 @@ impl IrohPeerTransport {
         &self.conn
     }
 
-    /// 内部共享入队实现（同时服务常规视频帧与静态保活脉冲帧）。
-    fn enqueue_video_frame(
+    /// 零拷贝同步入队一帧所有权视频载荷至 Plane 2 零积压发送队列并立即唤醒发送循环。
+    ///
+    /// 设计原因与约束：
+    /// - `VideoFrameBacklog` 仅需微秒级内存锁与 `Notify` 唤醒，无任何网络异步等待；
+    /// - 暴露所有权同步入口后，被控端采集/编码桥接线程可直接把 `Vec<u8>` 零拷贝移交为 `Bytes`，
+    ///   彻底消除中间 `tokio::sync::mpsc(4)` 隐藏 4 帧缓冲（最高 +67ms 排队延迟）与每帧 `copy_from_slice`。
+    pub fn try_enqueue_video_frame_owned(
         &self,
-        header: &VideoFrameHeader,
-        payload: &[u8],
+        header: VideoFrameHeader,
+        payload: impl Into<Bytes>,
         is_keepalive: bool,
     ) -> Result<(), AppError> {
+        let payload = payload.into();
         header.validate()?;
         if header.payload_len as usize != payload.len() {
             return Err(AppError::Protocol(ProtocolError::InvalidPayload {
@@ -308,8 +314,8 @@ impl IrohPeerTransport {
         }
 
         let frame = QueuedVideoFrame {
-            header: *header,
-            payload: Bytes::copy_from_slice(payload),
+            header,
+            payload,
             enqueued_at: Instant::now(),
         };
         let (evicted, should_preempt) = {
@@ -333,6 +339,16 @@ impl IrohPeerTransport {
         }
         self.video_notify.notify_one();
         Ok(())
+    }
+
+    /// 内部共享入队实现（同时服务常规视频帧与静态保活脉冲帧）。
+    fn enqueue_video_frame(
+        &self,
+        header: &VideoFrameHeader,
+        payload: &[u8],
+        is_keepalive: bool,
+    ) -> Result<(), AppError> {
+        self.try_enqueue_video_frame_owned(*header, Bytes::copy_from_slice(payload), is_keepalive)
     }
 }
 

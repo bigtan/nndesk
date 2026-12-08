@@ -73,14 +73,14 @@ struct SubordinateEntry {
 #[derive(Clone)]
 pub(crate) struct SubordinateDisplayMap {
     inner: Arc<Mutex<HashMap<u16, SubordinateEntry>>>,
-    wire_seq: Arc<tokio::sync::Mutex<u64>>,
+    wire_seq: Arc<Mutex<u64>>,
 }
 
 impl Default for SubordinateDisplayMap {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            wire_seq: Arc::new(tokio::sync::Mutex::new(1)),
+            wire_seq: Arc::new(Mutex::new(1)),
         }
     }
 }
@@ -110,16 +110,22 @@ impl SubordinateDisplayMap {
         Self::default()
     }
 
-    pub(crate) async fn send_sequenced_video_frame(
+    /// 为主屏与全部拆出副屏统一分配严格单调递增的连接级 `frame_seq` 并零拷贝同步入队，
+    /// 彻底消除中间 `mpsc(4)` 隐藏排队延迟、二次异步任务调度与载荷拷贝。
+    pub(crate) fn send_sequenced_video_frame_owned(
         &self,
         peer: &IrohPeerTransport,
         mut header: nndesk_protocol::VideoFrameHeader,
-        payload: &[u8],
+        payload: Vec<u8>,
     ) -> Result<(), AppError> {
-        let mut next_seq = self.wire_seq.lock().await;
+        let mut next_seq = self
+            .wire_seq
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         header.frame_seq = *next_seq;
         *next_seq = next_seq.saturating_add(1);
-        peer.send_video_frame(&header, payload).await
+        let is_keepalive = (header.flags & nndesk_protocol::FrameFlags::STILL_KEEPALIVE) != 0;
+        peer.try_enqueue_video_frame_owned(header, payload, is_keepalive)
     }
 
     pub(crate) fn request_idr_for(&self, display_id: u16) -> bool {
@@ -201,41 +207,27 @@ impl SubordinateDisplayMap {
 
         let sub_cancel = session_cancel.child_token();
         let rx = runner.encoded_receiver().clone();
-        let (video_tx, mut video_rx) = tokio::sync::mpsc::channel(4);
+        let peer_video = Arc::clone(peer);
+        let seq_sender = self.clone();
         let c_bridge = sub_cancel.clone();
         let bridge_task = tokio::task::spawn_blocking(move || {
             while !c_bridge.is_cancelled() {
                 match rx.recv_timeout(Duration::from_millis(25)) {
-                    Ok(frame) => {
-                        if video_tx.blocking_send(frame).is_err() {
+                    Ok(mut frame) => {
+                        frame.header.display_id = display_id;
+                        if seq_sender
+                            .send_sequenced_video_frame_owned(
+                                &peer_video,
+                                frame.header,
+                                frame.payload,
+                            )
+                            .is_err()
+                        {
                             break;
                         }
                     }
                     Err(err) if err.is_timeout() => {}
                     Err(_) => break,
-                }
-            }
-        });
-        let peer_video = Arc::clone(peer);
-        let seq_sender = self.clone();
-        let c_send = sub_cancel.clone();
-        let send_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = c_send.cancelled() => break,
-                    maybe_frame = video_rx.recv() => match maybe_frame {
-                        Some(mut frame) => {
-                            frame.header.display_id = display_id;
-                            if seq_sender
-                                .send_sequenced_video_frame(&peer_video, frame.header, &frame.payload)
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
                 }
             }
         });
@@ -250,7 +242,7 @@ impl SubordinateDisplayMap {
                     prefer_hw,
                     enc_cfg,
                     cancel: sub_cancel,
-                    tasks: vec![bridge_task, send_task],
+                    tasks: vec![bridge_task],
                 })
             } else {
                 guard.insert(
@@ -261,7 +253,7 @@ impl SubordinateDisplayMap {
                         prefer_hw,
                         enc_cfg,
                         cancel: sub_cancel,
-                        tasks: vec![bridge_task, send_task],
+                        tasks: vec![bridge_task],
                     },
                 );
                 None
