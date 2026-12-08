@@ -97,7 +97,8 @@ pub(super) fn try_acquire_os_lock(
             return Ok(Some(OsInstanceLock { _lock_file: file }));
         }
         let err = io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EAGAIN)) {
+        // Unix 上 `EWOULDBLOCK` 与 `EAGAIN` 常同值；直接使用标准库归一化的 `WouldBlock` 避免平台常量重复匹配告警。
+        if err.kind() == io::ErrorKind::WouldBlock {
             return Ok(None);
         }
         Err(err)
