@@ -1,13 +1,14 @@
 //! 桌面端跨平台单实例保护与已有窗口唤醒模块（`SingleInstanceGuard`）：
 //! - 以规范化数据目录 `DataDirLayout::root()` 的 `blake3` 摘要作为实例作用域键：同一用户同一配置目录严格单实例，
 //!   不同用户或显式设置 `NNDESK_CONFIG_ROOT` 的隔离验收/E2E 实例互不干扰；
-//! - 采用操作系统内核自动回收的排他锁（Windows `Local\` 命名互斥体 + `ERROR_ALREADY_EXISTS`；macOS/Linux `flock(LOCK_EX | LOCK_NB)`），
-//!   即便进程被强杀也绝不遗留僵尸锁；
-//! - 主实例立即绑定 `127.0.0.1:0` 并以 128-bit 随机令牌原子写入 `.ipc` 端点文件；重复启动的次实例先在 Windows 下调用
-//!   `AllowSetForegroundWindow(primary_pid)` 交接前台激活权，再凭令牌通知主实例前置控制台窗口后以退出码 `0` 退出；
-//! - 完整覆盖启动竞态（主实例尚未就绪时缓冲唤醒信号）与退出竞态（主实例优雅回收期间回复 `SHUTTING_DOWN`，次实例有界等待接管）。
+//! - 借助 `single_instance_lock` 持有操作系统内核自动回收排他锁（Windows `Local\` 互斥体 / Unix `flock`），防僵尸锁；
+//! - 主实例绑定 `127.0.0.1:0` 并以 128-bit 随机令牌原子落盘 `.ipc` 端点；次实例先校验并交接前台激活权，再唤醒已有主控制台；
+//! - 内部用显式 `WakeupLifecycle` 状态机（`Starting` -> `Ready` -> `ShuttingDown`）单锁保护，彻底消除启动/退出竞态及 Winsock TCP RST。
 //!
 //! @author kongweiguang
+
+#[path = "single_instance_lock.rs"]
+mod lock;
 
 use std::{
     fs,
@@ -26,11 +27,12 @@ use crossbeam_channel::Sender;
 use tracing::{info, warn};
 
 use crate::runtime::WindowCommand;
+use lock::{
+    OsInstanceLock, grant_foreground_activation_permission, open_private_write_file,
+    try_acquire_os_lock,
+};
 
 const IPC_FILE_NAME: &str = "nndesk-desktop.instance.ipc";
-#[cfg(unix)]
-const LOCK_FILE_NAME: &str = "nndesk-desktop.instance.lock";
-
 const CMD_FOCUS_PREFIX: &str = "FOCUS ";
 const REPLY_OK: &str = "OK";
 const REPLY_SHUTTING_DOWN: &str = "SHUTTING_DOWN";
@@ -61,21 +63,22 @@ pub struct SingleInstanceGuard {
     token: String,
     state: Arc<ListenerSharedState>,
     listener_thread: Option<JoinHandle<()>>,
-    // 必须位于结构体最末位（或在 Drop 中晚于监听线程与 `.ipc` 清理释放），确保退出交接无竞态。
+    // 必须位于结构体最末位（晚于监听线程与 `.ipc` 清理释放），确保退出交接无竞态。
     _os_lock: OsInstanceLock,
 }
 
 #[derive(Debug)]
 struct ListenerSharedState {
-    shutting_down: AtomicBool,
     stop: AtomicBool,
-    dispatch: Mutex<WakeupDispatchState>,
+    lifecycle: Mutex<WakeupLifecycle>,
 }
 
-#[derive(Debug, Default)]
-struct WakeupDispatchState {
-    sender: Option<Sender<WindowCommand>>,
-    pending_focus: bool,
+/// 唤醒投递的显式单向状态机：由同一把互斥锁保护，杜绝退出瞬间误把唤醒缓冲当成“启动中”。
+#[derive(Debug)]
+enum WakeupLifecycle {
+    Starting { pending_focus: bool },
+    Ready(Sender<WindowCommand>),
+    ShuttingDown,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -139,30 +142,36 @@ impl SingleInstanceGuard {
         let should_focus = {
             let mut guard = self
                 .state
-                .dispatch
+                .lifecycle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let pending = guard.pending_focus;
-            guard.pending_focus = false;
-            guard.sender = Some(sender.clone());
-            pending
+            match &*guard {
+                WakeupLifecycle::Starting { pending_focus } => {
+                    let pending = *pending_focus;
+                    *guard = WakeupLifecycle::Ready(sender.clone());
+                    pending
+                }
+                WakeupLifecycle::Ready(_) => {
+                    *guard = WakeupLifecycle::Ready(sender.clone());
+                    false
+                }
+                WakeupLifecycle::ShuttingDown => false,
+            }
         };
         if should_focus {
             let _ = sender.send(WindowCommand::FocusConsoleWindow);
         }
     }
 
-    /// 标记主实例已离开事件循环并进入优雅回收阶段：此后收到次实例探测时回复 `SHUTTING_DOWN`，
-    /// 让刚点击重启的用户新进程自动等待旧实例彻底收尾后无缝接管，而非误判已激活并消失。
+    /// 标记主实例已离开事件循环并进入优雅回收阶段：此后收到合法令牌探测时回复 `SHUTTING_DOWN`，
+    /// 让刚点击重启的新进程自动等待旧实例彻底收尾后无缝接管，而非误判已激活并消失。
     pub fn begin_shutdown(&self) {
-        self.state.shutting_down.store(true, Ordering::SeqCst);
         let mut guard = self
             .state
-            .dispatch
+            .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.sender = None;
-        guard.pending_focus = false;
+        *guard = WakeupLifecycle::ShuttingDown;
     }
 
     /// 返回当前主实例本机唤醒监听端口（供诊断日志与集成测试校验）。
@@ -183,9 +192,10 @@ impl SingleInstanceGuard {
         write_ipc_record_atomically(&ipc_path, &record)?;
 
         let state = Arc::new(ListenerSharedState {
-            shutting_down: AtomicBool::new(false),
             stop: AtomicBool::new(false),
-            dispatch: Mutex::new(WakeupDispatchState::default()),
+            lifecycle: Mutex::new(WakeupLifecycle::Starting {
+                pending_focus: false,
+            }),
         });
         let thread_state = Arc::clone(&state);
         let expected_token = token.clone();
@@ -208,7 +218,7 @@ impl SingleInstanceGuard {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        self.state.shutting_down.store(true, Ordering::SeqCst);
+        self.begin_shutdown();
         self.state.stop.store(true, Ordering::SeqCst);
 
         // 发起一次极短本地自连以立即唤醒阻塞中的 `TcpListener::accept()`，零轮询延迟回收线程。
@@ -295,28 +305,6 @@ fn write_ipc_record_atomically(ipc_path: &Path, record: &IpcEndpointRecord) -> i
     Ok(())
 }
 
-/// 以当前用户私密权限创建或截断文件（Unix 显式 `0o600` 防止同机其他用户读取唤醒令牌）。
-fn open_private_write_file(path: &Path) -> io::Result<fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-    }
-}
-
 /// 读取并严格解析 `.ipc` 端点记录（格式异常或端口为 0 时返回 `None`）。
 fn read_ipc_record(ipc_path: &Path) -> Option<IpcEndpointRecord> {
     let raw = fs::read_to_string(ipc_path).ok()?;
@@ -330,7 +318,7 @@ fn read_ipc_record(ipc_path: &Path) -> Option<IpcEndpointRecord> {
     Some(IpcEndpointRecord { pid, port, token })
 }
 
-/// 主实例唤醒监听循环：校验随机令牌后向 GPUI 主线程投递 `FocusConsoleWindow`（或缓冲至就绪）。
+/// 主实例唤醒监听循环：必须先读完并校验请求令牌再回复，避免 Winsock 在接收缓冲非空时关闭连接触发 TCP RST 冲掉 `SHUTTING_DOWN`。
 fn run_wakeup_listener(
     listener: TcpListener,
     expected_token: String,
@@ -353,12 +341,6 @@ fn run_wakeup_listener(
         let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
 
-        if state.shutting_down.load(Ordering::SeqCst) {
-            let _ = writeln!(stream, "{REPLY_SHUTTING_DOWN}");
-            let _ = stream.flush();
-            continue;
-        }
-
         let Some(line) = read_bounded_line(&stream) else {
             continue;
         };
@@ -370,28 +352,37 @@ fn run_wakeup_listener(
             continue;
         }
 
-        dispatch_focus_request(&state);
-        let _ = writeln!(stream, "{REPLY_OK}");
+        let reply = if dispatch_focus_request(&state) {
+            REPLY_OK
+        } else {
+            REPLY_SHUTTING_DOWN
+        };
+        let _ = writeln!(stream, "{reply}");
         let _ = stream.flush();
     }
 }
 
-/// 将唤醒请求投递至已绑定的 GPUI 窗口命令通道；若主实例仍在初始化阶段则置位缓冲标记。
-fn dispatch_focus_request(state: &ListenerSharedState) {
-    let sender = {
-        let mut guard = state
-            .dispatch
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(tx) = guard.sender.clone() {
-            Some(tx)
-        } else {
-            guard.pending_focus = true;
-            None
+/// 在单锁状态机内原子处理唤醒请求：返回 `true` 表示已投递或已缓冲，返回 `false` 表示主实例已进入退出阶段。
+fn dispatch_focus_request(state: &ListenerSharedState) -> bool {
+    let mut guard = state
+        .lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match &mut *guard {
+        WakeupLifecycle::Starting { pending_focus } => {
+            *pending_focus = true;
+            true
         }
-    };
-    if let Some(tx) = sender {
-        let _ = tx.send(WindowCommand::FocusConsoleWindow);
+        WakeupLifecycle::Ready(tx) => {
+            if tx.send(WindowCommand::FocusConsoleWindow).is_ok() {
+                true
+            } else {
+                // 若 GPUI 接收端已先于 `begin_shutdown()` 销毁，自动收敛至 `ShuttingDown`，绝不谎报 `OK`。
+                *guard = WakeupLifecycle::ShuttingDown;
+                false
+            }
+        }
+        WakeupLifecycle::ShuttingDown => false,
     }
 }
 
@@ -448,109 +439,4 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-/// Windows 平台将当前新启动进程的前台激活权显式授予已有主实例 PID；非 Windows 为空操作。
-fn grant_foreground_activation_permission(primary_pid: u32) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
-        // SAFETY: `AllowSetForegroundWindow` 仅向指定 PID 授予一次性前台切换许可，无内存安全风险。
-        let _ = unsafe { AllowSetForegroundWindow(primary_pid) };
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = primary_pid;
-    }
-}
-
-/// 平台内核级排他锁 RAII 句柄（进程异常崩溃时由操作系统内核自动回收）。
-#[derive(Debug)]
-struct OsInstanceLock {
-    #[cfg(windows)]
-    mutex_handle: isize,
-    #[cfg(unix)]
-    _lock_file: fs::File,
-}
-
-#[cfg(windows)]
-impl Drop for OsInstanceLock {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-        if self.mutex_handle != 0 {
-            // SAFETY: `mutex_handle` 由 `CreateMutexW` 成功创建且归本守卫独占，在 Drop 时精确关闭一次。
-            unsafe {
-                let _ = CloseHandle(self.mutex_handle as HANDLE);
-            }
-            self.mutex_handle = 0;
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for OsInstanceLock {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd as _;
-        // SAFETY: `_lock_file` 持有有效文件描述符，释放 flock 失败亦会在随后 close fd 时由内核自动解除。
-        unsafe {
-            let _ = libc::flock(self._lock_file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-/// 尝试以非阻塞方式获取平台内核级单实例排他锁：已由其他实例持有时返回 `Ok(None)`。
-fn try_acquire_os_lock(data_root: &Path, scope_key: &str) -> io::Result<Option<OsInstanceLock>> {
-    #[cfg(windows)]
-    {
-        let _ = data_root;
-        use windows_sys::Win32::{
-            Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
-            System::Threading::CreateMutexW,
-        };
-
-        let mutex_name = format!(r"Local\nnDesk_SingleInstance_{scope_key}");
-        let wide: Vec<u16> = mutex_name
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-
-        // SAFETY: `wide` 为 NUL 结尾只读 UTF-16 字符串；紧随 `CreateMutexW` 立即检查 `GetLastError`。
-        let (handle, last_err) = unsafe {
-            let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
-            let err = GetLastError();
-            (handle, err)
-        };
-        if handle.is_null() {
-            return Err(io::Error::from_raw_os_error(last_err as i32));
-        }
-        if last_err == ERROR_ALREADY_EXISTS {
-            // SAFETY: 互斥体已由主实例创建，当前次实例必须立即关闭冗余句柄以免延长锁存活期。
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            return Ok(None);
-        }
-        Ok(Some(OsInstanceLock {
-            mutex_handle: handle as isize,
-        }))
-    }
-
-    #[cfg(unix)]
-    {
-        let _ = scope_key;
-        use std::os::unix::io::AsRawFd as _;
-
-        let lock_path = data_root.join(LOCK_FILE_NAME);
-        let file = open_private_write_file(&lock_path)?;
-        // SAFETY: `file` 为刚打开的有效文件描述符，非阻塞排他锁不会阻塞主线程。
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Ok(Some(OsInstanceLock { _lock_file: file }));
-        }
-        let err = io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EAGAIN)) {
-            return Ok(None);
-        }
-        Err(err)
-    }
 }

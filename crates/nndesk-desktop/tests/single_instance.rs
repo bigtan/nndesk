@@ -217,6 +217,95 @@ fn forged_token_over_loopback_is_rejected_without_focusing_window() {
 }
 
 #[test]
+fn dropped_window_receiver_auto_transitions_to_shutting_down_and_hands_off_cleanly() {
+    let dir = TempDir::new().expect("创建临时数据目录");
+    let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir.path(),
+        Duration::from_secs(2),
+    )
+    .expect("首次获取单实例锁")
+    {
+        SingleInstanceOutcome::Primary(guard) => guard,
+        other => panic!("首次启动必须成为 Primary，实际得到：{other:?}"),
+    };
+
+    let (tx, rx) = unbounded();
+    primary.attach_window_command_sender(tx);
+    // 模拟 GPUI 事件循环已退出销毁接收端，但主线程尚未执行到 `begin_shutdown()` 的临界窗口。
+    drop(rx);
+
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(180));
+        drop(primary);
+    });
+
+    let relaunched =
+        SingleInstanceGuard::acquire_or_activate_with_timeout(dir.path(), Duration::from_secs(3))
+            .expect("临界退出窗口内的二次启动探测不应失败");
+    releaser.join().expect("旧实例释放线程应正常结束");
+
+    assert!(
+        matches!(relaunched, SingleInstanceOutcome::Primary(_)),
+        "接收端已销毁时绝不能误报 ActivatedExisting，而应等待旧实例退出后成为 Primary，实际：{relaunched:?}"
+    );
+}
+
+#[test]
+fn shutting_down_primary_reads_authenticated_request_and_replies_without_reset() {
+    let dir = TempDir::new().expect("创建临时数据目录");
+    let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir.path(),
+        Duration::from_secs(2),
+    )
+    .expect("获取主实例锁")
+    {
+        SingleInstanceOutcome::Primary(guard) => guard,
+        other => panic!("首次启动必须成为 Primary，实际得到：{other:?}"),
+    };
+
+    let ipc_raw =
+        fs::read_to_string(dir.path().join("nndesk-desktop.instance.ipc")).expect("读取 .ipc");
+    let token = ipc_raw
+        .split_whitespace()
+        .nth(2)
+        .expect("解析唤醒令牌")
+        .to_owned();
+
+    primary.begin_shutdown();
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), primary.listen_port());
+
+    // 1. 合法令牌应完整收到 `SHUTTING_DOWN`（不会因未读完输入而触发 Winsock TCP RST）。
+    let mut authed =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(1)).expect("连接监听端口");
+    authed
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("设置读超时");
+    writeln!(authed, "FOCUS {token}").expect("发送合法令牌");
+    authed.flush().expect("刷新写缓冲");
+    let mut reply = String::new();
+    BufReader::new(&authed)
+        .read_line(&mut reply)
+        .expect("合法令牌必须收到 SHUTTING_DOWN 而非连接重置");
+    assert_eq!(reply.trim(), "SHUTTING_DOWN");
+
+    // 2. 伪造令牌即使在退出阶段也不得泄露状态。
+    let mut forged =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(1)).expect("连接监听端口");
+    forged
+        .set_read_timeout(Some(Duration::from_millis(400)))
+        .expect("设置读超时");
+    writeln!(forged, "FOCUS 11111111111111111111111111111111").expect("发送伪造令牌");
+    forged.flush().expect("刷新写缓冲");
+    let mut forged_reply = String::new();
+    let _ = BufReader::new(&forged).read_line(&mut forged_reply);
+    assert!(
+        forged_reply.trim().is_empty(),
+        "伪造令牌在退出期也不得获得任何状态响应，实际：{forged_reply:?}"
+    );
+}
+
+#[test]
 fn scope_key_is_stable_and_normalizes_trailing_separators() {
     let dir = TempDir::new().expect("创建临时目录");
     let base = dir.path();

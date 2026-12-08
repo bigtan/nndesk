@@ -271,12 +271,15 @@ fn focus_or_reopen_console_window(
     if let Some((handle, weak_console)) = entry {
         let restored = handle.update(cx, |_, window, cx| {
             let was_hidden = crate::win_window_ops::restore_console_window_from_tray(window);
-            window.activate_window();
+            if !was_hidden {
+                window.activate_window();
+            }
             let _ = weak_console.update(cx, |view, cx| view.refresh_snapshots(cx));
             was_hidden
         });
         if let Ok(was_hidden) = restored {
             if was_hidden {
+                // 等待异步 `SW_SHOW` / `SW_RESTORE` 落地后再激活一次，避免窗口尚未可见时落空并减少 GPUI 冗余合成 Alt 键。
                 cx.spawn(async move |app| {
                     app.background_executor()
                         .timer(Duration::from_millis(20))
@@ -369,8 +372,7 @@ fn handle_window_command(
             );
             let entry = registry.borrow().console.clone();
             if let Some((handle, weak_console)) = entry {
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.activate_window();
+                let _ = handle.update(cx, |_, _, cx| {
                     let _ = weak_console.update(cx, |view, cx| view.open_keyboard_settings_tab(cx));
                 });
             }
@@ -411,8 +413,7 @@ fn handle_window_command(
             );
             let entry = registry.borrow().console.clone();
             if let Some((handle, weak_console)) = entry {
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.activate_window();
+                let _ = handle.update(cx, |_, _, cx| {
                     let _ = weak_console
                         .update(cx, |view, cx| view.open_file_drawer_for(device_id, cx));
                 });
@@ -429,8 +430,7 @@ fn handle_window_command(
             );
             let entry = registry.borrow().console.clone();
             if let Some((handle, weak_console)) = entry {
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.activate_window();
+                let _ = handle.update(cx, |_, _, cx| {
                     let _ = weak_console.update(cx, |view, cx| {
                         view.open_port_forward_drawer_for(device_id, cx);
                     });
@@ -460,8 +460,7 @@ fn handle_window_command(
             );
             let entry = registry.borrow().console.clone();
             if let Some((handle, weak_console)) = entry {
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.activate_window();
+                let _ = handle.update(cx, |_, _, cx| {
                     let _ = weak_console.update(cx, |view, cx| view.open_being_controlled_view(cx));
                 });
             }
