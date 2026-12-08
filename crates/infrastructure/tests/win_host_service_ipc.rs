@@ -2,13 +2,9 @@
 //!
 //! @author kongweiguang
 
-use std::time::Duration;
-
-use nndesk_domain::{AccessMode, DeviceOs, EndpointIdentity, SessionId};
 use nndesk_infrastructure::{
-    HOST_CONTROL_PIPE_SDDL, HostAssistAuthModeDto, HostIncomingControllerDto,
-    HostServiceAdoptPayload, HostServiceConfigPatch, HostServiceRequest, HostServiceResponse,
-    HostServiceSnapshot, MAX_HOST_CONTROL_IPC_FRAME_BYTES, decode_host_ipc_frame,
+    HOST_CONTROL_PIPE_SDDL, HostAssistAuthModeDto, HostServiceAdoptPayload, HostServiceConfigPatch,
+    HostServiceRequest, MAX_HOST_CONTROL_IPC_FRAME_BYTES, decode_host_ipc_frame,
     decode_host_secret_b64, encode_host_ipc_frame, encode_host_secret_b64,
 };
 
@@ -44,7 +40,11 @@ fn host_ipc_frame_roundtrip_and_length_guards() {
 #[cfg(windows)]
 #[tokio::test]
 async fn host_control_named_pipe_roundtrip_succeeds_with_self_client_verification() {
+    use std::time::Duration;
+
+    use nndesk_domain::{AccessMode, DeviceOs, EndpointIdentity, SessionId};
     use nndesk_infrastructure::{
+        HostIncomingControllerDto, HostServiceResponse, HostServiceSnapshot,
         create_host_control_pipe_server, read_host_ipc_frame, send_host_control_request,
         verify_host_control_pipe_client, write_host_ipc_frame,
     };

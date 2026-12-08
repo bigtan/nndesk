@@ -9,8 +9,7 @@ use nndesk_application::ports::transport::TransportEndpoint;
 use nndesk_desktop::service_host_client::ServiceHostClient;
 use nndesk_domain::{AccessMode, DeviceOs, EndpointIdentity, SessionId};
 use nndesk_infrastructure::{
-    HostIncomingControllerDto, HostServiceConfigPatch, HostServiceRequest, HostServiceResponse,
-    HostServiceSnapshot, endpoint_id_from_ed25519_seed,
+    HostIncomingControllerDto, HostServiceSnapshot, endpoint_id_from_ed25519_seed,
 };
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint};
 
@@ -81,6 +80,7 @@ async fn service_host_client_optimistic_disconnect_and_snapshot_accessors() {
 #[tokio::test]
 async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_over_named_pipe() {
     use nndesk_infrastructure::{
+        HostServiceConfigPatch, HostServiceRequest, HostServiceResponse,
         create_host_control_pipe_server, read_host_ipc_frame, verify_host_control_pipe_client,
         write_host_ipc_frame,
     };

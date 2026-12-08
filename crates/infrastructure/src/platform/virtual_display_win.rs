@@ -27,13 +27,12 @@ use windows::{
 #[cfg(windows)]
 use crate::platform::virtual_display::{
     DisplayModeCandidate, DisplayTopologyEntry, classify_virtual_driver, format_disp_change_error,
-    select_best_display_mode,
+    pick_plugged_virtual_adapter, select_best_display_mode,
 };
 use crate::{
     error::InfraError,
     platform::virtual_display::{
-        DisplayAdapterInfo, DisplayTopologySnapshot, pick_plugged_virtual_adapter,
-        rank_usable_virtual_adapters,
+        DisplayAdapterInfo, DisplayTopologySnapshot, rank_usable_virtual_adapters,
     },
 };
 

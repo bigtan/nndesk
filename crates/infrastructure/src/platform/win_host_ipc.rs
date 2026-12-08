@@ -287,8 +287,9 @@ pub async fn send_host_control_request(
     #[cfg(not(windows))]
     {
         let _ = (pipe_name, request, timeout);
-        Err(InfraError::UnsupportedPlatform {
-            operation: "send_host_control_request",
+        Err(InfraError::Unsupported {
+            feature: "send_host_control_request",
+            reason: "当前平台不支持 Windows 后台系统服务控制面命名管道".to_owned(),
         })
     }
 }
