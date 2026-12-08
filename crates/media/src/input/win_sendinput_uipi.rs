@@ -31,6 +31,8 @@ use windows::Win32::{
     },
 };
 
+use crate::input::win_sendinput_worker::UIPI_PERMISSION_DENIED_MSG;
+
 /// Windows 安全完整性级别 RID 常量（对齐 `winnt.h`）。
 pub const SECURITY_MANDATORY_UNTRUSTED_RID: u32 = 0x0000;
 pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
@@ -44,10 +46,6 @@ const TOKEN_UI_ACCESS_CLASS: u32 = 26;
 const PID_PRIVILEGE_CACHE_TTL: Duration = Duration::from_secs(5);
 const UNAVAILABLE_PRIVILEGE_CACHE_TTL: Duration = Duration::from_millis(500);
 const MAX_PID_PRIVILEGE_CACHE_ENTRIES: usize = 64;
-
-/// UIPI 拦截返回的标准权限错误文案，供上层边沿同步至主控端展示提权引导条。
-pub(crate) const UIPI_PERMISSION_DENIED_MSG: &str =
-    "SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面、系统截屏覆盖层或管理员提权窗口）";
 
 /// 单个 Windows 进程令牌的 UIPI 判定属性（完整性级别 RID 与 `uiAccess` 标志）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,14 +89,49 @@ pub const fn is_uipi_target_blocked(
     }
 }
 
-/// 带进程级自身特权缓存与有界 PID 缓存的 Windows UIPI 目标窗口探测器。
+/// 纯函数判定双路（光标命中窗口 + 当前前台焦点窗口）是否触发 Windows UIPI 拦截：
+/// - 本进程已具备 `SYSTEM` 及以上完整性级别或携带 `uiAccess=true` 时，双路均不拦截（返回 `false`）；
+/// - 否则只要光标命中窗口（`point_target`）或当前前台焦点窗口（`foreground_target`）任一被 UIPI 拦截，
+///   即返回 `true`，彻底根治前台仍为高权限窗口（如任务管理器）而鼠标滑出窗口 1px 到桌面时警告条闪烁的问题。
+pub const fn is_dual_uipi_blocked(
+    self_priv: WinProcessPrivilege,
+    point_target: TargetPrivilegeProbe,
+    foreground_target: TargetPrivilegeProbe,
+) -> bool {
+    is_uipi_target_blocked(self_priv, point_target)
+        || is_uipi_target_blocked(self_priv, foreground_target)
+}
+
+/// 纯函数封装双路（光标命中窗口 + 前台焦点窗口）UIPI 校验结果：任一路受阻即返回 `AppError::PermissionDenied`。
+pub fn check_dual_uipi_targets(
+    self_priv: WinProcessPrivilege,
+    point_target: TargetPrivilegeProbe,
+    foreground_target: TargetPrivilegeProbe,
+) -> Result<(), AppError> {
+    if is_dual_uipi_blocked(self_priv, point_target, foreground_target) {
+        Err(AppError::PermissionDenied(
+            UIPI_PERMISSION_DENIED_MSG.to_owned(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// 带进程级自身特权缓存与有界 PID 缓存的 Windows UIPI 目标窗口与前台焦点双路探测器。
 #[derive(Default)]
-pub(crate) struct UipiTargetProbe {
+pub struct UipiTargetProbe {
     pid_cache: HashMap<u32, (bool, Instant)>,
 }
 
 impl UipiTargetProbe {
-    /// 检测指定虚拟桌面像素坐标下的目标窗口是否触发 UIPI 拦截。
+    /// 创建空白 UIPI 探测器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 检测指定虚拟桌面像素坐标下的命中窗口以及当前前台焦点窗口是否触发 UIPI 拦截：
+    /// 命中点窗口校验 `Ok(())` 后继续校验 `self.check_foreground()`，双路任一被拦截均返回 `PermissionDenied`；
+    /// 当本进程已是 `SYSTEM` 或 `uiAccess=true` 时保持零 Win32 系统调用直通 `Ok(())`。
     pub(crate) fn check_point(&mut self, screen_x: i32, screen_y: i32) -> Result<(), AppError> {
         let Some((self_pid, self_priv)) = current_process_privilege() else {
             return Ok(());
@@ -113,15 +146,19 @@ impl UipiTargetProbe {
                 y: screen_y,
             });
             if raw.0.is_null() {
-                return Ok(());
+                HWND::default()
+            } else {
+                let root = GetAncestor(raw, GA_ROOT);
+                if root.0.is_null() { raw } else { root }
             }
-            let root = GetAncestor(raw, GA_ROOT);
-            if root.0.is_null() { raw } else { root }
         };
-        self.check_hwnd(hwnd, self_pid, self_priv)
+        if !hwnd.0.is_null() {
+            self.check_hwnd(hwnd, self_pid, self_priv)?;
+        }
+        self.check_foreground()
     }
 
-    /// 检测当前系统物理光标坐标下的目标窗口是否触发 UIPI 拦截（用于滚轮及无显式坐标按键事件）。
+    /// 检测当前系统物理光标坐标下的命中窗口与前台焦点窗口是否触发 UIPI 拦截（用于滚轮及无显式坐标按键事件）。
     pub(crate) fn check_cursor_point(&mut self) -> Result<(), AppError> {
         let Some((_, self_priv)) = current_process_privilege() else {
             return Ok(());
@@ -133,12 +170,12 @@ impl UipiTargetProbe {
         // SAFETY: `GetCursorPos` 写入栈上有效 `POINT`。
         let ok = unsafe { GetCursorPos(&mut pt) }.is_ok();
         if !ok {
-            return Ok(());
+            return self.check_foreground();
         }
         self.check_point(pt.x, pt.y)
     }
 
-    /// 检测当前前台焦点窗口是否触发 UIPI 拦截（用于键盘、Unicode 文本与相对鼠标输入）。
+    /// 检测当前前台焦点窗口是否触发 UIPI 拦截（用于键盘、Unicode 文本、相对鼠标输入及 `check_point` 第二路校验）。
     pub(crate) fn check_foreground(&mut self) -> Result<(), AppError> {
         let Some((self_pid, self_priv)) = current_process_privilege() else {
             return Ok(());
@@ -154,6 +191,31 @@ impl UipiTargetProbe {
         self.check_hwnd(hwnd, self_pid, self_priv)
     }
 
+    /// 使用可注入的 PID 权限探针对「命中点窗口 PID + 前台焦点窗口 PID」执行双路缓存校验：
+    /// 供生产路径与外置回归测试共同验证双路防闪烁逻辑、PID TTL 缓存命中以及 `SYSTEM`/`uiAccess` 零探针直通。
+    pub fn check_dual_pids_with<F>(
+        &mut self,
+        self_pid: u32,
+        self_priv: WinProcessPrivilege,
+        point_pid: Option<u32>,
+        foreground_pid: Option<u32>,
+        mut probe_fn: F,
+    ) -> Result<(), AppError>
+    where
+        F: FnMut(u32) -> TargetPrivilegeProbe,
+    {
+        if self_priv.integrity_rid >= SECURITY_MANDATORY_SYSTEM_RID || self_priv.ui_access {
+            return Ok(());
+        }
+        if let Some(pid) = point_pid {
+            self.check_pid_with(pid, self_pid, self_priv, &mut probe_fn)?;
+        }
+        if let Some(fg_pid) = foreground_pid {
+            self.check_pid_with(fg_pid, self_pid, self_priv, &mut probe_fn)?;
+        }
+        Ok(())
+    }
+
     fn check_hwnd(
         &mut self,
         hwnd: HWND,
@@ -165,6 +227,19 @@ impl UipiTargetProbe {
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
         }
+        self.check_pid_with(target_pid, self_pid, self_priv, probe_process_privilege)
+    }
+
+    fn check_pid_with<F>(
+        &mut self,
+        target_pid: u32,
+        self_pid: u32,
+        self_priv: WinProcessPrivilege,
+        mut probe_fn: F,
+    ) -> Result<(), AppError>
+    where
+        F: FnMut(u32) -> TargetPrivilegeProbe,
+    {
         if target_pid == 0 || target_pid == self_pid {
             return Ok(());
         }
@@ -182,7 +257,7 @@ impl UipiTargetProbe {
             };
         }
 
-        let probe = probe_process_privilege(target_pid);
+        let probe = probe_fn(target_pid);
         let blocked = is_uipi_target_blocked(self_priv, probe);
         let ttl = if matches!(probe, TargetPrivilegeProbe::Unavailable) {
             UNAVAILABLE_PRIVILEGE_CACHE_TTL
