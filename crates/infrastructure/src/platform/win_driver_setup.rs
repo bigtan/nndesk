@@ -380,10 +380,15 @@ fn infer_display_driver_id_from_name(name: &str) -> &'static str {
 }
 
 /// 判断给定 Steam 驱动 `.inf` 列表中是否包含必需的 `SteamStreamingMicrophone.inf`。
+///
+/// 设计原因：该函数属于跨平台可测试的纯逻辑汇总，调用方或单元测试在非 Windows 宿主上可能传入反斜杠分隔的
+/// Windows 路径；若仅依赖 `Path::file_name()` 在 Unix 上无法识别 `\` 分隔符。此处统一按 `\` 与 `/` 取末段
+/// 文件名做 ASCII 大小写无关比对，保证 Windows/Linux/macOS 判定完全一致。
 fn has_steam_microphone_inf(infs: &[PathBuf]) -> bool {
     infs.iter().any(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
+        let raw = path.to_string_lossy();
+        raw.rsplit(['\\', '/'])
+            .next()
             .is_some_and(|name| name.eq_ignore_ascii_case("SteamStreamingMicrophone.inf"))
     })
 }
