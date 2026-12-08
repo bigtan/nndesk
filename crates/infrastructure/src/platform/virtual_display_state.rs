@@ -8,12 +8,14 @@
 //! @author kongweiguang
 
 use std::{
+    collections::HashMap,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
 
 use nndesk_application::ports::media::VirtualDisplayHandle;
+pub use nndesk_domain::{VirtualDisplayDriverKind, classify_virtual_driver};
 use serde::{Deserialize, Serialize};
 
 pub use crate::platform::virtual_display_topology::{
@@ -26,7 +28,7 @@ use crate::{
     platform::{
         virtual_display::{
             DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologySnapshot,
-            VirtualDisplayDriverKind, VirtualDisplayProbeReport,
+            VirtualDisplayProbeReport,
         },
         win_idd_driver::PluggedIddSlot,
     },
@@ -127,53 +129,6 @@ pub(crate) fn remove_persisted_state(path: &Path) -> Result<(), InfraError> {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(InfraError::storage_io("清理虚拟显示器恢复状态文件", err)),
     }
-}
-
-/// 按显示适配器描述与设备 ID 匹配已知虚拟显示器驱动特征，不误报普通物理 GPU。
-pub fn classify_virtual_driver(
-    device_string: &str,
-    device_id: &str,
-) -> Option<VirtualDisplayDriverKind> {
-    let combined = format!(
-        "{} {}",
-        device_string.to_ascii_lowercase(),
-        device_id.to_ascii_lowercase()
-    );
-    if combined.contains("nndesk") && (combined.contains("virtual") || combined.contains("idd")) {
-        return Some(VirtualDisplayDriverKind::NndeskIdd);
-    }
-    if combined.contains("gameviewer")
-        || combined.contains("uuremote")
-        || combined.contains("uu remote")
-    {
-        return Some(VirtualDisplayDriverKind::GameViewerVdd);
-    }
-    if combined.contains("parsec virtual display") || combined.contains("parsecvda") {
-        return Some(VirtualDisplayDriverKind::ParsecVdd);
-    }
-    if combined.contains("oray") || combined.contains("sunlogin") || combined.contains("todesk") {
-        return Some(VirtualDisplayDriverKind::OrayVdd);
-    }
-    if combined.contains("sudomaker") || combined.contains("sudovda") {
-        return Some(VirtualDisplayDriverKind::SudoVda);
-    }
-    if combined.contains("iddsampledriver")
-        || combined.contains("mttvdd")
-        || combined.contains("mikethetech")
-        || combined.contains("virtual display driver")
-        || combined.contains("indirect display")
-    {
-        return Some(VirtualDisplayDriverKind::IddSampleOrMttVdd);
-    }
-    if combined.contains("spacedesk")
-        || combined.contains("amyuni")
-        || combined.contains("usbmmidd")
-        || combined.contains("mobile monitor")
-        || combined.contains("virtual display")
-    {
-        return Some(VirtualDisplayDriverKind::ThirdPartyVirtualDisplay);
-    }
-    None
 }
 
 /// 从驱动上报的候选显示模式中选择与客户端请求 `(width, height, refresh_hz)` 最匹配的条目。
@@ -363,4 +318,151 @@ pub fn slot_from_token(token: &str) -> Option<u8> {
         }
     }
     None
+}
+
+/// 单个显示设备与其待恢复原始配置的配对条目 `(device_name, saved_setting)`。
+pub type DeviceSettingEntry<T> = (String, T);
+
+/// 恢复表对外导出的只读快照：`(pending_resolutions, pending_dpi_scales)`。
+pub type DisplayRestoreSnapshot<R, D> = (Vec<DeviceSettingEntry<R>>, Vec<DeviceSettingEntry<D>>);
+
+/// 会话期间显示器原始分辨率与 DPI 缩放恢复注册表。
+#[derive(Clone, Debug)]
+pub struct DisplayRestoreTracker<R, D> {
+    resolutions: HashMap<String, R>,
+    dpi_scales: HashMap<String, D>,
+}
+
+impl<R, D> Default for DisplayRestoreTracker<R, D> {
+    fn default() -> Self {
+        Self {
+            resolutions: HashMap::new(),
+            dpi_scales: HashMap::new(),
+        }
+    }
+}
+
+impl<R, D> DisplayRestoreTracker<R, D> {
+    /// 构造空的显示器原始配置恢复表。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 仅在该设备尚无记录时保存其首次修改前的原始分辨率快照。
+    pub fn record_resolution_if_absent(&mut self, device_name: String, original: R) {
+        self.resolutions.entry(device_name).or_insert(original);
+    }
+
+    /// 仅在该设备尚无记录时保存其首次修改前的原始 DPI 缩放快照。
+    pub fn record_dpi_scale_if_absent(&mut self, device_name: String, original: D) {
+        self.dpi_scales.entry(device_name).or_insert(original);
+    }
+
+    /// 先执行分辨率修改闭包 `apply`，仅在其返回 `Ok(())` 后记录首次修改前快照。
+    pub fn apply_and_record_resolution<E, F>(
+        &mut self,
+        device_name: &str,
+        original: R,
+        apply: F,
+    ) -> Result<(), E>
+    where
+        F: FnOnce() -> Result<(), E>,
+    {
+        apply()?;
+        self.record_resolution_if_absent(device_name.to_owned(), original);
+        Ok(())
+    }
+
+    /// 先执行 DPI 缩放修改闭包 `apply`，仅在其返回 `Ok(())` 后记录首次修改前快照。
+    pub fn apply_and_record_dpi_scale<E, F>(
+        &mut self,
+        device_name: &str,
+        original: D,
+        apply: F,
+    ) -> Result<(), E>
+    where
+        F: FnOnce() -> Result<(), E>,
+    {
+        apply()?;
+        self.record_dpi_scale_if_absent(device_name.to_owned(), original);
+        Ok(())
+    }
+
+    /// 复制当前待恢复的分辨率与 DPI 条目快照。
+    pub fn snapshot_entries(&self) -> DisplayRestoreSnapshot<R, D>
+    where
+        R: Clone,
+        D: Clone,
+    {
+        let resolutions = self
+            .resolutions
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let dpi_scales = self
+            .dpi_scales
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        (resolutions, dpi_scales)
+    }
+
+    /// 仅移除本次已成功恢复的设备条目，自动保留失败条目以供后续重试。
+    pub fn remove_restored(&mut self, restored_resolutions: &[String], restored_dpi: &[String]) {
+        for device in restored_resolutions {
+            self.resolutions.remove(device);
+        }
+        for device in restored_dpi {
+            self.dpi_scales.remove(device);
+        }
+    }
+
+    /// 使用外部恢复回调逐项恢复全部待复原条目；仅剔除成功条目并保留失败条目。
+    pub fn restore_with<FR, FD>(
+        &mut self,
+        mut restore_resolution: FR,
+        mut restore_dpi: FD,
+    ) -> Vec<String>
+    where
+        R: Clone,
+        D: Clone,
+        FR: FnMut(&str, &R) -> Result<(), String>,
+        FD: FnMut(&str, &D) -> Result<(), String>,
+    {
+        let (resolutions, dpi_scales) = self.snapshot_entries();
+        let mut succeeded_resolutions = Vec::new();
+        let mut succeeded_dpi = Vec::new();
+        let mut failures = Vec::new();
+
+        for (device_name, saved) in resolutions {
+            match restore_resolution(&device_name, &saved) {
+                Ok(()) => succeeded_resolutions.push(device_name),
+                Err(reason) => failures.push(reason),
+            }
+        }
+        for (device_name, saved) in dpi_scales {
+            match restore_dpi(&device_name, &saved) {
+                Ok(()) => succeeded_dpi.push(device_name),
+                Err(reason) => failures.push(reason),
+            }
+        }
+
+        self.remove_restored(&succeeded_resolutions, &succeeded_dpi);
+        failures
+    }
+
+    /// 查询指定设备当前留存的待恢复原始分辨率快照。
+    pub fn resolution(&self, device_name: &str) -> Option<&R> {
+        self.resolutions.get(device_name)
+    }
+
+    /// 查询指定设备当前留存的待恢复原始 DPI 缩放快照。
+    pub fn dpi_scale(&self, device_name: &str) -> Option<&D> {
+        self.dpi_scales.get(device_name)
+    }
+
+    /// 判断恢复表是否已全部清空。
+    pub fn is_empty(&self) -> bool {
+        self.resolutions.is_empty() && self.dpi_scales.is_empty()
+    }
 }

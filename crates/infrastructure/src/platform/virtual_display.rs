@@ -6,18 +6,19 @@ use std::{sync::Arc, time::Duration};
 
 use nndesk_application::ports::media::{VirtualDisplayHandle, VirtualDisplaySpec};
 use nndesk_domain::VirtualDisplayMode;
+pub use nndesk_domain::{VirtualDisplayDriverKind, classify_virtual_driver};
 use serde::{Deserialize, Serialize};
 
 pub use crate::platform::{
     virtual_display_manager::SystemVirtualDisplayPort,
     virtual_display_state::{
         TopologyRestoreOp, TopologyRestorePlan, VIRTUAL_DISPLAY_STATE_FILENAME,
-        VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION, classify_virtual_driver,
-        compute_primary_switch_shifts, device_name_from_token, format_disp_change_error,
-        is_device_currently_attached, is_virtual_topology_entry, pick_plugged_virtual_adapter,
-        plan_primary_detach_promotion, plan_topology_restore, probe_from_adapters,
-        rank_usable_virtual_adapters, rank_usable_virtual_adapters_with_preference,
-        select_best_display_mode, slot_from_token, virtual_display_state_path,
+        VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION, compute_primary_switch_shifts,
+        device_name_from_token, format_disp_change_error, is_device_currently_attached,
+        is_virtual_topology_entry, pick_plugged_virtual_adapter, plan_primary_detach_promotion,
+        plan_topology_restore, probe_from_adapters, rank_usable_virtual_adapters,
+        rank_usable_virtual_adapters_with_preference, select_best_display_mode, slot_from_token,
+        virtual_display_state_path,
     },
     virtual_display_win::{
         OnlineIddInterfaces, evaluate_virtual_display_capability, probe_online_idd_interfaces,
@@ -41,96 +42,6 @@ use crate::{
 };
 
 const IDD_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(1200);
-
-/// 识别到的常见虚拟显示器驱动家族分类。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub enum VirtualDisplayDriverKind {
-    NndeskIdd,
-    SudoVda,
-    GameViewerVdd,
-    IddSampleOrMttVdd,
-    ParsecVdd,
-    OrayVdd,
-    ThirdPartyVirtualDisplay,
-}
-
-impl VirtualDisplayDriverKind {
-    /// 返回面向用户提示的驱动名称。
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::NndeskIdd => "NNDesk Virtual Display (IddCx)",
-            Self::SudoVda => "SudoVDA Virtual Display (SudoMaker)",
-            Self::GameViewerVdd => "GameViewer / UU Remote Virtual Display",
-            Self::IddSampleOrMttVdd => "Virtual Display Driver (IddCx/MttVDD)",
-            Self::ParsecVdd => "Parsec Virtual Display Adapter",
-            Self::OrayVdd => "Oray / ToDesk Virtual Display",
-            Self::ThirdPartyVirtualDisplay => "第三方虚拟显示器驱动 (Amyuni/Spacedesk)",
-        }
-    }
-
-    /// 返回跨持久化与 UI 下拉选择器通用的稳定驱动家族标识。
-    pub const fn stable_id(self) -> &'static str {
-        match self {
-            Self::NndeskIdd => "nndesk_idd",
-            Self::SudoVda => "sudo_vda",
-            Self::IddSampleOrMttVdd => "mtt_vdd",
-            Self::ParsecVdd => "parsec_vdd",
-            Self::GameViewerVdd => "gameviewer_vdd",
-            Self::OrayVdd => "oray_vdd",
-            Self::ThirdPartyVirtualDisplay => "third_party_vdd",
-        }
-    }
-
-    /// 判断当前驱动家族是否匹配给定选择器（支持稳定 ID、协议 ID 或中英文展示名关键字）。
-    pub fn matches_selector(self, selector: &str) -> bool {
-        let lower = selector.trim().to_ascii_lowercase();
-        if lower.is_empty() || lower == "auto" {
-            return false;
-        }
-        if self.stable_id() == lower
-            || self.display_name().to_ascii_lowercase().contains(&lower)
-            || lower.contains(&self.display_name().to_ascii_lowercase())
-        {
-            return true;
-        }
-        match self {
-            Self::NndeskIdd => lower.contains("nndesk"),
-            Self::SudoVda => lower.contains("sudo"),
-            Self::IddSampleOrMttVdd => {
-                lower.contains("mtt")
-                    || lower.contains("iddsample")
-                    || lower.contains("mikethetech")
-            }
-            Self::ParsecVdd => lower.contains("parsec"),
-            Self::GameViewerVdd => lower.contains("gameviewer") || lower.contains("uu"),
-            Self::OrayVdd => {
-                lower.contains("oray") || lower.contains("todesk") || lower.contains("sunlogin")
-            }
-            Self::ThirdPartyVirtualDisplay => {
-                lower == "amyuni_usbmmidd_v2"
-                    || lower.contains("amyuni")
-                    || lower.contains("usbmmidd")
-                    || lower.contains("spacedesk")
-            }
-        }
-    }
-
-    /// 返回驱动选择优先级（数值越小优先级越高）。
-    ///
-    /// 设计取舍：将 `SudoVda` 从 `IddSampleOrMttVdd` 中独立出来并排在 `NndeskIdd` 之后、
-    /// `IddSampleOrMttVdd` 之前，便于同时安装多套虚拟屏驱动时优先利用原生动态分辨率协议。
-    pub fn priority_rank(self) -> u8 {
-        match self {
-            Self::NndeskIdd => 0,
-            Self::SudoVda => 1,
-            Self::IddSampleOrMttVdd => 2,
-            Self::ParsecVdd => 3,
-            Self::GameViewerVdd => 4,
-            Self::OrayVdd => 5,
-            Self::ThirdPartyVirtualDisplay => 6,
-        }
-    }
-}
 
 /// 操作系统枚举出的单个显示适配器元数据。
 #[derive(Clone, Debug, Eq, PartialEq)]

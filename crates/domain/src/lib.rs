@@ -9,6 +9,7 @@ pub mod session;
 pub mod stream;
 pub mod terminal;
 pub mod transfer;
+pub mod virtual_display_classify;
 
 pub use device::{
     Device, DeviceDiscoverySource, DeviceId, DeviceOs, DeviceStatus, EndpointIdentity,
@@ -34,4 +35,10 @@ pub use terminal::{
 pub use transfer::{
     DEFAULT_TRANSFER_CHUNK_SIZE, MAX_TRANSFER_CHUNK_SIZE, PortForwardDirection, PortMappingRule,
     PortProtocol, TransferDirection, TransferId, TransferState, TransferTask, TransferTaskSpec,
+};
+pub use virtual_display_classify::{
+    DISPLAY_MONITOR_ACTIVE_FLAG, DxgiRawOutputMeta, GdiMonitorRecord, MS_BASIC_RENDER_DEVICE_ID,
+    MS_BASIC_RENDER_VENDOR_ID, VirtualDisplayDriverKind, classify_virtual_driver,
+    is_microsoft_basic_render_adapter, select_active_gdi_monitor,
+    select_two_pass_dxgi_device_names, should_include_dxgi_adapter_output,
 };

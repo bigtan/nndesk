@@ -299,44 +299,49 @@ fn collect_gdi_adapter_map() -> HashMap<String, GdiAdapterMeta> {
     map
 }
 
-/// 综合对照 DXGI 适配器描述、GDI 适配器描述及显示器级 `DeviceString`，返回 `(is_virtual, fallback_model_name)`。
+/// 综合对照 DXGI 适配器描述、GDI 适配器元数据及 `0..16` 活跃子监视器条目，返回 `(is_virtual, fallback_model_name)`。
+///
+/// 设计原因与约束：
+/// - Windows 同一 `\\.\DISPLAYx` 下可能残留 `StateFlags` 未置 `DISPLAY_DEVICE_ACTIVE`（`0x0000_0001`）的旧监视器记录；
+///   因此必须遍历 `0..16` 收集全部子监视器并交由 `evaluate_output_virtual_and_fallback_label` 优先选取真实活跃条目，
+///   使用 `nndesk_domain::classify_virtual_driver` 精确判定 `is_virtual`，杜绝物理笔记本内屏被误判为超级屏。
 fn inspect_output_virtual_and_label(
     device_name: &str,
     device_name_wide: &[u16],
     adapter_desc: &str,
     gdi_adapters: &HashMap<String, GdiAdapterMeta>,
 ) -> (bool, Option<String>) {
-    let mut is_virtual = is_virtual_display_device_string(adapter_desc);
-    if let Some(meta) = gdi_adapters.get(&device_name.to_ascii_lowercase())
-        && (is_virtual_display_device_string(&meta.device_string)
-            || is_virtual_display_device_string(&meta.device_id))
-    {
-        is_virtual = true;
+    const MAX_GDI_MONITORS_PER_OUTPUT: u32 = 16;
+    let mut monitors = Vec::new();
+    for mon_idx in 0..MAX_GDI_MONITORS_PER_OUTPUT {
+        let mut monitor_dev = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `device_name_wide` 来自 `DXGI_OUTPUT_DESC::DeviceName`（以 NUL 结尾的 UTF-16 缓冲区）。
+        let has_monitor = unsafe {
+            EnumDisplayDevicesW(
+                PCWSTR(device_name_wide.as_ptr()),
+                mon_idx,
+                &mut monitor_dev,
+                0,
+            )
+            .as_bool()
+        };
+        if !has_monitor {
+            break;
+        }
+        monitors.push(nndesk_domain::GdiMonitorRecord {
+            device_string: utf16_null_terminated(&monitor_dev.DeviceString),
+            device_id: utf16_null_terminated(&monitor_dev.DeviceID),
+            state_flags: monitor_dev.StateFlags.0,
+        });
     }
 
-    let mut monitor_dev = DISPLAY_DEVICEW {
-        cb: size_of::<DISPLAY_DEVICEW>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `device_name_wide` 来自 `DXGI_OUTPUT_DESC::DeviceName`（以 NUL 结尾的 UTF-16 缓冲区）。
-    let has_monitor = unsafe {
-        EnumDisplayDevicesW(PCWSTR(device_name_wide.as_ptr()), 0, &mut monitor_dev, 0).as_bool()
-    };
-    let mut fallback_label = None;
-    if has_monitor {
-        let monitor_string = utf16_null_terminated(&monitor_dev.DeviceString);
-        let monitor_id = utf16_null_terminated(&monitor_dev.DeviceID);
-        if is_virtual_display_device_string(&monitor_string)
-            || is_virtual_display_device_string(&monitor_id)
-        {
-            is_virtual = true;
-        }
-        fallback_label = normalize_monitor_model_name(&monitor_string);
-    }
-    if fallback_label.is_none() && is_virtual {
-        fallback_label = normalize_monitor_model_name(adapter_desc);
-    }
-    (is_virtual, fallback_label)
+    let gdi_adapter = gdi_adapters
+        .get(&device_name.to_ascii_lowercase())
+        .map(|meta| (meta.device_string.as_str(), meta.device_id.as_str()));
+    crate::capture::evaluate_output_virtual_and_fallback_label(adapter_desc, gdi_adapter, &monitors)
 }
 
 /// 查询指定 GDI 显示设备的当前物理像素宽度与刷新率（失败时返回 `None`）。

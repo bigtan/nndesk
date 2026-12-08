@@ -8,7 +8,7 @@
 //! @author kongweiguang
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -17,6 +17,9 @@ use std::{
 use nndesk_application::ports::system::DisplayModeDescriptor;
 use serde::{Deserialize, Serialize};
 
+pub use crate::platform::virtual_display_state::{
+    DeviceSettingEntry, DisplayRestoreSnapshot, DisplayRestoreTracker,
+};
 use crate::{
     error::InfraError,
     platform::virtual_display::DisplayModeCandidate,
@@ -39,12 +42,6 @@ pub const WINDOWS_DPI_SCALE_TABLE: [u16; 12] =
 
 /// 面向远控控制中心主推的 5 档常用 DPI 缩放比例（`100%..=200%`）。
 pub const COMMON_WINDOWS_DPI_SCALES: [u16; 5] = [100, 125, 150, 175, 200];
-
-/// 单个显示设备与其待恢复原始配置的配对条目 `(device_name, saved_setting)`。
-pub type DeviceSettingEntry<T> = (String, T);
-
-/// 恢复表对外导出的只读快照：`(pending_resolutions, pending_dpi_scales)`。
-pub type DisplayRestoreSnapshot<R, D> = (Vec<DeviceSettingEntry<R>>, Vec<DeviceSettingEntry<D>>);
 
 /// 判断错误是否表示物理屏 EDID 不支持目标尺寸、需要上层自动回退至虚拟屏/超级屏适配。
 pub fn requires_virtual_display_fallback(err: &InfraError) -> bool {
@@ -147,148 +144,12 @@ impl ResolutionDpiMemory {
     }
 }
 
-/// 会话期间显示器原始分辨率与 DPI 缩放恢复注册表。
-#[derive(Clone, Debug)]
-pub struct DisplayRestoreTracker<R, D> {
-    resolutions: HashMap<String, R>,
-    dpi_scales: HashMap<String, D>,
-}
-
-impl<R, D> Default for DisplayRestoreTracker<R, D> {
-    fn default() -> Self {
-        Self {
-            resolutions: HashMap::new(),
-            dpi_scales: HashMap::new(),
-        }
-    }
-}
-
-impl<R, D> DisplayRestoreTracker<R, D> {
-    /// 构造空的显示器原始配置恢复表。
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 仅在该设备尚无记录时保存其首次修改前的原始分辨率快照。
-    pub fn record_resolution_if_absent(&mut self, device_name: String, original: R) {
-        self.resolutions.entry(device_name).or_insert(original);
-    }
-
-    /// 仅在该设备尚无记录时保存其首次修改前的原始 DPI 缩放快照。
-    pub fn record_dpi_scale_if_absent(&mut self, device_name: String, original: D) {
-        self.dpi_scales.entry(device_name).or_insert(original);
-    }
-
-    /// 先执行分辨率修改闭包 `apply`，仅在其返回 `Ok(())` 后记录首次修改前快照。
-    pub fn apply_and_record_resolution<E, F>(
-        &mut self,
-        device_name: &str,
-        original: R,
-        apply: F,
-    ) -> Result<(), E>
-    where
-        F: FnOnce() -> Result<(), E>,
-    {
-        apply()?;
-        self.record_resolution_if_absent(device_name.to_owned(), original);
-        Ok(())
-    }
-
-    /// 先执行 DPI 缩放修改闭包 `apply`，仅在其返回 `Ok(())` 后记录首次修改前快照。
-    pub fn apply_and_record_dpi_scale<E, F>(
-        &mut self,
-        device_name: &str,
-        original: D,
-        apply: F,
-    ) -> Result<(), E>
-    where
-        F: FnOnce() -> Result<(), E>,
-    {
-        apply()?;
-        self.record_dpi_scale_if_absent(device_name.to_owned(), original);
-        Ok(())
-    }
-
-    /// 复制当前待恢复的分辨率与 DPI 条目快照。
-    pub fn snapshot_entries(&self) -> DisplayRestoreSnapshot<R, D>
-    where
-        R: Clone,
-        D: Clone,
-    {
-        let resolutions = self
-            .resolutions
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let dpi_scales = self
-            .dpi_scales
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        (resolutions, dpi_scales)
-    }
-
-    /// 仅移除本次已成功恢复的设备条目，自动保留失败条目以供后续重试。
-    pub fn remove_restored(&mut self, restored_resolutions: &[String], restored_dpi: &[String]) {
-        for device in restored_resolutions {
-            self.resolutions.remove(device);
-        }
-        for device in restored_dpi {
-            self.dpi_scales.remove(device);
-        }
-    }
-
-    /// 使用外部恢复回调逐项恢复全部待复原条目；仅剔除成功条目并保留失败条目。
-    pub fn restore_with<FR, FD>(
-        &mut self,
-        mut restore_resolution: FR,
-        mut restore_dpi: FD,
-    ) -> Vec<String>
-    where
-        R: Clone,
-        D: Clone,
-        FR: FnMut(&str, &R) -> Result<(), String>,
-        FD: FnMut(&str, &D) -> Result<(), String>,
-    {
-        let (resolutions, dpi_scales) = self.snapshot_entries();
-        let mut succeeded_resolutions = Vec::new();
-        let mut succeeded_dpi = Vec::new();
-        let mut failures = Vec::new();
-
-        for (device_name, saved) in resolutions {
-            match restore_resolution(&device_name, &saved) {
-                Ok(()) => succeeded_resolutions.push(device_name),
-                Err(reason) => failures.push(reason),
-            }
-        }
-        for (device_name, saved) in dpi_scales {
-            match restore_dpi(&device_name, &saved) {
-                Ok(()) => succeeded_dpi.push(device_name),
-                Err(reason) => failures.push(reason),
-            }
-        }
-
-        self.remove_restored(&succeeded_resolutions, &succeeded_dpi);
-        failures
-    }
-
-    /// 查询指定设备当前留存的待恢复原始分辨率快照。
-    pub fn resolution(&self, device_name: &str) -> Option<&R> {
-        self.resolutions.get(device_name)
-    }
-
-    /// 查询指定设备当前留存的待恢复原始 DPI 缩放快照。
-    pub fn dpi_scale(&self, device_name: &str) -> Option<&D> {
-        self.dpi_scales.get(device_name)
-    }
-
-    /// 判断恢复表是否已全部清空。
-    pub fn is_empty(&self) -> bool {
-        self.resolutions.is_empty() && self.dpi_scales.is_empty()
-    }
-}
-
-/// 对枚举出的原始显示模式去重、过滤低于 800x600 的档位，并按像素面积与刷新率降序排列。
+/// 对枚举出的原始显示模式去重、过滤低于 `800x600` 的陈旧档位，并按人类直觉降序排列。
+///
+/// 设计原因与排序取舍：
+/// - 废弃过去按像素面积 `width * height` 排序的策略（面积排序会导致 `2240x1400 -> 2560x1080 -> 1856x1392 -> 2048x1152`
+///   宽度上下乱跳，违背用户扫视习惯）；
+/// - 统一对标 UU远程与 Windows 系统显示设置，严格按 `width` 降序、同宽按 `height` 降序、同分辨率按 `refresh_hz` 降序排列。
 pub fn filter_and_sort_display_modes(
     candidates: &[DisplayModeCandidate],
 ) -> Vec<DisplayModeDescriptor> {
@@ -308,11 +169,9 @@ pub fn filter_and_sort_display_modes(
         }
     }
     modes.sort_by(|a, b| {
-        let area_a = u64::from(a.width).saturating_mul(u64::from(a.height));
-        let area_b = u64::from(b.width).saturating_mul(u64::from(b.height));
-        area_b
-            .cmp(&area_a)
-            .then_with(|| b.width.cmp(&a.width))
+        b.width
+            .cmp(&a.width)
+            .then_with(|| b.height.cmp(&a.height))
             .then_with(|| b.refresh_hz.cmp(&a.refresh_hz))
     });
     modes
@@ -436,11 +295,30 @@ pub fn ccd_relative_to_dpi_percent(min_scale_rel: i32, cur_scale_rel: i32) -> u1
     WINDOWS_DPI_SCALE_TABLE[abs_idx]
 }
 
+#[cfg(not(windows))]
+fn unsupported_win_display(feature: &'static str, reason: &str) -> InfraError {
+    InfraError::Unsupported {
+        feature,
+        reason: reason.to_owned(),
+    }
+}
+
 /// 列出指定 Windows 活跃显示器支持的可选分辨率与刷新率档位列表。
 pub fn list_windows_display_modes(
     display_id: u16,
 ) -> Result<Vec<DisplayModeDescriptor>, InfraError> {
-    crate::platform::win_display_ccd_dpi::list_modes_entry(display_id)
+    #[cfg(windows)]
+    {
+        crate::platform::win_display_ccd_dpi::list_modes_entry(display_id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = display_id;
+        Err(unsupported_win_display(
+            "display_mode_switch",
+            "当前非 Windows 平台，不支持查询 Windows 显示器分辨率档位",
+        ))
+    }
 }
 
 /// 调整指定活跃显示器的临时分辨率与刷新率（`dwFlags = 0`），自动联动该分辨率记忆的最适 DPI；
@@ -451,22 +329,62 @@ pub fn set_windows_display_mode(
     height: u32,
     refresh_hz: u16,
 ) -> Result<(), InfraError> {
-    crate::platform::win_display_ccd_dpi::set_mode_entry(display_id, width, height, refresh_hz)
+    #[cfg(windows)]
+    {
+        crate::platform::win_display_ccd_dpi::set_mode_entry(display_id, width, height, refresh_hz)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (display_id, width, height, refresh_hz);
+        Err(unsupported_win_display(
+            "display_mode_switch",
+            "当前非 Windows 平台，不支持切换 Windows 显示器分辨率",
+        ))
+    }
 }
 
 /// 实时查询指定 Windows 活跃显示器当前的系统 DPI 缩放百分比（如 `100` / `125` / `150` / `175` / `200`）。
 pub fn get_windows_display_scale(display_id: u16) -> Result<u16, InfraError> {
-    crate::platform::win_display_ccd_dpi::get_scale_entry(display_id)
+    #[cfg(windows)]
+    {
+        crate::platform::win_display_ccd_dpi::get_scale_entry(display_id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = display_id;
+        Err(unsupported_win_display(
+            "display_scale_switch",
+            "当前非 Windows 平台，不支持读取 Windows 系统 DPI 缩放比例",
+        ))
+    }
 }
 
 /// 实时调整指定显示器的系统 DPI 缩放比例（100%~200%），同步持久化记忆到当前分辨率档位并在断开时自动还原。
 pub fn set_windows_display_scale(display_id: u16, scale_percent: u16) -> Result<(), InfraError> {
-    crate::platform::win_display_ccd_dpi::set_scale_entry(display_id, scale_percent)
+    #[cfg(windows)]
+    {
+        crate::platform::win_display_ccd_dpi::set_scale_entry(display_id, scale_percent)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (display_id, scale_percent);
+        Err(unsupported_win_display(
+            "display_scale_switch",
+            "当前非 Windows 平台，不支持修改 Windows 系统 DPI 缩放比例",
+        ))
+    }
 }
 
 /// 恢复本次会话期间修改过的所有物理显示器原始分辨率与系统 DPI 缩放设置（幂等）。
 pub fn restore_windows_display_settings() -> Result<(), InfraError> {
-    crate::platform::win_display_ccd_dpi::restore_all_entry()
+    #[cfg(windows)]
+    {
+        crate::platform::win_display_ccd_dpi::restore_all_entry()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
 }
 
 /// 返回配置根目录下分辨率 DPI 记忆表文件路径。

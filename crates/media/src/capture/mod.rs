@@ -30,27 +30,7 @@ use nndesk_application::{
 
 use crate::frame_pool::FrameBufferPool;
 
-/// Microsoft Basic Render Driver 的 PCI Vendor ID。
-pub const MS_BASIC_RENDER_VENDOR_ID: u32 = 0x1414;
-/// Microsoft Basic Render Driver 的 PCI Device ID。
-pub const MS_BASIC_RENDER_DEVICE_ID: u32 = 0x008C;
-
-/// 常见虚拟显示器驱动名称子串特征表（统一小写匹配，覆盖主流 IddCx/VDD/SDD 虚拟屏驱动）。
-const VIRTUAL_DISPLAY_PATTERNS: &[&str] = &[
-    "nndesk",
-    "virtual",
-    "idd",
-    "parsec",
-    "gameviewer",
-    "usb mobile monitor",
-    "oray",
-    "todesk",
-    "indirect display",
-    "vdd",
-    "sdd",
-    "mtt",
-    "amyuni",
-];
+pub use nndesk_domain::{MS_BASIC_RENDER_DEVICE_ID, MS_BASIC_RENDER_VENDOR_ID};
 
 /// Windows 通用占位显示器名称黑名单（不区分大小写），命中时回退 `None` 交由上层展示规范序号。
 const GENERIC_MONITOR_PLACEHOLDERS: &[&str] = &[
@@ -62,57 +42,90 @@ const GENERIC_MONITOR_PLACEHOLDERS: &[&str] = &[
     "默认监视器",
 ];
 
-/// 判断显示适配器或显示器设备描述字符串是否属于虚拟显示器驱动（不区分大小写）。
+/// 判断显示适配器或显示器可读描述字符串是否属于虚拟显示器驱动（不区分大小写）。
 ///
-/// 该纯函数跨平台可用，供 Windows DXGI/GDI 显示枚举与跨平台回归测试共享，
-/// 通过显式虚拟驱动关键词白名单识别虚拟屏，避免误伤 NVIDIA/AMD/Intel 等物理 GPU。
+/// 设计原因与约束：
+/// - 彻底废弃过去含 `"idd"`/`"vdd"`/`"sdd"`/`"mtt"` 等宽泛短子串的匹配表，
+///   直接委托领域层唯一真值 `nndesk_domain::classify_virtual_driver(device_string, "")`；
+/// - 仅传描述字符串（`device_id = ""`），防止调用方误将物理屏硬件 PnP ID 当作描述字符串匹配。
 pub fn is_virtual_display_device_string(device_string: &str) -> bool {
-    let lower = device_string.to_ascii_lowercase();
-    VIRTUAL_DISPLAY_PATTERNS
-        .iter()
-        .any(|pattern| lower.contains(pattern))
+    nndesk_domain::classify_virtual_driver(device_string, "").is_some()
 }
 
 /// 判断 DXGI 适配器是否为纯 `Microsoft Basic Render Driver` 兜底软件光栅化适配器（而非 IddCx 虚拟屏适配器）。
 ///
-/// 设计原因：部分 IddCx 间接显示驱动会携带 `DXGI_ADAPTER_FLAG_SOFTWARE`，但其适配器或输出描述带有虚拟屏特征；
-/// 仅当 PCI ID 严格为 `0x1414:0x008C` 且描述不含任何虚拟屏标识时才归类为基础软件渲染器。
+/// 设计原因：委托领域层唯一真值函数，保证 `nndesk-media` 抓屏枚举与 `nndesk-infrastructure` 分辨率切换
+/// 对基础软件渲染器的过滤口径严格一致。
 pub fn is_microsoft_basic_render_adapter(
     vendor_id: u32,
     device_id: u32,
     adapter_desc: &str,
 ) -> bool {
-    vendor_id == MS_BASIC_RENDER_VENDOR_ID
-        && device_id == MS_BASIC_RENDER_DEVICE_ID
-        && !is_virtual_display_device_string(adapter_desc)
+    nndesk_domain::is_microsoft_basic_render_adapter(vendor_id, device_id, adapter_desc)
 }
 
 /// 判定单个附着桌面的 DXGI 输出是否应纳入可用显示器拓扑列表。
 ///
-/// 设计取舍：
-/// 1. 放开 `DXGI_ADAPTER_FLAG_SOFTWARE` 限制，允许携带软件标志的 IddCx 间接显示适配器输出正常枚举与抓屏；
-/// 2. 严格按 GDI `DeviceName`（如 `\\.\DISPLAY1`）去重，确保同一桌面输出不被硬件与软件适配器重复绑定；
-/// 3. 仅在已有其他活跃物理/虚拟屏输出且当前适配器为非虚拟屏纯 `Microsoft Basic Render Driver` 时跳过冗余项，
-///    同时保留无 GPU 虚拟机中 Basic Display 作为唯一主屏的兜底采集能力。
+/// 设计取舍：直接委托 `nndesk_domain::should_include_dxgi_adapter_output`，确保双遍枚举按小写 `DeviceName` 去重
+/// 并在存在其他活跃输出时过滤非虚拟纯 `Microsoft Basic Render Driver`。
 pub fn should_include_dxgi_adapter_output(
     vendor_id: u32,
     device_id: u32,
-    _adapter_flags: u32,
+    adapter_flags: u32,
     adapter_desc: &str,
     is_virtual_output: bool,
     already_claimed_device_name: bool,
     has_other_active_outputs: bool,
 ) -> bool {
-    if already_claimed_device_name {
-        return false;
-    }
-    if is_microsoft_basic_render_adapter(vendor_id, device_id, adapter_desc)
-        && !is_virtual_output
-        && has_other_active_outputs
+    nndesk_domain::should_include_dxgi_adapter_output(
+        vendor_id,
+        device_id,
+        adapter_flags,
+        adapter_desc,
+        is_virtual_output,
+        already_claimed_device_name,
+        has_other_active_outputs,
+    )
+}
+
+/// 综合 DXGI 适配器描述、GDI 适配器 `(device_string, device_id)` 及 `0..16` 子监视器记录，
+/// 精确判定 `(is_virtual, fallback_model_name)`。
+///
+/// 根因修复约束：
+/// - 子监视器列表必须经 `nndesk_domain::select_active_gdi_monitor` 过滤出带有 `DISPLAY_DEVICE_ACTIVE`（`0x0000_0001`）
+///   的真实活跃条目，彻底屏蔽 `mon_idx = 0` 上的非活跃残留虚拟屏条目；
+/// - 适配器与活跃监视器统一使用 `nndesk_domain::classify_virtual_driver(device_string, device_id)` 精确分类。
+pub fn evaluate_output_virtual_and_fallback_label(
+    adapter_desc: &str,
+    gdi_adapter: Option<(&str, &str)>,
+    monitors: &[nndesk_domain::GdiMonitorRecord],
+) -> (bool, Option<String>) {
+    let mut is_virtual = nndesk_domain::classify_virtual_driver(adapter_desc, "").is_some();
+    if let Some((gdi_string, gdi_id)) = gdi_adapter
+        && nndesk_domain::classify_virtual_driver(gdi_string, gdi_id).is_some()
     {
-        return false;
+        is_virtual = true;
     }
-    true
+
+    let mut fallback_label = None;
+    if let Some(active_monitor) = nndesk_domain::select_active_gdi_monitor(monitors) {
+        if nndesk_domain::classify_virtual_driver(
+            &active_monitor.device_string,
+            &active_monitor.device_id,
+        )
+        .is_some()
+        {
+            is_virtual = true;
+        }
+        fallback_label = normalize_monitor_model_name(&active_monitor.device_string);
+    } else if is_virtual && let Some(first_monitor) = monitors.first() {
+        fallback_label = normalize_monitor_model_name(&first_monitor.device_string);
+    }
+
+    if fallback_label.is_none() && is_virtual {
+        fallback_label = normalize_monitor_model_name(adapter_desc);
+    }
+    (is_virtual, fallback_label)
 }
 
 /// 归一化从 EDID / Win32 CCD 提取的显示器友好型号名称（如 `Q27G2G3R4B`），
