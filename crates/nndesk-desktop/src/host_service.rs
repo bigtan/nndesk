@@ -247,6 +247,21 @@ impl HostRuntimeService {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
 
+        let is_video_session = !record.peer_capabilities.supported_codecs.is_empty();
+        // 对桌面视频会话，在建立 DXGI 采集前提前启用防休眠并主动发送亮屏唤醒脉冲，
+        // 避免显示器处于熄屏低功耗态时首帧 DuplicateOutput 直接返回 0x80070005。
+        if is_video_session && self.deps.sleep_inhibitor.is_some() {
+            let existing_desktop = self
+                .active_sessions
+                .lock()
+                .await
+                .values()
+                .filter(|s| !s.is_video_free())
+                .count();
+            self.sync_sleep_inhibition(existing_desktop.saturating_add(1));
+            let _ = tokio::task::spawn_blocking(nndesk_media::wake_windows_display).await;
+        }
+
         match spawn_session_pumps(
             &self.deps,
             &self.cancel,
@@ -282,6 +297,16 @@ impl HostRuntimeService {
                 });
             }
             Err(err) => {
+                if is_video_session {
+                    let desktop_count = self
+                        .active_sessions
+                        .lock()
+                        .await
+                        .values()
+                        .filter(|s| !s.is_video_free())
+                        .count();
+                    self.sync_sleep_inhibition(desktop_count);
+                }
                 let readable_reason = format_media_start_failure(&err);
                 warn!(session_id = %record.session_id, "启动被控端会话媒体管线失败：{err}");
                 let _ = tokio::time::timeout(

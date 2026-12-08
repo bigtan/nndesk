@@ -4,7 +4,10 @@
 //!
 //! @author kongweiguang
 
-use std::{thread, time::Duration};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 use nndesk_application::{
     AppError,
@@ -22,9 +25,8 @@ use windows::{
         },
         Dxgi::{
             Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB},
-            CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL,
-            DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1,
-            IDXGIOutput, IDXGIOutputDuplication,
+            CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1,
+            IDXGIFactory1, IDXGIOutput, IDXGIOutputDuplication,
         },
     },
     core::Interface,
@@ -32,10 +34,15 @@ use windows::{
 
 use crate::{
     capture::{
+        win_desktop_wake::{
+            is_current_process_system_privilege, is_recoverable_dxgi_capture_hresult,
+            should_trigger_wake_pulse, startup_capture_retry_budget,
+            sync_current_thread_to_input_desktop, wake_windows_display,
+        },
         win_dxgi_bridge::{
-            CrossAdapterTextureBridge, StagingTextureCache, capture_gdi_desktop_snapshot_bgra,
-            duplicate_output_prefer_v5, readback_desktop_via_staging,
-            upload_bgra_frame_to_d3d11_texture,
+            CrossAdapterTextureBridge, DxgiDuplicateFailure, StagingTextureCache,
+            capture_gdi_desktop_snapshot_bgra, duplicate_output_prefer_v5,
+            readback_desktop_via_staging, upload_bgra_frame_to_d3d11_texture,
         },
         win_dxgi_enum::{collect_output_bindings, now_unix_micros},
         win_dxgi_gpu::{
@@ -74,6 +81,35 @@ enum AcquiredStep<T> {
     AccessLost,
 }
 
+/// 连续 `AccessLost` / 桌面切换期间触发显示器唤醒脉冲的最小冷却间隔，防高频重复注入。
+const RUNTIME_WAKE_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// 内部初始化失败包装，携带是否属于可唤醒重试的瞬态错误标志。
+struct DuplicationInitError {
+    error: AppError,
+    recoverable: bool,
+}
+
+impl From<AppError> for DuplicationInitError {
+    fn from(error: AppError) -> Self {
+        Self {
+            error,
+            recoverable: false,
+        }
+    }
+}
+
+impl From<DxgiDuplicateFailure> for DuplicationInitError {
+    fn from(failure: DxgiDuplicateFailure) -> Self {
+        Self {
+            error: failure.error,
+            recoverable: failure
+                .hresult
+                .is_some_and(is_recoverable_dxgi_capture_hresult),
+        }
+    }
+}
+
 /// Windows DXGI Desktop Duplication 屏幕采集器。
 pub struct DxgiScreenCapturer {
     pool: FrameBufferPool,
@@ -89,6 +125,7 @@ pub struct DxgiScreenCapturer {
     cross_adapter_bridge: CrossAdapterTextureBridge,
     metadata: DxgiMetadataExtractor,
     has_presented_initial_frame: bool,
+    last_wake_at: Option<Instant>,
 }
 
 // SAFETY: `DxgiScreenCapturer` 仅由单一专用采集 OS 线程独占持有，且底层 D3D11 设备已开启多线程保护。
@@ -101,28 +138,74 @@ impl DxgiScreenCapturer {
     }
 
     /// 创建 DXGI 桌面复制采集器并尝试复用外部（如硬件编码器）的 `ID3D11Device`：
-    /// 同物理 GPU LUID 时直接共享设备实现真 VRAM 零拷贝采集；跨适配器 LUID 时自动建桥安全上传至编码 GPU。
+    /// - 启动前先将当前采集 OS 线程附着至活动输入桌面（含 `Winlogon` 锁屏安全桌面）；
+    /// - 遇显示器熄屏或桌面切换瞬态错误（如 `0x80070005` / 暂无活跃输出）时，主动唤醒显示器并在有界预算内重试，
+    ///   避免息屏首连瞬间秒断；
+    /// - 同物理 GPU LUID 时直接共享设备实现真 VRAM 零拷贝采集；跨适配器 LUID 时自动建桥安全上传至编码 GPU。
     pub fn new_with_device(
         display_id: Option<u16>,
         pool: FrameBufferPool,
         shared_device: Option<ID3D11Device>,
     ) -> Result<Self, AppError> {
-        let bindings = collect_output_bindings()?;
-        if bindings.is_empty() {
-            return Err(AppError::Media(
-                "未检测到任何活跃的桌面 DXGI 显示器".to_owned(),
-            ));
+        let budget = startup_capture_retry_budget(is_current_process_system_privilege());
+        let mut last_wake: Option<Instant> = None;
+
+        for attempt in 1..=budget.max_attempts {
+            let _ = sync_current_thread_to_input_desktop();
+            match Self::try_init_once(display_id, pool.clone(), shared_device.clone(), last_wake) {
+                Ok(capturer) => return Ok(capturer),
+                Err(init_err) => {
+                    if !init_err.recoverable || attempt >= budget.max_attempts {
+                        return Err(init_err.error);
+                    }
+                    let now = Instant::now();
+                    if should_trigger_wake_pulse(last_wake, now, budget.wake_cooldown) {
+                        let _ = wake_windows_display();
+                        last_wake = Some(now);
+                    }
+                    debug!(
+                        attempt,
+                        max_attempts = budget.max_attempts,
+                        error = %init_err.error,
+                        "DXGI 启动期遭遇熄屏或桌面过渡态，已触发唤醒并等待重试"
+                    );
+                    thread::sleep(budget.retry_interval);
+                }
+            }
         }
-        let target = match display_id {
-            Some(id) => bindings
-                .iter()
-                .find(|b| b.info.id == id)
-                .ok_or_else(|| AppError::NotFound(format!("未找到 DXGI 显示器 #{id}")))?,
-            None => bindings
-                .iter()
-                .find(|b| b.info.is_primary)
-                .unwrap_or(&bindings[0]),
-        };
+
+        Err(AppError::Media(
+            "DXGI 桌面复制初始化超出最大唤醒重试次数".to_owned(),
+        ))
+    }
+
+    /// 执行单次 DXGI 输出枚举与桌面复制会话初始化，区分可重试瞬态错误与明确不可恢复错误。
+    fn try_init_once(
+        display_id: Option<u16>,
+        pool: FrameBufferPool,
+        shared_device: Option<ID3D11Device>,
+        last_wake_at: Option<Instant>,
+    ) -> Result<Self, DuplicationInitError> {
+        let bindings = collect_output_bindings().map_err(DuplicationInitError::from)?;
+        if bindings.is_empty() {
+            return Err(DuplicationInitError {
+                error: AppError::Media("未检测到任何活跃的桌面 DXGI 显示器".to_owned()),
+                recoverable: true,
+            });
+        }
+        let target =
+            match display_id {
+                Some(id) => bindings.iter().find(|b| b.info.id == id).ok_or_else(|| {
+                    DuplicationInitError {
+                        error: AppError::NotFound(format!("未找到 DXGI 显示器 #{id}")),
+                        recoverable: false,
+                    }
+                })?,
+                None => bindings
+                    .iter()
+                    .find(|b| b.info.is_primary)
+                    .unwrap_or(&bindings[0]),
+            };
         let target_id = target.info.id;
         let mut capturer = Self {
             pool,
@@ -138,8 +221,9 @@ impl DxgiScreenCapturer {
             cross_adapter_bridge: CrossAdapterTextureBridge::new(),
             metadata: DxgiMetadataExtractor::new(),
             has_presented_initial_frame: false,
+            last_wake_at,
         };
-        capturer.init_duplication_for(target_id)?;
+        capturer.init_duplication_for_detailed(target_id)?;
         Ok(capturer)
     }
 
@@ -290,25 +374,46 @@ impl DxgiScreenCapturer {
 
     /// 按目标 `display_id` 重新创建或复用共享 D3D11 设备与 `IDXGIOutputDuplication`（优先 `DuplicateOutput1`）。
     fn init_duplication_for(&mut self, display_id: u16) -> Result<(), AppError> {
+        self.init_duplication_for_detailed(display_id)
+            .map_err(|err| err.error)
+    }
+
+    /// 同步当前采集线程至最新活动输入桌面并重建 `IDXGIOutputDuplication`，保留底层可恢复错误判定。
+    fn init_duplication_for_detailed(
+        &mut self,
+        display_id: u16,
+    ) -> Result<(), DuplicationInitError> {
         self.reset_duplication();
-        let bindings = collect_output_bindings()?;
+        let active_desktop = sync_current_thread_to_input_desktop();
+        let bindings = collect_output_bindings().map_err(DuplicationInitError::from)?;
         let binding = bindings
             .iter()
             .find(|b| b.info.id == display_id)
             .or_else(|| bindings.iter().find(|b| b.info.is_primary))
             .or_else(|| bindings.first())
-            .ok_or_else(|| AppError::Media("无可用活跃 DXGI 显示输出".to_owned()))?;
+            .ok_or_else(|| DuplicationInitError {
+                error: AppError::Media("无可用活跃 DXGI 显示输出".to_owned()),
+                recoverable: true,
+            })?;
 
         // SAFETY: 标准 Win32 DXGI 工厂枚举与 D3D11 设备初始化，全部返回值显式校验。
         unsafe {
-            let factory: IDXGIFactory1 = CreateDXGIFactory1()
-                .map_err(|err| AppError::Media(format!("CreateDXGIFactory1 失败：{err}")))?;
-            let adapter: IDXGIAdapter1 = factory
-                .EnumAdapters1(binding.adapter_index)
-                .map_err(|err| AppError::Media(format!("EnumAdapters1 失败：{err}")))?;
-            let output: IDXGIOutput = adapter
-                .EnumOutputs(binding.output_index)
-                .map_err(|err| AppError::Media(format!("EnumOutputs 失败：{err}")))?;
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|err| {
+                DuplicationInitError::from(AppError::Media(format!(
+                    "CreateDXGIFactory1 失败：{err}"
+                )))
+            })?;
+            let adapter: IDXGIAdapter1 =
+                factory
+                    .EnumAdapters1(binding.adapter_index)
+                    .map_err(|err| {
+                        DuplicationInitError::from(AppError::Media(format!(
+                            "EnumAdapters1 失败：{err}"
+                        )))
+                    })?;
+            let output: IDXGIOutput = adapter.EnumOutputs(binding.output_index).map_err(|err| {
+                DuplicationInitError::from(AppError::Media(format!("EnumOutputs 失败：{err}")))
+            })?;
 
             let mut bound = None;
             if let Some(shared) = &self.shared_device
@@ -344,6 +449,7 @@ impl DxgiScreenCapturer {
                 height = binding.info.height,
                 is_virtual = binding.info.is_virtual,
                 shared_device = shared_flag,
+                desktop = ?active_desktop,
                 "DXGI Desktop Duplication 初始化完成"
             );
         }
@@ -392,10 +498,15 @@ impl DxgiScreenCapturer {
                 thread::sleep(DXGI_WAIT_TIMEOUT_YIELD);
                 return Ok(AcquiredStep::Unchanged);
             }
-            if code == DXGI_ERROR_ACCESS_LOST || code == DXGI_ERROR_INVALID_CALL {
+            if is_recoverable_dxgi_capture_hresult(code.0) {
                 drop(duplication);
-                warn!("DXGI 桌面复制句柄失效 ({code:?})，准备安全重建");
+                warn!("DXGI 桌面复制句柄失效或桌面切换 ({code:?})，准备切桌面并安全重建");
                 self.reset_duplication();
+                let now = Instant::now();
+                if should_trigger_wake_pulse(self.last_wake_at, now, RUNTIME_WAKE_COOLDOWN) {
+                    let _ = wake_windows_display();
+                    self.last_wake_at = Some(now);
+                }
                 let _ = self.init_duplication_for(self.selected_display_id);
                 return Ok(AcquiredStep::AccessLost);
             }

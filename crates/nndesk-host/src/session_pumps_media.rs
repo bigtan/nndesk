@@ -117,10 +117,16 @@ pub(crate) async fn start_host_media_runner(
             }
         }
 
-        let capturer = (capturer_factory)(media_config.initial_display_id, pool.clone())?;
         let (_, mut encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
         encoder.set_h264_profile_hint(h264_hint);
-        HostMediaRunner::spawn(capturer, encoder, media_config, Some(pool))
+        let display_id = media_config.initial_display_id;
+        let pool_for_cap = pool.clone();
+        HostMediaRunner::spawn_with_capturer_builder(
+            move || (capturer_factory)(display_id, pool_for_cap),
+            encoder,
+            media_config,
+            Some(pool),
+        )
     })
     .await
     .map_err(|err| AppError::Internal(format!("后台启动无头被控端媒体管线异常：{err}")))?

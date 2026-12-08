@@ -18,13 +18,13 @@ use std::{
 
 use chrono::Utc;
 use nndesk_application::{
-    AppError, AudioEndpointPort, DefaultHostAuthVerifier, FileTransferService, HostSessionConfig,
-    HostSessionOrchestrator, ShutdownDeadline,
+    AppError, AudioEndpointPort, ControlMessage, DefaultHostAuthVerifier, FileTransferService,
+    HostSessionConfig, HostSessionOrchestrator, ShutdownDeadline,
     ports::{
         media::{DisplayInfo, VirtualDisplayPort},
         storage::{AppSettings, SecretVault, SettingsStore},
         system::{HostPowerControlPort, SleepInhibitPort},
-        transport::{LanDiscovery, TransportEndpoint},
+        transport::{LanDiscovery, PeerTransport, TransportEndpoint},
     },
 };
 use nndesk_domain::{PrivacyScreenMode, SessionId};
@@ -50,8 +50,8 @@ use crate::{
         spawn_session_pumps,
     },
     shared_peer::{
-        SharedPeerTransport, current_device_os, display_infos_to_descriptors, generate_pin_entropy,
-        resolve_effective_device_name,
+        SharedPeerTransport, current_device_os, display_infos_to_descriptors,
+        format_media_start_failure, generate_pin_entropy, resolve_effective_device_name,
     },
     terminal_ipc::RemoteTerminalBackend,
 };
@@ -345,6 +345,44 @@ impl HeadlessHostRuntime {
 
     async fn handle_accepted_peer(self: Arc<Self>, peer: Arc<IrohPeerTransport>) {
         self.reap_stale_sessions().await;
+        // 生产无头/服务模式下，入站连接握手前先主动亮屏并动态刷新显示器拓扑与音频能力，
+        // 避免开机熄屏首次枚举为空时将协商分辨率锁死在兜底 1080p。
+        let mut effective_deps = self.pump_deps.clone();
+        if self.sleep_inhibitor.is_some() {
+            let existing_count = self.active_sessions.lock().await.len();
+            self.sync_sleep_inhibition(existing_count.saturating_add(1));
+            let refresh_displays = effective_deps.displays_override.is_none();
+            let enable_audio = effective_deps.enable_audio_capture;
+            if let Ok((live_displays, sys_audio, mic_ok, intercom_ok)) =
+                tokio::task::spawn_blocking(move || {
+                    let _ = nndesk_media::wake_windows_display();
+                    let displays = if refresh_displays {
+                        CaptureFactory::enumerate_displays().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        displays,
+                        enable_audio && has_audio_capture_endpoint(),
+                        has_paired_virtual_mic_endpoint(),
+                        has_audio_playback_endpoint(),
+                    )
+                })
+                .await
+            {
+                if refresh_displays && !live_displays.is_empty() {
+                    self.orchestrator
+                        .update_displays(display_infos_to_descriptors(&live_displays));
+                    effective_deps.displays = live_displays;
+                }
+                let mut caps = self.orchestrator.platform_capabilities();
+                caps.supports_system_audio = sys_audio;
+                caps.supports_mic_passthrough = mic_ok;
+                caps.supports_voice_intercom = intercom_ok;
+                self.orchestrator.set_platform_capabilities(caps);
+            }
+        }
+
         let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(10));
         let shared = Box::new(SharedPeerTransport::new(Arc::clone(&peer)));
         let record = match self
@@ -355,12 +393,21 @@ impl HeadlessHostRuntime {
             Ok(record) => record,
             Err(err) => {
                 debug!("无头被控端入站握手或鉴权未通过：{err}");
+                let count = self.active_sessions.lock().await.len();
+                self.sync_sleep_inhibition(count);
                 return;
             }
         };
 
         self.reap_stale_sessions().await;
-        match spawn_session_pumps(&self.pump_deps, &self.cancel, record.clone(), peer).await {
+        match spawn_session_pumps(
+            &effective_deps,
+            &self.cancel,
+            record.clone(),
+            Arc::clone(&peer),
+        )
+        .await
+        {
             Ok(running) => {
                 let sid = running.session_id();
                 let session_cancel = running.cancel_token();
@@ -381,12 +428,22 @@ impl HeadlessHostRuntime {
                 });
             }
             Err(err) => {
+                let count = self.active_sessions.lock().await.len();
+                self.sync_sleep_inhibition(count);
+                let readable_reason = format_media_start_failure(&err);
                 warn!(session_id = %record.session_id, "启动无头被控端会话媒体管线失败：{err}");
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    peer.send_control(&ControlMessage::SessionClosing {
+                        reason: readable_reason.clone(),
+                    }),
+                )
+                .await;
                 let _ = self
                     .orchestrator
                     .disconnect_session(
                         record.session_id,
-                        "media pipeline start failed",
+                        &readable_reason,
                         ShutdownDeadline::from_timeout(Duration::from_secs(2)),
                     )
                     .await;

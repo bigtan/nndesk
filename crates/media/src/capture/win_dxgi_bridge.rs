@@ -47,12 +47,18 @@ use crate::{capture::win_dxgi_enum::now_unix_micros, frame_pool::FrameBufferPool
 const PREFERRED_DUPLICATION_FORMATS: [DXGI_FORMAT; 2] =
     [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB];
 
+/// 桌面复制握手失败详情：保留底层 `HRESULT` 以便上层区分瞬态息屏/桌面切换与不可恢复错误。
+pub(crate) struct DxgiDuplicateFailure {
+    pub(crate) error: AppError,
+    pub(crate) hresult: Option<i32>,
+}
+
 /// 优先通过 `IDXGIOutput5::DuplicateOutput1` 建立显式 BGRA8 格式桌面复制会话（更好兼容 Win11 HDR/WCG 及 IddCx 虚拟屏），
-/// 当系统或驱动不支持 `DuplicateOutput1` 时平滑回退至 `IDXGIOutput1::DuplicateOutput`。
+/// 当系统或驱动不支持 `DuplicateOutput1` 时平滑回退至 `IDXGIOutput1::DuplicateOutput`，并保留真实 Win32 `HRESULT`。
 pub(crate) unsafe fn duplicate_output_prefer_v5(
     output: &IDXGIOutput,
     device: &ID3D11Device,
-) -> Result<IDXGIOutputDuplication, AppError> {
+) -> Result<IDXGIOutputDuplication, DxgiDuplicateFailure> {
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
         // SAFETY: `device` 有效，传入非空 `PREFERRED_DUPLICATION_FORMATS` 切片请求 DWM 自动色调映射为 BGRA8。
         if let Ok(dup) =
@@ -62,14 +68,18 @@ pub(crate) unsafe fn duplicate_output_prefer_v5(
             return Ok(dup);
         }
     }
-    let output1: IDXGIOutput1 = output
-        .cast()
-        .map_err(|err| AppError::Media(format!("查询 IDXGIOutput1 失败：{err}")))?;
+    let output1: IDXGIOutput1 = output.cast().map_err(|err| DxgiDuplicateFailure {
+        hresult: Some(err.code().0),
+        error: AppError::Media(format!("查询 IDXGIOutput1 失败：{err}")),
+    })?;
     // SAFETY: 回退标准 DXGI 1.2 `DuplicateOutput`。
     unsafe {
         output1
             .DuplicateOutput(device)
-            .map_err(|err| AppError::Media(format!("DuplicateOutput 失败：{err}")))
+            .map_err(|err| DxgiDuplicateFailure {
+                hresult: Some(err.code().0),
+                error: AppError::Media(format!("DuplicateOutput 失败：{err}")),
+            })
     }
 }
 

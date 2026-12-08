@@ -233,6 +233,24 @@ pub fn resolve_effective_device_name(configured: &str) -> String {
     detect_os_hostname().unwrap_or_else(|| "NNDesk-Host".to_owned())
 }
 
+/// 判断媒体启动失败是否属于 Windows 安全桌面或权限拒绝（`0x80070005`），用于透传可读中文诊断。
+pub fn format_media_start_failure(err: &AppError) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let is_access_denied = lower.contains("0x80070005")
+        || lower.contains("accessdenied")
+        || lower.contains("access_denied")
+        || lower.contains("access is denied")
+        || lower.contains("uac")
+        || raw.contains("拒绝访问")
+        || raw.contains("安全桌面");
+    if is_access_denied {
+        "被控端屏幕采集被系统拒绝访问（0x80070005）：远端可能正处于 UAC 提权界面、锁屏安全桌面或非交互会话，请在被控端「设置 → 常规」启用「后台系统服务」后重试".to_owned()
+    } else {
+        format!("被控端媒体管线启动失败：{raw}")
+    }
+}
+
 fn sanitize_hostname(raw: &str) -> Option<String> {
     let first_line = raw.lines().next().unwrap_or(raw).trim();
     let stripped = first_line

@@ -39,6 +39,14 @@ pub use audio::{
     player::CpalAudioPlayer,
     probe_paired_virtual_mic, probe_virtual_mic_render_device, resolve_paired_virtual_mic_devices,
 };
+#[cfg(feature = "desktop")]
+pub use capture::win_desktop_wake::{
+    CaptureRetryBudget, HRESULT_DXGI_ERROR_ACCESS_LOST, HRESULT_DXGI_ERROR_INVALID_CALL,
+    HRESULT_DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, HRESULT_DXGI_ERROR_SESSION_DISCONNECTED,
+    HRESULT_DXGI_ERROR_UNSUPPORTED, HRESULT_E_ACCESSDENIED, is_recoverable_dxgi_capture_hresult,
+    should_trigger_wake_pulse, startup_capture_retry_budget, sync_current_thread_to_input_desktop,
+    wake_windows_display,
+};
 #[cfg(all(feature = "desktop", windows))]
 pub use capture::win_dxgi_gpu::{GpuCaptureOutcome, GpuCapturedFrame};
 #[cfg(feature = "desktop")]

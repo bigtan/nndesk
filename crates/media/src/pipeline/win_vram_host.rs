@@ -79,43 +79,71 @@ fn spawn_vram_runner(
     config: HostMediaConfig,
     fallback_pool: FrameBufferPool,
 ) -> Result<HostMediaRunner, AppError> {
-    let shared_dev = encoder.d3d11_device().cloned();
-    let capturer = DxgiScreenCapturer::new_with_device(
-        Some(config.initial_display_id),
-        fallback_pool,
-        shared_dev,
-    )?;
     let (cmd_tx, cmd_rx) = bounded::<HostPipelineCommand>(32);
     let (encoded_tx, encoded_rx) = bounded::<EncodedFrame>(config.encoded_queue_depth.max(1));
     let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
-    let ctx = VramHostLoopContext {
-        capturer,
-        encoder,
-        config,
-        cmd_rx,
-        encoded_tx,
-        cursor_tx,
-        stop_flag: Arc::clone(&stop_flag),
-        counters: Arc::clone(&counters),
-    };
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), AppError>>(1);
+    let stop_for_thread = Arc::clone(&stop_flag);
+    let counters_for_thread = Arc::clone(&counters);
+
     let join_handle = thread::Builder::new()
         .name("nndesk-host-vram".to_owned())
         .spawn(move || {
             let _timer_guard = HighResTimerGuard::acquire();
             elevate_current_thread_priority();
+            let _ = crate::codec::win_mf_common::ensure_thread_com_initialized();
+            // 在专用零窗口 OS 采集线程内亲自创建 DXGI 桌面复制，保证 `SetThreadDesktop` 始终生效于同一线程。
+            let shared_dev = encoder.d3d11_device().cloned();
+            let capturer = match DxgiScreenCapturer::new_with_device(
+                Some(config.initial_display_id),
+                fallback_pool,
+                shared_dev,
+            ) {
+                Ok(cap) => {
+                    let _ = ready_tx.send(Ok(()));
+                    cap
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            let ctx = VramHostLoopContext {
+                capturer,
+                encoder,
+                config,
+                cmd_rx,
+                encoded_tx,
+                cursor_tx,
+                stop_flag: stop_for_thread,
+                counters: counters_for_thread,
+            };
             run_vram_host_loop(ctx);
         })
         .map_err(|err| AppError::Media(format!("启动 VRAM 零拷贝被控端线程失败：{err}")))?;
-    Ok(HostMediaRunner::from_parts(
-        cmd_tx,
-        encoded_rx,
-        cursor_rx,
-        stop_flag,
-        counters,
-        join_handle,
-    ))
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(HostMediaRunner::from_parts(
+            cmd_tx,
+            encoded_rx,
+            cursor_rx,
+            stop_flag,
+            counters,
+            join_handle,
+        )),
+        Ok(Err(err)) => {
+            let _ = join_handle.join();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = join_handle.join();
+            Err(AppError::Media(
+                "VRAM 零拷贝采集线程在初始化完成前意外退出".to_owned(),
+            ))
+        }
+    }
 }
 
 struct VramHostLoopContext {

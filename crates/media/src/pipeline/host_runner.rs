@@ -58,38 +58,80 @@ impl HostMediaRunner {
         config: HostMediaConfig,
         recycle_pool: Option<FrameBufferPool>,
     ) -> Result<Self, AppError> {
+        Self::spawn_with_capturer_builder(move || Ok(capturer), encoder, config, recycle_pool)
+    }
+
+    /// 启动专用高优先级采集+编码 OS 线程，并在该专用线程内亲自执行 `capturer_builder` 创建采集器：
+    /// 确保 Windows 非 VRAM 回退路径的 DXGI 初始化与抓取同样落于同一零窗口干净 OS 线程，
+    /// 使 `SetThreadDesktop` 桌面自跟随全路径一致生效。
+    pub fn spawn_with_capturer_builder<F>(
+        capturer_builder: F,
+        encoder: Box<dyn VideoEncoder>,
+        config: HostMediaConfig,
+        recycle_pool: Option<FrameBufferPool>,
+    ) -> Result<Self, AppError>
+    where
+        F: FnOnce() -> Result<Box<dyn ScreenCapturer>, AppError> + Send + 'static,
+    {
         let (cmd_tx, cmd_rx) = bounded::<HostPipelineCommand>(32);
         let (encoded_tx, encoded_rx) = bounded::<EncodedFrame>(config.encoded_queue_depth.max(1));
         let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
-        let ctx = HostLoopContext {
-            capturer,
-            encoder,
-            config,
-            recycle_pool,
-            cmd_rx,
-            encoded_tx,
-            cursor_tx,
-            stop_flag: Arc::clone(&stop_flag),
-            counters: Arc::clone(&counters),
-        };
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), AppError>>(1);
+        let stop_for_thread = Arc::clone(&stop_flag);
+        let counters_for_thread = Arc::clone(&counters);
+
         let join_handle = thread::Builder::new()
             .name("nndesk-host-media".to_owned())
             .spawn(move || {
                 let _timer_guard = HighResTimerGuard::acquire();
                 elevate_current_thread_priority();
+                let capturer = match capturer_builder() {
+                    Ok(cap) => {
+                        let _ = ready_tx.send(Ok(()));
+                        cap
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                let ctx = HostLoopContext {
+                    capturer,
+                    encoder,
+                    config,
+                    recycle_pool,
+                    cmd_rx,
+                    encoded_tx,
+                    cursor_tx,
+                    stop_flag: stop_for_thread,
+                    counters: counters_for_thread,
+                };
                 run_host_loop(ctx);
             })
             .map_err(|err| AppError::Media(format!("启动被控端媒体线程失败：{err}")))?;
-        Ok(Self::from_parts(
-            cmd_tx,
-            encoded_rx,
-            cursor_rx,
-            stop_flag,
-            counters,
-            join_handle,
-        ))
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self::from_parts(
+                cmd_tx,
+                encoded_rx,
+                cursor_rx,
+                stop_flag,
+                counters,
+                join_handle,
+            )),
+            Ok(Err(err)) => {
+                let _ = join_handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join_handle.join();
+                Err(AppError::Media(
+                    "被控端媒体采集线程在初始化完成前意外退出".to_owned(),
+                ))
+            }
+        }
     }
 
     pub(crate) fn from_parts(

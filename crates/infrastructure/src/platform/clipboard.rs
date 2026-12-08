@@ -226,15 +226,59 @@ struct ArboardSingleThreadDriver {
 
 impl ArboardSingleThreadDriver {
     fn open() -> Result<Self, InfraError> {
+        let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
         let clipboard = arboard::Clipboard::new().map_err(|err| InfraError::Clipboard {
             reason: format!("初始化系统剪贴板失败：{err}"),
         })?;
         Ok(Self { clipboard })
     }
+
+    /// Windows 桌面在 `Winlogon` ↔ `Default` 切换后将当前剪贴板线程重新附着至最新活动桌面并重建句柄。
+    fn sync_desktop_and_reopen(&mut self) -> bool {
+        if !crate::platform::win_session::sync_current_thread_to_active_input_desktop() {
+            return false;
+        }
+        if let Ok(reopened) = arboard::Clipboard::new() {
+            self.clipboard = reopened;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
     fn read(&mut self) -> Result<Option<ClipboardPayload>, InfraError> {
+        let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
+        match self.read_once() {
+            Ok(val) => Ok(val),
+            Err(first_err) => {
+                if self.sync_desktop_and_reopen() {
+                    self.read_once()
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+        let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
+        match self.write_once(payload) {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                if self.sync_desktop_and_reopen() {
+                    self.write_once(payload)
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+}
+
+impl ArboardSingleThreadDriver {
+    fn read_once(&mut self) -> Result<Option<ClipboardPayload>, InfraError> {
         match self.clipboard.get_text() {
             Ok(text) => {
                 if text.len() > MAX_CLIPBOARD_PAYLOAD_BYTES {
@@ -280,7 +324,7 @@ impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
         }
     }
 
-    fn write(&mut self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+    fn write_once(&mut self, payload: &ClipboardPayload) -> Result<(), InfraError> {
         match payload {
             ClipboardPayload::Text(text) => {
                 if text.len() > MAX_CLIPBOARD_PAYLOAD_BYTES {

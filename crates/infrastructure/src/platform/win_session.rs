@@ -294,6 +294,37 @@ pub fn detect_input_desktop() -> DesktopKind {
     DesktopKind::InteractiveDefault
 }
 
+/// 将当前调用 OS 线程动态附着至最新活动输入桌面（`OpenInputDesktop` + `SetThreadDesktop`），
+/// 供剪贴板工作线程、隐私幕布线程等长期存活线程在 `Winlogon` ↔ `Default` 切换后实时跟随当前桌面。
+#[cfg(windows)]
+pub fn sync_current_thread_to_active_input_desktop() -> bool {
+    const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
+        fn SetThreadDesktop(h_desktop: isize) -> i32;
+        fn CloseDesktop(h_desktop: isize) -> i32;
+    }
+
+    // SAFETY: 打开当前活动输入桌面句柄并在同步后立即配对关闭，绝不泄漏内核对象。
+    unsafe {
+        let hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
+        if hdesk == 0 {
+            return false;
+        }
+        let ok = SetThreadDesktop(hdesk) != 0;
+        let _ = CloseDesktop(hdesk);
+        ok
+    }
+}
+
+/// 非 Windows 平台空操作返回 `false`。
+#[cfg(not(windows))]
+pub fn sync_current_thread_to_active_input_desktop() -> bool {
+    false
+}
+
 /// 跨会话派生的真实 Windows 子进程句柄，退出作用域时自动 `CloseHandle` 绝不泄漏内核句柄。
 pub struct SpawnedWorkerHandle {
     pid: u32,

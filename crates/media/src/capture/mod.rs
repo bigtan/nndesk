@@ -13,6 +13,7 @@ pub mod linux_x11;
 #[cfg(target_os = "macos")]
 pub mod mac_sck;
 pub mod stub;
+pub mod win_desktop_wake;
 #[cfg(windows)]
 pub mod win_dxgi;
 #[cfg(windows)]

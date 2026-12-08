@@ -87,6 +87,8 @@ impl CurtainRuntime {
         let join = thread::Builder::new()
             .name("nndesk-privacy-curtain".to_owned())
             .spawn(move || {
+                // 建窗前先将 GUI 线程附着至当前活动输入桌面，防止始于 Winlogon 的系统服务 Worker 把保护幕建在旧桌面。
+                let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
                 run_curtain_gui_loop(cmd_rx, ready_tx);
                 let _ = done_tx.send(());
             })

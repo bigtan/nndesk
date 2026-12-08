@@ -108,20 +108,27 @@ pub(crate) async fn start_host_media_runner_with_optional_injector(
             }
         }
 
-        let (capturer, paired_injector) = if use_paired {
+        let (_, mut encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
+        encoder.set_h264_profile_hint(h264_profile_hint);
+        if use_paired && !cfg!(windows) {
             let paired = CaptureFactory::create_host_capture_and_input(
                 Some(media_config.initial_display_id),
                 pool.clone(),
             )?;
-            (paired.capturer, Some(paired.injector))
+            let runner =
+                HostMediaRunner::spawn(paired.capturer, encoder, media_config, Some(pool))?;
+            Ok((runner, Some(paired.injector)))
         } else {
-            let cap = (capturer_builder)(media_config.initial_display_id, pool.clone())?;
-            (cap, None)
-        };
-        let (_, mut encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
-        encoder.set_h264_profile_hint(h264_profile_hint);
-        let runner = HostMediaRunner::spawn(capturer, encoder, media_config, Some(pool))?;
-        Ok((runner, paired_injector))
+            let display_id = media_config.initial_display_id;
+            let pool_for_cap = pool.clone();
+            let runner = HostMediaRunner::spawn_with_capturer_builder(
+                move || (capturer_builder)(display_id, pool_for_cap),
+                encoder,
+                media_config,
+                Some(pool),
+            )?;
+            Ok((runner, None))
+        }
     })
     .await
     .map_err(|err| AppError::Internal(format!("后台启动被控端媒体管线任务异常终止：{err}")))?
