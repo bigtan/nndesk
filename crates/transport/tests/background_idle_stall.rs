@@ -8,8 +8,9 @@
 
 use std::{
     any::Any,
+    net::Ipv4Addr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -33,13 +34,30 @@ use noq_proto::{
     congestion::{Controller, ControllerFactory, ControllerMetrics},
 };
 
+/// 单个路径控制器的独立观测槽，避免 `iroh` 多路径探测时辅路径初始窗口或探测丢包污染主路径统计。
+struct PathObservation {
+    last_cwnd: AtomicU64,
+    active_cwnd: AtomicU64,
+    min_idle_cwnd: AtomicU64,
+    min_idle_pacing: AtomicU64,
+}
+
+impl PathObservation {
+    fn new() -> Self {
+        Self {
+            last_cwnd: AtomicU64::new(0),
+            active_cwnd: AtomicU64::new(0),
+            min_idle_cwnd: AtomicU64::new(u64::MAX),
+            min_idle_pacing: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
 /// 观测包装器：透传生产拥塞控制器并采样静置期最低 `cwnd` 与显式 `pacing_rate`。
 struct ObservingController {
     inner: Box<dyn Controller>,
-    last_cwnd: Arc<AtomicU64>,
-    min_idle_cwnd: Arc<AtomicU64>,
+    slot: Arc<PathObservation>,
     observing_idle: Arc<AtomicBool>,
-    min_idle_pacing: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for ObservingController {
@@ -51,12 +69,15 @@ impl std::fmt::Debug for ObservingController {
 impl ObservingController {
     fn record(&self) {
         let m = self.inner.metrics();
-        self.last_cwnd.store(m.congestion_window, Ordering::Relaxed);
+        self.slot
+            .last_cwnd
+            .store(m.congestion_window, Ordering::Relaxed);
         if self.observing_idle.load(Ordering::Acquire) {
-            self.min_idle_cwnd
+            self.slot
+                .min_idle_cwnd
                 .fetch_min(m.congestion_window, Ordering::Relaxed);
             if let Some(rate) = m.pacing_rate {
-                self.min_idle_pacing.fetch_min(rate, Ordering::Relaxed);
+                self.slot.min_idle_pacing.fetch_min(rate, Ordering::Relaxed);
             }
         }
     }
@@ -145,10 +166,8 @@ impl Controller for ObservingController {
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(Self {
             inner: self.inner.clone_box(),
-            last_cwnd: Arc::clone(&self.last_cwnd),
-            min_idle_cwnd: Arc::clone(&self.min_idle_cwnd),
+            slot: Arc::clone(&self.slot),
             observing_idle: Arc::clone(&self.observing_idle),
-            min_idle_pacing: Arc::clone(&self.min_idle_pacing),
         })
     }
     fn initial_window(&self) -> u64 {
@@ -160,35 +179,63 @@ impl Controller for ObservingController {
 }
 
 /// 包装生产 `default_congestion_controller_factory()` 的观测工厂（直接锁死生产拥塞控制选择）。
+///
+/// 设计原因：每次 `ControllerFactory::build` 都分配独立 `PathObservation`，隔离多路径或迁移路径的窗口统计；
+/// `begin_idle_observation` 冻结当前各路径活跃 `cwnd` 后再开始采集静置期最小值，彻底消除辅路径探测干扰。
 struct ObservingProductionFactory {
     inner: Arc<dyn ControllerFactory + Send + Sync>,
-    last_cwnd: Arc<AtomicU64>,
-    min_idle_cwnd: Arc<AtomicU64>,
+    slots: Mutex<Vec<Arc<PathObservation>>>,
     observing_idle: Arc<AtomicBool>,
-    min_idle_pacing: Arc<AtomicU64>,
 }
 
 impl ObservingProductionFactory {
     fn wrap_production() -> Arc<Self> {
         Arc::new(Self {
             inner: default_congestion_controller_factory(),
-            last_cwnd: Arc::new(AtomicU64::new(0)),
-            min_idle_cwnd: Arc::new(AtomicU64::new(u64::MAX)),
+            slots: Mutex::new(Vec::new()),
             observing_idle: Arc::new(AtomicBool::new(false)),
-            min_idle_pacing: Arc::new(AtomicU64::new(u64::MAX)),
         })
+    }
+
+    fn begin_idle_observation(&self) -> u64 {
+        let slots = self.slots.lock().expect("slots lock");
+        let mut max_active = 0u64;
+        for slot in slots.iter() {
+            let cwnd = slot.last_cwnd.load(Ordering::Relaxed);
+            slot.active_cwnd.store(cwnd, Ordering::Relaxed);
+            max_active = max_active.max(cwnd);
+        }
+        self.observing_idle.store(true, Ordering::Release);
+        max_active
+    }
+
+    fn primary_idle_summary(&self) -> (u64, u64, u64) {
+        let slots = self.slots.lock().expect("slots lock");
+        let primary = slots
+            .iter()
+            .max_by_key(|slot| slot.active_cwnd.load(Ordering::Relaxed))
+            .expect("至少应存在一条活跃传输路径");
+        let active = primary.active_cwnd.load(Ordering::Relaxed);
+        let min_idle = primary.min_idle_cwnd.load(Ordering::Relaxed);
+        let min_pacing = primary.min_idle_pacing.load(Ordering::Relaxed);
+        (active, min_idle, min_pacing)
     }
 }
 
 impl ControllerFactory for ObservingProductionFactory {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         let inner = Arc::clone(&self.inner).build(now, current_mtu);
+        let slot = Arc::new(PathObservation::new());
+        slot.last_cwnd
+            .store(inner.metrics().congestion_window, Ordering::Relaxed);
+        self.slots
+            .lock()
+            .expect("slots lock")
+            .push(Arc::clone(&slot));
         Box::new(ObservingController {
             inner,
-            last_cwnd: Arc::clone(&self.last_cwnd),
-            min_idle_cwnd: Arc::clone(&self.min_idle_cwnd),
+            slot,
             observing_idle: Arc::clone(&self.observing_idle),
-            min_idle_pacing: Arc::clone(&self.min_idle_pacing),
         })
     }
 }
@@ -222,12 +269,17 @@ async fn production_congestion_controller_does_not_collapse_during_idle_keepaliv
     let viewer_obs = ObservingProductionFactory::wrap_production();
 
     let alpn = b"nndesk/prod-cc-idle-test";
+    // 显式绑定 127.0.0.1 环回，防止多网卡 CI 宿主（如 Ubuntu runner 的 docker0/eth0）触发无关辅路径探测与丢包。
     let host_ep = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))?
         .alpns(vec![alpn.to_vec()])
         .transport_config(make_observed_quic_config(Arc::clone(&host_obs) as _))
         .bind()
         .await?;
     let viewer_ep = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))?
         .transport_config(make_observed_quic_config(Arc::clone(&viewer_obs) as _))
         .bind()
         .await?;
@@ -264,10 +316,18 @@ async fn production_congestion_controller_does_not_collapse_during_idle_keepaliv
     r3?;
     r4?;
 
-    let active_host_cwnd = host_obs.last_cwnd.load(Ordering::Relaxed);
-    let active_viewer_cwnd = viewer_obs.last_cwnd.load(Ordering::Relaxed);
-    host_obs.observing_idle.store(true, Ordering::Release);
-    viewer_obs.observing_idle.store(true, Ordering::Release);
+    // 额外做一次轻量双向握手，确保突发流尾包 ACK 均已落盘后再冻结活跃 cwnd 并进入静置观测期。
+    v_send.write_all(b"ok").await?;
+    h_recv.read_exact(&mut tmp).await?;
+    h_send.write_all(b"ok").await?;
+    v_recv.read_exact(&mut tmp).await?;
+
+    let active_host_cwnd = host_obs.begin_idle_observation();
+    let active_viewer_cwnd = viewer_obs.begin_idle_observation();
+    assert!(
+        active_host_cwnd > 0 && active_viewer_cwnd > 0,
+        "突发传输后双向主路径活跃 cwnd 应大于 0：active=({active_host_cwnd},{active_viewer_cwnd})"
+    );
 
     let h_clone = host.clone();
     let v_clone = viewer.clone();
@@ -286,9 +346,9 @@ async fn production_congestion_controller_does_not_collapse_during_idle_keepaliv
         let _ = v_recv.read_exact(&mut ka).await;
     }
 
-    let min_host_cwnd = host_obs.min_idle_cwnd.load(Ordering::Relaxed);
-    let min_viewer_cwnd = viewer_obs.min_idle_cwnd.load(Ordering::Relaxed);
-    let min_viewer_pacing = viewer_obs.min_idle_pacing.load(Ordering::Relaxed);
+    let (active_host_cwnd, min_host_cwnd, _) = host_obs.primary_idle_summary();
+    let (active_viewer_cwnd, min_viewer_cwnd, min_viewer_pacing) =
+        viewer_obs.primary_idle_summary();
 
     assert!(
         min_host_cwnd >= active_host_cwnd && min_viewer_cwnd >= active_viewer_cwnd,
