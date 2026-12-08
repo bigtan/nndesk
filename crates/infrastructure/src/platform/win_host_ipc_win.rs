@@ -34,7 +34,10 @@ use windows::{
             },
             RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken},
             SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY},
-            Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+            Threading::{
+                OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
         },
     },
     core::{PCWSTR, PWSTR},
@@ -258,8 +261,24 @@ pub fn verify_host_control_pipe_server(
             }
         }
         Err(_) => {
-            // 非特权桌面进程对 `LocalSystem` 服务 Worker 调用 `OpenProcess` 通常返回 `ACCESS_DENIED`；
-            // 仅当 Windows SCM 明确确认 `NNDeskHostService` 正处于活跃运行态且进程非本用户所有时放行。
+            // 非特权桌面进程对 `LocalSystem` 服务 Worker 调用 `OpenProcessToken` 通常返回 `ACCESS_DENIED`；
+            // 若能通过 `PROCESS_QUERY_LIMITED_INFORMATION` 读出进程镜像路径，优先校验其确为同目录 `nndesk-host.exe`；
+            // 同时必须满足 Windows SCM 明确确认 `NNDeskHostService` 正处于活跃运行态。
+            if let Some(image_path) = query_process_image_path(server_pid) {
+                let is_expected_host = image_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("nndesk-host.exe"));
+                if !is_expected_host {
+                    return Err(InfraError::InvalidInput {
+                        field: "pipe_server",
+                        reason: format!(
+                            "检测到未知进程 ({}) 监听控制面管道，已拒绝通信",
+                            image_path.display()
+                        ),
+                    });
+                }
+            }
             let svc_active = crate::platform::win_service::query_windows_service_status(
                 crate::platform::win_service::NNDESK_SERVICE_NAME,
             )
@@ -328,6 +347,29 @@ pub(super) async fn send_host_control_request_win(
         field: "ipc_timeout",
         reason: "等待系统服务控制面响应超时".to_owned(),
     })?
+}
+
+fn query_process_image_path(pid: u32) -> Option<std::path::PathBuf> {
+    // SAFETY: 仅申请最低只读查询权限 `PROCESS_QUERY_LIMITED_INFORMATION` 并用 RAII 守卫释放句柄。
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _proc_guard = HandleGuard(proc_handle);
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` 具备合法可写缓冲区，`len` 按 Win32 契约传入容量并接收实际写入字符数。
+    unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    if len == 0 {
+        return None;
+    }
+    let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+    Some(std::path::PathBuf::from(path_str))
 }
 
 fn open_process_query_token(pid: u32, field: &'static str) -> Result<HandleGuard, InfraError> {

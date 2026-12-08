@@ -435,26 +435,38 @@ pub fn render_local_device_card(
                                                         .icon(IconName::RefreshCw)
                                                         .tooltip("刷新临时验证码")
                                                         .on_click(cx.listener(|view, _, _, cx| {
-                                                            match view
-                                                                .bridge
-                                                                .refresh_temporary_pin()
-                                                            {
-                                                                Ok(pin) => {
-                                                                    view.temporary_pin = pin;
-                                                                    view.show_notice(
-                                                                        NoticeKind::Success,
-                                                                        "已刷新 6 位临时验证码",
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                                Err(err) => {
-                                                                    view.show_notice(
-                                                                        NoticeKind::Error,
-                                                                        err,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            }
+                                                            let bridge =
+                                                                std::sync::Arc::clone(&view.bridge);
+                                                            cx.spawn(async move |this, cx| {
+                                                                let res = cx
+                                                                    .background_executor()
+                                                                    .spawn(async move {
+                                                                        bridge
+                                                                            .refresh_temporary_pin()
+                                                                    })
+                                                                    .await;
+                                                                let _ = this.update(cx, |view, cx| {
+                                                                    match res {
+                                                                        Ok(pin) => {
+                                                                            view.temporary_pin =
+                                                                                pin;
+                                                                            view.show_notice(
+                                                                                NoticeKind::Success,
+                                                                                "已刷新 6 位临时验证码",
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        Err(err) => {
+                                                                            view.show_notice(
+                                                                                NoticeKind::Error,
+                                                                                err,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                });
+                                                            })
+                                                            .detach();
                                                         })),
                                                 ),
                                         ),

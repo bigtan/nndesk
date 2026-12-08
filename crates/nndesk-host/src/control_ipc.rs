@@ -387,11 +387,18 @@ async fn apply_config_patch(
                 prefs_dirty = true;
             }
         }
-        if let Some(pref_audio) = patch.preferred_virtual_audio
-            && prefs.preferred_virtual_audio != pref_audio
-        {
-            prefs.preferred_virtual_audio = pref_audio;
-            prefs_dirty = true;
+        if let Some(pref_audio) = patch.preferred_virtual_audio {
+            let normalized = pref_audio
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+            *host
+                .preferred_virtual_mic
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = normalized.clone();
+            if prefs.preferred_virtual_audio != normalized {
+                prefs.preferred_virtual_audio = normalized;
+                prefs_dirty = true;
+            }
         }
         prefs.clone()
     };

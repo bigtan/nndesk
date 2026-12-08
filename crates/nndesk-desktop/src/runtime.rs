@@ -136,6 +136,7 @@ pub struct DesktopRuntime {
     pub(crate) cached_driver_report: Mutex<Option<DriverHealthReport>>,
     pub(crate) cached_peripheral_drivers: Mutex<PeripheralDriverSnapshot>,
     pub(crate) cached_host_service_status: Mutex<HostServiceStatusSnapshot>,
+    pub(crate) host_service_status_refreshed_at: Mutex<Instant>,
     pub(crate) cached_devices: RwLock<Vec<Device>>,
     pub(crate) devices_refreshed_at: Mutex<Instant>,
     pub(crate) port_forward_owners: Mutex<HashMap<Uuid, DeviceId>>,
@@ -294,7 +295,7 @@ impl DesktopRuntime {
             "本机编解码器与显示器能力探测完成"
         );
 
-        let ep_config = if loopback_only {
+        let mut ep_config = if loopback_only {
             EndpointConfig::loopback().with_secret_key(*endpoint_seed)
         } else {
             EndpointConfig::default()
@@ -303,6 +304,10 @@ impl DesktopRuntime {
                 .with_mdns(false)
                 .with_online_timeout(STARTUP_RELAY_WARMUP)
         };
+        // 委派模式下桌面端仅作为纯主控端，从 QUIC ALPN 层直接关闭入站监听，杜绝任何外部误连桌面节点。
+        if service_host.is_some() {
+            ep_config.accept_incoming = false;
+        }
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 
         let lan_discovery = if !loopback_only {
@@ -617,6 +622,7 @@ impl DesktopRuntime {
             cached_driver_report: Mutex::new(initial_driver_report),
             cached_peripheral_drivers: Mutex::new(initial_peripheral_drivers),
             cached_host_service_status: Mutex::new(initial_host_service_status),
+            host_service_status_refreshed_at: Mutex::new(Instant::now()),
             cached_devices: RwLock::new(Vec::new()),
             devices_refreshed_at: Mutex::new(Instant::now()),
             port_forward_owners: Mutex::new(pf_owners),

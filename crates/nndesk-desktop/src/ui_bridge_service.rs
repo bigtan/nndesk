@@ -7,6 +7,11 @@
 //!
 //! @author kongweiguang
 
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
 use nndesk_infrastructure::{
     CONFIG_ROOT_ENV_VAR, DriverSetupAction, HostServiceRuntimeState, NNDESK_SERVICE_NAME,
     launch_elevated_host_driver_setup, query_windows_service_status,
@@ -65,17 +70,72 @@ pub fn probe_host_service_snapshot(delegated_active: bool) -> HostServiceStatusS
 }
 
 impl DesktopUiBridge {
-    /// 0ms 读取内存缓存的 Windows 后台系统服务状态快照（供 GPUI 主线程高频渲染使用）。
+    /// 0ms 读取内存缓存的 Windows 后台系统服务状态快照，并在生产环境下按 2s 节流后台静默刷新 SCM 状态，
+    /// 确保用户在系统服务管理器外部启停服务时界面能实时同步而绝不阻塞 GPUI 主线程。
     pub(super) fn host_service_status_impl(&self) -> HostServiceStatusSnapshot {
-        self.runtime
+        let cached = self
+            .runtime
             .cached_host_service_status
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .clone();
+        if cfg!(windows) && !is_isolated_runtime() && cached.supported {
+            let should_refresh = {
+                let mut ts = self
+                    .runtime
+                    .host_service_status_refreshed_at
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if ts.elapsed() >= Duration::from_secs(2) {
+                    *ts = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_refresh {
+                let rt = Arc::clone(&self.runtime);
+                self.runtime.runtime_handle.spawn(async move {
+                    let delegated = rt.is_service_delegated();
+                    if let Ok(fresh) =
+                        tokio::task::spawn_blocking(move || probe_host_service_snapshot(delegated))
+                            .await
+                    {
+                        let changed = {
+                            let mut guard = rt
+                                .cached_host_service_status
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let diff = *guard != fresh;
+                            *guard = fresh;
+                            diff
+                        };
+                        if changed {
+                            let _ = rt
+                                .window_cmd_tx
+                                .send(WindowCommand::RefreshConsoleSnapshots);
+                        }
+                    }
+                });
+            }
+        }
+        cached
     }
 
-    /// 受控 UAC 提权安装并启动 Windows 后台系统服务，回读 SCM 确认运行后自动重启桌面端切入服务委派模式。
+    /// 受控 UAC 提权安装并启动 Windows 后台系统服务，回读 SCM 确认运行后自动重启桌面端切入服务委派模式；
+    /// 若服务已在运行而当前实例尚未切入委派态（如用户从外部启动了服务），免提权直接重启生效。
     pub(super) fn enable_host_service_impl(&self) -> Result<String, String> {
+        let current = probe_host_service_snapshot(self.runtime.is_service_delegated());
+        if current.running && !self.runtime.is_service_delegated() && !is_isolated_runtime() {
+            *self
+                .runtime
+                .cached_host_service_status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = current;
+            if schedule_self_relaunch_and_quit(&self.runtime.window_cmd_tx) {
+                return Ok("后台系统服务已就绪，正在重启应用切换至服务托管模式…".to_owned());
+            }
+        }
         launch_elevated_host_driver_setup(DriverSetupAction::InstallHostService)
             .map_err(|err| format!("启用后台系统服务失败：{err}"))?;
         let fresh = probe_host_service_snapshot(self.runtime.is_service_delegated());

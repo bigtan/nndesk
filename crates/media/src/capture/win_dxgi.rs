@@ -474,7 +474,13 @@ impl DxgiScreenCapturer {
         if self.duplication.is_none()
             && let Err(err) = self.init_duplication_for(self.selected_display_id)
         {
-            warn!("DXGI 重建尚未就绪：{err}");
+            let now = Instant::now();
+            if should_trigger_wake_pulse(self.last_wake_at, now, RUNTIME_WAKE_COOLDOWN) {
+                let _ = wake_windows_display();
+                self.last_wake_at = Some(now);
+            }
+            debug!("DXGI 重建尚未就绪，退避 50ms 等待桌面过渡完成：{err}");
+            thread::sleep(Duration::from_millis(50));
             return Ok(AcquiredStep::AccessLost);
         }
         let duplication = match &self.duplication {

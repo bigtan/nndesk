@@ -142,7 +142,14 @@ pub(crate) fn spawn_mic_passthrough_op(ctx: Arc<ControlContext>, enabled: bool) 
             .selected_input_device
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone();
+            .clone()
+            .or_else(|| {
+                ctx.deps
+                    .preferred_virtual_mic
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+            });
         let audio_ep = ctx.deps.audio_endpoint.clone();
 
         let open_res = run_blocking_bounded("打开虚拟麦克风注入通道", move || {

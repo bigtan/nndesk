@@ -7,6 +7,7 @@ mod config;
 
 pub use config::{HeadlessHostConfig, detect_host_platform_capabilities, resolve_assist_auth_mode};
 use config::{format_peer_ticket_summary, spawn_maintenance_tasks};
+use std::sync::RwLock as StdRwLock;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -82,6 +83,7 @@ pub struct HeadlessHostRuntime {
     pub(crate) cloud_sync: Option<Arc<HostCloudSyncManager>>,
     pub(crate) loopback_only: bool,
     pub(crate) allow_file_transfer: Arc<AtomicBool>,
+    pub(crate) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
     pub(crate) runtime_prefs: std::sync::Mutex<HostRuntimePrefs>,
     pump_deps: SessionPumpDeps,
     pub(crate) initial_pin: String,
@@ -175,7 +177,8 @@ impl HeadlessHostRuntime {
                 .with_secret_key(*seed)
                 .with_relay_policy(settings.relay_policy.clone())
                 .with_mdns(false)
-                .with_online_timeout(Duration::from_secs(4))
+                // 系统服务控制面管道需在 ~1s 内就绪供桌面端接管，中继在后台持续异步重连，不在此长时间阻塞。
+                .with_online_timeout(Duration::from_secs(1))
         };
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 
@@ -275,6 +278,9 @@ impl HeadlessHostRuntime {
             .injector_factory
             .unwrap_or_else(|| Arc::new(InputInjectorFactory::create));
 
+        let preferred_virtual_mic = Arc::new(StdRwLock::new(
+            persisted_prefs.preferred_virtual_audio.clone(),
+        ));
         let effective_allow_file_transfer =
             config.allow_file_transfer && persisted_prefs.allow_file_transfer;
         let pump_deps = SessionPumpDeps {
@@ -283,6 +289,7 @@ impl HeadlessHostRuntime {
             clipboard,
             system_control: Arc::clone(&system_control),
             audio_endpoint: config.audio_endpoint.clone(),
+            preferred_virtual_mic: Arc::clone(&preferred_virtual_mic),
             terminal_backend: config.terminal_backend,
             default_profile: settings.default_profile.clone(),
             displays: displays.clone(),
@@ -335,6 +342,7 @@ impl HeadlessHostRuntime {
             cloud_sync: cloud_sync.clone(),
             loopback_only: config.loopback_only,
             allow_file_transfer,
+            preferred_virtual_mic,
             runtime_prefs: std::sync::Mutex::new(persisted_prefs),
             pump_deps,
             initial_pin,

@@ -66,6 +66,7 @@ pub struct SessionPumpDeps {
     pub clipboard: Option<Arc<SystemClipboardPort>>,
     pub system_control: Arc<dyn HostPowerControlPort>,
     pub audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
+    pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
     pub terminal_backend: RemoteTerminalBackend,
     pub default_profile: StreamProfile,
     pub displays: Vec<DisplayInfo>,

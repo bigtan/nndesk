@@ -337,14 +337,17 @@ fn render_general_tab(
 
     if show_host_svc {
         let is_busy = view.host_service_busy.is_some();
-        let (dot_color, status_text) = if host_svc.running {
+        let needs_relaunch = host_svc.running && !host_svc.delegated_active;
+        let (dot_color, status_text) = if host_svc.running && host_svc.delegated_active {
             (theme.success, "运行中")
+        } else if needs_relaunch {
+            (theme.warning, "需重启生效")
         } else if host_svc.installed {
             (theme.warning, "已停止")
         } else {
             (theme.muted, "未安装")
         };
-        let action_button = if host_svc.running {
+        let action_button = if host_svc.running && host_svc.delegated_active {
             Button::new("settings-host-service-disable")
                 .ghost()
                 .small()
@@ -359,6 +362,11 @@ fn render_general_tab(
                 }))
                 .into_any_element()
         } else {
+            let idle_label = if needs_relaunch {
+                "重启生效"
+            } else {
+                "启用系统服务"
+            };
             Button::new("settings-host-service-enable")
                 .primary()
                 .small()
@@ -366,7 +374,7 @@ fn render_general_tab(
                 .label(if view.host_service_busy == Some(true) {
                     "启用中…"
                 } else {
-                    "启用系统服务"
+                    idle_label
                 })
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.toggle_host_service_async(true, window, cx);

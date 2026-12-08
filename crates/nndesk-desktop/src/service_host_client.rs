@@ -28,8 +28,8 @@ use tracing::{debug, info, warn};
 
 use crate::runtime::WindowCommand;
 
-const INITIAL_PIPE_WAIT_BUDGET: Duration = Duration::from_secs(4);
-const ADOPT_RESPAWN_WAIT_BUDGET: Duration = Duration::from_secs(5);
+const INITIAL_PIPE_WAIT_BUDGET: Duration = Duration::from_secs(6);
+const ADOPT_RESPAWN_WAIT_BUDGET: Duration = Duration::from_secs(8);
 const IPC_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
