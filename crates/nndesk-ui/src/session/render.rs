@@ -176,7 +176,8 @@ impl Render for RemoteSessionView {
             SessionPhase::Reconnecting { attempt } => Some(attempt),
             _ => None,
         };
-        let has_top_status_bars = self.uac_secure_desktop_warning || reconnecting_attempt.is_some();
+        let show_uac_warning = self.should_show_uac_warning_bar();
+        let has_top_status_bars = show_uac_warning || reconnecting_attempt.is_some();
 
         div()
             .id("nndesk-session-window")
@@ -244,8 +245,8 @@ impl Render for RemoteSessionView {
                                 .flex_col()
                                 .items_center()
                                 .gap(px(6.0))
-                                .when(self.uac_secure_desktop_warning, |stack| {
-                                    stack.child(render_uac_warning_bar(theme))
+                                .when(show_uac_warning, |stack| {
+                                    stack.child(render_uac_warning_bar(self, theme, cx))
                                 })
                                 .when_some(reconnecting_attempt, |stack, attempt| {
                                     stack.child(overlays::render_reconnecting_bar(

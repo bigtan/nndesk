@@ -3,7 +3,7 @@
 //!
 //! @author kongweiguang
 
-use std::{sync::Arc, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use gpui_kit::{
     AnyWindowHandle, Bounds, Context, Entity, FocusHandle, Pixels, Subscription, Window,
@@ -44,6 +44,7 @@ pub mod control_center_quality;
 mod control_center_security;
 pub mod control_center_submenus;
 mod control_center_tools;
+pub mod display_resolution_model;
 pub mod fullscreen_hud;
 pub mod input_bridge;
 mod lifecycle;
@@ -54,13 +55,27 @@ pub mod telemetry_hud;
 pub mod topbar;
 mod topbar_popovers;
 mod topbar_tabs;
+pub mod uipi_elevation_model;
 pub mod video_canvas;
 
 pub use control_center_quality::{
     BitrateChoice, SOFTWARE_CODEC_LIMIT_NOTE, guard_software_codec_profile_change,
     resolve_bitrate_slider_event as evaluate_bitrate_slider_event, resolve_chroma_hdr_transition,
 };
+pub use display_resolution_model::{
+    DisplayResolutionMode, OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX, PendingResolutionTransition,
+    ResolutionMenuSelectionState, VIRTUAL_DISPLAY_PRESET_MODES, begin_resolution_transition,
+    build_clean_resolution_candidates, commit_resolution_transition,
+    derive_effective_display_resolution_mode, format_clean_resolution_label,
+    resolve_baseline_resolution, resolve_resolution_menu_selection, rollback_resolution_transition,
+    rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
+};
+pub use overlays::{UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY};
 pub use render::resolve_escape_disconnect_reason;
+pub use uipi_elevation_model::{
+    INPUT_ELEVATION_REQUEST_TIMEOUT, InputElevationRequestTracker,
+    evaluate_input_elevation_outcome, is_passive_uipi_block_probe, is_passive_uipi_recovery_probe,
+};
 
 /// 顶栏弹出层（安全卡片、虚拟屏选择器、页签右键菜单）的 `deferred` 绘制优先级，严格高于基础画布与遥测 HUD。
 pub const DEFERRED_PRIORITY_TOPBAR_POPOVER: usize = 10;
@@ -104,6 +119,10 @@ pub struct RemoteSessionView {
     pub(crate) adaptive_window_resolution: bool,
     pub(crate) adaptive_resize_generation: u64,
     pub(crate) last_adaptive_target: Option<(u32, u32)>,
+    pub(crate) baseline_display_resolutions: HashMap<u16, (u32, u32)>,
+    pub(crate) refresh_baseline_on_next_snapshot: bool,
+    pub(crate) display_resolution_modes: HashMap<u16, DisplayResolutionMode>,
+    pub(crate) pending_resolution_transition: Option<PendingResolutionTransition>,
     pub(crate) display_modes_requested_for: Option<u16>,
     pub(crate) bitrate_choice: BitrateChoice,
     pub(crate) custom_bitrate_enabled: bool,
@@ -150,6 +169,8 @@ pub struct RemoteSessionView {
     pub(crate) pf_remote_host_input: Entity<InputState>,
     pub(crate) pf_remote_port_input: Entity<InputState>,
     pub(crate) uac_secure_desktop_warning: bool,
+    pub(crate) uac_warning_dismissed: bool,
+    pub(crate) uipi_elevation: InputElevationRequestTracker,
     pub(crate) reconnect_in_flight: bool,
     pub(crate) banner_note: Option<(u64, BannerTone, String)>,
     pub(crate) last_negotiation_reasons: Vec<String>,
@@ -324,6 +345,12 @@ impl RemoteSessionView {
         input_bridge.set_capturing(granted_access_mode == AccessMode::FullControl);
         input_bridge.set_remote_os(snapshot.remote_os);
         input_bridge.set_mac_key_mapping(bridge.mac_key_mapping());
+        let mut baseline_display_resolutions = HashMap::new();
+        let _ = sync_baseline_display_resolutions(
+            &mut baseline_display_resolutions,
+            &snapshot.displays,
+            false,
+        );
 
         Self {
             bridge,
@@ -342,6 +369,10 @@ impl RemoteSessionView {
             adaptive_window_resolution: false,
             adaptive_resize_generation: 0,
             last_adaptive_target: None,
+            baseline_display_resolutions,
+            refresh_baseline_on_next_snapshot: false,
+            display_resolution_modes: HashMap::new(),
+            pending_resolution_transition: None,
             display_modes_requested_for: None,
             bitrate_choice: BitrateChoice::Auto,
             custom_bitrate_enabled: false,
@@ -386,6 +417,8 @@ impl RemoteSessionView {
             pf_remote_host_input,
             pf_remote_port_input,
             uac_secure_desktop_warning: false,
+            uac_warning_dismissed: false,
+            uipi_elevation: InputElevationRequestTracker::default(),
             reconnect_in_flight: false,
             banner_note: None,
             last_negotiation_reasons: Vec::new(),

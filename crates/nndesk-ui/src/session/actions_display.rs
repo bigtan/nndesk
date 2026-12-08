@@ -14,6 +14,7 @@ use nndesk_domain::{MAX_EXTEND_VIRTUAL_DISPLAYS, MAX_TOTAL_DISPLAYS};
 use crate::session::{
     RemoteSessionView, ResolutionPreset,
     capabilities::{BannerTone, SessionFeature, compute_adaptive_resolution_target},
+    display_resolution_model::DisplayResolutionMode,
     video_canvas::ScaleMode,
 };
 
@@ -200,11 +201,10 @@ impl RemoteSessionView {
             );
             return;
         }
-        self.adaptive_window_resolution = true;
+        let active_id = self.snapshot.active_display_id.unwrap_or(0);
         self.resolution_preset = ResolutionPreset::Auto;
         self.scale_mode = ScaleMode::Fit;
         self.native_scroll = (0.0, 0.0);
-        self.last_adaptive_target = None;
 
         if let Some(bounds) = self.canvas_bounds
             && let Some((target_w, target_h)) = compute_adaptive_resolution_target(
@@ -214,11 +214,20 @@ impl RemoteSessionView {
                 None,
             )
         {
-            self.last_adaptive_target = Some((target_w, target_h));
-            let active_id = self.snapshot.active_display_id.unwrap_or(0);
             let fps = self.snapshot.profile.target_fps;
-            self.send_display_mode_request(active_id, target_w, target_h, fps, cx);
+            if self.send_display_mode_request(active_id, target_w, target_h, fps, cx) {
+                self.record_pending_resolution_mode(
+                    active_id,
+                    DisplayResolutionMode::AdaptiveWindow,
+                    cx,
+                );
+                self.last_adaptive_target = Some((target_w, target_h));
+            }
         } else {
+            self.adaptive_window_resolution = true;
+            self.last_adaptive_target = None;
+            self.display_resolution_modes
+                .insert(active_id, DisplayResolutionMode::AdaptiveWindow);
             self.show_banner_note("已开启自适应当前窗口分辨率", cx);
         }
     }
@@ -258,7 +267,7 @@ impl RemoteSessionView {
                 view.last_adaptive_target = Some((target_w, target_h));
                 let active_id = view.snapshot.active_display_id.unwrap_or(0);
                 let fps = view.snapshot.profile.target_fps;
-                view.send_display_mode_request(active_id, target_w, target_h, fps, cx);
+                let _ = view.send_display_mode_request(active_id, target_w, target_h, fps, cx);
             });
         })
         .detach();
@@ -276,20 +285,22 @@ impl RemoteSessionView {
             );
             return;
         }
-        self.adaptive_window_resolution = false;
-        self.last_adaptive_target = None;
         let active_id = self.snapshot.active_display_id.unwrap_or(0);
         let spec = self.local_display_spec;
-        self.send_display_mode_request(active_id, spec.width, spec.height, spec.refresh_hz, cx);
+        if self.send_display_mode_request(active_id, spec.width, spec.height, spec.refresh_hz, cx) {
+            self.record_pending_resolution_mode(active_id, DisplayResolutionMode::FollowLocal, cx);
+        }
     }
 
     /// 切换为「跟随被控端」：关闭自适应窗口模式并请求恢复被控端原始物理显示配置。
     pub(crate) fn follow_remote_native_resolution(&mut self, cx: &mut Context<Self>) {
-        self.adaptive_window_resolution = false;
-        self.last_adaptive_target = None;
-        self.resolution_preset = ResolutionPreset::Auto;
         match self.bridge.restore_physical_displays() {
             Ok(()) => {
+                self.adaptive_window_resolution = false;
+                self.last_adaptive_target = None;
+                self.resolution_preset = ResolutionPreset::Auto;
+                self.pending_resolution_transition = None;
+                self.display_resolution_modes.clear();
                 self.control_ack.begin_restore_displays();
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(BannerTone::Info, "正在恢复被控端原始分辨率配置…", cx);
@@ -298,7 +309,7 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换至「其他分辨率」列表中的指定物理模式。
+    /// 切换至「其他分辨率」列表中的指定模式，并登记带回滚快照的自定义分辨率在途态。
     pub(crate) fn apply_remote_display_mode(
         &mut self,
         display_id: u16,
@@ -307,12 +318,18 @@ impl RemoteSessionView {
         refresh_hz: u16,
         cx: &mut Context<Self>,
     ) {
-        self.adaptive_window_resolution = false;
-        self.last_adaptive_target = None;
-        self.send_display_mode_request(display_id, width, height, refresh_hz, cx);
+        if self.send_display_mode_request(display_id, width, height, refresh_hz, cx) {
+            self.record_pending_resolution_mode(
+                display_id,
+                DisplayResolutionMode::Custom { width, height },
+                cx,
+            );
+        }
     }
 
-    /// 下发远端显示器分辨率与刷新率切换请求，并启动 8 秒 Ack 超时守护。
+    /// 下发远端显示器分辨率与刷新率切换请求，启动 8 秒 Ack 超时守护并返回是否成功发出。
+    ///
+    /// 设计原因：仅在桥接发送成功时才返回 `true` 供上层推进菜单选中模式，避免发送失败时 UI 乐观伪造勾选态。
     fn send_display_mode_request(
         &mut self,
         display_id: u16,
@@ -320,7 +337,7 @@ impl RemoteSessionView {
         height: u32,
         refresh_hz: u16,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         match self
             .bridge
             .set_display_mode(display_id, width, height, refresh_hz)
@@ -330,11 +347,15 @@ impl RemoteSessionView {
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
-                    format!("正在切换远端分辨率至 {width}×{height} @ {refresh_hz}Hz…"),
+                    format!("正在切换分辨率至 {width} × {height}…"),
                     cx,
                 );
+                true
             }
-            Err(err) => self.show_error_banner(err, cx),
+            Err(err) => {
+                self.show_error_banner(err, cx);
+                false
+            }
         }
     }
 
@@ -394,6 +415,18 @@ impl RemoteSessionView {
         }
         match self.bridge.request_virtual_display(spec) {
             Ok(()) => {
+                let active_id = self.snapshot.active_display_id.unwrap_or(0);
+                let target_mode = if spec.width == self.local_display_spec.width
+                    && spec.height == self.local_display_spec.height
+                {
+                    DisplayResolutionMode::FollowLocal
+                } else {
+                    DisplayResolutionMode::Custom {
+                        width: spec.width,
+                        height: spec.height,
+                    }
+                };
+                self.record_pending_resolution_mode(active_id, target_mode, cx);
                 self.control_ack.begin_virtual_display();
                 self.pending_virtual_display_preset = pending_preset;
                 self.schedule_pending_ack_timeout_check(cx);
@@ -435,6 +468,8 @@ impl RemoteSessionView {
             Ok(()) => {
                 self.adaptive_window_resolution = false;
                 self.last_adaptive_target = None;
+                self.pending_resolution_transition = None;
+                self.display_resolution_modes.clear();
                 self.control_ack.begin_restore_displays();
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(

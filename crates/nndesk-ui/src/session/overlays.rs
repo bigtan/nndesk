@@ -1,26 +1,36 @@
-//! 远程桌面会话生命周期覆盖层：多阶段连接卡片、断线重连顶缘条、失败态、危险电源二次确认与 UAC 安全桌面提示。
+//! 远程桌面会话生命周期覆盖层：多阶段连接卡片、断线重连顶缘条、失败态与可交互 UIPI 高权限提示横幅。
 //!
 //! 全部覆盖层均挂载 `.occlude()` 阻断底层画布鼠标穿透，且不在包裹子级 `Button` 的外层遮罩上注册冗余 `on_click`/`on_mouse_down` 抢占点击识别；
-//! 危险电源确认弹窗不因误点背景遮罩关闭，提供明确的右上角关闭按钮与「取消 / 确认」操作区。
+//! 危险电源二次确认弹层拆离至 `overlays_power.rs` 以保持单文件 `< 500` 行。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton,
+    AnyElement, Context, FontWeight,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
-        tooltip::Tooltip,
     },
     div,
     prelude::*,
     px,
 };
-use nndesk_application::RemotePowerAction;
 use nndesk_domain::SessionPhase;
 
+#[path = "overlays_power.rs"]
+mod power;
+
+pub use power::render_power_confirm_overlay;
+
 use crate::{session::RemoteSessionView, theme::ThemeTokens};
+
+/// UIPI / 安全桌面高权限提示横幅的简明左侧说明文案。
+pub const UIPI_WARNING_BANNER_COPY: &str =
+    "远端当前为高权限窗口（如任务管理器），需启用被控端系统服务方可操控";
+
+/// UIPI 高权限提示横幅的一键提权动作按钮文案。
+pub const UIPI_ELEVATION_ACTION_LABEL: &str = "启用高权限控制";
 
 /// 根据当前会话阶段与首帧到达态渲染连接中、等待首帧、断线重连或失败恢复覆盖层。
 ///
@@ -89,190 +99,80 @@ fn render_waiting_first_frame_card(view: &RemoteSessionView, theme: ThemeTokens)
         .into_any_element()
 }
 
-/// 渲染被控端进入 UAC 安全桌面、系统截屏或管理员提权窗口且未以系统服务/管理员运行时的顶缘轻量引导提示胶囊。
-pub fn render_uac_warning_bar(theme: ThemeTokens) -> AnyElement {
+/// 渲染被控端命中高完整性窗口（如任务管理器 / 管理员程序）或 UAC 安全桌面时的可操作顶缘胶囊横幅。
+///
+/// 设计原因与视觉取舍：
+/// - 全部颜色严格消费 `ThemeTokens` 语义色（`popup_surface` + `popup_border` 克制描边 + `warning` 盾牌图标），
+///   拒绝整圈高饱和黄色告警框抢夺远端桌面画面的视觉重心；
+/// - 右侧提供原生 `Button`「启用高权限控制」（触发 `bridge.request_input_elevation()` 并在在途期间防连点）
+///   与 `×` 关闭按钮（仅在当前高权限拦截周期内收起，离开高权限窗口再进入时重新触发）。
+pub fn render_uac_warning_bar(
+    view: &RemoteSessionView,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    let elevation_pending = view.uipi_elevation.is_pending();
+
     div()
         .id("session-uac-warning-bar")
         .occlude()
-        .px(px(14.0))
-        .py(px(6.0))
+        .max_w(px(720.0))
+        .pl(px(12.0))
+        .pr(px(6.0))
+        .py(px(5.0))
         .rounded_full()
         .border_1()
-        .border_color(theme.warning)
+        .border_color(theme.popup_border)
         .bg(theme.popup_surface)
         .text_size(theme.text_xs)
         .text_color(theme.foreground)
         .shadow_md()
         .flex()
         .items_center()
-        .gap(px(6.0))
-        .child(
-            Icon::new(IconName::Shield)
-                .size(px(14.0))
-                .text_color(theme.warning),
-        )
-        .child(
-            "远端窗口权限高于被控端（UAC / 锁屏 / 管理员程序），请在被控端「设置 → 常规」启用「后台系统服务」",
-        )
-        .into_any_element()
-}
-
-/// 渲染会话窗口内危险电源操作（重启/关机）二次确认弹层，确认后才向远端下发真实指令。
-///
-/// 严禁点击背景遮罩误关闭弹窗，提供右上角 `X` 关闭按钮、`Escape` 键及明确「取消 / 确认」按钮。
-pub fn render_power_confirm_overlay(
-    view: &RemoteSessionView,
-    action: RemotePowerAction,
-    theme: ThemeTokens,
-    cx: &mut Context<RemoteSessionView>,
-) -> AnyElement {
-    let device_name = view.device_name.clone();
-    let (title, body, confirm_label, sent_msg) = match action {
-        RemotePowerAction::Restart => (
-            "确认重启远端设备",
-            format!(
-                "即将向「{device_name}」下发系统重启指令，远端未保存的工作可能会丢失并暂时断开本次远控。"
-            ),
-            "确认重启",
-            "已向远端发送重启指令，等待被控端确认…",
-        ),
-        RemotePowerAction::Shutdown => (
-            "确认关闭远端设备",
-            format!(
-                "即将向「{device_name}」下发关机指令，关机后需物理开机或通过局域网唤醒 (WoL) 重新连接。"
-            ),
-            "确认关机",
-            "已向远端发送关机指令，等待被控端确认…",
-        ),
-        RemotePowerAction::LockScreen => (
-            "确认锁定远端屏幕",
-            format!("即将锁定「{device_name}」的操作系统桌面。"),
-            "确认锁屏",
-            "已向远端发送锁屏指令，等待被控端确认…",
-        ),
-        RemotePowerAction::SignOut => (
-            "确认注销远端会话",
-            format!("即将注销「{device_name}」当前操作系统登录会话，未保存的应用数据可能丢失。"),
-            "确认注销",
-            "已向远端发送注销指令，等待被控端确认…",
-        ),
-        RemotePowerAction::SendCtrlAltDel => (
-            "确认发送 Ctrl+Alt+Del",
-            format!("即将向「{device_name}」发送安全组合键 Ctrl+Alt+Del。"),
-            "确认发送",
-            "已发送 Ctrl+Alt+Del 安全组合键，等待被控端确认…",
-        ),
-    };
-
-    div()
-        .id("session-power-confirm-backdrop")
-        .occlude()
-        .absolute()
-        .inset_0()
-        .bg(theme.scrim)
-        .flex()
-        .items_center()
-        .justify_center()
+        .gap(px(10.0))
         .child(
             div()
-                .id("session-power-confirm-card")
-                .occlude()
-                .w(px(388.0))
-                .p(px(18.0))
-                .rounded(theme.radius_panel)
-                .border_1()
-                .border_color(theme.popup_border)
-                .bg(theme.popup_surface)
-                .shadow_lg()
                 .flex()
-                .flex_col()
-                .gap(px(12.0))
+                .items_center()
+                .gap(px(6.0))
+                .min_w_0()
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .min_w_0()
-                                .child(
-                                    Icon::new(IconName::TriangleAlert)
-                                        .small()
-                                        .text_color(theme.danger),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme.text_heading)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
-                                        .child(title),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("session-power-close-btn")
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded(theme.radius_ctrl)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .text_color(theme.muted)
-                                .hover(move |s| s.bg(theme.hover).text_color(theme.foreground))
-                                .tooltip(|window, cx| Tooltip::new("关闭").build(window, cx))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.pending_power_confirm = None;
-                                    view.sync_local_cursor_visibility();
-                                    window.focus(&view.focus_handle, cx);
-                                    view.sync_os_input_hooks(window);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                }))
-                                .child(Icon::new(IconName::X).size(px(14.0))),
-                        ),
+                    div().flex_shrink_0().flex().items_center().child(
+                        Icon::new(IconName::Shield)
+                            .size(px(14.0))
+                            .text_color(theme.warning),
+                    ),
+                )
+                .child(div().min_w_0().truncate().child(UIPI_WARNING_BANNER_COPY)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    Button::new("session-uac-request-elevation")
+                        .xsmall()
+                        .disabled(elevation_pending)
+                        .label(if elevation_pending {
+                            "正在请求…"
+                        } else {
+                            UIPI_ELEVATION_ACTION_LABEL
+                        })
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.request_remote_input_elevation(window, cx);
+                        })),
                 )
                 .child(
-                    div()
-                        .text_size(theme.text_sm)
-                        .text_color(theme.muted)
-                        .child(body),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .pt(px(4.0))
-                        .child(
-                            Button::new("session-power-cancel")
-                                .small()
-                                .label("取消")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.pending_power_confirm = None;
-                                    view.sync_local_cursor_visibility();
-                                    window.focus(&view.focus_handle, cx);
-                                    view.sync_os_input_hooks(window);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("session-power-confirm")
-                                .danger()
-                                .small()
-                                .label(confirm_label)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.execute_confirmed_power_action(
-                                        action, sent_msg, window, cx,
-                                    );
-                                })),
-                        ),
+                    Button::new("session-uac-dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::X)
+                        .tooltip("收起提示")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.dismiss_uac_warning_bar(window, cx);
+                        })),
                 ),
         )
         .into_any_element()

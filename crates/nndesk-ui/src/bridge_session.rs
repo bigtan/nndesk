@@ -385,4 +385,11 @@ pub trait SessionCommandBridge: Send + Sync {
     fn set_mini_window_mode(&self, _enabled: bool) -> Result<(), String> {
         Ok(())
     }
+
+    /// 请求被控端安装或启用高权限系统服务以突破 UIPI / 安全桌面输入拦截。
+    ///
+    /// 设计原因与取舍：提供带可读错误提示的默认实现，使非 Windows 平台、内存测试桩及尚未覆盖该能力的桥接器保持零编译中断，同时绝不伪造成功态。
+    fn request_input_elevation(&self) -> Result<(), String> {
+        Err("当前平台暂不支持请求远程服务提权".to_owned())
+    }
 }

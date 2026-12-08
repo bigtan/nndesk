@@ -1,0 +1,496 @@
+//! 控制中心极简分辨率菜单、物理屏原始基线记忆、4 态互斥勾选与可操作 UIPI 提权回执专项回归测试。
+//!
+//! 覆盖维度：
+//! 1. 物理屏 vs 虚拟屏候选分辨率严格过滤（物理屏零假 4K/带鱼屏预设，虚拟屏融合标准预设且无 20 项截断）；
+//! 2. 候选分辨率按 `(width, height)` 严格降序排列（根治像素面积排序导致的宽度上下跳变）与纯净 `"{w} × {h}"` 去噪格式；
+//! 3. 「跟随被控端 (W × H)」原始物理基线锁定（切至 1080p 或切入超级屏后基线不变，`RestoreDisplays` 后随新拓扑刷新）；
+//! 4. 4 种分辨率模式（跟随当前显示屏 / 跟随被控端 / 自适应当前窗口 / 其他分辨率）勾选态严格互斥；
+//! 5. `SessionCommandBridge::request_input_elevation` 默认契约与 `InputElevationRequired` 被动静默 vs 主动中文反馈闭环。
+//!
+//! @author kongweiguang
+
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use nndesk_application::{
+    DisplayDescriptor, DisplayModeDescriptor, IdrReason, ReliableInputEvent, RemotePowerAction,
+    SystemControlKind, ports::media::VirtualDisplaySpec,
+};
+use nndesk_domain::StreamProfile;
+use nndesk_ui::{
+    BannerTone, SessionCommandBridge, SystemControlAck, SystemControlAckTracker,
+    session::{
+        DisplayResolutionMode, INPUT_ELEVATION_REQUEST_TIMEOUT, InputElevationRequestTracker,
+        OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX, UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY,
+        VIRTUAL_DISPLAY_PRESET_MODES, begin_resolution_transition,
+        build_clean_resolution_candidates, capabilities::SYSTEM_CONTROL_ACK_TIMEOUT,
+        commit_resolution_transition, derive_effective_display_resolution_mode,
+        format_clean_resolution_label, resolve_baseline_resolution,
+        resolve_resolution_menu_selection, rollback_resolution_transition,
+        rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
+    },
+};
+
+/// 仅实现必填方法的最小会话命令桥接桩，用于验证 `request_input_elevation` 的向后兼容默认实现。
+struct MinimalSessionBridgeStub;
+
+macro_rules! stub_ok_methods {
+    ($(fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty = $val:expr;)*) => {
+        $(fn $name(&self $(, $arg : $ty)*) -> $ret { $val })*
+    };
+}
+
+impl SessionCommandBridge for MinimalSessionBridgeStub {
+    stub_ok_methods! {
+        fn send_reliable_input(&self, _e: ReliableInputEvent) -> Result<(), String> = Ok(());
+        fn send_mouse_move(&self, _d: u16, _x: u16, _y: u16) -> Result<(), String> = Ok(());
+        fn send_mouse_relative(&self, _dx: i16, _dy: i16) -> Result<(), String> = Ok(());
+        fn release_all_modifiers(&self) -> Result<(), String> = Ok(());
+        fn switch_display(&self, _id: u16) -> Result<(), String> = Ok(());
+        fn request_virtual_display(&self, _s: VirtualDisplaySpec) -> Result<(), String> = Ok(());
+        fn restore_physical_displays(&self) -> Result<(), String> = Ok(());
+        fn update_profile(&self, _p: StreamProfile) -> Result<(), String> = Ok(());
+        fn request_idr(&self, _r: IdrReason) -> Result<(), String> = Ok(());
+        fn set_privacy_screen(&self, _e: bool) -> Result<(), String> = Ok(());
+        fn set_lock_remote_input(&self, _l: bool) -> Result<(), String> = Ok(());
+        fn set_host_muted(&self, _m: bool) -> Result<(), String> = Ok(());
+        fn set_mic_passthrough(&self, _e: bool) -> Result<(), String> = Ok(());
+        fn set_always_on_top(&self, _e: bool) -> Result<(), String> = Ok(());
+        fn send_power_action(&self, _a: RemotePowerAction) -> Result<(), String> = Ok(());
+        fn capture_screenshot(&self) -> Result<String, String> = Ok(String::new());
+        fn export_diagnostics(&self) -> Result<String, String> = Ok(String::new());
+        fn upload_dropped_files(&self, _p: Vec<String>) -> Result<(), String> = Ok(());
+        fn open_file_transfer(&self) -> Result<(), String> = Ok(());
+        fn open_port_forward(&self) -> Result<(), String> = Ok(());
+        fn reconnect(&self) -> Result<(), String> = Ok(());
+        fn disconnect(&self, _r: &str) -> Result<(), String> = Ok(());
+    }
+}
+
+/// 构造测试用显示器描述符。
+fn make_display(
+    id: u16,
+    name: &str,
+    width: u32,
+    height: u32,
+    is_primary: bool,
+    is_virtual: bool,
+) -> DisplayDescriptor {
+    DisplayDescriptor {
+        id,
+        name: name.to_owned(),
+        model_name: None,
+        x: 0,
+        y: 0,
+        width,
+        height,
+        refresh_hz: 60,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+        is_primary,
+        is_virtual,
+    }
+}
+
+/// 构造测试用显示模式描述符。
+const fn mode(width: u32, height: u32, refresh_hz: u16) -> DisplayModeDescriptor {
+    DisplayModeDescriptor {
+        width,
+        height,
+        refresh_hz,
+    }
+}
+
+/// 验证物理显示屏仅保留被控端真实上报的模式（绝不混入 4K / 带鱼屏假预设），
+/// 同分辨率去重保留最高刷新率，并严格按 `width` 降序、同宽按 `height` 降序排列。
+#[test]
+fn physical_display_candidates_exclude_fake_presets_and_sort_by_width_then_height_desc() {
+    let reported = vec![
+        mode(1856, 1392, 60),
+        mode(2240, 1400, 60),
+        mode(2240, 1400, 90),
+        mode(2048, 1152, 60),
+        mode(1920, 1080, 120),
+        mode(1920, 1200, 60),
+    ];
+    // 即使调用方传入了 fallback_resolutions，只要物理屏已返回非空真实模式，就绝不混入任何未上报分辨率
+    let fallbacks = [(3840, 2160, 60), (2240, 1400, 60)];
+    let clean = build_clean_resolution_candidates(&reported, false, &fallbacks);
+
+    let dims: Vec<(u32, u32)> = clean.iter().map(|m| (m.width, m.height)).collect();
+    assert_eq!(
+        dims,
+        vec![
+            (2240, 1400),
+            (2048, 1152),
+            (1920, 1200),
+            (1920, 1080),
+            (1856, 1392),
+        ],
+        "物理屏必须严格按先宽降序、同宽按高降序排列，且不得混入 3840×2160 或 3440×1440 等假预设"
+    );
+    // 2240×1400 去重后必须保留更高刷新率 90Hz
+    assert_eq!(clean[0].refresh_hz, 90);
+    assert!(!clean.iter().any(|m| m.width == 3840 || m.width == 3440));
+
+    // 当物理屏真实枚举尚未异步到达（reported 为空）时，仅以传入的当前分辨率与原始基线保底
+    let pending_clean =
+        build_clean_resolution_candidates(&[], false, &[(1920, 1080, 60), (2240, 1400, 60)]);
+    let pending_dims: Vec<(u32, u32)> = pending_clean.iter().map(|m| (m.width, m.height)).collect();
+    assert_eq!(pending_dims, vec![(2240, 1400), (1920, 1080)]);
+}
+
+/// 验证超级屏 / 虚拟屏将真实上报列表与标准 16:9 / 16:10 / 21:9 预设合并，且无 `.take(20)` 硬截断。
+#[test]
+fn virtual_display_candidates_merge_presets_without_twenty_item_truncation() {
+    // 构造 15 个额外的虚拟屏自定义档位，与 13 个内置标准预设合并后总数 > 20，验证零截断
+    let mut reported = Vec::new();
+    for step in 0..15u32 {
+        reported.push(DisplayModeDescriptor {
+            width: 1000 + step * 100,
+            height: 700 + step * 50,
+            refresh_hz: 144,
+        });
+    }
+    let clean = build_clean_resolution_candidates(&reported, true, &[(2880, 1800, 120)]);
+
+    assert!(
+        clean.len() > 20,
+        "虚拟屏候选分辨率不得被 .take(20) 截断，实际数量：{}",
+        clean.len()
+    );
+    for (pw, ph, _) in VIRTUAL_DISPLAY_PRESET_MODES {
+        assert!(
+            clean.iter().any(|m| m.width == pw && m.height == ph),
+            "虚拟屏应包含标准预设 {pw}×{ph}"
+        );
+    }
+    assert!(clean.iter().any(|m| (m.width, m.height) == (2880, 1800)));
+
+    // 校验全列表严格单调递减：先按 width 降序，同 width 按 height 降序
+    for pair in clean.windows(2) {
+        let ordering_ok = pair[0].width > pair[1].width
+            || (pair[0].width == pair[1].width && pair[0].height > pair[1].height);
+        assert!(
+            ordering_ok,
+            "分辨率排序违反宽优先降序：{:?} -> {:?}",
+            pair[0], pair[1]
+        );
+    }
+}
+
+/// 验证单行分辨率标签格式纯净为 `"{w} × {h}"`，不含任何冗余比例或刷新率后缀，且飞出面板宽度紧凑。
+#[test]
+fn clean_resolution_labels_strip_all_noise_suffixes() {
+    assert!((180.0..=210.0).contains(&OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX));
+    for (w, h, _) in VIRTUAL_DISPLAY_PRESET_MODES {
+        let label = format_clean_resolution_label(w, h);
+        assert_eq!(label, format!("{w} × {h}"));
+        for forbidden in ["4K", "2K", "FHD", "HD", "带鱼屏", "16:10", "@", "Hz"] {
+            assert!(
+                !label.contains(forbidden),
+                "分辨率标签严禁残留噪音后缀 {forbidden}：{label}"
+            );
+        }
+    }
+}
+
+/// 验证「跟随被控端 (W × H)」原始物理基线记忆：
+/// 切换物理屏分辨率或进入独占超级屏后依然稳定锁定最初物理分辨率，收到 `RestoreDisplays` 后按新拓扑刷新。
+#[test]
+fn baseline_display_resolution_locks_original_physical_size_across_switches_and_super_screen() {
+    let mut baselines = HashMap::new();
+    let sync = sync_baseline_display_resolutions;
+    let resolve = resolve_baseline_resolution;
+
+    // 1. 首次收到物理主屏 2240 × 1400：记录原始物理基线
+    let initial = vec![make_display(0, "显示屏 1", 2240, 1400, true, false)];
+    assert!(sync(&mut baselines, &initial, false));
+    assert_eq!(resolve(&baselines, &initial, 0, (2240, 1400)), (2240, 1400));
+
+    // 2. 用户将该物理屏切到 1920 × 1080 后新快照到达：基线必须保持 2240 × 1400 不变！
+    let switched = vec![make_display(0, "显示屏 1", 1920, 1080, true, false)];
+    assert!(sync(&mut baselines, &switched, false));
+    assert_eq!(
+        resolve(&baselines, &switched, 0, (1920, 1080)),
+        (2240, 1400),
+        "切换至 1920×1080 后，「跟随被控端」必须继续展示原始物理基线 2240×1400"
+    );
+
+    // 3. 切入 3840 × 2160 独占虚拟超级屏（物理屏暂时隐藏）：虚拟屏不污染基线表，展示仍回退 2240 × 1400
+    let super_screen = vec![make_display(3, "超级屏", 3840, 2160, true, true)];
+    assert!(!sync(&mut baselines, &super_screen, false));
+    assert!(!baselines.contains_key(&3));
+    assert_eq!(
+        resolve(&baselines, &super_screen, 3, (3840, 2160)),
+        (2240, 1400)
+    );
+
+    // 4. 收到 RestoreDisplays 回执后（force_refresh_physical = true），最新物理拓扑到达时刷新基线
+    let restored = vec![make_display(0, "显示屏 1 (Q27G2)", 2560, 1440, true, false)];
+    assert!(sync(&mut baselines, &restored, true));
+    assert_eq!(
+        resolve(&baselines, &restored, 0, (2560, 1440)),
+        (2560, 1440)
+    );
+}
+
+/// 验证 4 种分辨率模式的菜单勾选态在任何情况下严格四选一互斥，消除同分辨率双勾歧义。
+#[test]
+fn four_resolution_modes_maintain_strict_mutual_exclusivity() {
+    let modes = [
+        DisplayResolutionMode::FollowRemote,
+        DisplayResolutionMode::FollowLocal,
+        DisplayResolutionMode::AdaptiveWindow,
+        DisplayResolutionMode::Custom {
+            width: 1920,
+            height: 1080,
+        },
+    ];
+
+    for mode in modes {
+        let state = resolve_resolution_menu_selection(mode);
+        let checked_count = usize::from(state.follow_local_checked)
+            + usize::from(state.follow_remote_checked)
+            + usize::from(state.adaptive_window_checked)
+            + usize::from(state.custom_selected.is_some());
+        assert_eq!(
+            checked_count, 1,
+            "模式 {mode:?} 下必须有且仅有 1 项处于勾选态，实际：{state:?}"
+        );
+    }
+
+    let custom = resolve_resolution_menu_selection(DisplayResolutionMode::Custom {
+        width: 1920,
+        height: 1080,
+    });
+    assert_eq!(custom.custom_selected, Some((1920, 1080)));
+    assert!(!custom.follow_remote_checked);
+    assert!(!custom.follow_local_checked);
+    assert!(!custom.adaptive_window_checked);
+}
+
+/// 验证 `request_input_elevation` 桥接默认实现、UIPI 顶缘横幅文案契约及主动/被动提权回执反馈闭环。
+#[test]
+fn uipi_elevation_bridge_default_and_active_vs_passive_ack_feedback_work() {
+    let stub = MinimalSessionBridgeStub;
+    let default_err = stub
+        .request_input_elevation()
+        .expect_err("default implementation must return honest error");
+    assert_eq!(default_err, "当前平台暂不支持请求远程服务提权");
+
+    assert_eq!(
+        UIPI_WARNING_BANNER_COPY,
+        "远端当前为高权限窗口（如任务管理器），需启用被控端系统服务方可操控"
+    );
+    assert_eq!(UIPI_ELEVATION_ACTION_LABEL, "启用高权限控制");
+
+    let mut tracker = SystemControlAckTracker::default();
+
+    // 1. 被动 UIPI 拦截与恢复通知必须维持静默空串，不轰炸底部 Toast
+    let passive_block = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::InputElevationRequired,
+        accepted: false,
+        detail: Some("SendInput 被系统 UIPI 拦截".to_owned()),
+    });
+    assert!(passive_block.message.is_empty());
+
+    let passive_recover = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::InputElevationRequired,
+        accepted: true,
+        detail: None,
+    });
+    assert!(passive_recover.message.is_empty());
+
+    // 2. 用户主动点击「启用高权限控制」后的成功回执给出清晰中文确认
+    let active_ok = tracker.apply_input_elevation_ack(
+        &SystemControlAck {
+            action: SystemControlKind::InputElevationRequired,
+            accepted: true,
+            detail: Some("被控端已运行于系统服务高权限模式".to_owned()),
+        },
+        true,
+    );
+    assert_eq!(active_ok.tone, BannerTone::Success);
+    assert_eq!(active_ok.message, "被控端已运行于系统服务高权限模式");
+
+    // 3. 用户主动点击「启用高权限控制」后若远端取消 UAC 或未开启服务，给出自然中文引导
+    let active_cancel = tracker.apply_input_elevation_ack(
+        &SystemControlAck {
+            action: SystemControlKind::InputElevationRequired,
+            accepted: false,
+            detail: None,
+        },
+        true,
+    );
+    assert_eq!(active_cancel.tone, BannerTone::Error);
+    assert!(active_cancel.message.contains("后台系统服务"));
+}
+
+/// 回归测试：虚拟超级屏新 `display_id` 自动推导为 `FollowLocal` / `Custom`（绝不错勾物理基线 `FollowRemote`），
+/// 且 `DisplayMode` 被拒绝或 8 秒超时（含连续两次请求后失败）精确回滚至切换前已确认模式。
+#[test]
+fn super_screen_mode_derivation_and_ack_reject_or_timeout_rollback_work() {
+    let derive = derive_effective_display_resolution_mode;
+    // 1. 超级屏新 display_id 无显式记录时：匹配本机主控屏推导为 FollowLocal，不匹配推导为 Custom，绝不错勾 FollowRemote
+    assert_eq!(
+        derive(None, false, true, (3840, 2160), (2240, 1400), (3840, 2160)),
+        DisplayResolutionMode::FollowLocal
+    );
+    assert_eq!(
+        derive(None, false, true, (2560, 1600), (2240, 1400), (3840, 2160)),
+        DisplayResolutionMode::Custom {
+            width: 2560,
+            height: 1600
+        }
+    );
+    // 物理屏无显式记录：处于基线分辨率默认 FollowRemote，偏离基线如实推导为 Custom
+    assert_eq!(
+        derive(None, false, false, (2240, 1400), (2240, 1400), (3840, 2160)),
+        DisplayResolutionMode::FollowRemote
+    );
+    assert_eq!(
+        derive(None, false, false, (1920, 1080), (2240, 1400), (3840, 2160)),
+        DisplayResolutionMode::Custom {
+            width: 1920,
+            height: 1080
+        }
+    );
+
+    // 2. DisplayMode 被拒绝（accepted: false）或 8s 超时精确回滚（含连点两次失败后仍回到最初已确认态）
+    let mut modes = HashMap::new();
+    let mut adaptive = false;
+    let mut last_target = None;
+    let mut pending = None;
+    let t0 = Instant::now();
+
+    begin_resolution_transition(
+        &mut modes,
+        &mut adaptive,
+        &mut last_target,
+        &mut pending,
+        0,
+        DisplayResolutionMode::FollowLocal,
+        t0,
+    );
+    begin_resolution_transition(
+        &mut modes,
+        &mut adaptive,
+        &mut last_target,
+        &mut pending,
+        0,
+        DisplayResolutionMode::Custom {
+            width: 3840,
+            height: 2160,
+        },
+        t0 + Duration::from_secs(1),
+    );
+    assert!(rollback_resolution_transition(
+        &mut modes,
+        &mut adaptive,
+        &mut last_target,
+        &mut pending
+    ));
+    assert!(modes.is_empty() && !adaptive && pending.is_none());
+
+    // 8s 超时回滚验证（7s 不回滚，8s 精确回滚）
+    begin_resolution_transition(
+        &mut modes,
+        &mut adaptive,
+        &mut last_target,
+        &mut pending,
+        0,
+        DisplayResolutionMode::AdaptiveWindow,
+        t0,
+    );
+    assert!(adaptive);
+    assert!(!rollback_resolution_transition_if_expired(
+        &mut modes,
+        &mut adaptive,
+        &mut last_target,
+        &mut pending,
+        t0 + Duration::from_secs(7),
+        SYSTEM_CONTROL_ACK_TIMEOUT,
+    ));
+    assert!(rollback_resolution_transition_if_expired(
+        &mut modes,
+        &mut adaptive,
+        &mut last_target,
+        &mut pending,
+        t0 + Duration::from_secs(8),
+        SYSTEM_CONTROL_ACK_TIMEOUT,
+    ));
+    assert!(!adaptive && modes.is_empty() && pending.is_none());
+
+    // 成功提交并迁移至新超级屏 display_id = 3
+    begin_resolution_transition(
+        &mut modes,
+        &mut adaptive,
+        &mut last_target,
+        &mut pending,
+        0,
+        DisplayResolutionMode::FollowLocal,
+        t0,
+    );
+    commit_resolution_transition(&mut modes, &mut pending, 3);
+    assert_eq!(modes.get(&3), Some(&DisplayResolutionMode::FollowLocal));
+    assert!(!modes.contains_key(&0));
+}
+
+/// 回归测试：主动点击「启用高权限控制」在途期间忽略鼠标移动被动 `SendInput/UIPI` 阻断包（不消费在途标志、不弹假报错），
+/// 并在 30 秒超时边界按代次安全自动复位。
+#[test]
+fn uipi_active_elevation_ignores_passive_mouse_probes_and_auto_resets_after_30s() {
+    let mut tracker = InputElevationRequestTracker::default();
+    let t0 = Instant::now();
+    let g1 = tracker.begin(t0);
+    assert!(tracker.is_pending());
+
+    // 16ms 后鼠标滑过远端任务管理器触发被动 UIPI 阻断包：严禁消费在途态、严禁弹红色报错
+    let passive_probe = SystemControlAck {
+        action: SystemControlKind::InputElevationRequired,
+        accepted: false,
+        detail: Some("SendInput 被系统 UIPI 拦截（目标为管理员窗口）".to_owned()),
+    };
+    let probe_out = tracker.consume_ack(&passive_probe);
+    assert!(probe_out.message.is_empty());
+    assert!(
+        tracker.is_pending(),
+        "被动 UIPI 探测包绝不能清掉主动提权在途标志"
+    );
+
+    // 远端用户点击取消 UAC 的主动回执：立即消费清除在途态并给出中文错误引导
+    let cancel_ack = SystemControlAck {
+        action: SystemControlKind::InputElevationRequired,
+        accepted: false,
+        detail: Some("远端用户取消了系统服务提权确认".to_owned()),
+    };
+    let cancel_out = tracker.consume_ack(&cancel_ack);
+    assert_eq!(cancel_out.tone, BannerTone::Error);
+    assert!(cancel_out.message.contains("系统服务"));
+    assert!(!tracker.is_pending());
+
+    // 再次点击发起第 2 轮请求：旧代次 g1 定时器不误清，29s 不提前超时，到达 30s 自动复位按钮
+    let g2 = tracker.begin(t0 + Duration::from_secs(5));
+    assert!(
+        tracker
+            .expire_generation(g1, t0 + Duration::from_secs(40))
+            .is_none()
+    );
+    assert!(
+        tracker
+            .expire_generation(g2, t0 + Duration::from_secs(34))
+            .is_none()
+    );
+    assert!(tracker.is_pending());
+    let expired = tracker
+        .expire_generation(
+            g2,
+            t0 + Duration::from_secs(5) + INPUT_ELEVATION_REQUEST_TIMEOUT,
+        )
+        .expect("must auto-reset at 30s timeout");
+    assert!(!tracker.is_pending());
+    assert!(expired.message.contains("超时"));
+}

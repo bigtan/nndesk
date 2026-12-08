@@ -347,7 +347,7 @@ impl SystemControlAckTracker {
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
-            SystemControlKind::InputElevationRequired => AckOutcome::simple(BannerTone::Info, ""),
+            SystemControlKind::InputElevationRequired => self.apply_input_elevation_ack(ack, false),
             SystemControlKind::PowerAction(power) => {
                 let action_label = match power {
                     RemotePowerAction::LockScreen => "远端锁屏",
@@ -371,5 +371,20 @@ impl SystemControlAckTracker {
                 }
             }
         }
+    }
+
+    /// 区分被动 UIPI 拦截/恢复探测与用户主动点击「启用高权限控制」触发的 `InputElevationRequired` 回执。
+    ///
+    /// 设计原因与约束：委托 `uipi_elevation_model::evaluate_input_elevation_outcome` 单一真值，
+    /// 确保被动 `SendInput / UIPI` 阻断探测包无论何时到达均保持空消息静默，主动提权回执给出清晰中文反馈。
+    pub fn apply_input_elevation_ack(
+        &mut self,
+        ack: &SystemControlAck,
+        was_explicitly_requested: bool,
+    ) -> AckOutcome {
+        crate::session::uipi_elevation_model::evaluate_input_elevation_outcome(
+            ack,
+            was_explicitly_requested,
+        )
     }
 }

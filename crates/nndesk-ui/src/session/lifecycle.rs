@@ -21,9 +21,14 @@ use crate::{
     session::{
         RemoteSessionView, ResolutionPreset,
         capabilities::{
-            BannerTone, ControlCapabilityDecision, CustomCursorGateInput, SessionFeature,
-            evaluate_custom_cursor_render, evaluate_feature_capability, resolve_local_display_spec,
+            BannerTone, ControlCapabilityDecision, CustomCursorGateInput,
+            SYSTEM_CONTROL_ACK_TIMEOUT, SessionFeature, evaluate_custom_cursor_render,
+            evaluate_feature_capability, resolve_local_display_spec,
             sync_input_bridge_from_snapshot,
+        },
+        display_resolution_model::{
+            DisplayResolutionMode, commit_resolution_transition, rollback_resolution_transition,
+            rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
         },
         video_canvas::ViewportGeometry,
     },
@@ -68,8 +73,44 @@ impl RemoteSessionView {
     }
 
     /// 消费被控端返回的 `ControlMessage::SystemControlAck` 真实回执，仅以真实 Ack 更新开关状态。
+    ///
+    /// 设计原因与约束：
+    /// - `InputElevationRequired` 经由 `uipi_elevation.consume_ack` 过滤被动 `SendInput / UIPI` 阻断探测包，
+    ///   杜绝远端等待确认 UAC 期间鼠标移动 1px 误消费在途标志或误弹红色失败 Toast；
+    /// - `DisplayMode` 与 `VirtualDisplay` 回执成功时提交目标模式至最新活跃屏，拒绝时立即精确回滚至切换前模式；
+    /// - 收到 `displays_restored` 时重置分辨率模式至 `FollowRemote` 并标记待下一帧物理拓扑到达时刷新基线分辨率。
     pub fn apply_system_control_ack(&mut self, ack: SystemControlAck, cx: &mut Context<Self>) {
-        let outcome = self.control_ack.apply_ack(&ack);
+        let outcome = if ack.action == nndesk_application::SystemControlKind::InputElevationRequired
+        {
+            if ack.accepted {
+                self.uac_secure_desktop_warning = false;
+                self.uac_warning_dismissed = false;
+            }
+            self.uipi_elevation.consume_ack(&ack)
+        } else {
+            self.control_ack.apply_ack(&ack)
+        };
+        if matches!(
+            ack.action,
+            nndesk_application::SystemControlKind::DisplayMode
+                | nndesk_application::SystemControlKind::VirtualDisplay
+        ) {
+            if ack.accepted {
+                let active_id = self.snapshot.active_display_id.unwrap_or(0);
+                commit_resolution_transition(
+                    &mut self.display_resolution_modes,
+                    &mut self.pending_resolution_transition,
+                    active_id,
+                );
+            } else {
+                let _ = rollback_resolution_transition(
+                    &mut self.display_resolution_modes,
+                    &mut self.adaptive_window_resolution,
+                    &mut self.last_adaptive_target,
+                    &mut self.pending_resolution_transition,
+                );
+            }
+        }
         if outcome.virtual_display_accepted {
             if let Some(preset) = self.pending_virtual_display_preset.take() {
                 self.resolution_preset = preset;
@@ -87,6 +128,9 @@ impl RemoteSessionView {
             self.pending_virtual_display_preset = None;
             self.adaptive_window_resolution = false;
             self.last_adaptive_target = None;
+            self.pending_resolution_transition = None;
+            self.display_resolution_modes.clear();
+            self.refresh_baseline_on_next_snapshot = true;
         }
         if !outcome.message.trim().is_empty() {
             self.show_banner_with_tone(outcome.tone, outcome.message, cx);
@@ -95,13 +139,27 @@ impl RemoteSessionView {
         }
     }
 
-    /// 批量拉取并应用桥接队列中待处理的 `SystemControlAck` 回执，并巡检 8 秒超时挂起项。
+    /// 批量拉取并应用桥接队列中待处理的 `SystemControlAck` 回执，巡检 8 秒分辨率回滚与 30 秒提权超时。
     pub fn drain_and_apply_system_control_acks(&mut self, cx: &mut Context<Self>) {
         let polled_acks = self.bridge.poll_system_control_acks();
         for ack in polled_acks {
             self.apply_system_control_ack(ack, cx);
         }
         self.expire_stale_pending_acks(cx);
+        let now = Instant::now();
+        if rollback_resolution_transition_if_expired(
+            &mut self.display_resolution_modes,
+            &mut self.adaptive_window_resolution,
+            &mut self.last_adaptive_target,
+            &mut self.pending_resolution_transition,
+            now,
+            SYSTEM_CONTROL_ACK_TIMEOUT,
+        ) {
+            cx.notify();
+        }
+        if let Some(outcome) = self.uipi_elevation.expire_if_timed_out(now) {
+            self.show_banner_with_tone(outcome.tone, outcome.message, cx);
+        }
     }
 
     /// 热更新会话的跨平台 macOS 修饰键映射配置。
@@ -139,7 +197,13 @@ impl RemoteSessionView {
             self.pending_virtual_display_preset = None;
             self.adaptive_window_resolution = false;
             self.last_adaptive_target = None;
+            self.baseline_display_resolutions.clear();
+            self.refresh_baseline_on_next_snapshot = false;
+            self.display_resolution_modes.clear();
+            self.pending_resolution_transition = None;
             self.display_modes_requested_for = None;
+            self.uac_warning_dismissed = false;
+            self.uipi_elevation.reset();
             self.last_negotiation_reasons.clear();
         } else if next.phase.is_terminal() {
             if self.frozen_elapsed_secs.is_none() {
@@ -170,7 +234,34 @@ impl RemoteSessionView {
                     && neg.adjustment_reasons != self.last_negotiation_reasons
             })
             .map(|neg| neg.adjustment_reasons.clone());
+        let prev_active_id = self.snapshot.active_display_id.unwrap_or(0);
         self.snapshot = next;
+        let next_active_id = self.snapshot.active_display_id.unwrap_or(0);
+        if next_active_id != prev_active_id
+            && !self.display_resolution_modes.contains_key(&next_active_id)
+            && let Some(new_disp) = self
+                .snapshot
+                .displays
+                .iter()
+                .find(|d| d.id == next_active_id)
+            && new_disp.is_virtual
+            && let Some(prev_mode) = self.display_resolution_modes.remove(&prev_active_id)
+            && matches!(
+                prev_mode,
+                DisplayResolutionMode::FollowLocal | DisplayResolutionMode::Custom { .. }
+            )
+        {
+            self.display_resolution_modes
+                .insert(next_active_id, prev_mode);
+        }
+        let saw_physical = sync_baseline_display_resolutions(
+            &mut self.baseline_display_resolutions,
+            &self.snapshot.displays,
+            self.refresh_baseline_on_next_snapshot,
+        );
+        if self.refresh_baseline_on_next_snapshot && saw_physical {
+            self.refresh_baseline_on_next_snapshot = false;
+        }
         if self.local_view_only_override {
             self.snapshot.access_mode = AccessMode::ViewOnly;
         }
@@ -189,14 +280,6 @@ impl RemoteSessionView {
             self.last_negotiation_reasons = reasons.clone();
             self.show_banner_with_tone(BannerTone::Info, reasons.join("；"), cx);
         } else {
-            cx.notify();
-        }
-    }
-
-    /// 更新被控端安全桌面（UAC）权限不足提示开关，确保绝不静默黑屏。
-    pub fn set_uac_secure_desktop_warning(&mut self, active: bool, cx: &mut Context<Self>) {
-        if self.uac_secure_desktop_warning != active {
-            self.uac_secure_desktop_warning = active;
             cx.notify();
         }
     }
