@@ -2,29 +2,31 @@
 //!
 //! @author kongweiguang
 
+#[path = "viewer_pumps_audio.rs"]
+mod audio;
+
 use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use nndesk_application::{
     AppError, ClipboardPayload, ControlMessage, IdrReason, ShutdownDeadline, StreamNegotiation,
-    ports::{
-        media::{AudioFrame, AudioPlayer},
-        system::ClipboardPort,
-    },
+    ports::system::ClipboardPort,
 };
 use nndesk_media::{
-    CpalAudioPlayer, DEFAULT_FRAME_POOL_MAX_BYTES, DecoderFactory, FrameBufferPool,
-    ViewerMediaRunner, audio::AudioRenderReferenceTap,
+    DEFAULT_FRAME_POOL_MAX_BYTES, DecoderFactory, FrameBufferPool, ViewerMediaRunner,
 };
 use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+
+pub use audio::ViewerAudioCommand;
+pub(super) use audio::spawn_viewer_audio_worker;
 
 use super::{VIEWER_DECODE_QUEUE_DEPTH, telemetry::IdrRequestDispatcher};
 use crate::{
@@ -86,14 +88,6 @@ impl LatestClipboardWriter {
     }
 }
 
-/// 投递至独立音频播放线程的控制与音频帧指令。
-pub enum ViewerAudioCommand {
-    /// 播放一帧远端真 Opus / PCM 系统音频并同步最新音量。
-    Frame(AudioFrame, f32),
-    /// 热切换本地播放输出声卡（`None` 表示恢复跟随系统默认输出设备）。
-    SelectOutputDevice(Option<String>),
-}
-
 /// Plane 0 控制接收协程共享上下文。
 pub(super) struct ViewerControlRxArgs {
     pub(super) session: Arc<LiveViewerSession>,
@@ -135,15 +129,15 @@ fn spawn_serialized_voice_capture_start(
 }
 
 /// 判定一条被拒绝的 `InputElevationRequired` 回执是否代表真实键鼠 `SendInput / UIPI` 注入拦截：
-/// - 键鼠热路径被动上报的 `SendInput / UIPI` 阻断（或无附加说明的底层阻断）需点亮顶缘 `uac_warning` 横幅；
-/// - 主动请求启用系统服务被拒绝（如观看模式无权限、非 Windows 平台或用户取消 UAC）不误将非 UIPI 会话置为 `uac_warning = true`。
-fn should_activate_uac_warning_for_rejection(detail: Option<&str>) -> bool {
+/// - 键鼠热路径被动上报的 `SendInput / UIPI` 阻断（含生产原文 `"管理员提权窗口"`，或无附加说明的底层阻断）必须点亮顶缘 `uac_warning` 横幅；
+/// - 主动请求启用系统服务被拒绝（如含 `"观看模式"` 或 `"系统服务"`）不误将非 UIPI 会话置为 `uac_warning = true`；
+/// - 约束：严禁排除 `"提权"` 子串，因 `win_sendinput_worker.rs` 真实生产 UIPI 错误包含 `"管理员提权窗口"`。
+pub fn should_activate_uac_warning_for_rejection(detail: Option<&str>) -> bool {
     match detail.map(str::trim).filter(|s| !s.is_empty()) {
         None => true,
         Some(text) => {
             !text.contains("观看模式")
                 && !text.contains("系统服务")
-                && !text.contains("提权")
                 && (text.contains("UIPI") || text.contains("SendInput"))
         }
     }
@@ -481,58 +475,4 @@ async fn rebuild_viewer_decoder(
         Ok(Err(err)) => warn!(?codec, "主控端热重建解码器失败：{err}"),
         Err(err) => warn!(?codec, "主控端热重建解码器任务异常：{err}"),
     }
-}
-
-/// 启动独立的非 Tokio 有界音频播放线程：绑定会话专属 WebRTC AEC3 参考音频句柄（`AudioRenderReferenceTap`）
-/// 与 `AdaptiveJitterBuffer`，支持设备打开失败 2s 退避及运行期输出声卡热切换。
-pub(super) fn spawn_viewer_audio_worker(
-    initial_device: Option<String>,
-    aec_tap: Arc<AudioRenderReferenceTap>,
-) -> crossbeam_channel::Sender<ViewerAudioCommand> {
-    const AUDIO_REOPEN_BACKOFF: Duration = Duration::from_secs(2);
-    let (tx, rx) = crossbeam_channel::bounded::<ViewerAudioCommand>(32);
-    let _ = std::thread::Builder::new()
-        .name("nndesk-viewer-audio".to_owned())
-        .spawn(move || {
-            let mut selected_device = initial_device;
-            let mut player: Option<CpalAudioPlayer> = None;
-            let mut last_open_attempt: Option<Instant> = None;
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    ViewerAudioCommand::SelectOutputDevice(next_dev) => {
-                        selected_device = next_dev;
-                        if let Some(p) = player.as_mut() {
-                            if let Err(err) = p.select_device(selected_device.as_deref()) {
-                                warn!("热切换本地播放输出声卡失败，将在下包重建：{err}");
-                                player = None;
-                                last_open_attempt = None;
-                            }
-                        } else {
-                            last_open_attempt = None;
-                        }
-                    }
-                    ViewerAudioCommand::Frame(frame, volume) => {
-                        if player.is_none()
-                            && last_open_attempt
-                                .is_none_or(|prev| prev.elapsed() >= AUDIO_REOPEN_BACKOFF)
-                        {
-                            last_open_attempt = Some(Instant::now());
-                            player = CpalAudioPlayer::new_with_reference_tap(
-                                selected_device.as_deref(),
-                                Some(Arc::clone(&aec_tap)),
-                            )
-                            .ok();
-                        }
-                        if let Some(p) = player.as_mut() {
-                            p.set_volume(volume);
-                            if p.play(&frame).is_err() {
-                                player = None;
-                                last_open_attempt = Some(Instant::now());
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    tx
 }

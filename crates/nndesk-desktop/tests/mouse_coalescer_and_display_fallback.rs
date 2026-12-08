@@ -14,11 +14,11 @@ use chrono::Utc;
 use nndesk_application::{
     AppError, AuthMethod, CodecCapabilities, DefaultHostAuthVerifier, DisplayDescriptor,
     FileTransferService, HostPlatformCapabilities, HostSessionConfig, HostSessionOrchestrator,
-    ReliableInputEvent, RemotePowerAction, ShutdownDeadline, SystemControlKind,
-    ViewerConnectRequest,
+    KeyState, MouseButton, ReliableInputEvent, RemotePowerAction, ShutdownDeadline,
+    SystemControlKind, ViewerConnectRequest,
     ports::{
         media::{InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
-        system::{DisplayModeDescriptor, HostPowerControlPort, InstalledAppDescriptor},
+        system::HostPowerControlPort,
         transport::TransportEndpoint,
     },
 };
@@ -31,11 +31,11 @@ use nndesk_desktop::{
     host_service::{HostRuntimeDeps, HostRuntimeService},
     session_bridge::{CoalescedMouseEvent, DesktopSessionBridge, MouseMoveCoalescer},
     shared_peer::current_device_os,
+    viewer_pumps::should_activate_uac_warning_for_rejection,
     viewer_session::{LiveViewerSession, ViewerSessionInit},
 };
 use nndesk_domain::{
-    AccessMode, AccessPolicy, PrivacyScreenMode, SessionPhase, StreamProfile, VideoCodecKind,
-    VirtualDisplayMode,
+    AccessMode, AccessPolicy, SessionPhase, StreamProfile, VideoCodecKind, VirtualDisplayMode,
 };
 use nndesk_infrastructure::{
     HostServiceRuntimeState, InfraError, PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE,
@@ -54,11 +54,26 @@ fn h264_software_caps() -> CodecCapabilities {
     }
 }
 
-/// 零桌面副作用的测试输入注入器。
-struct TinyInjector;
+/// `win_sendinput_worker.rs:55` 生产真实 UIPI 拦截原因及其经 `AppError::PermissionDenied` 格式化后的完整线缆原文（含 `"管理员提权窗口"`）。
+const REAL_UIPI_DENIED_REASON: &str =
+    "SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面、系统截屏覆盖层或管理员提权窗口）";
+const REAL_UIPI_WIRE_FULL_TEXT: &str =
+    "权限受限：SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面、系统截屏覆盖层或管理员提权窗口）";
+
+/// 可按开关模拟生产真实 `SendInput / UIPI` 权限拦截的零桌面副作用输入注入器。
+struct TinyInjector {
+    simulate_uipi: Arc<AtomicBool>,
+}
 
 impl InputInjector for TinyInjector {
-    fn inject_reliable(&mut self, _: &ReliableInputEvent) -> Result<(), AppError> {
+    fn inject_reliable(&mut self, ev: &ReliableInputEvent) -> Result<(), AppError> {
+        if !matches!(ev, ReliableInputEvent::ReleaseAllModifiers)
+            && self.simulate_uipi.load(Ordering::Acquire)
+        {
+            return Err(AppError::PermissionDenied(
+                REAL_UIPI_DENIED_REASON.to_owned(),
+            ));
+        }
         Ok(())
     }
     fn inject_mouse_move(&mut self, _: u16, _: u16, _: u16) -> Result<(), AppError> {
@@ -144,36 +159,34 @@ fn execute_input_elevation_covers_non_windows_already_running_install_and_uac_ca
         "暂不支持所需能力：physical_display_mode_mismatch (物理屏仅支持 2240x1400)"
     ));
     assert!(!PHYSICAL_DISPLAY_FALLBACK_USER_HINT.contains(PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE));
+    assert!(should_activate_uac_warning_for_rejection(Some(
+        REAL_UIPI_WIRE_FULL_TEXT
+    )));
+    assert!(!should_activate_uac_warning_for_rejection(Some(
+        "观看模式会话禁止请求启用被控端高权限系统服务"
+    )));
+    assert!(!should_activate_uac_warning_for_rejection(Some(
+        "启用被控端高权限系统服务未完成：系统控制权限不足：用户取消了管理员权限确认（UAC）"
+    )));
 
+    let state_of = |on: bool| {
+        if on {
+            HostServiceRuntimeState::Running
+        } else {
+            HostServiceRuntimeState::NotInstalled
+        }
+    };
+    let no_uac = || panic!("严禁触发 UAC");
     // 1. 非 Windows 平台诚实拒绝；2. 服务已运行则免弹 UAC 直接成功
-    assert!(
-        execute_input_elevation_with(
-            false,
-            || Ok(HostServiceRuntimeState::NotInstalled),
-            || panic!("非 Windows 严禁触发 UAC"),
-        )
-        .is_err()
-    );
-    let already = execute_input_elevation_with(
-        true,
-        || Ok(HostServiceRuntimeState::Running),
-        || panic!("服务已运行时严禁重复弹 UAC"),
-    )
-    .expect("already running");
+    assert!(execute_input_elevation_with(false, || Ok(state_of(false)), no_uac).is_err());
+    let already = execute_input_elevation_with(true, || Ok(state_of(true)), no_uac).unwrap();
     assert!(already.contains("系统服务已在运行"));
 
     // 3. 服务未安装 -> 受控拉起安装成功 -> 回读 Running
-    let installed_flag = AtomicBool::new(false);
-    let install_calls = AtomicUsize::new(0);
+    let (installed_flag, install_calls) = (AtomicBool::new(false), AtomicUsize::new(0));
     let installed_ok = execute_input_elevation_with(
         true,
-        || {
-            Ok(if installed_flag.load(Ordering::Acquire) {
-                HostServiceRuntimeState::Running
-            } else {
-                HostServiceRuntimeState::NotInstalled
-            })
-        },
+        || Ok(state_of(installed_flag.load(Ordering::Acquire))),
         || {
             install_calls.fetch_add(1, Ordering::SeqCst);
             installed_flag.store(true, Ordering::Release);
@@ -185,17 +198,14 @@ fn execute_input_elevation_covers_non_windows_already_running_install_and_uac_ca
     assert!(installed_ok.contains("已安装并启动"));
 
     // 4. 被控端用户取消 UAC 时返回清晰中文说明
-    let err_msg = execute_input_elevation_with(
-        true,
-        || Ok(HostServiceRuntimeState::NotInstalled),
-        || {
-            Err(InfraError::PermissionDenied {
-                action: "launch_elevated_host_driver_setup",
-                reason: "用户取消了管理员权限确认（UAC）".to_owned(),
-            })
-        },
-    )
-    .expect_err("uac cancelled should fail");
+    let cancel_uac = || {
+        Err(InfraError::PermissionDenied {
+            action: "launch_elevated_host_driver_setup",
+            reason: "用户取消了管理员权限确认（UAC）".to_owned(),
+        })
+    };
+    let err_msg = execute_input_elevation_with(true, || Ok(state_of(false)), cancel_uac)
+        .expect_err("uac cancelled should fail");
     assert!(err_msg.contains("UAC"));
 }
 
@@ -216,24 +226,11 @@ impl HostPowerControlPort for PhysicalLimitPowerControl {
     fn set_privacy_screen(&self, _: bool) -> Result<(), AppError> {
         Ok(())
     }
-    fn set_privacy_mode(&self, _: PrivacyScreenMode) -> Result<(), AppError> {
-        Ok(())
-    }
     fn set_input_locked(&self, _: bool) -> Result<(), AppError> {
         Ok(())
     }
     fn set_host_audio_muted(&self, _: bool) -> Result<(), AppError> {
         Ok(())
-    }
-    fn restore_host_audio_state(&self) -> Result<(), AppError> {
-        Ok(())
-    }
-    fn list_display_modes(&self, _: u16) -> Result<Vec<DisplayModeDescriptor>, AppError> {
-        Ok(vec![DisplayModeDescriptor {
-            width: 2240,
-            height: 1400,
-            refresh_hz: 60,
-        }])
     }
     fn set_display_mode(&self, _: u16, w: u32, h: u32, _: u16) -> Result<(), AppError> {
         if w == 2240 && h == 1400 {
@@ -243,18 +240,6 @@ impl HostPowerControlPort for PhysicalLimitPowerControl {
             feature: PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE,
             reason: format!("物理屏不支持 {w}x{h}"),
         }))
-    }
-    fn set_display_scale(&self, _: u16, _: u16) -> Result<(), AppError> {
-        Ok(())
-    }
-    fn restore_display_settings(&self) -> Result<(), AppError> {
-        Ok(())
-    }
-    fn list_installed_apps(&self) -> Result<Vec<InstalledAppDescriptor>, AppError> {
-        Ok(Vec::new())
-    }
-    fn launch_remote_app(&self, _: &str, _: &str, _: &[String]) -> Result<(), AppError> {
-        Ok(())
     }
 }
 
@@ -270,10 +255,7 @@ impl VirtualDisplayPort for RecordingVirtualDisplayPort {
         &self,
         spec: VirtualDisplaySpec,
     ) -> Result<VirtualDisplayHandle, AppError> {
-        self.specs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(spec);
+        self.specs.lock().expect("specs lock").push(spec);
         Ok(VirtualDisplayHandle {
             display_id: 100,
             slot: spec.slot,
@@ -281,12 +263,10 @@ impl VirtualDisplayPort for RecordingVirtualDisplayPort {
             token: "super-screen-100".to_owned(),
         })
     }
-
     fn restore_physical_topology(&self, _handle: &VirtualDisplayHandle) -> Result<(), AppError> {
         self.restores.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-
     fn restore_all(&self) -> Result<(), AppError> {
         self.restores.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -301,12 +281,14 @@ struct DesktopLoopbackHarness {
     host_svc: Arc<HostRuntimeService>,
     viewer: Arc<LiveViewerSession>,
     bridge: Arc<DesktopSessionBridge>,
+    simulate_uipi: Arc<AtomicBool>,
 }
 
 impl DesktopLoopbackHarness {
     /// 启动带可选虚拟屏端口的环回被控端并建立指定权限模式的主控会话。
     async fn start(vdd_port: Option<Arc<dyn VirtualDisplayPort>>, access_mode: AccessMode) -> Self {
         let temp = TempDir::new().expect("tempdir");
+        let rt = tokio::runtime::Handle::current();
         let host_ep = Arc::new(
             IrohTransportEndpoint::bind(EndpointConfig::loopback())
                 .await
@@ -332,27 +314,21 @@ impl DesktopLoopbackHarness {
             default_access_mode: access_mode,
             ..AccessPolicy::default()
         };
-        let host_orch = Arc::new(
-            HostSessionOrchestrator::new(
-                policy,
-                host_config,
-                Arc::new(DefaultHostAuthVerifier),
-                vdd_port,
-            )
-            .expect("host orch"),
-        );
+        let auth = Arc::new(DefaultHostAuthVerifier);
+        let host_orch =
+            Arc::new(HostSessionOrchestrator::new(policy, host_config, auth, vdd_port).unwrap());
         let pin = host_orch
             .rotate_temporary_pin([2, 4, 6, 8, 1, 3, 5, 7], Utc::now(), 300, false)
-            .expect("pin")
-            .code()
-            .to_owned();
+            .expect("pin");
 
+        let ft = Arc::new(FileTransferService::new());
+        let cap_info = vec![AcceptanceDesktopCapturer::display_info(320, 240)];
         let mut deps = HostRuntimeDeps::production(
             Arc::clone(&host_ep),
-            Arc::clone(&host_orch),
-            Arc::new(FileTransferService::new()),
+            host_orch,
+            Arc::clone(&ft),
             None,
-            vec![AcceptanceDesktopCapturer::display_info(320, 240)],
+            cap_info,
             temp.path().join("dl"),
         );
         deps.system_control = Arc::new(PhysicalLimitPowerControl);
@@ -360,14 +336,20 @@ impl DesktopLoopbackHarness {
         deps.prefer_vram_zero_copy = false;
         deps.enable_audio_capture = false;
         deps.use_paired_capture_and_input = false;
+        let simulate_uipi = Arc::new(AtomicBool::new(false));
+        let uipi_for_inj = Arc::clone(&simulate_uipi);
         deps.capturer_builder =
             Arc::new(|_, _| Ok(Box::new(AcceptanceDesktopCapturer::new(320, 240))));
-        deps.injector_builder = Arc::new(|_| Ok(Box::new(TinyInjector)));
-        let host_svc = HostRuntimeService::start(&tokio::runtime::Handle::current(), deps);
+        deps.injector_builder = Arc::new(move |_| {
+            Ok(Box::new(TinyInjector {
+                simulate_uipi: Arc::clone(&uipi_for_inj),
+            }))
+        });
+        let host_svc = HostRuntimeService::start(&rt, deps);
 
         let viewer = LiveViewerSession::create(ViewerSessionInit {
             device_name: "fallback-desktop-host".to_owned(),
-            runtime: tokio::runtime::Handle::current(),
+            runtime: rt,
             endpoint: Arc::clone(&viewer_ep) as Arc<dyn TransportEndpoint>,
             request: ViewerConnectRequest {
                 target: host_ep.local_peer_address().expect("host addr"),
@@ -375,22 +357,20 @@ impl DesktopLoopbackHarness {
                 access_mode,
                 profile: StreamProfile::balanced(),
                 auth_method: AuthMethod::TemporaryPin,
-                credential: pin.into_bytes(),
+                credential: pin.code().as_bytes().to_vec(),
                 capabilities: h264_software_caps(),
                 client_name: "fallback-viewer".to_owned(),
                 client_os: current_device_os(),
             },
-            file_transfer: Arc::new(FileTransferService::new()),
+            file_transfer: ft,
             clipboard: None,
             diagnostics_dir: temp.path().to_path_buf(),
             prefer_hardware_decoder: false,
             enable_audio_playback: false,
         })
         .expect("create viewer");
-        let snap = viewer
-            .connect_and_start(ShutdownDeadline::from_timeout(Duration::from_secs(8)))
-            .await
-            .expect("connect");
+        let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(8));
+        let snap = viewer.connect_and_start(deadline).await.expect("connect");
         assert_eq!(snap.phase, SessionPhase::Streaming);
         let bridge = DesktopSessionBridge::new(Arc::clone(&viewer));
         Self {
@@ -400,6 +380,7 @@ impl DesktopLoopbackHarness {
             host_svc,
             viewer,
             bridge,
+            simulate_uipi,
         }
     }
 
@@ -436,27 +417,36 @@ impl DesktopLoopbackHarness {
 /// 3) 有虚拟屏驱动时自动挂载独占超级屏（`refresh_hz.max(60)`）并返回成功回执，随后 `RestoreDisplays` 完整还原。
 #[tokio::test]
 async fn desktop_host_set_display_mode_mismatch_falls_back_to_super_screen_or_clean_chinese_hint() {
-    // 场景 A：未启用虚拟屏驱动返回人性化引导
+    let kind_elev = SystemControlKind::InputElevationRequired;
+    // 场景 A：未启用虚拟屏驱动返回人性化引导 + 真实生产 UIPI 全文（含「管理员提权窗口」）必须点亮 uac_warning
     let h_a = DesktopLoopbackHarness::start(None, AccessMode::FullControl).await;
-    h_a.bridge
-        .set_display_mode(0, 3840, 2160, 60)
-        .expect("send set_display_mode");
+    h_a.bridge.set_display_mode(0, 3840, 2160, 60).unwrap();
     let rejected_ack = h_a.wait_for_ack(SystemControlKind::DisplayMode).await;
     assert!(!rejected_ack.accepted);
     let rejected_detail = rejected_ack.detail.unwrap_or_default();
     assert_eq!(rejected_detail, PHYSICAL_DISPLAY_FALLBACK_USER_HINT);
     assert!(!rejected_detail.contains(PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE));
+
+    h_a.simulate_uipi.store(true, Ordering::Release);
+    let click = ReliableInputEvent::MouseButton {
+        button: MouseButton::Left,
+        state: KeyState::Pressed,
+        display_id: 0,
+        pos: None,
+    };
+    h_a.bridge.send_reliable_input(click).expect("uipi click");
+    let uipi_ack = h_a.wait_for_ack(kind_elev).await;
+    assert!(!uipi_ack.accepted);
+    assert_eq!(uipi_ack.detail.as_deref(), Some(REAL_UIPI_WIRE_FULL_TEXT));
+    assert!(h_a.viewer.uac_warning());
     h_a.teardown().await;
+    assert!(!should_activate_uac_warning_for_rejection(Some("普通拒绝")));
 
     // 场景 B：观看模式请求远程高权限接管时不弹 UAC、通过 poll_system_control_acks 回传中文拒绝详情且不误置 uac_warning
     let h_vo = DesktopLoopbackHarness::start(None, AccessMode::ViewOnly).await;
     assert!(!h_vo.viewer.uac_warning());
-    h_vo.bridge
-        .request_input_elevation()
-        .expect("send request_input_elevation");
-    let elev_ack = h_vo
-        .wait_for_ack(SystemControlKind::InputElevationRequired)
-        .await;
+    h_vo.bridge.request_input_elevation().unwrap();
+    let elev_ack = h_vo.wait_for_ack(kind_elev).await;
     assert!(!elev_ack.accepted);
     assert!(elev_ack.detail.unwrap_or_default().contains("观看模式"));
     assert!(!h_vo.viewer.uac_warning());
@@ -464,35 +454,22 @@ async fn desktop_host_set_display_mode_mismatch_falls_back_to_super_screen_or_cl
 
     // 场景 C：已挂载虚拟屏驱动 -> 自动无感回退独占超级屏 -> RestoreDisplays 自动还原闭环
     let vdd = Arc::new(RecordingVirtualDisplayPort::default());
-    let h_b = DesktopLoopbackHarness::start(
-        Some(Arc::clone(&vdd) as Arc<dyn VirtualDisplayPort>),
-        AccessMode::FullControl,
-    )
-    .await;
-    h_b.bridge
-        .set_display_mode(0, 3840, 2160, 0)
-        .expect("send adaptive set_display_mode");
+    let vdd_port: Arc<dyn VirtualDisplayPort> = Arc::clone(&vdd) as _;
+    let h_b = DesktopLoopbackHarness::start(Some(vdd_port), AccessMode::FullControl).await;
+    h_b.bridge.set_display_mode(0, 3840, 2160, 0).unwrap();
     let fb_ack = h_b.wait_for_ack(SystemControlKind::DisplayMode).await;
-    assert!(
-        fb_ack.accepted,
-        "启用虚拟屏驱动后超级屏回退必须成功：{fb_ack:?}"
-    );
+    assert!(fb_ack.accepted, "超级屏回退必须成功：{fb_ack:?}");
 
-    let recorded_specs = vdd.specs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let recorded_specs = vdd.specs.lock().expect("specs lock").clone();
     assert_eq!(recorded_specs.len(), 1);
     let spec = &recorded_specs[0];
     assert_eq!((spec.width, spec.height, spec.refresh_hz), (3840, 2160, 60));
     assert!(spec.make_primary);
     assert_eq!(spec.mode, VirtualDisplayMode::SuperScreenExclusive);
 
-    h_b.bridge
-        .restore_physical_displays()
-        .expect("restore displays");
-    assert!(
-        h_b.wait_for_ack(SystemControlKind::RestoreDisplays)
-            .await
-            .accepted
-    );
+    h_b.bridge.restore_physical_displays().unwrap();
+    let restore_ack = h_b.wait_for_ack(SystemControlKind::RestoreDisplays).await;
+    assert!(restore_ack.accepted);
     assert!(vdd.restores.load(Ordering::SeqCst) >= 1);
     h_b.teardown().await;
 }

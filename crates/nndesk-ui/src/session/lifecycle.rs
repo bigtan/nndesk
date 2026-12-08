@@ -30,6 +30,7 @@ use crate::{
             DisplayResolutionMode, commit_resolution_transition, rollback_resolution_transition,
             rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
         },
+        uipi_elevation_model::is_passive_uipi_block_probe,
         video_canvas::ViewportGeometry,
     },
 };
@@ -85,6 +86,8 @@ impl RemoteSessionView {
             if ack.accepted {
                 self.uac_secure_desktop_warning = false;
                 self.uac_warning_dismissed = false;
+            } else if is_passive_uipi_block_probe(&ack) {
+                self.set_uac_secure_desktop_warning(true, cx);
             }
             self.uipi_elevation.consume_ack(&ack)
         } else {

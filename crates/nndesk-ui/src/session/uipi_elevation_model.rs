@@ -27,8 +27,11 @@ pub const INPUT_ELEVATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 判定一条 `SystemControlAck` 是否属于被控端键鼠注入热路径被动上报的 `SendInput / UIPI` 阻断探测包。
 ///
-/// 设计原因：被动阻断包仅用于点亮顶缘 UIPI 提示胶囊；即便当前存在用户主动发起的提权请求在途，
-/// 被动阻断包也严禁消费主动提权在途标志，更严禁弹出错误 Toast。
+/// 设计原因与约束：
+/// - 生产环境真实被动 UIPI 错误全文为 `"权限受限：SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面、系统截屏覆盖层或管理员提权窗口）"`，
+///   其中包含 `"管理员提权窗口"` 子串，因此严禁以 `!text.contains("提权")` 排除；
+/// - 只要包含 `"SendInput"` 或 `"UIPI"`，且不属于 `"系统服务"` 或 `"观看模式"` 主动提权回执，即判定为被动阻断探测包，
+///   仅用于点亮顶缘 UIPI 横幅，绝不消费主动提权在途标志、绝不弹出底部红色错误 Toast。
 pub fn is_passive_uipi_block_probe(ack: &SystemControlAck) -> bool {
     if ack.action != SystemControlKind::InputElevationRequired || ack.accepted {
         return false;
@@ -41,9 +44,9 @@ pub fn is_passive_uipi_block_probe(ack: &SystemControlAck) -> bool {
     match detail {
         None => false,
         Some(text) => {
-            (text.contains("UIPI") || text.contains("SendInput"))
+            (text.contains("SendInput") || text.contains("UIPI"))
                 && !text.contains("系统服务")
-                && !text.contains("提权")
+                && !text.contains("观看模式")
         }
     }
 }

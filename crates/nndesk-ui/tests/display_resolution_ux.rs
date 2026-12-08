@@ -27,7 +27,7 @@ use nndesk_ui::{
         VIRTUAL_DISPLAY_PRESET_MODES, begin_resolution_transition,
         build_clean_resolution_candidates, capabilities::SYSTEM_CONTROL_ACK_TIMEOUT,
         commit_resolution_transition, derive_effective_display_resolution_mode,
-        format_clean_resolution_label, resolve_baseline_resolution,
+        format_clean_resolution_label, is_passive_uipi_block_probe, resolve_baseline_resolution,
         resolve_resolution_menu_selection, rollback_resolution_transition,
         rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
     },
@@ -272,6 +272,19 @@ fn four_resolution_modes_maintain_strict_mutual_exclusivity() {
     assert!(!custom.adaptive_window_checked);
 }
 
+/// 真实生产环境 `win_sendinput_worker` 经 `AppError::PermissionDenied` 格式化后的被动 UIPI 阻断全文。
+const PROD_PASSIVE_UIPI_DETAIL: &str =
+    "权限受限：SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面、系统截屏覆盖层或管理员提权窗口）";
+
+/// 构造 `InputElevationRequired` 系统控制回执测试夹具。
+fn uipi_ack(accepted: bool, detail: Option<&str>) -> SystemControlAck {
+    SystemControlAck {
+        action: SystemControlKind::InputElevationRequired,
+        accepted,
+        detail: detail.map(str::to_owned),
+    }
+}
+
 /// 验证 `request_input_elevation` 桥接默认实现、UIPI 顶缘横幅文案契约及主动/被动提权回执反馈闭环。
 #[test]
 fn uipi_elevation_bridge_default_and_active_vs_passive_ack_feedback_work() {
@@ -289,42 +302,21 @@ fn uipi_elevation_bridge_default_and_active_vs_passive_ack_feedback_work() {
 
     let mut tracker = SystemControlAckTracker::default();
 
-    // 1. 被动 UIPI 拦截与恢复通知必须维持静默空串，不轰炸底部 Toast
-    let passive_block = tracker.apply_ack(&SystemControlAck {
-        action: SystemControlKind::InputElevationRequired,
-        accepted: false,
-        detail: Some("SendInput 被系统 UIPI 拦截".to_owned()),
-    });
-    assert!(passive_block.message.is_empty());
+    // 1. 真实生产被动 UIPI 阻断全文（含“管理员提权窗口”）与恢复通知必须被识别为被动探测并维持静默空串
+    let prod_passive_ack = uipi_ack(false, Some(PROD_PASSIVE_UIPI_DETAIL));
+    assert!(is_passive_uipi_block_probe(&prod_passive_ack));
+    assert!(tracker.apply_ack(&prod_passive_ack).message.is_empty());
+    assert!(tracker.apply_ack(&uipi_ack(true, None)).message.is_empty());
 
-    let passive_recover = tracker.apply_ack(&SystemControlAck {
-        action: SystemControlKind::InputElevationRequired,
-        accepted: true,
-        detail: None,
-    });
-    assert!(passive_recover.message.is_empty());
-
-    // 2. 用户主动点击「启用高权限控制」后的成功回执给出清晰中文确认
+    // 2. 用户主动点击「启用高权限控制」后的成功与取消回执给出清晰中文反馈
     let active_ok = tracker.apply_input_elevation_ack(
-        &SystemControlAck {
-            action: SystemControlKind::InputElevationRequired,
-            accepted: true,
-            detail: Some("被控端已运行于系统服务高权限模式".to_owned()),
-        },
+        &uipi_ack(true, Some("被控端已运行于系统服务高权限模式")),
         true,
     );
     assert_eq!(active_ok.tone, BannerTone::Success);
     assert_eq!(active_ok.message, "被控端已运行于系统服务高权限模式");
 
-    // 3. 用户主动点击「启用高权限控制」后若远端取消 UAC 或未开启服务，给出自然中文引导
-    let active_cancel = tracker.apply_input_elevation_ack(
-        &SystemControlAck {
-            action: SystemControlKind::InputElevationRequired,
-            accepted: false,
-            detail: None,
-        },
-        true,
-    );
+    let active_cancel = tracker.apply_input_elevation_ack(&uipi_ack(false, None), true);
     assert_eq!(active_cancel.tone, BannerTone::Error);
     assert!(active_cancel.message.contains("后台系统服务"));
 }
@@ -448,25 +440,18 @@ fn uipi_active_elevation_ignores_passive_mouse_probes_and_auto_resets_after_30s(
     let g1 = tracker.begin(t0);
     assert!(tracker.is_pending());
 
-    // 16ms 后鼠标滑过远端任务管理器触发被动 UIPI 阻断包：严禁消费在途态、严禁弹红色报错
-    let passive_probe = SystemControlAck {
-        action: SystemControlKind::InputElevationRequired,
-        accepted: false,
-        detail: Some("SendInput 被系统 UIPI 拦截（目标为管理员窗口）".to_owned()),
-    };
-    let probe_out = tracker.consume_ack(&passive_probe);
-    assert!(probe_out.message.is_empty());
+    // 16ms 后鼠标滑过远端任务管理器触发真实生产全文被动 UIPI 阻断包（含“管理员提权窗口”）：严禁消费在途态、严禁弹红色报错
+    let passive_probe = uipi_ack(false, Some(PROD_PASSIVE_UIPI_DETAIL));
+    assert!(is_passive_uipi_block_probe(&passive_probe));
+    assert!(tracker.consume_ack(&passive_probe).message.is_empty());
     assert!(
         tracker.is_pending(),
         "被动 UIPI 探测包绝不能清掉主动提权在途标志"
     );
 
     // 远端用户点击取消 UAC 的主动回执：立即消费清除在途态并给出中文错误引导
-    let cancel_ack = SystemControlAck {
-        action: SystemControlKind::InputElevationRequired,
-        accepted: false,
-        detail: Some("远端用户取消了系统服务提权确认".to_owned()),
-    };
+    let cancel_ack = uipi_ack(false, Some("远端用户取消了系统服务提权确认"));
+    assert!(!is_passive_uipi_block_probe(&cancel_ack));
     let cancel_out = tracker.consume_ack(&cancel_ack);
     assert_eq!(cancel_out.tone, BannerTone::Error);
     assert!(cancel_out.message.contains("系统服务"));
