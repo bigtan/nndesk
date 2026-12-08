@@ -16,7 +16,9 @@ use std::{
 use gpui_kit::Context;
 use nndesk_application::{DisplayDescriptor, DisplayModeDescriptor};
 
-use crate::session::{RemoteSessionView, capabilities::SYSTEM_CONTROL_ACK_TIMEOUT};
+use crate::session::{
+    RemoteSessionView, capabilities::SYSTEM_CONTROL_ACK_TIMEOUT, topbar::format_display_tab_title,
+};
 
 /// 「其他分辨率 ›」三级飞出面板紧凑宽度（适配纯净 `{W} × {H}` + 右侧勾选符 `✓`）。
 pub const OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX: f32 = 196.0;
@@ -330,6 +332,57 @@ pub fn resolve_baseline_resolution(
 /// 将分辨率宽高统一格式化为极简无后缀噪音的 `"{width} × {height}"` 菜单文案。
 pub fn format_clean_resolution_label(width: u32, height: u32) -> String {
     format!("{width} × {height}")
+}
+
+/// 控制中心「显示屏」二级子菜单底部的超级屏与扩展虚拟屏动作配置。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VirtualDisplayFooterActions {
+    /// 当前是否已处于独占超级屏模式（`true` 显示「退出超级屏」，`false` 始终显示「切换使用超级屏」）。
+    pub in_super_screen: bool,
+    /// 非超级屏模式下是否同时挂载了扩展虚拟屏（`true` 时并列显示「关闭扩展虚拟屏」）。
+    pub show_close_extend_virtual: bool,
+}
+
+/// 按与顶栏页签及控制中心首行 1:1 同构的规则生成二级子菜单「切换显示器」列表项 `(display_id, label)`。
+///
+/// 设计原因：旧实现直接调用不感知 `physical_count` 的 `display_tab_label`，会把多屏下的扩展虚拟屏误标为 `超级屏`；
+/// 统一复用 `format_display_tab_title` 确保物理屏、独占超级屏与扩展 `虚拟屏 N` 在顶栏、主菜单与子菜单三处 100% 同名。
+pub fn build_display_switcher_labels(displays: &[DisplayDescriptor]) -> Vec<(u16, String)> {
+    let physical_count = displays.iter().filter(|d| !d.is_virtual).count();
+    let mut virtual_ord = 0usize;
+    displays
+        .iter()
+        .enumerate()
+        .map(|(idx, disp)| {
+            if disp.is_virtual {
+                virtual_ord += 1;
+            }
+            let is_super = disp.is_virtual && (physical_count == 0 || disp.name.contains("超级屏"));
+            let title = format_display_tab_title(disp, idx, virtual_ord, is_super);
+            (
+                disp.id,
+                format!("{title}（{} × {}）", disp.width, disp.height),
+            )
+        })
+        .collect()
+}
+
+/// 根据当前显示器列表判定底部超级屏主动作与扩展虚拟屏关闭入口。
+///
+/// 设计原因：当物理屏在线且挂载了扩展 `虚拟屏 1`（`in_super_screen == false` 但存在虚拟屏）时，
+/// 底部必须保留「切换使用超级屏」入口并额外提供「关闭扩展虚拟屏」，杜绝误显示为「退出超级屏」。
+pub fn resolve_virtual_display_footer_actions(
+    displays: &[DisplayDescriptor],
+) -> VirtualDisplayFooterActions {
+    let physical_count = displays.iter().filter(|d| !d.is_virtual).count();
+    let has_super_screen = displays
+        .iter()
+        .any(|d| d.is_virtual && (physical_count == 0 || d.name.contains("超级屏")));
+    let has_virtual = displays.iter().any(|d| d.is_virtual);
+    VirtualDisplayFooterActions {
+        in_super_screen: has_super_screen,
+        show_close_extend_virtual: !has_super_screen && has_virtual,
+    }
 }
 
 /// 构建「其他分辨率 ›」三级飞出面板的纯净候选分辨率列表（无数量截断、严格按宽度优先降序排列）。

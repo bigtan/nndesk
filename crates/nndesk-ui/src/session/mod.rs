@@ -64,10 +64,11 @@ pub use control_center_quality::{
 };
 pub use display_resolution_model::{
     DisplayResolutionMode, OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX, PendingResolutionTransition,
-    ResolutionMenuSelectionState, VIRTUAL_DISPLAY_PRESET_MODES, begin_resolution_transition,
-    build_clean_resolution_candidates, commit_resolution_transition,
-    derive_effective_display_resolution_mode, format_clean_resolution_label,
-    resolve_baseline_resolution, resolve_resolution_menu_selection, rollback_resolution_transition,
+    ResolutionMenuSelectionState, VIRTUAL_DISPLAY_PRESET_MODES, VirtualDisplayFooterActions,
+    begin_resolution_transition, build_clean_resolution_candidates, build_display_switcher_labels,
+    commit_resolution_transition, derive_effective_display_resolution_mode,
+    format_clean_resolution_label, resolve_baseline_resolution, resolve_resolution_menu_selection,
+    resolve_virtual_display_footer_actions, rollback_resolution_transition,
     rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
 };
 pub use overlays::{UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY};

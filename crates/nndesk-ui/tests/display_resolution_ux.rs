@@ -24,12 +24,14 @@ use nndesk_ui::{
     session::{
         DisplayResolutionMode, INPUT_ELEVATION_REQUEST_TIMEOUT, InputElevationRequestTracker,
         OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX, UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY,
-        VIRTUAL_DISPLAY_PRESET_MODES, begin_resolution_transition,
-        build_clean_resolution_candidates, capabilities::SYSTEM_CONTROL_ACK_TIMEOUT,
-        commit_resolution_transition, derive_effective_display_resolution_mode,
-        format_clean_resolution_label, is_passive_uipi_block_probe, resolve_baseline_resolution,
-        resolve_resolution_menu_selection, rollback_resolution_transition,
-        rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
+        VIRTUAL_DISPLAY_PRESET_MODES, VirtualDisplayFooterActions, begin_resolution_transition,
+        build_clean_resolution_candidates, build_display_switcher_labels,
+        capabilities::SYSTEM_CONTROL_ACK_TIMEOUT, commit_resolution_transition,
+        derive_effective_display_resolution_mode, format_clean_resolution_label,
+        is_passive_uipi_block_probe, resolve_baseline_resolution,
+        resolve_resolution_menu_selection, resolve_virtual_display_footer_actions,
+        rollback_resolution_transition, rollback_resolution_transition_if_expired,
+        sync_baseline_display_resolutions,
     },
 };
 
@@ -81,16 +83,11 @@ fn make_display(
     DisplayDescriptor {
         id,
         name: name.to_owned(),
-        model_name: None,
-        x: 0,
-        y: 0,
         width,
         height,
-        refresh_hz: 60,
-        scale_percent: 100,
-        dpi_scale_percent: 100,
         is_primary,
         is_virtual,
+        ..DisplayDescriptor::default()
     }
 }
 
@@ -352,32 +349,43 @@ fn super_screen_mode_derivation_and_ack_reject_or_timeout_rollback_work() {
     );
 
     // 2. DisplayMode 被拒绝（accepted: false）或 8s 超时精确回滚（含连点两次失败后仍回到最初已确认态）
-    let mut modes = HashMap::new();
-    let mut adaptive = false;
-    let mut last_target = None;
-    let mut pending = None;
+    let (mut modes, mut adaptive, mut last_target, mut pending) =
+        (HashMap::new(), false, None, None);
     let t0 = Instant::now();
+    macro_rules! begin {
+        ($id:expr, $m:expr, $t:expr) => {
+            begin_resolution_transition(
+                &mut modes,
+                &mut adaptive,
+                &mut last_target,
+                &mut pending,
+                $id,
+                $m,
+                $t,
+            )
+        };
+    }
+    macro_rules! expire {
+        ($t:expr) => {
+            rollback_resolution_transition_if_expired(
+                &mut modes,
+                &mut adaptive,
+                &mut last_target,
+                &mut pending,
+                $t,
+                SYSTEM_CONTROL_ACK_TIMEOUT,
+            )
+        };
+    }
 
-    begin_resolution_transition(
-        &mut modes,
-        &mut adaptive,
-        &mut last_target,
-        &mut pending,
-        0,
-        DisplayResolutionMode::FollowLocal,
-        t0,
-    );
-    begin_resolution_transition(
-        &mut modes,
-        &mut adaptive,
-        &mut last_target,
-        &mut pending,
+    begin!(0, DisplayResolutionMode::FollowLocal, t0);
+    begin!(
         0,
         DisplayResolutionMode::Custom {
             width: 3840,
-            height: 2160,
+            height: 2160
         },
-        t0 + Duration::from_secs(1),
+        t0 + Duration::from_secs(1)
     );
     assert!(rollback_resolution_transition(
         &mut modes,
@@ -388,44 +396,13 @@ fn super_screen_mode_derivation_and_ack_reject_or_timeout_rollback_work() {
     assert!(modes.is_empty() && !adaptive && pending.is_none());
 
     // 8s 超时回滚验证（7s 不回滚，8s 精确回滚）
-    begin_resolution_transition(
-        &mut modes,
-        &mut adaptive,
-        &mut last_target,
-        &mut pending,
-        0,
-        DisplayResolutionMode::AdaptiveWindow,
-        t0,
-    );
-    assert!(adaptive);
-    assert!(!rollback_resolution_transition_if_expired(
-        &mut modes,
-        &mut adaptive,
-        &mut last_target,
-        &mut pending,
-        t0 + Duration::from_secs(7),
-        SYSTEM_CONTROL_ACK_TIMEOUT,
-    ));
-    assert!(rollback_resolution_transition_if_expired(
-        &mut modes,
-        &mut adaptive,
-        &mut last_target,
-        &mut pending,
-        t0 + Duration::from_secs(8),
-        SYSTEM_CONTROL_ACK_TIMEOUT,
-    ));
+    begin!(0, DisplayResolutionMode::AdaptiveWindow, t0);
+    assert!(adaptive && !expire!(t0 + Duration::from_secs(7)));
+    assert!(expire!(t0 + Duration::from_secs(8)));
     assert!(!adaptive && modes.is_empty() && pending.is_none());
 
     // 成功提交并迁移至新超级屏 display_id = 3
-    begin_resolution_transition(
-        &mut modes,
-        &mut adaptive,
-        &mut last_target,
-        &mut pending,
-        0,
-        DisplayResolutionMode::FollowLocal,
-        t0,
-    );
+    begin!(0, DisplayResolutionMode::FollowLocal, t0);
     commit_resolution_transition(&mut modes, &mut pending, 3);
     assert_eq!(modes.get(&3), Some(&DisplayResolutionMode::FollowLocal));
     assert!(!modes.contains_key(&0));
@@ -469,13 +446,49 @@ fn uipi_active_elevation_ignores_passive_mouse_probes_and_auto_resets_after_30s(
             .expire_generation(g2, t0 + Duration::from_secs(34))
             .is_none()
     );
-    assert!(tracker.is_pending());
     let expired = tracker
         .expire_generation(
             g2,
             t0 + Duration::from_secs(5) + INPUT_ELEVATION_REQUEST_TIMEOUT,
         )
         .expect("must auto-reset at 30s timeout");
-    assert!(!tracker.is_pending());
-    assert!(expired.message.contains("超时"));
+    assert!(!tracker.is_pending() && expired.message.contains("超时"));
+}
+
+/// 回归测试：多屏「切换显示器」子菜单命名与顶栏页签 1:1 一致（扩展虚拟屏展示为 `虚拟屏 1` 而非 `超级屏`），
+/// 且物理屏并存扩展虚拟屏时底部保持 `切换使用超级屏` + `关闭扩展虚拟屏`，仅真正独占超级屏时显示 `退出超级屏`。
+#[test]
+fn multi_display_switcher_labels_and_super_screen_footer_actions_are_consistent() {
+    let mut p1 = make_display(0, r"\\.\DISPLAY1", 3840, 2160, true, false);
+    p1.model_name = Some("PHL 279P1".to_owned());
+    let mut p2 = make_display(1, r"\\.\DISPLAY2", 3840, 2160, false, false);
+    p2.model_name = Some("PHL 279P1".to_owned());
+    let ext_v1 = make_display(2, r"\\.\DISPLAY3", 1920, 1080, false, true);
+
+    let mixed = vec![p1.clone(), p2, ext_v1];
+    let labels = build_display_switcher_labels(&mixed);
+    assert_eq!(
+        labels,
+        vec![
+            (0, "显示屏 1 (PHL 279P1)（3840 × 2160）".to_owned()),
+            (1, "显示屏 2 (PHL 279P1)（3840 × 2160）".to_owned()),
+            (2, "虚拟屏 1（1920 × 1080）".to_owned()),
+        ]
+    );
+    let footer = |d: &[DisplayDescriptor]| {
+        let VirtualDisplayFooterActions {
+            in_super_screen,
+            show_close_extend_virtual,
+        } = resolve_virtual_display_footer_actions(d);
+        (in_super_screen, show_close_extend_virtual)
+    };
+    assert_eq!(footer(&mixed), (false, true));
+    assert_eq!(footer(&[p1]), (false, false));
+
+    let only_super = vec![make_display(0, r"\\.\DISPLAY4", 3840, 2160, true, true)];
+    assert_eq!(
+        build_display_switcher_labels(&only_super),
+        vec![(0, "超级屏（3840 × 2160）".to_owned())]
+    );
+    assert_eq!(footer(&only_super), (true, false));
 }

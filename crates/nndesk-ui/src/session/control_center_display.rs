@@ -24,11 +24,11 @@ use crate::{
         capabilities::{BannerTone, SessionFeature},
         control_center::ControlCenterFlyout,
         display_resolution_model::{
-            DisplayResolutionMode, derive_effective_display_resolution_mode,
-            format_clean_resolution_label, resolve_baseline_resolution,
-            resolve_resolution_menu_selection,
+            DisplayResolutionMode, build_display_switcher_labels,
+            derive_effective_display_resolution_mode, format_clean_resolution_label,
+            resolve_baseline_resolution, resolve_resolution_menu_selection,
+            resolve_virtual_display_footer_actions,
         },
-        topbar::display_tab_label,
     },
     theme::{
         ThemeTokens,
@@ -169,18 +169,8 @@ pub fn render_display_submenu(
     );
     let selection = resolve_resolution_menu_selection(active_resolution_mode_for(view, active_id));
 
-    let physical_count = view
-        .snapshot
-        .displays
-        .iter()
-        .filter(|d| !d.is_virtual)
-        .count();
-    let has_super_screen = view
-        .snapshot
-        .displays
-        .iter()
-        .any(|d| d.is_virtual && (physical_count == 0 || d.name.contains("超级屏")));
-    let has_virtual = view.snapshot.displays.iter().any(|d| d.is_virtual);
+    let footer = resolve_virtual_display_footer_actions(&view.snapshot.displays);
+    let has_virtual = footer.in_super_screen || footer.show_close_extend_virtual;
     let local_spec = view.local_display_spec;
 
     let mode_cap = view.feature_capability(SessionFeature::DisplayModeSwitch);
@@ -189,14 +179,7 @@ pub fn render_display_submenu(
 
     if view.snapshot.displays.len() > 1 {
         panel = panel.child(submenu_group_title(theme, "切换显示器"));
-        for display in &view.snapshot.displays {
-            let display_id = display.id;
-            let label = format!(
-                "{}（{} × {}）",
-                display_tab_label(display),
-                display.width,
-                display.height
-            );
+        for (display_id, label) in build_display_switcher_labels(&view.snapshot.displays) {
             let stable_id = SharedString::from(format!("sub-disp-{display_id}"));
             panel = panel.child(
                 submenu_option_row(stable_id, theme, label, display_id == active_id, false)
@@ -402,7 +385,7 @@ pub fn render_display_submenu(
 
     panel = panel.child(popup_divider(theme));
     if vd_cap.enabled {
-        if has_super_screen || has_virtual {
+        if footer.in_super_screen {
             panel = panel.child(
                 submenu_option_row("sub-vd-close", theme, "退出超级屏", false, false)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -423,6 +406,21 @@ pub fn render_display_submenu(
                         view.request_virtual_display(vd_spec, None, Some(window), cx);
                     })),
             );
+            if footer.show_close_extend_virtual {
+                panel = panel.child(
+                    submenu_option_row(
+                        "sub-vd-close-extend",
+                        theme,
+                        "关闭扩展虚拟屏",
+                        false,
+                        false,
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.restore_physical_displays(window, cx);
+                    })),
+                );
+            }
         }
     } else {
         let badge = vd_cap.badge_or_default();
@@ -432,7 +430,7 @@ pub fn render_display_submenu(
         panel = panel.child(submenu_option_row_disabled_with_badge(
             "sub-vd-enable",
             theme,
-            if has_super_screen || has_virtual {
+            if footer.in_super_screen {
                 "退出超级屏"
             } else {
                 "切换使用超级屏"
