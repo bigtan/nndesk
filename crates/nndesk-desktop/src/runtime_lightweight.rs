@@ -280,22 +280,22 @@ impl DesktopRuntime {
 
         let mut peer_addr = PeerAddress::from_endpoint(endpoint_id.clone());
         peer_addr.direct_addrs = device.lan_addresses.clone();
-        if peer_addr.direct_addrs.is_empty()
-            && peer_addr.relay_url.is_none()
-            && let Some(hint) = self.account_sync.peer_address_hint(endpoint_id.as_str())
-        {
-            peer_addr.direct_addrs = hint.direct_addrs;
-            peer_addr.relay_url = hint.relay_url;
-        }
-        if peer_addr.direct_addrs.is_empty()
-            && let Some(mdns) = &self.lan_discovery
-            && let Some(peer) = mdns
-                .discovered_peers_at(Instant::now())
-                .into_iter()
-                .find(|p| p.endpoint_id == endpoint_id)
-        {
-            peer_addr.direct_addrs = peer.addresses;
-        }
+        let cloud_hint = self.account_sync.peer_address_hint(endpoint_id.as_str());
+        let mdns_lan_addrs = self
+            .lan_discovery
+            .as_ref()
+            .and_then(|mdns| {
+                mdns.discovered_peers_at(Instant::now())
+                    .into_iter()
+                    .find(|p| p.endpoint_id == endpoint_id)
+            })
+            .map(|p| p.addresses)
+            .unwrap_or_default();
+        crate::shared_peer::enrich_peer_address_with_hints(
+            &mut peer_addr,
+            cloud_hint.as_ref(),
+            &mdns_lan_addrs,
+        );
 
         let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(12));
         let endpoint_port: Arc<dyn TransportEndpoint> = self.endpoint.clone();

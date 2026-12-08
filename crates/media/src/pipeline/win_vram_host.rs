@@ -33,7 +33,7 @@ use crate::{
     frame_pool::FrameBufferPool,
     input::CursorStateTracker,
     pipeline::{
-        elevate_current_thread_priority,
+        HighResTimerGuard, elevate_current_thread_priority,
         host_runner::{
             EncoderPipelineShape, HostMediaConfig, HostMediaRunner, HostPipelineCommand,
             pin_reconfigure_to_captured_dimensions, sleep_for_frame_pacing, target_frame_interval,
@@ -103,6 +103,7 @@ fn spawn_vram_runner(
     let join_handle = thread::Builder::new()
         .name("nndesk-host-vram".to_owned())
         .spawn(move || {
+            let _timer_guard = HighResTimerGuard::acquire();
             elevate_current_thread_priority();
             run_vram_host_loop(ctx);
         })

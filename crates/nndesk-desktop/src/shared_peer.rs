@@ -213,6 +213,47 @@ fn sanitize_hostname(raw: &str) -> Option<String> {
     Some(stripped.chars().take(64).collect())
 }
 
+/// 将最新发现的局域网直连地址（如 mDNS 实时结果）无条件置顶合并到目标 `PeerAddress` 并保序去重，
+/// 同时按需补全云端地址提示中的 `relay_url` 与额外候选地址：
+/// - 解决设备已有云端公网 IP 或历史旧端口时跳过 mDNS 局域网地址、导致同内网被迫走公网 Relay（60~100ms）的问题；
+/// - 保持原有云端/票据直连地址与中继 URL 置于末尾兜底，跨网时仍可无缝打洞或中转。
+pub fn enrich_peer_address_with_hints(
+    address: &mut PeerAddress,
+    cloud_hint: Option<&PeerAddress>,
+    mdns_lan_addrs: &[String],
+) {
+    let mut merged: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !merged.iter().any(|existing| existing == trimmed) {
+            merged.push(trimmed.to_owned());
+        }
+    };
+
+    // 1. 实时 mDNS 发现的局域网直连地址永远具有最高优先级
+    for addr in mdns_lan_addrs {
+        push_unique(addr);
+    }
+    // 2. 保留目标票据/设备簿中既有的直连地址
+    for addr in &address.direct_addrs {
+        push_unique(addr);
+    }
+    // 3. 补充云端心跳上报的最新直连候选与缺失的 relay_url
+    if let Some(hint) = cloud_hint {
+        for addr in &hint.direct_addrs {
+            push_unique(addr);
+        }
+        let missing_relay = address
+            .relay_url
+            .as_deref()
+            .is_none_or(|raw| raw.trim().is_empty());
+        if missing_relay {
+            address.relay_url = hint.relay_url.clone();
+        }
+    }
+    address.direct_addrs = merged;
+}
+
 /// 为本机自回环连接重写候选直连地址：提取全部监听端口并将 `127.0.0.1:<port>`（及 `[::1]:<port>`）前置，同时清空公网中继 URL，确保在生产模式（`0.0.0.0:<port>` 仅上报网卡内网 IP）下毫秒级走本机环回连通。
 pub fn build_self_loopback_target(
     mut target: PeerAddress,

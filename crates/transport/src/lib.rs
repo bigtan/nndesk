@@ -47,7 +47,7 @@ pub use proxy::{normalize_http_proxy_url, parse_windows_proxy_server, resolve_sy
 pub use stats::{
     ConnectionPathSnapshot, aggregate_sliding_loss_pct, classify_ip_path_kind,
     compute_window_loss_pct, duration_to_ceil_millis_u32, duration_to_millis_f32,
-    effective_path_packet_counters, inspect_connection_path,
+    effective_path_packet_counters, has_lan_direct_addr, inspect_connection_path,
 };
 pub use stun::{
     DEFAULT_DOMESTIC_STUN_SERVERS, StunNatProbeResult, build_stun_binding_request,

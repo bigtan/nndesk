@@ -72,6 +72,16 @@ pub fn duration_to_ceil_millis_u32(rtt: Duration) -> u32 {
     u32::try_from(ceil_ms.max(1)).unwrap_or(u32::MAX)
 }
 
+/// 判断给定候选直连地址列表是否包含至少一个可解析的局域网/环回私网地址：
+/// 存在局域网直连地址时，拨号无需先阻塞等待海外/公网中继上线，可立即并发发起毫秒级直连。
+pub fn has_lan_direct_addr(direct_addrs: &[String]) -> bool {
+    direct_addrs.iter().any(|raw| {
+        raw.trim()
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|sock| classify_ip_path_kind(sock.ip()) == TransportPathKind::DirectLan)
+    })
+}
+
 /// 判断给定 IP 地址是否属于局域网/本机直连地址段（环回、RFC1918、链路本地、CGNAT、ULA）。
 pub fn classify_ip_path_kind(ip: IpAddr) -> TransportPathKind {
     match ip {

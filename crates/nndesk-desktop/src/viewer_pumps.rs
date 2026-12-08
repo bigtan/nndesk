@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use control::ViewerAudioCommand;
 use control::{ViewerControlRxArgs, spawn_viewer_audio_worker, spawn_viewer_control_rx};
-pub use telemetry::{FrameRecoveryDecision, ViewerFrameRecoveryGate};
+pub use telemetry::{FrameRecoveryDecision, ViewerFrameRecoveryGate, resolve_measured_rtt_ms};
 use telemetry::{
     SecondaryFrameDispatch, TelemetryTaskArgs, bind_decoder_idr_callback,
     dispatch_to_secondary_decoder, recv_next_video_event, spawn_decoder_runner_blocking,

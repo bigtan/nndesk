@@ -334,7 +334,19 @@ pub(super) struct TelemetryTaskArgs {
     pub(super) cancel: CancellationToken,
 }
 
-/// 启动 `200ms` 交互无帧 `800ms` 看门狗检查与 `500ms` 遥测汇总协程。
+/// 解析用于 HUD 与端到端延迟估算的权威网络 RTT（毫秒）：
+/// - QUIC 传输层内核 SRTT（`peer_rtt_ms > 0`）直接反映当前活跃路径真实往返延迟，优先采用，
+///   避免应用层 `TelemetryPing` 排队、丢包或旧中继路径历史残值把局域网 1~3ms 拉高到数十毫秒；
+/// - 仅在传输层尚未采样到有效 SRTT（`peer_rtt_ms == 0`）时回退应用层 `ping_rtt_ms`。
+pub const fn resolve_measured_rtt_ms(peer_rtt_ms: u32, ping_rtt_ms: u32) -> u32 {
+    if peer_rtt_ms > 0 {
+        peer_rtt_ms
+    } else {
+        ping_rtt_ms
+    }
+}
+
+/// 生成 `200ms` 交互无帧 `800ms` 看门狗检查与 `500ms` 遥测汇总协程。
 pub(super) fn spawn_telemetry_and_watchdog_task(
     args: TelemetryTaskArgs,
 ) -> tokio::task::JoinHandle<()> {
@@ -347,6 +359,7 @@ pub(super) fn spawn_telemetry_and_watchdog_task(
         let mut last_dec_err_idr_at: Option<Instant> = None;
         let mut last_handled_interaction_us = 0u64;
         let mut last_watchdog_idr_at: Option<Instant> = None;
+        let mut last_path_kind: Option<nndesk_domain::TransportPathKind> = None;
         let mut ping_seq = 1u64;
 
         loop {
@@ -382,6 +395,11 @@ pub(super) fn spawn_telemetry_and_watchdog_task(
                     let rx_bytes = args.rx_bytes_counter.swap(0, Ordering::Relaxed);
                     let bitrate_kbps = ((rx_bytes as f64 * 8.0) / (f64::from(dt) * 1000.0)) as u32;
                     let peer_stats = args.transport.stats();
+                    if last_path_kind.is_some_and(|prev| prev != peer_stats.path_kind) {
+                        // 活跃路径切换（如 Relay -> DirectLan）时清零旧路径应用层 Ping 残值。
+                        args.last_rtt_us.store(0, Ordering::Relaxed);
+                    }
+                    last_path_kind = Some(peer_stats.path_kind);
                     let (decoded_total, decode_errors_total, decode_ms) = args.runner_arc
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -406,7 +424,7 @@ pub(super) fn spawn_telemetry_and_watchdog_task(
                     last_decoded_frames = decoded_total;
                     let fps = delta_frames as f32 / dt;
                     let ping_rtt_ms = (args.last_rtt_us.load(Ordering::Relaxed) / 1000) as u32;
-                    let measured_rtt = peer_stats.rtt_ms.max(ping_rtt_ms);
+                    let measured_rtt = resolve_measured_rtt_ms(peer_stats.rtt_ms, ping_rtt_ms);
                     let encode_ms = args.last_encode_us.load(Ordering::Relaxed) as f32 / 1000.0;
                     let e2e_est_ms = (measured_rtt as f32 * 0.5 + encode_ms + decode_ms)
                         .ceil()

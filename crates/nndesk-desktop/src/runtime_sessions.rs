@@ -233,24 +233,24 @@ impl DesktopRuntime {
         launch_app: Option<QuickLaunchApp>,
     ) -> Result<Arc<LiveViewerSession>, AppError> {
         let mut ticket = self.directory.parse_connect_target(&req.target_input)?;
-        if ticket.address.direct_addrs.is_empty()
-            && ticket.address.relay_url.is_none()
-            && let Some(hint) = self
-                .account_sync
-                .peer_address_hint(ticket.address.endpoint_id.as_str())
-        {
-            ticket.address.direct_addrs = hint.direct_addrs;
-            ticket.address.relay_url = hint.relay_url;
-        }
-        if ticket.address.direct_addrs.is_empty()
-            && let Some(mdns) = &self.lan_discovery
-            && let Some(peer) = mdns
-                .discovered_peers_at(Instant::now())
-                .into_iter()
-                .find(|p| p.endpoint_id == ticket.address.endpoint_id)
-        {
-            ticket.address.direct_addrs = peer.addresses;
-        }
+        let cloud_hint = self
+            .account_sync
+            .peer_address_hint(ticket.address.endpoint_id.as_str());
+        let mdns_lan_addrs = self
+            .lan_discovery
+            .as_ref()
+            .and_then(|mdns| {
+                mdns.discovered_peers_at(Instant::now())
+                    .into_iter()
+                    .find(|p| p.endpoint_id == ticket.address.endpoint_id)
+            })
+            .map(|p| p.addresses)
+            .unwrap_or_default();
+        crate::shared_peer::enrich_peer_address_with_hints(
+            &mut ticket.address,
+            cloud_hint.as_ref(),
+            &mdns_lan_addrs,
+        );
         let device_name = self.resolve_display_name(
             req.device_id,
             &ticket.address.endpoint_id,

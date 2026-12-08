@@ -32,7 +32,7 @@ use crate::{
     frame_pool::FrameBufferPool,
     input::CursorStateTracker,
     pipeline::{
-        elevate_current_thread_priority, join_with_deadline,
+        HighResTimerGuard, elevate_current_thread_priority, join_with_deadline,
         still_keepalive::{
             PacketDispatchInput, PacketDispatchOutcome, SharedHostCounters, StillPacingTracker,
             UnchangedEncodeAction, dispatch_encoded_packet, synthesize_initial_bgra_snapshot,
@@ -77,6 +77,7 @@ impl HostMediaRunner {
         let join_handle = thread::Builder::new()
             .name("nndesk-host-media".to_owned())
             .spawn(move || {
+                let _timer_guard = HighResTimerGuard::acquire();
                 elevate_current_thread_priority();
                 run_host_loop(ctx);
             })

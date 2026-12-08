@@ -79,6 +79,52 @@ pub enum HostPipelineCommand {
     Stop,
 }
 
+/// Windows 高精度多媒体定时器 RAII 守卫（`timeBeginPeriod(1)` / `timeEndPeriod(1)`）：
+/// - Windows 默认调度时钟粒度为 `15.625ms`，未开启 1ms 粒度时 `thread::sleep(2..=4ms)` 实际休眠 `15.6ms`，
+///   直接拖慢采集步进与首帧响应；
+/// - 仅在活跃媒体线程生命周期内持有，线程退出析构时严格配对 `timeEndPeriod(1)` 归还系统节电时钟。
+pub struct HighResTimerGuard {
+    #[cfg(windows)]
+    active: bool,
+}
+
+impl HighResTimerGuard {
+    /// 请求 1ms 系统定时器分辨率（非 Windows 平台为空操作）。
+    pub fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            const TIMERR_NOERROR: u32 = 0;
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeBeginPeriod(uperiod: u32) -> u32;
+            }
+            // SAFETY: Win32 多媒体定时器标准 API，仅在返回 `TIMERR_NOERROR` 时标记以便 Drop 配对释放。
+            let ok = unsafe { timeBeginPeriod(1) == TIMERR_NOERROR };
+            Self { active: ok }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.active {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeEndPeriod(uperiod: u32) -> u32;
+            }
+            // SAFETY: 与 `timeBeginPeriod(1)` 严格成对释放，避免长期占用系统全局高精度时钟。
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 /// 将当前媒体专用 OS 线程提升至高于普通优先级，并在 Windows 上初始化该线程专属的 COM 多线程套间。
 pub fn elevate_current_thread_priority() {
     #[cfg(windows)]

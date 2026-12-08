@@ -20,12 +20,13 @@ use windows::{
     Win32::Media::MediaFoundation::{
         CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFDXGIBuffer,
         IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE,
-        MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-        MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MFCreateMediaType,
-        MFMediaType_Video, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFVideoArea,
-        MFVideoFormat_AYUV, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+        MFCreateMediaType, MFMediaType_Video, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFVideoArea, MFVideoFormat_AYUV, MFVideoFormat_NV12,
+        MFVideoFormat_P010, MFVideoInterlace_Progressive,
     },
     core::Interface,
 };
@@ -177,6 +178,12 @@ impl MfHardwareDecoder {
         let guard = ActivatedMftGuard::new(activate);
 
         let is_async = unlock_and_query_async(&transform)?;
+        // 在设置媒体类型前通过 MFT 属性显式开启 `MF_LOW_LATENCY = 1`，
+        // 关闭 Microsoft H.264/HEVC Decoder MFT 及 IHV D3D11VA 解码器内部 2~4 帧 DPB 重排缓冲（立省 33~66ms）。
+        // SAFETY: `transform` 已成功激活，`SetUINT32` 仅写入低延迟布尔标量属性。
+        if let Ok(attrs) = unsafe { transform.GetAttributes() } {
+            let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
+        }
         let d3d11 = try_attach_d3d11_manager(&transform, backend);
         if let Ok(api) = transform.cast::<ICodecAPI>() {
             let _ = codec_api_set_bool(&api, &CODECAPI_AVLowLatencyMode, true);

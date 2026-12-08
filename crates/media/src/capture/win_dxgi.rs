@@ -51,9 +51,9 @@ pub use crate::capture::win_dxgi_gpu::{
     GpuCaptureOutcome as DxgiGpuCaptureOutcome, GpuCapturedFrame as DxgiGpuCapturedFrame,
 };
 
-/// `AcquireNextFrame` 返回 `DXGI_ERROR_WAIT_TIMEOUT` 退出复制作用域后主动让出的休眠时间（5ms），
-/// 消除采集线程高频轮询抢占 D3D11 `ID3D11DeviceContext` 非公平锁饿死同设备硬件编码线程。
-const DXGI_WAIT_TIMEOUT_YIELD: Duration = Duration::from_millis(5);
+/// `AcquireNextFrame` 返回 `DXGI_ERROR_WAIT_TIMEOUT` 退出复制作用域后主动让出的休眠时间（2ms），
+/// 配合媒体线程 1ms 高精度定时器，既消除高频空转抢占 D3D11 锁饿死硬编线程，又把动静切换首帧响应缩短至 ~2ms。
+const DXGI_WAIT_TIMEOUT_YIELD: Duration = Duration::from_millis(2);
 
 /// RAII 帧释放守卫：无论抓取过程是否报错或提前返回，均保证调用 `ReleaseFrame` 绝不阻塞 DWM。
 struct FrameReleaseGuard<'a> {

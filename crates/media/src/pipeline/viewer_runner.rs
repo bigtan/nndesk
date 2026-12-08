@@ -27,7 +27,7 @@ use crate::{
     codec::{DecoderFactory, annex_b::ParameterSetCache},
     frame_pool::{AtomicLatestFrameSlot, FrameBufferPool},
     pipeline::{
-        elevate_current_thread_priority, join_with_deadline,
+        HighResTimerGuard, elevate_current_thread_priority, join_with_deadline,
         viewer_recovery::{
             ORPHAN_NONE_STREAK_THRESHOLD, ViewerIdrRecoveryState, prime_rebuilt_decoder,
             publish_decoded_frame,
@@ -166,6 +166,7 @@ impl ViewerMediaRunner {
         let join_handle = thread::Builder::new()
             .name("nndesk-viewer-media".to_owned())
             .spawn(move || {
+                let _timer_guard = HighResTimerGuard::acquire();
                 elevate_current_thread_priority();
                 run_viewer_loop(ctx);
             })

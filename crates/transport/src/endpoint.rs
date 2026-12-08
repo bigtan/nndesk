@@ -265,7 +265,10 @@ impl IrohTransportEndpoint {
         let (effective_target, allow_relay) = resolve_effective_dial_target(&target, &policy)?;
         let endpoint_addr = peer_address_to_endpoint_addr(&effective_target, allow_relay)?;
 
-        if allow_relay && !inspect_relay_connection(&endpoint).connected {
+        if allow_relay
+            && !crate::stats::has_lan_direct_addr(&effective_target.direct_addrs)
+            && !inspect_relay_connection(&endpoint).connected
+        {
             let wait_cap = (budget.remaining() / 3).min(PRE_DIAL_RELAY_WAIT_CAP);
             if !wait_cap.is_zero() {
                 let _ = tokio::time::timeout(wait_cap, endpoint.online()).await;
