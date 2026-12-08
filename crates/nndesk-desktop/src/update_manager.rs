@@ -17,7 +17,10 @@ mod ops;
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -56,6 +59,9 @@ pub(super) struct UpdateManagerState {
     pub(super) available_release: Option<VerifiedUpdateRelease>,
     pub(super) prepared_payload: Option<PreparedUpdatePayload>,
     pub(super) download_cancel: Option<Arc<DownloadCancelHandle>>,
+    /// 启动维护消费 `last-update-error.txt` 后置位：阻止 5 秒后台静默检查覆写尚未被用户确认的一次性失败回显，
+    /// 直至用户主动点击重试检查或发起下载时才清除。
+    pub(super) preserve_startup_error: bool,
 }
 
 /// 桌面端应用内签名自更新管理器：向 `DesktopUiBridge` 提供纯同步查询与异步任务编排。
@@ -67,6 +73,7 @@ pub struct UpdateManager {
     pub(super) install_kind: CurrentInstallKind,
     trust_config: Option<UpdateTrustConfig>,
     background_cancel: CancellationToken,
+    silent_loop_started: AtomicBool,
     pub(super) state: Mutex<UpdateManagerState>,
 }
 
@@ -109,11 +116,13 @@ impl UpdateManager {
             install_kind,
             trust_config,
             background_cancel: CancellationToken::new(),
+            silent_loop_started: AtomicBool::new(false),
             state: Mutex::new(UpdateManagerState {
                 snapshot,
                 available_release: None,
                 prepared_payload: None,
                 download_cancel: None,
+                preserve_startup_error: false,
             }),
         })
     }
@@ -135,6 +144,7 @@ impl UpdateManager {
             {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.prepared_payload = None;
+                state.preserve_startup_error = true;
                 state.snapshot.phase = UpdatePhase::Error { message: notice };
             }
             self.notify_console_refresh();
@@ -148,6 +158,9 @@ impl UpdateManager {
         let Some(trust) = self.trust_config.clone() else {
             return;
         };
+        if self.silent_loop_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let current_version = self.current_version.clone();
         self.spawn_silent_check_loop_with(
             STARTUP_SILENT_CHECK_DELAY,
@@ -203,12 +216,20 @@ impl UpdateManager {
         }
         {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if !state.snapshot.configured || !is_silent_check_eligible(&state.snapshot.phase) {
+            if !state.snapshot.configured
+                || state.preserve_startup_error
+                || !is_silent_check_eligible(&state.snapshot.phase)
+            {
                 return;
             }
         }
 
-        match fetcher().await {
+        let fetched = tokio::select! {
+            biased;
+            () = self.background_cancel.cancelled() => return,
+            res = fetcher() => res,
+        };
+        match fetched {
             Ok(Some(release)) => {
                 if self.background_cancel.is_cancelled() {
                     return;
@@ -218,11 +239,15 @@ impl UpdateManager {
                 let updated = {
                     let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     let state = &mut *guard;
-                    apply_silent_check_release(
-                        &mut state.snapshot.phase,
-                        &mut state.available_release,
-                        release,
-                    )
+                    if state.preserve_startup_error {
+                        false
+                    } else {
+                        apply_silent_check_release(
+                            &mut state.snapshot.phase,
+                            &mut state.available_release,
+                            release,
+                        )
+                    }
                 };
                 if updated {
                     info!(
@@ -266,6 +291,7 @@ impl UpdateManager {
                     return Err("正在安装更新并准备重启，请稍候".to_owned());
                 }
                 _ => {
+                    state.preserve_startup_error = false;
                     state.snapshot.phase = UpdatePhase::Checking;
                     state.available_release = None;
                     state.prepared_payload = None;
@@ -274,10 +300,18 @@ impl UpdateManager {
         }
 
         let manager = Arc::clone(self);
+        let cancel = self.background_cancel.clone();
         self.runtime_handle.spawn(async move {
-            let outcome = fetch_latest_release(&trust, &manager.current_version).await;
+            let outcome = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                res = fetch_latest_release(&trust, &manager.current_version) => res,
+            };
             {
                 let mut state = manager.state.lock().unwrap_or_else(|p| p.into_inner());
+                if !matches!(state.snapshot.phase, UpdatePhase::Checking) {
+                    return;
+                }
                 match outcome {
                     Ok(Some(release)) => {
                         info!(

@@ -43,6 +43,7 @@ fn main() {
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=RC");
     println!("cargo:rerun-if-changed={ICON_RELATIVE_PATH}");
 
     if target_os != "windows" {
@@ -198,10 +199,13 @@ fn find_windows_rc_compiler() -> Result<PathBuf, String> {
         return Ok(found);
     }
 
-    let host_arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("aarch64") => "arm64",
-        Ok("x86") => "x86",
-        _ => "x64",
+    let host_triple = env::var("HOST").unwrap_or_default();
+    let host_arch = if host_triple.starts_with("aarch64-") {
+        "arm64"
+    } else if host_triple.starts_with("i686-") || host_triple.starts_with("i586-") {
+        "x86"
+    } else {
+        "x64"
     };
 
     let mut kit_roots = Vec::new();

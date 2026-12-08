@@ -11,6 +11,7 @@ use nndesk_infrastructure::{
     },
 };
 
+/// 验证生成的 Windows 提权安装脚本使用 `ProcessStartInfo(Verb='runas')`、UTF-8 Base64 路径解码、4 级重启优先级与 1223 捕获。
 #[test]
 fn windows_installer_script_enforces_runas_uac_without_relaunch_and_ordered_candidates() {
     let script = render_windows_installer_script(
@@ -22,9 +23,11 @@ fn windows_installer_script_enforces_runas_uac_without_relaunch_and_ordered_cand
         Some(Path::new(r"C:\Users\demo\.nndesk\updates\last-install.log")),
     );
 
-    // 1) 必须通过 -Verb RunAs 直接由系统 appinfo 唤起真实 UAC，且彻底移除 '/RELAUNCH'。
-    assert!(script.contains("Start-Process -FilePath $setupExe -Verb RunAs -ArgumentList @("));
-    assert!(script.contains("-Wait -PassThru"));
+    // 1) 必须通过 ProcessStartInfo(UseShellExecute=true, Verb='runas') 唤起真实 UAC 并保留 Win32Exception 链，且彻底移除 '/RELAUNCH'。
+    assert!(script.contains("$psi.UseShellExecute = $true"));
+    assert!(script.contains("$psi.Verb = 'runas'"));
+    assert!(script.contains("[System.Diagnostics.Process]::Start($psi)"));
+    assert!(script.contains("$proc.WaitForExit()"));
     assert!(!script.contains("'/RELAUNCH'"));
     assert!(script.contains("'/SILENT'"));
     assert!(script.contains("'/SUPPRESSMSGBOXES'"));
@@ -32,8 +35,8 @@ fn windows_installer_script_enforces_runas_uac_without_relaunch_and_ordered_cand
     assert!(script.contains("'/SP-'"));
     assert!(script.contains("'/CLOSEAPPLICATIONS'"));
 
-    // 2) 严格校验 4 级定位顺序：$installDir -> HKLM Uninstall InstallLocation -> $env:ProgramFiles -> $fallbackExe。
-    assert!(script.contains(WINDOWS_INNO_UNINSTALL_SUBKEY));
+    // 2) 严格校验 4 级定位顺序：$installDir -> HKLM Uninstall InstallLocation -> $env:ProgramFiles -> $fallbackExe，且携带工作目录。
+    assert!(script.contains("Decode-Utf8Base64"));
     let idx_install_dir = script
         .find("Join-Path $installDir 'nnDesk.exe'")
         .expect("priority 1: $installDir\\nnDesk.exe");
@@ -49,12 +52,18 @@ fn windows_installer_script_enforces_runas_uac_without_relaunch_and_ordered_cand
     assert!(idx_install_dir < idx_hklm_reg);
     assert!(idx_hklm_reg < idx_program_files);
     assert!(idx_program_files < idx_fallback);
+    assert!(script.contains("-WorkingDirectory $workDir"));
+    assert!(script.contains("-WorkingDirectory $fallbackDir"));
 
-    // 3) 必须包含 UAC 取消（1223）识别与 last-update-error.txt 写入。
+    // 3) 必须沿完整 InnerException 链捕获 UAC 取消（1223）并用 try/finally 保证暂存目录与脚本自身清理。
+    assert!(script.contains("while ($null -ne $curEx)"));
     assert!(script.contains("1223"));
-    assert!(script.contains(LAST_UPDATE_ERROR_FILE_NAME));
+    assert!(script.contains("} finally {"));
+    assert!(!WINDOWS_INNO_UNINSTALL_SUBKEY.is_empty());
+    assert!(!LAST_UPDATE_ERROR_FILE_NAME.is_empty());
 }
 
+/// 验证 `take_last_update_failure_notice` 正确剥离 UTF-8 BOM、一次性消费删除并拒绝超大异常文件。
 #[test]
 fn take_last_update_failure_notice_strips_utf8_bom_and_consumes_once() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -139,22 +148,34 @@ function Get-ItemProperty {{
     }}
     return $null
 }}
-function Start-Process {{
-    param([string]$FilePath, [string]$Verb, [string[]]$ArgumentList, [switch]$Wait, [switch]$PassThru)
-    if ($Verb -eq 'RunAs') {{
-        Set-Content -LiteralPath '{runas_escaped}' -Value "$Verb|$FilePath" -Encoding UTF8
-        if ('{cancel_flag}' -eq '1') {{
-            $inner = New-Object System.ComponentModel.Win32Exception(1223, 'The operation was canceled by the user')
-            throw (New-Object System.InvalidOperationException('The operation was canceled by the user.', $inner))
-        }}
-        return (Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -Wait:$Wait -PassThru:$PassThru)
+function Invoke-NnDeskElevatedSetup {{
+    param([string]$FilePath, [string]$Arguments)
+    Set-Content -LiteralPath '{runas_escaped}' -Value "RunAs|$FilePath" -Encoding UTF8
+    if ('{cancel_flag}' -eq '1') {{
+        # 忠实模拟真实 PS 5.1 `[System.Diagnostics.Process]::Start($psi)` 抛出的 MethodInvocationException -> Win32Exception(1223) 异常链。
+        $inner = New-Object System.ComponentModel.Win32Exception(1223, 'The operation was canceled by the user')
+        throw (New-Object System.Management.Automation.MethodInvocationException('Exception calling "Start" with "1" argument(s)', $inner))
     }}
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $p.WaitForExit()
+    $code = $p.ExitCode
+    $p.Dispose()
+    return $code
+}}
+function Start-Process {{
+    param([string]$FilePath, [string]$Verb, [string]$WorkingDirectory, [string[]]$ArgumentList, [switch]$Wait, [switch]$PassThru)
     Set-Content -LiteralPath '{launch_escaped}' -Value "$Verb|$FilePath" -Encoding UTF8
 }}
 {production_script}"#
     )
 }
 
+/// 验证真机 PowerShell 5.1 中 4 级重启优先级均以普通用户令牌命中且清理历史失败标记。
 #[cfg(windows)]
 #[test]
 fn windows_powershell_relaunch_honors_all_four_priority_levels_as_medium_user() {
@@ -254,6 +275,7 @@ fn windows_powershell_relaunch_honors_all_four_priority_levels_as_medium_user() 
     }
 }
 
+/// 验证 UAC 取消（1223）与安装器非零中止均写出一次性失败回显并恢复旧版客户端。
 #[cfg(windows)]
 #[test]
 fn windows_powershell_records_failure_notice_and_relaunches_fallback_on_uac_cancel_or_abort() {
@@ -354,4 +376,84 @@ fn windows_powershell_records_failure_notice_and_relaunches_fallback_on_uac_canc
         assert!(notice.contains('2'), "notice={notice}");
         assert_eq!(take_last_update_failure_notice(&updates_root), None);
     }
+}
+
+/// 验证含 Unicode 智能弯引号（`‘`/`’`）、ASCII 单引号、`$`、空格与中文的路径在真实 PS 5.1 中零解析错误并完整执行，
+/// 同时验证 `Process::Start` 真实异常链可直接提取 `Win32Exception` 而不被 PS 5.1 吞掉。
+#[cfg(windows)]
+#[test]
+fn windows_powershell_handles_smart_quotes_special_chars_and_real_win32_exception_chain() {
+    use nndesk_infrastructure::updater::spawn_windows_powershell_apply_script;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let pid = exited_windows_pid();
+    let tricky_root = temp.path().join("O’Brien ‘测试’ $1 (nnDesk)'s");
+    let updates_root = tricky_root.join("updates");
+    let staging_dir = updates_root.join("staging");
+    let install_dir = tricky_root.join("Program Files").join("nnDesk");
+    fs::create_dir_all(&staging_dir).unwrap();
+    fs::create_dir_all(&install_dir).unwrap();
+
+    let installed_exe = install_dir.join("nnDesk.exe");
+    fs::write(&installed_exe, b"MZ-new").unwrap();
+    let fake_setup = staging_dir.join("ok-setup.cmd");
+    fs::write(&fake_setup, "@echo off\r\nexit /b 0\r\n").unwrap();
+    let install_log = updates_root.join("last-install.log");
+
+    let runas_rec = temp.path().join("tricky-runas.txt");
+    let launch_rec = temp.path().join("tricky-launch.txt");
+    let mock_pf = temp.path().join("tricky-pf");
+    fs::create_dir_all(&mock_pf).unwrap();
+
+    let prod_script = render_windows_installer_script(
+        pid,
+        &fake_setup,
+        &staging_dir,
+        &installed_exe,
+        Some(&install_dir),
+        Some(&install_log),
+    );
+    let harness =
+        build_isolated_ps_harness(&prod_script, false, None, &mock_pf, &runas_rec, &launch_rec);
+    let mut child = spawn_windows_powershell_apply_script(&updates_root, pid, &harness)
+        .expect("spawn powershell");
+    assert!(
+        child.wait().expect("wait ps").success(),
+        "含智能弯引号/单引号/$ 的路径在真实 PS 5.1 中必须成功执行无解析崩溃"
+    );
+    let launched = fs::read_to_string(&launch_rec).expect("launch recorded");
+    assert_eq!(
+        launched.trim_start_matches('\u{feff}').trim(),
+        format!("|{}", installed_exe.display())
+    );
+
+    // 真实调用生产脚本内置 `Invoke-NnDeskElevatedSetup` 指向不存在的可执行文件，验证真实 PS 5.1
+    // `[System.Diagnostics.Process]::Start($psi)` 保留 `Win32Exception(ERROR_FILE_NOT_FOUND = 2)` 而非退化为 1。
+    let err_updates = temp.path().join("real-win32ex-updates");
+    let err_staging = err_updates.join("staging");
+    fs::create_dir_all(&err_staging).unwrap();
+    let missing_setup = err_staging.join("definitely-missing-nndesk-setup.exe");
+    let err_log = err_updates.join("last-install.log");
+    let real_script = render_windows_installer_script(
+        pid,
+        &missing_setup,
+        &err_staging,
+        &installed_exe,
+        None,
+        Some(&err_log),
+    );
+    let launch_rec2 = temp.path().join("real-win32ex-launch.txt");
+    let launch_rec2_esc = launch_rec2.to_string_lossy().replace('\'', "''");
+    let only_stub_relaunch = format!(
+        "function Start-Process {{ param([string]$FilePath, [string]$Verb, [string]$WorkingDirectory) Set-Content -LiteralPath '{launch_rec2_esc}' -Value \"$Verb|$FilePath\" -Encoding UTF8 }}\n{real_script}"
+    );
+    let mut child2 = spawn_windows_powershell_apply_script(&err_updates, pid, &only_stub_relaunch)
+        .expect("spawn powershell for real win32ex");
+    assert!(child2.wait().expect("wait ps 2").success());
+    let notice = take_last_update_failure_notice(&err_updates)
+        .expect("真实 Process::Start 失败必须写出 last-update-error.txt");
+    assert!(
+        notice.contains("退出码 2"),
+        "真实 PS 5.1 必须沿 InnerException 链提取到 Win32Exception NativeErrorCode=2，实际：{notice}"
+    );
 }

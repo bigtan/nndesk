@@ -203,8 +203,7 @@ async fn periodic_silent_check_loop_detects_new_releases_and_stops_cleanly_on_sh
         },
     );
 
-    // 等待前 4 轮静默检查依次执行：
-    // 第 1 轮无更新（保持 Idle），第 2 轮发现 9.9.1（刷新 1 次），第 3 轮同为 9.9.1（去重 0 次），第 4 轮升级 9.9.2（刷新 1 次）。
+    // 等待第 4 轮完成且状态机真正落盘到 9.9.2 后再调用 shutdown，避免高负载下在后台写入前抢先取消导致偶发竞态。
     for expected_round in 1..=4 {
         let round = tokio::time::timeout(Duration::from_secs(2), tick_rx.recv())
             .await
@@ -213,9 +212,25 @@ async fn periodic_silent_check_loop_detects_new_releases_and_stops_cleanly_on_sh
         assert_eq!(round, expected_round);
     }
 
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = manager.status_snapshot();
+        if matches!(
+            snap.phase,
+            UpdatePhase::Available { ref version, .. } if version == "9.9.2"
+        ) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "等待 9.9.2 落盘超时，当前状态：{:?}",
+            snap.phase
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
     manager.shutdown();
 
-    // 等最后一个循环响应取消信号，确认最终状态落在 9.9.2 且仅发送了实质版本变更对应的刷新指令。
     let snap = manager.status_snapshot();
     assert!(matches!(
         snap.phase,
@@ -290,33 +305,27 @@ async fn startup_maintenance_consumes_last_update_failure_notice_once_and_keeps_
     assert_eq!(second_manager.status_snapshot().phase, UpdatePhase::Idle);
     assert!(win_rx2.try_recv().is_err());
 
-    // 处于 Error 回显态时不得阻塞后续后台静默检查：无新版时保持 Error 原文不变，有更高版本时平滑切入 Available。
-    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
-    let step = Arc::new(AtomicUsize::new(0));
+    // 根因回归：启动消费 last-update-error.txt 后，后续 5 秒延迟静默检查即使命中新版本也绝不得静默覆盖该一次性失败回显！
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_loop = Arc::clone(&fetch_calls);
     manager.spawn_silent_check_loop_with(
         Duration::from_millis(5),
-        Duration::from_millis(15),
+        Duration::from_millis(10),
         move || {
-            let n = step.fetch_add(1, Ordering::SeqCst) + 1;
-            let tx = done_tx.clone();
+            let calls = Arc::clone(&calls_for_loop);
             async move {
-                let out = if n == 1 {
-                    Ok(None)
-                } else {
-                    Ok(Some(sample_release("9.9.9")))
-                };
-                let _ = tx.send(n);
-                out
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(sample_release("9.9.9")))
             }
         },
     );
 
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    manager.shutdown();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
-            .await
-            .expect("round 1")
-            .expect("round 1 val"),
-        1
+        fetch_calls.load(Ordering::SeqCst),
+        0,
+        "启动失败回显尚未被用户主动确认前，静默检查必须跳过以避免 5 秒后覆盖并吞掉 UAC 取消等失败原因"
     );
     assert_eq!(
         manager.status_snapshot().phase,
@@ -324,17 +333,4 @@ async fn startup_maintenance_consumes_last_update_failure_notice_once_and_keeps_
             message: expected_notice.to_owned(),
         }
     );
-
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
-            .await
-            .expect("round 2")
-            .expect("round 2 val"),
-        2
-    );
-    manager.shutdown();
-    assert!(matches!(
-        manager.status_snapshot().phase,
-        UpdatePhase::Available { ref version, .. } if version == "9.9.9"
-    ));
 }

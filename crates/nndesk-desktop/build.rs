@@ -18,32 +18,7 @@ use std::{
 };
 
 const ICON_RELATIVE_PATH: &str = "../../resources/icons/nndesk.ico";
-const RC_SCRIPT_NAME: &str = "nndesk.rc";
 const BIN_NAME: &str = "nndesk-desktop";
-
-/// 与 `nndesk-host` 对齐的标准 UTF-8 `PerMonitorV2` + `asInvoker` 清单模板（写出至 `OUT_DIR/app.manifest` 供构建期审计）。
-const WINDOWS_APP_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
-    <security>
-      <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
-      </requestedPrivileges>
-    </security>
-  </trustInfo>
-  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
-    <application>
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
-    </application>
-  </compatibility>
-  <asmv3:application>
-    <asmv3:windowsSettings>
-      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
-      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
-    </asmv3:windowsSettings>
-  </asmv3:application>
-</assembly>
-"#;
 
 /// 构建入口：仅在目标平台为 Windows 时嵌入图标、版本信息并配置 MSVC 栈与清单链接策略。
 fn main() {
@@ -51,8 +26,8 @@ fn main() {
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed={RC_SCRIPT_NAME}");
     println!("cargo:rerun-if-changed={ICON_RELATIVE_PATH}");
+    println!("cargo:rerun-if-env-changed=RC");
 
     if target_os != "windows" {
         return;
@@ -69,7 +44,8 @@ fn main() {
     }
 }
 
-/// 在 `OUT_DIR` 写出 `app.manifest` 审计副本与包含应用图标（ID 1）、`VS_VERSION_INFO` 的 `.rc` 脚本，编译链接至 `nndesk-desktop`。
+/// 在 `OUT_DIR` 生成包含应用图标（ID 1）与 `VS_VERSION_INFO` 的 `.rc` 脚本并编译链接至 `nndesk-desktop`
+/// （`RT_MANIFEST` 由 `gpui-pre` 的 `gpui.manifest.xml` 唯一嵌入，避免与自定义清单冲突触发 `CVT1100`）。
 fn embed_windows_icon_and_version_resource(target_env: &str) -> Result<(), String> {
     let manifest_dir = PathBuf::from(
         env::var("CARGO_MANIFEST_DIR").map_err(|err| format!("缺少 CARGO_MANIFEST_DIR：{err}"))?,
@@ -79,14 +55,6 @@ fn embed_windows_icon_and_version_resource(target_env: &str) -> Result<(), Strin
     if !icon_path.is_file() {
         return Err(format!("找不到图标源文件：{}", icon_path.display()));
     }
-    let rc_path = manifest_dir.join(RC_SCRIPT_NAME);
-    if !rc_path.is_file() {
-        return Err(format!("找不到资源脚本：{}", rc_path.display()));
-    }
-
-    let app_manifest_path = out_dir.join("app.manifest");
-    fs::write(&app_manifest_path, WINDOWS_APP_MANIFEST_XML.as_bytes())
-        .map_err(|err| format!("写出 app.manifest 失败：{err}"))?;
 
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
     let (major, minor, patch) = parse_numeric_semver_triplet(&pkg_version);
@@ -199,10 +167,13 @@ fn find_windows_rc_compiler() -> Result<PathBuf, String> {
         return Ok(found);
     }
 
-    let host_arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("aarch64") => "arm64",
-        Ok("x86") => "x86",
-        _ => "x64",
+    let host_triple = env::var("HOST").unwrap_or_default();
+    let host_arch = if host_triple.starts_with("aarch64-") {
+        "arm64"
+    } else if host_triple.starts_with("i686-") || host_triple.starts_with("i586-") {
+        "x86"
+    } else {
+        "x64"
     };
 
     let mut kit_roots = Vec::new();

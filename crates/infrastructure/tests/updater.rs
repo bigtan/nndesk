@@ -346,9 +346,8 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         PreparedUpdatePayload::LinuxAppImage { .. }
     ));
 
-    // Windows 管理员安装态：显式传递 -Verb RunAs（兼容 Win11 DetectorsAdminProtection 强制由 appinfo 唤起真实 UAC）
-    // 并移除 /RELAUNCH，成功后由非提权协调脚本自身按优先级定位并以原普通用户令牌重启 nnDesk.exe；
-    // 含空格与尾部反斜杠安装目录必须剥离尾斜杠并用双引号包裹 /DIR，失败时写出 last-update-error.txt 并重启 fallbackExe。
+    // Windows 管理员安装态：显式经 ProcessStartInfo(UseShellExecute=true, Verb='runas') 由 appinfo 唤起真实 UAC
+    // 并移除 /RELAUNCH，全部路径经 UTF-8 Base64 安全解码防引号/弯引号注入，成功后按 4 级优先级带工作目录以普通用户令牌重启 nnDesk.exe。
     let machine_script = render_windows_installer_script(
         4242,
         Path::new(r"C:\tmp\setup.exe"),
@@ -357,9 +356,9 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         Some(Path::new(r"C:\Program Files\nnDesk\")),
         Some(Path::new(r"C:\tmp\updates\last-install.log")),
     );
-    assert!(
-        machine_script.contains("Start-Process -FilePath $setupExe -Verb RunAs -ArgumentList @(")
-    );
+    assert!(machine_script.contains("$psi.UseShellExecute = $true"));
+    assert!(machine_script.contains("$psi.Verb = 'runas'"));
+    assert!(machine_script.contains("[System.Diagnostics.Process]::Start($psi)"));
     assert!(machine_script.contains("'/SILENT'"));
     assert!(!machine_script.contains("'/VERYSILENT'"));
     assert!(machine_script.contains("'/SUPPRESSMSGBOXES'"));
@@ -367,18 +366,19 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
     assert!(machine_script.contains("'/SP-'"));
     assert!(machine_script.contains("'/CLOSEAPPLICATIONS'"));
     assert!(!machine_script.contains("'/RELAUNCH'"));
-    assert!(machine_script.contains("\"/DIR=\"\"$installDir\"\"\""));
-    assert!(machine_script.contains("\"/LOG=\"\"$installLog\"\"\""));
-    assert!(machine_script.contains("last-update-error.txt"));
+    assert!(machine_script.contains("Decode-Utf8Base64"));
     assert!(machine_script.contains("Remove-Item -LiteralPath $installLog"));
-    assert!(machine_script.contains("-Wait -PassThru"));
-    assert!(machine_script.contains("$exitCode = $proc.ExitCode"));
-    assert!(machine_script.contains(r"$installDir = 'C:\Program Files\nnDesk'"));
-    assert!(!machine_script.contains(r"nnDesk\'"));
-    assert!(machine_script.contains("Start-Process -FilePath $relaunchExe"));
-    assert!(machine_script.contains("Start-Process -FilePath $fallbackExe"));
+    assert!(machine_script.contains("$proc.WaitForExit()"));
+    assert!(machine_script.contains("return $proc.ExitCode"));
+    assert!(
+        machine_script.contains("Start-Process -FilePath $relaunchExe -WorkingDirectory $workDir")
+    );
+    assert!(
+        machine_script
+            .contains("Start-Process -FilePath $fallbackExe -WorkingDirectory $fallbackDir")
+    );
 
-    // 历史每用户安装迁移态：同样使用 -Verb RunAs 且不带 /RELAUNCH、不传 /DIR 以便迁入默认 Program Files\nnDesk。
+    // 历史每用户安装迁移态：同样使用 ProcessStartInfo(runas) 且不带 /RELAUNCH、不传 /DIR 以便迁入默认 Program Files\nnDesk。
     let legacy_migrate_script = render_windows_installer_script(
         4242,
         Path::new(r"C:\tmp\setup.exe"),
@@ -387,18 +387,20 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         None,
         None,
     );
-    assert!(
-        legacy_migrate_script
-            .contains("Start-Process -FilePath $setupExe -Verb RunAs -ArgumentList @(")
-    );
+    assert!(legacy_migrate_script.contains("$psi.Verb = 'runas'"));
     assert!(legacy_migrate_script.contains("'/SILENT'"));
     assert!(!legacy_migrate_script.contains("'/RELAUNCH'"));
-    assert!(legacy_migrate_script.contains("-Wait -PassThru"));
-    assert!(legacy_migrate_script.contains("$exitCode = $proc.ExitCode"));
-    assert!(!legacy_migrate_script.contains("/DIR="));
-    assert!(!legacy_migrate_script.contains("/LOG="));
-    assert!(legacy_migrate_script.contains("Start-Process -FilePath $relaunchExe"));
-    assert!(legacy_migrate_script.contains("Start-Process -FilePath $fallbackExe"));
+    assert!(legacy_migrate_script.contains("$proc.WaitForExit()"));
+    assert!(legacy_migrate_script.contains("$installDir = ''"));
+    assert!(!legacy_migrate_script.contains("$installLog ="));
+    assert!(
+        legacy_migrate_script
+            .contains("Start-Process -FilePath $relaunchExe -WorkingDirectory $workDir")
+    );
+    assert!(
+        legacy_migrate_script
+            .contains("Start-Process -FilePath $fallbackExe -WorkingDirectory $fallbackDir")
+    );
 
     // Unix 脱离等待重启脚本必须先等待旧 PID 退出再以位置参数 $2 启动新版，杜绝新旧并发竞态与路径注入。
     let mac_relaunch = unix_relaunch_wait_script(true);
@@ -530,8 +532,8 @@ fn wait_until_condition(timeout: std::time::Duration, predicate: impl Fn() -> bo
     predicate()
 }
 
-/// 为生成的生产 PowerShell 协调脚本前置无弹窗 `Start-Process` 拦截桩，在真实 PowerShell 5.1 中验证
-/// `-Verb RunAs` 调用与普通用户重启路径，同时杜绝自动化 CI 弹出系统安全桌面 UAC 阻塞测试。
+/// 为生成的生产 PowerShell 协调脚本前置无弹窗提权执行与重启拦截桩，在真实 PowerShell 5.1 中验证
+/// 提权调用参数与普通用户重启路径，同时杜绝自动化 CI 弹出系统安全桌面 UAC 阻塞测试。
 #[cfg(windows)]
 fn instrument_script_without_uac_modal(
     production_script: &str,
@@ -541,12 +543,22 @@ fn instrument_script_without_uac_modal(
     let runas_rec = runas_record_path.to_string_lossy().replace('\'', "''");
     let relaunch_rec = relaunch_record_path.to_string_lossy().replace('\'', "''");
     format!(
-        r#"function Start-Process {{
-    param([string]$FilePath, [string]$Verb, [string[]]$ArgumentList, [switch]$Wait, [switch]$PassThru)
-    if ($Verb -eq 'RunAs') {{
-        Set-Content -LiteralPath '{runas_rec}' -Value "$Verb|$FilePath" -Encoding UTF8
-        return (Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -Wait:$Wait -PassThru:$PassThru)
-    }}
+        r#"function Invoke-NnDeskElevatedSetup {{
+    param([string]$FilePath, [string]$Arguments)
+    Set-Content -LiteralPath '{runas_rec}' -Value "RunAs|$FilePath" -Encoding UTF8
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $p.WaitForExit()
+    $code = $p.ExitCode
+    $p.Dispose()
+    return $code
+}}
+function Start-Process {{
+    param([string]$FilePath, [string]$Verb, [string]$WorkingDirectory, [string[]]$ArgumentList, [switch]$Wait, [switch]$PassThru)
     Set-Content -LiteralPath '{relaunch_rec}' -Value "$Verb|$FilePath" -Encoding UTF8
     if ($FilePath.EndsWith('.cmd')) {{
         Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -WindowStyle Hidden -Wait | Out-Null

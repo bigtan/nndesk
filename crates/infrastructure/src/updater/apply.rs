@@ -1,8 +1,8 @@
 //! 跨平台更新安装分发入口、历史残留回收（`.old`/`.stale`/`.app.old`/暂存目录）与安全打开 Release 页面。
 //!
 //! 设计取舍：
-//! - Windows 正式管理员安装态与历史每用户迁移态统一通过 UAC 提权执行校验过的 Inno Setup 安装程序静默覆盖，
-//!   由安装程序 `[Run]` 配合 `runasoriginaluser`（匹配 `/RELAUNCH`）以原普通用户权限重启新版 GUI，防 UIPI 拖放失效；
+//! - Windows 正式管理员安装态与历史每用户迁移态统一由非提权协调脚本通过 `ProcessStartInfo(Verb = "runas")`
+//!   唤起 UAC 执行校验过的 Inno Setup 静默覆盖，完成后由原普通用户令牌协调脚本按 4 级优先级重启新版 GUI，防 UIPI 拖放失效；
 //! - macOS `.app` 安装态在同父目录原子替换整个 `.app` Bundle 并 `open -n` 重启；
 //! - Linux `AppImage` 在同父目录原子替换 `$APPIMAGE` 并重启，系统包管理器（`.deb`）显式拒绝自覆盖；
 //! - 所有清理逻辑均严格跳过符号链接，只回收本更新器目录、`.old` 备份与 `.stale/*.old` 历史热替换残留。

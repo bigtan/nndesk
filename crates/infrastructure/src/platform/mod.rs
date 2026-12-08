@@ -60,6 +60,10 @@ pub(crate) mod win_display_ccd_dpi;
 pub(crate) mod win_display_ccd_scale;
 #[cfg(feature = "desktop")]
 pub mod win_display_mode;
+#[cfg(feature = "desktop")]
+pub mod win_dpi_awareness;
+#[cfg(feature = "desktop")]
+pub use win_dpi_awareness::enable_per_monitor_dpi_awareness;
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_driver_pnp;
 #[cfg(feature = "desktop")]
