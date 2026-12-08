@@ -516,4 +516,30 @@ fn multi_display_switcher_labels_and_super_screen_footer_actions_are_consistent(
         vec![(0, "超级屏（3840 × 2160）".to_owned())]
     );
     assert_eq!(footer(&only_super), (true, false));
+
+    // 回归验证：热拔除物理副屏后 `sync_baseline_display_resolutions` 自动清理过时 display_id，防止切超级屏回退陈旧基线。
+    let mut baselines = HashMap::new();
+    let dual_phys = vec![
+        make_display(0, r"\\.\DISPLAY1", 2560, 1440, true, false),
+        make_display(1, r"\\.\DISPLAY2", 1920, 1080, false, false),
+    ];
+    assert!(sync_baseline_display_resolutions(
+        &mut baselines,
+        &dual_phys,
+        false
+    ));
+    assert_eq!(baselines.len(), 2);
+
+    let single_phys = vec![make_display(1, r"\\.\DISPLAY2", 1920, 1080, true, false)];
+    assert!(sync_baseline_display_resolutions(
+        &mut baselines,
+        &single_phys,
+        false
+    ));
+    assert_eq!(
+        baselines.get(&0),
+        None,
+        "已热拔除的物理屏 0 必须从基线表清理"
+    );
+    assert_eq!(baselines.get(&1), Some(&(1920, 1080)));
 }

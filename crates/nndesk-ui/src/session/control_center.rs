@@ -6,8 +6,8 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    Anchor, AnyElement, Bounds, Context, MouseButton, Pixels, SharedString, Window, anchored,
-    assets::IconName, deferred, div, point, prelude::*, px, size,
+    Anchor, AnyElement, Context, MouseButton, Pixels, SharedString, Window, anchored,
+    assets::IconName, deferred, div, point, prelude::*, px,
 };
 
 use crate::{
@@ -16,8 +16,11 @@ use crate::{
         RemoteSessionView,
         control_center_display::{
             active_display_menu_label, compute_control_center_cascade_geometry,
+            compute_control_center_horizontal_positions,
         },
-        control_center_submenus::{render_flyout, render_submenu, submenu_width_for},
+        control_center_submenus::{
+            flyout_width_for, render_flyout, render_submenu, submenu_width_for,
+        },
         input_bridge::{LocalShortcutAction, current_local_os, format_local_shortcut},
     },
     theme::{
@@ -268,25 +271,18 @@ pub fn render(
                 f32::from(submenu_top_offset(entry, theme)),
                 flyout_kind,
             );
-            let main_target = Bounds::new(
-                point(px(main_x), px(cascade.submenu_top_px)),
-                size(px(menu_w), theme.metrics.cc_item_height),
-            );
             let sub_w = f32::from(submenu_width_for(entry, theme));
-            let predicted_sub_x = if main_x - 6.0 - sub_w >= 8.0 {
-                main_x - 6.0 - sub_w
-            } else if main_x + menu_w + 6.0 + sub_w <= vw - 8.0 {
-                main_x + menu_w + 6.0
-            } else {
-                8.0
-            };
+            let flyout_w = flyout_kind
+                .map(|f| f32::from(flyout_width_for(f)))
+                .unwrap_or(0.0);
+            let (sub_x, flyout_x) =
+                compute_control_center_horizontal_positions(vw, main_x, menu_w, sub_w, flyout_w);
 
             let layer = layer.child(
                 deferred(
                     anchored()
-                        .attach(main_target, Anchor::TopLeft)
-                        .anchor(Anchor::TopRight)
-                        .offset(point(px(-6.0), px(0.0)))
+                        .position(point(px(sub_x), px(cascade.submenu_top_px)))
+                        .anchor(Anchor::TopLeft)
                         .snap_to_window_with_margin(px(8.0))
                         .child(render_submenu(
                             view,
@@ -300,16 +296,11 @@ pub fn render(
             );
 
             if let Some(flyout) = flyout_kind {
-                let sub_target = Bounds::new(
-                    point(px(predicted_sub_x), px(cascade.flyout_top_px)),
-                    size(px(sub_w), theme.metrics.cc_sub_item_height),
-                );
                 layer.child(
                     deferred(
                         anchored()
-                            .attach(sub_target, Anchor::TopLeft)
-                            .anchor(Anchor::TopRight)
-                            .offset(point(px(-6.0), px(0.0)))
+                            .position(point(px(flyout_x), px(cascade.flyout_top_px)))
+                            .anchor(Anchor::TopLeft)
                             .snap_to_window_with_margin(px(8.0))
                             .child(render_flyout(
                                 view,

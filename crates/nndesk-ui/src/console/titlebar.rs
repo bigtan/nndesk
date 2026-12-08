@@ -78,7 +78,7 @@ pub fn render(
                 .child(brand_mark(22.0))
                 .child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(theme.text_sm)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
                         .child("nnDesk"),

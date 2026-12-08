@@ -60,7 +60,8 @@ pub mod video_canvas;
 
 pub use control_center_display::{
     ControlCenterCascadeGeometry, OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX,
-    compute_control_center_cascade_geometry, is_flyout_resolution_selected,
+    compute_control_center_cascade_geometry, compute_control_center_horizontal_positions,
+    is_flyout_resolution_selected,
 };
 pub use control_center_quality::{
     BitrateChoice, SOFTWARE_CODEC_LIMIT_NOTE, guard_software_codec_profile_change,

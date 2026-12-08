@@ -58,10 +58,12 @@ pub fn compute_control_center_cascade_geometry(
     submenu_offset_px: f32,
     flyout: Option<ControlCenterFlyout>,
 ) -> ControlCenterCascadeGeometry {
-    let vh = viewport_height_px.max(220.0);
-    let below_topbar_max_h = (vh - top_offset_px - 12.0).max(180.0);
-    let min_top = top_offset_px.min((vh - 180.0).max(8.0));
-    let max_sub_top = (vh - 180.0).max(min_top);
+    let vh = viewport_height_px.max(160.0);
+    // 严格收敛在顶栏下方安全区：极扁视口下也不得反超 `vh - top_offset_px - 12.0`，杜绝侵入 36px 顶栏。
+    let safe_below_topbar = (vh - top_offset_px - 12.0).max(80.0);
+    let below_topbar_max_h = safe_below_topbar.min((vh - 16.0).max(80.0));
+    let min_top = top_offset_px.min((vh - below_topbar_max_h - 8.0).max(8.0));
+    let max_sub_top = (vh - below_topbar_max_h.min(180.0) - 8.0).max(min_top);
     let sub_top = (top_offset_px + submenu_offset_px).clamp(min_top, max_sub_top);
     let (flyout_top_px, flyout_max_height_px) = match flyout {
         Some(ControlCenterFlyout::OtherResolutions) => (
@@ -69,7 +71,7 @@ pub fn compute_control_center_cascade_geometry(
             below_topbar_max_h.min(OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX),
         ),
         Some(_) => {
-            let max_flyout_top = (vh - 160.0).max(min_top);
+            let max_flyout_top = (vh - below_topbar_max_h.min(160.0) - 8.0).max(min_top);
             (
                 (sub_top + 28.0).clamp(min_top, max_flyout_top),
                 below_topbar_max_h,
@@ -83,6 +85,40 @@ pub fn compute_control_center_cascade_geometry(
         flyout_max_height_px,
         flyout_top_px,
     }
+}
+
+/// 统一计算二级子菜单与三级飞出面板的精确水平左边界 `(sub_x, flyout_x)`，彻底消除预测坐标与 `anchored` 隐式贴边脱节：
+/// - 优先向左逐级展开（`main -> sub -> flyout`）；
+/// - 窄窗或 `520×340` 小窗放不下三栏时，按可用空间自动向右侧展开或紧凑阶梯错位，保证三级面板不把二级触发区完全盖死且严格留在 `[8, vw - w - 8]` 视口内。
+pub fn compute_control_center_horizontal_positions(
+    viewport_width_px: f32,
+    main_x: f32,
+    main_w: f32,
+    sub_w: f32,
+    flyout_w: f32,
+) -> (f32, f32) {
+    const MARGIN: f32 = 8.0;
+    const GAP: f32 = 6.0;
+    let vw = viewport_width_px.max(320.0);
+
+    let sub_x = if main_x - GAP - sub_w >= MARGIN {
+        main_x - GAP - sub_w
+    } else if main_x + main_w + GAP + sub_w <= vw - MARGIN {
+        main_x + main_w + GAP
+    } else {
+        (vw - sub_w - MARGIN).max(MARGIN)
+    };
+
+    let flyout_x = if sub_x - GAP - flyout_w >= MARGIN {
+        sub_x - GAP - flyout_w
+    } else if sub_x + sub_w + GAP + flyout_w <= vw - MARGIN {
+        sub_x + sub_w + GAP
+    } else {
+        // 极窄小窗（如 520px）下贴左安全边展示，与靠右停靠的二级菜单形成清晰水平阶梯错位。
+        MARGIN
+    };
+
+    (sub_x, flyout_x)
 }
 
 /// 判断「其他分辨率 ›」三级飞出列表内某一行候选分辨率是否应展示右侧勾选符 `✓`。

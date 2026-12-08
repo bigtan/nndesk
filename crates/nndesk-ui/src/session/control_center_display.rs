@@ -8,9 +8,7 @@
 //!
 //! @author kongweiguang
 
-use gpui_kit::{
-    Context, Div, ElementId, FontWeight, MouseButton, SharedString, Stateful, div, prelude::*, px,
-};
+use gpui_kit::{Context, Div, MouseButton, SharedString, prelude::*};
 use nndesk_application::ports::media::VirtualDisplaySpec;
 
 #[path = "control_center_display_flyouts.rs"]
@@ -19,8 +17,8 @@ mod flyouts;
 pub(super) use flyouts::active_display_menu_label;
 pub use flyouts::{
     ControlCenterCascadeGeometry, OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX,
-    compute_control_center_cascade_geometry, is_flyout_resolution_selected,
-    render_other_resolutions_flyout, render_other_scales_flyout,
+    compute_control_center_cascade_geometry, compute_control_center_horizontal_positions,
+    is_flyout_resolution_selected, render_other_resolutions_flyout, render_other_scales_flyout,
 };
 
 use crate::{
@@ -38,8 +36,9 @@ use crate::{
     theme::{
         ThemeTokens,
         ui_popup::{
-            popup_divider, submenu_cascade_row, submenu_group_title, submenu_option_row,
-            submenu_option_row_disabled, submenu_option_row_disabled_with_badge,
+            popup_divider, submenu_cascade_row, submenu_cascade_row_with_check,
+            submenu_group_title, submenu_option_row, submenu_option_row_disabled,
+            submenu_option_row_disabled_with_badge,
         },
     },
 };
@@ -89,55 +88,6 @@ pub(super) fn active_resolution_mode_for(
         baseline_res,
         local_res,
     )
-}
-
-/// 构造支持显式选定态（右侧展示 `W × H` + 强调色 `✓` + `›`）的「其他分辨率」级联菜单行。
-///
-/// 设计原因：当用户从「其他分辨率」显式选定了某个档位时，在二级菜单级联行直接呈现清晰的强调色 `✓` 与当前宽高，
-/// 而在前 3 种跟随/自适应模式下保持无摘要的极简 `其他分辨率 ›`，使 4 项互斥状态一目了然。
-fn other_resolution_cascade_row(
-    id: impl Into<ElementId>,
-    theme: ThemeTokens,
-    custom_selected: Option<(u32, u32)>,
-    active: bool,
-) -> Stateful<Div> {
-    let Some((width, height)) = custom_selected else {
-        return submenu_cascade_row(id, theme, "其他分辨率", None, active);
-    };
-    let summary = format_clean_resolution_label(width, height);
-    div()
-        .id(id)
-        .h(theme.metrics.cc_sub_item_height)
-        .flex_shrink_0()
-        .px(px(8.0))
-        .rounded(px(5.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .cursor_pointer()
-        .text_size(px(12.5))
-        .text_color(theme.foreground)
-        .when(active, |row| row.bg(theme.hover))
-        .hover(move |style| style.bg(theme.hover))
-        .child(div().min_w_0().truncate().child("其他分辨率"))
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .text_size(px(11.5))
-                .text_color(if active { theme.accent } else { theme.subtle })
-                .child(summary)
-                .child(
-                    div()
-                        .text_color(theme.accent)
-                        .font_weight(FontWeight::BOLD)
-                        .child("✓"),
-                )
-                .child("›"),
-        )
 }
 
 /// 渲染控制中心`显示屏 N (型号)`二级子菜单内容。
@@ -208,6 +158,9 @@ pub fn render_display_submenu(
     if mode_cap.enabled {
         let other_active =
             view.control_center.open_flyout == Some(ControlCenterFlyout::OtherResolutions);
+        let other_summary = selection
+            .custom_selected
+            .map(|(w, h)| SharedString::from(format_clean_resolution_label(w, h)));
         panel = panel
             .child(
                 submenu_option_row(
@@ -217,6 +170,11 @@ pub fn render_display_submenu(
                     selection.follow_local_checked,
                     false,
                 )
+                .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                    if *hovered && view.control_center.set_open_flyout(None) {
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.follow_local_display_resolution(cx);
@@ -231,6 +189,11 @@ pub fn render_display_submenu(
                     selection.follow_remote_checked,
                     false,
                 )
+                .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                    if *hovered && view.control_center.set_open_flyout(None) {
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.follow_remote_native_resolution(cx);
@@ -245,6 +208,11 @@ pub fn render_display_submenu(
                     selection.adaptive_window_checked,
                     false,
                 )
+                .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                    if *hovered && view.control_center.set_open_flyout(None) {
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.enable_adaptive_window_resolution(cx);
@@ -252,10 +220,12 @@ pub fn render_display_submenu(
                 })),
             )
             .child(
-                other_resolution_cascade_row(
+                submenu_cascade_row_with_check(
                     "sub-disp-other-res",
                     theme,
-                    selection.custom_selected,
+                    "其他分辨率",
+                    other_summary,
+                    selection.custom_selected.is_some(),
                     other_active,
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -295,7 +265,7 @@ pub fn render_display_submenu(
                     "sub-disp-follow-remote",
                     theme,
                     follow_remote_label,
-                    true,
+                    selection.follow_remote_checked,
                     false,
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -337,6 +307,11 @@ pub fn render_display_submenu(
             let stable_id = SharedString::from(format!("sub-scale-{pct}"));
             panel = panel.child(
                 submenu_option_row(stable_id, theme, label, current_scale == pct, false)
+                    .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                        if *hovered && view.control_center.set_open_flyout(None) {
+                            cx.notify();
+                        }
+                    }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.apply_remote_display_scale(active_id, pct, cx);

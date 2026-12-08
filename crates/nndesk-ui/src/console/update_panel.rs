@@ -1,10 +1,16 @@
-//! 主控制台右下角轻量非阻塞应用更新浮层（对齐 `GMark` 更新面板体验）：
-//! - 后台静默检测到新版本（`Available`）或下载校验完成（`ReadyToInstall`）时自动柔和浮出；
-//! - 点击「稍后」、右上角关闭按钮或按 `Esc` 仅收起当前阶段浮层，**保留底层更新状态与顶栏「更新」图标**，
-//!   点击顶栏「更新」图标可随时再次唤出浮层继续下载或重启安装；
-//! - 全部颜色、圆角与字号均取自 `ThemeTokens`，动作按钮统一使用 `gpui_kit` 标准语义 `Button`。
+//! 主控制台右下角轻量非阻塞应用更新浮层渲染（状态机位于同目录 `update_panel_state.rs`）。
+//!
+//! 设计约束：
+//! - 右侧 `file_drawer` 展开时主动暂避，杜绝浮层压在文件抽屉操作区上；
+//! - 全部颜色、圆角与字号取自 `ThemeTokens`，动作按钮统一使用 `gpui_kit` 标准语义 `Button`；
+//! - 文案面向终端用户精简克制，不暴露底层加密或安装器实现术语，统一「前往发布页」入口命名。
 //!
 //! @author kongweiguang
+
+#[path = "update_panel_state.rs"]
+mod state;
+
+pub use state::UpdatePanelUiState;
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, MouseButton, SharedString,
@@ -29,116 +35,19 @@ use crate::{
     theme::{ThemeTokens, ui_surface::mono_meta_badge},
 };
 
-/// 主控制台轻量更新浮层的可见性与单阶段“稍后”收起记忆状态机。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct UpdatePanelUiState {
-    open: bool,
-    dismissed_token: Option<String>,
-}
-
-impl UpdatePanelUiState {
-    /// 按初始更新快照构造浮层状态（启动即命中待提示更新且未停留在「设置 → 关于」时自动展开）。
-    pub fn from_initial_snapshot(
-        snapshot: &UpdateStatusSnapshot,
-        suppress_auto_open: bool,
-    ) -> Self {
-        let mut state = Self::default();
-        state.sync_with_snapshot(snapshot, suppress_auto_open);
-        state
-    }
-
-    /// 返回更新浮层当前是否处于可见展开态。
-    pub const fn is_open(&self) -> bool {
-        self.open
-    }
-
-    /// 返回当前已记录的“稍后”阶段抑制令牌（仅用于状态诊断与测试断言）。
-    pub fn dismissed_token(&self) -> Option<&str> {
-        self.dismissed_token.as_deref()
-    }
-
-    /// 计算给定快照对应的阶段幂等令牌（下载阶段故意不包含实时字节数，保证点“后台下载”收起后不被进度刷新重新弹开）。
-    pub fn stage_token(snapshot: &UpdateStatusSnapshot) -> Option<String> {
-        if !snapshot.has_titlebar_indicator() {
-            return None;
-        }
-        match &snapshot.phase {
-            UpdatePhase::Available { version, .. } => {
-                Some(format!("available:{}", format_version_tag(version)))
-            }
-            UpdatePhase::Downloading { version, .. } => {
-                Some(format!("downloading:{}", format_version_tag(version)))
-            }
-            UpdatePhase::ReadyToInstall { version, .. } => {
-                Some(format!("ready:{}", format_version_tag(version)))
-            }
-            UpdatePhase::Installing { version } => {
-                Some(format!("installing:{}", format_version_tag(version)))
-            }
-            UpdatePhase::Error { message } => Some(format!("error:{}", message.trim())),
-            UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::UpToDate { .. } => None,
-        }
-    }
-
-    /// 与最新 `UpdateStatusSnapshot` 对齐浮层可见性：
-    /// - 无顶栏指示态时彻底收起并清空抑制令牌；
-    /// - 同阶段已被用户点「稍后」收起时保持静默，绝不在周期快照刷新中反复弹窗；
-    /// - 阶段推进（例如后台下载完成进入 `ReadyToInstall` 或发现更高版本）时自动解除旧令牌并重新浮出提醒。
-    pub fn sync_with_snapshot(
-        &mut self,
-        snapshot: &UpdateStatusSnapshot,
-        suppress_auto_open: bool,
-    ) {
-        let Some(token) = Self::stage_token(snapshot) else {
-            self.open = false;
-            self.dismissed_token = None;
-            return;
-        };
-        if self.dismissed_token.as_deref() == Some(token.as_str()) {
-            self.open = false;
-            return;
-        }
-        self.dismissed_token = None;
-        let should_auto_open = matches!(
-            snapshot.phase,
-            UpdatePhase::Available { .. }
-                | UpdatePhase::ReadyToInstall { .. }
-                | UpdatePhase::Error { .. }
-        );
-        if !self.open && !suppress_auto_open && should_auto_open {
-            self.open = true;
-        }
-    }
-
-    /// 用户点击「稍后」、右上角 `×` 或按 `Esc` 收起浮层：记录当前阶段令牌，保留顶栏更新图标常亮可再次点开。
-    pub fn dismiss(&mut self, snapshot: &UpdateStatusSnapshot) {
-        self.dismissed_token = Self::stage_token(snapshot);
-        self.open = false;
-    }
-
-    /// 响应顶栏「更新」快捷图标点击：未展开时清除抑制令牌并唤出浮层，已展开时收起浮层。
-    pub fn toggle_from_titlebar(&mut self, snapshot: &UpdateStatusSnapshot) {
-        if !snapshot.has_titlebar_indicator() {
-            self.open = false;
-            return;
-        }
-        if self.open {
-            self.dismiss(snapshot);
-        } else {
-            self.dismissed_token = None;
-            self.open = true;
-        }
-    }
-}
-
 /// 渲染主控制台右下角 `360px` 轻量非阻塞应用更新浮层。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> Option<AnyElement> {
+    if view.file_drawer_open || !view.update_panel.is_open() {
+        return None;
+    }
     let status = &view.update_status;
-    if !view.update_panel.is_open() || !status.has_titlebar_indicator() {
+    let manual_checking = matches!(status.phase, UpdatePhase::Checking)
+        && view.update_panel.is_manual_check_in_progress();
+    if !manual_checking && !status.has_titlebar_indicator() {
         return None;
     }
 
@@ -152,6 +61,12 @@ pub fn render(
             theme.accent,
             format!("发现新版本 {}", format_version_tag(version)),
             Some(format_bytes(*size_bytes)),
+        ),
+        UpdatePhase::Checking => (
+            IconName::RefreshCw,
+            theme.accent,
+            "正在检查更新…".to_owned(),
+            None,
         ),
         UpdatePhase::Downloading { version, .. } => (
             IconName::Download,
@@ -177,7 +92,7 @@ pub fn render(
             "应用更新遇到问题".to_owned(),
             None,
         ),
-        UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::UpToDate { .. } => return None,
+        UpdatePhase::Idle | UpdatePhase::UpToDate { .. } => return None,
     };
 
     let border_color = if status.is_error() {
@@ -265,7 +180,7 @@ fn render_panel_body(status: &UpdateStatusSnapshot, theme: ThemeTokens) -> AnyEl
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child("已通过 Ed25519 签名清单校验，下载后将自动校验 SHA-256 完整性。"),
+                        .child("新版本已通过安全签名校验，可一键下载并在重启后完成安装。"),
                 );
             } else {
                 for line in lines {
@@ -283,7 +198,7 @@ fn render_panel_body(status: &UpdateStatusSnapshot, theme: ThemeTokens) -> AnyEl
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("当前安装形态需前往 GitHub Releases 手动下载安装");
+                    .unwrap_or("当前安装方式需前往发布页手动下载安装。");
                 col = col.child(
                     div()
                         .mt(px(2.0))
@@ -294,18 +209,25 @@ fn render_panel_body(status: &UpdateStatusSnapshot, theme: ThemeTokens) -> AnyEl
             }
             col.into_any_element()
         }
+        UpdatePhase::Checking => div()
+            .text_size(theme.text_xs)
+            .text_color(theme.muted)
+            .child("正在连接更新服务器检查最新版本…")
+            .into_any_element(),
         UpdatePhase::Downloading {
             received_bytes,
             total_bytes,
             ..
         } => {
             let ratio = if *total_bytes > 0 {
-                (*received_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0)
+                (*received_bytes as f32 / *total_bytes as f32).clamp(0.04, 1.0)
             } else {
-                0.0
+                // 总大小未知时保持柔和的最小可见进度条，避免呈现看似卡死的 0% 空白槽。
+                0.22
             };
             let progress_label = if *total_bytes > 0 {
-                let pct = (ratio * 100.0).round() as u32;
+                let pct = ((*received_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0) * 100.0)
+                    .round() as u32;
                 format!(
                     "{} / {} · {}%",
                     format_bytes(*received_bytes),
@@ -348,7 +270,7 @@ fn render_panel_body(status: &UpdateStatusSnapshot, theme: ThemeTokens) -> AnyEl
                 div()
                     .text_size(theme.text_xs)
                     .text_color(theme.foreground)
-                    .child("已通过 Ed25519 验签与 SHA-256 校验，重启后即刻完成升级。"),
+                    .child("更新包已通过完整性校验，重启应用即可完成升级。"),
             );
             for line in summarize_release_notes(notes).into_iter().take(2) {
                 col = col.child(
@@ -363,7 +285,7 @@ fn render_panel_body(status: &UpdateStatusSnapshot, theme: ThemeTokens) -> AnyEl
         UpdatePhase::Installing { .. } => div()
             .text_size(theme.text_xs)
             .text_color(theme.muted)
-            .child("正在应用更新载荷并请求优雅退出当前实例…")
+            .child("正在应用更新并准备重启应用…")
             .into_any_element(),
         UpdatePhase::Error { message } => {
             let text = if message.trim().is_empty() {
@@ -377,9 +299,7 @@ fn render_panel_body(status: &UpdateStatusSnapshot, theme: ThemeTokens) -> AnyEl
                 .child(text.to_owned())
                 .into_any_element()
         }
-        UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::UpToDate { .. } => {
-            div().into_any_element()
-        }
+        UpdatePhase::Idle | UpdatePhase::UpToDate { .. } => div().into_any_element(),
     }
 }
 
@@ -445,6 +365,13 @@ fn render_panel_footer(
                         run_update_action(view, res, cx);
                     })),
             ),
+        UpdatePhase::Checking => div().flex().items_center().child(
+            Button::new("update-panel-checking")
+                .small()
+                .disabled(true)
+                .icon(IconName::RefreshCw)
+                .label("正在检查…"),
+        ),
         UpdatePhase::Downloading { .. } => div()
             .flex()
             .items_center()
@@ -508,7 +435,7 @@ fn render_panel_footer(
                 Button::new("update-panel-manual-dl")
                     .ghost()
                     .small()
-                    .label("发布页")
+                    .label("前往发布页")
                     .on_click(cx.listener(|view, _, _, cx| {
                         let res = view.bridge.open_releases_page();
                         run_update_action(view, res, cx);
@@ -520,11 +447,12 @@ fn render_panel_footer(
                     .icon(IconName::RefreshCw)
                     .label("重试检查")
                     .on_click(cx.listener(|view, _, _, cx| {
+                        view.update_panel.begin_manual_check_from_panel();
                         let res = view.bridge.check_for_updates();
                         run_update_action(view, res, cx);
                     })),
             ),
-        UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::UpToDate { .. } => div(),
+        UpdatePhase::Idle | UpdatePhase::UpToDate { .. } => div(),
     };
 
     div()

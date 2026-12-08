@@ -130,10 +130,11 @@ pub fn render_display_tabs_cluster(
                                 cx.stop_propagation();
                             }),
                         )
-                        .on_click(cx.listener(move |view, _, _, cx| {
+                        .on_click(cx.listener(move |view, _, window, cx| {
                             view.display_picker_open = false;
                             view.tab_context_menu_for = None;
                             view.select_display(display_id, cx);
+                            view.restore_canvas_capture_state(window, cx);
                         }))
                         .child(div().flex_shrink_0().child(
                             Icon::new(tab_icon).size(px(13.0)).text_color(if is_active {

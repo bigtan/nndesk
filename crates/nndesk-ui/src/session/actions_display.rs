@@ -292,15 +292,11 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换为「跟随被控端」：关闭自适应窗口模式并请求恢复被控端原始物理显示配置。
+    /// 切换为「跟随被控端」：请求恢复被控端原始物理显示配置，保留本地状态直至 `RestoreDisplays` 回执确认，
+    /// 防止远端拒绝或 8 秒超时后本地勾选态与真实分辨率分裂。
     pub(crate) fn follow_remote_native_resolution(&mut self, cx: &mut Context<Self>) {
         match self.bridge.restore_physical_displays() {
             Ok(()) => {
-                self.adaptive_window_resolution = false;
-                self.last_adaptive_target = None;
-                self.resolution_preset = ResolutionPreset::Auto;
-                self.pending_resolution_transition = None;
-                self.display_resolution_modes.clear();
                 self.control_ack.begin_restore_displays();
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(BannerTone::Info, "正在恢复被控端原始分辨率配置…", cx);
@@ -466,10 +462,6 @@ impl RemoteSessionView {
         }
         match self.bridge.restore_physical_displays() {
             Ok(()) => {
-                self.adaptive_window_resolution = false;
-                self.last_adaptive_target = None;
-                self.pending_resolution_transition = None;
-                self.display_resolution_modes.clear();
                 self.control_ack.begin_restore_displays();
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(

@@ -461,3 +461,44 @@ fn other_resolutions_flyout_marks_active_resolution_while_keeping_level2_modes_e
         (1920, 1080),
     ));
 }
+
+#[test]
+fn cascade_geometry_respects_topbar_in_short_viewports_and_positions_horizontally_in_narrow_windows()
+ {
+    use nndesk_ui::session::{
+        compute_control_center_cascade_geometry, compute_control_center_horizontal_positions,
+        control_center::ControlCenterFlyout,
+    };
+
+    // 极扁视口（vh = 160 / 200 / 230）仍严格约束二级与三级面板不得侵入 36px 顶栏
+    for vh in [160.0_f32, 200.0, 230.0] {
+        let geom = compute_control_center_cascade_geometry(
+            vh,
+            40.0,
+            60.0,
+            Some(ControlCenterFlyout::OtherResolutions),
+        );
+        let snapped_sub_top = geom
+            .submenu_top_px
+            .min(vh - 8.0 - geom.submenu_max_height_px);
+        let snapped_flyout_top = geom.flyout_top_px.min(vh - 8.0 - geom.flyout_max_height_px);
+        assert!(
+            snapped_sub_top >= 40.0 && snapped_flyout_top >= 40.0,
+            "short viewport vh={vh} overlapped topbar: sub={snapped_sub_top}, flyout={snapped_flyout_top}"
+        );
+    }
+
+    // 常规 1280px 窗口：三级菜单向左顺序展开，互不重叠
+    let (sub_x, flyout_x) =
+        compute_control_center_horizontal_positions(1280.0, 1044.0, 224.0, 236.0, 176.0);
+    assert!(sub_x + 236.0 <= 1044.0);
+    assert!(flyout_x + 176.0 <= sub_x);
+    assert!(flyout_x >= 8.0);
+
+    // 520px 极窄小窗：二级与三级面板均留在视口安全边距 [8, vw - w - 8] 内且水平阶梯错位，不会重叠盖死
+    let (narrow_sub_x, narrow_flyout_x) =
+        compute_control_center_horizontal_positions(520.0, 288.0, 224.0, 236.0, 176.0);
+    assert!(narrow_sub_x >= 8.0 && narrow_sub_x + 236.0 <= 520.0 - 8.0);
+    assert!(narrow_flyout_x >= 8.0 && narrow_flyout_x + 176.0 <= 520.0 - 8.0);
+    assert!((narrow_sub_x - narrow_flyout_x).abs() >= 32.0);
+}

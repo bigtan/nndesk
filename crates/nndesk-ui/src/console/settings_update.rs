@@ -737,6 +737,9 @@ pub(crate) fn run_update_action(
     let suppress_auto_open = view.is_viewing_about_settings();
     view.update_panel
         .sync_with_snapshot(&view.update_status, suppress_auto_open);
+    if view.update_panel.take_up_to_date_notice() {
+        view.show_notice(NoticeKind::Success, "当前已是最新版本", cx);
+    }
     if let Err(err) = result {
         view.show_notice(NoticeKind::Error, err, cx);
     }

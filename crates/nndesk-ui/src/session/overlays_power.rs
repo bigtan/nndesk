@@ -6,12 +6,11 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton,
+    AnyElement, Context, FontWeight,
     assets::IconName,
     component::{
         Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
-        tooltip::Tooltip,
     },
     div,
     prelude::*,
@@ -117,28 +116,16 @@ pub fn render_power_confirm_overlay(
                                 ),
                         )
                         .child(
-                            div()
-                                .id("session-power-close-btn")
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded(theme.radius_ctrl)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .text_color(theme.muted)
-                                .hover(move |s| s.bg(theme.hover).text_color(theme.foreground))
-                                .tooltip(|window, cx| Tooltip::new("关闭").build(window, cx))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            Button::new("session-power-close-btn")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::X)
+                                .tooltip("关闭 (Esc)")
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.pending_power_confirm = None;
-                                    view.sync_local_cursor_visibility();
-                                    window.focus(&view.focus_handle, cx);
-                                    view.sync_os_input_hooks(window);
-                                    cx.notify();
+                                    view.restore_canvas_capture_state(window, cx);
                                     cx.stop_propagation();
-                                }))
-                                .child(Icon::new(IconName::X).size(px(14.0))),
+                                })),
                         ),
                 )
                 .child(
@@ -160,10 +147,7 @@ pub fn render_power_confirm_overlay(
                                 .label("取消")
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.pending_power_confirm = None;
-                                    view.sync_local_cursor_visibility();
-                                    window.focus(&view.focus_handle, cx);
-                                    view.sync_os_input_hooks(window);
-                                    cx.notify();
+                                    view.restore_canvas_capture_state(window, cx);
                                 })),
                         )
                         .child(

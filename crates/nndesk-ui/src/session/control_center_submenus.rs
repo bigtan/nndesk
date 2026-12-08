@@ -61,6 +61,15 @@ pub fn submenu_width_for(entry: ControlCenterEntry, theme: ThemeTokens) -> Pixel
     }
 }
 
+/// 返回指定三级飞出面板的预设宽度，供控制中心水平坐标规划与渲染共享同一真值。
+pub fn flyout_width_for(flyout: ControlCenterFlyout) -> Pixels {
+    match flyout {
+        ControlCenterFlyout::CustomBitrate => px(252.0),
+        ControlCenterFlyout::OtherResolutions => px(OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX),
+        _ => px(216.0),
+    }
+}
+
 /// 根据选中的主菜单条目渲染对应的二级级联子菜单。
 pub fn render_submenu(
     view: &RemoteSessionView,
@@ -119,6 +128,12 @@ pub fn render_submenu(
     div()
         .id(submenu_id)
         .occlude()
+        // 光标进入二级子菜单时立即递增主菜单悬停代次，取消斜移擦过主菜单相邻行留下的 90ms 切换定时器。
+        .on_hover(cx.listener(|view, hovered: &bool, _, _| {
+            if *hovered {
+                view.cc_hover_generation = view.cc_hover_generation.wrapping_add(1);
+            }
+        }))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(
@@ -138,11 +153,7 @@ pub fn render_flyout(
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    let width = match flyout {
-        ControlCenterFlyout::CustomBitrate => px(252.0),
-        ControlCenterFlyout::OtherResolutions => px(OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX),
-        _ => px(216.0),
-    };
+    let width = flyout_width_for(flyout);
     let mut panel = popup_surface(theme, width).p(px(8.0));
     match flyout {
         ControlCenterFlyout::OtherResolutions => {
@@ -168,6 +179,11 @@ pub fn render_flyout(
     div()
         .id("cc-flyout-popover")
         .occlude()
+        .on_hover(cx.listener(|view, hovered: &bool, _, _| {
+            if *hovered {
+                view.cc_hover_generation = view.cc_hover_generation.wrapping_add(1);
+            }
+        }))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(
@@ -205,6 +221,11 @@ fn render_window_submenu(
                 false,
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                if *hovered && view.control_center.set_open_flyout(None) {
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(|view, _, window, cx| {
                 view.set_scale_mode(ScaleMode::Fit, Some(window), cx);
             })),
@@ -218,6 +239,11 @@ fn render_window_submenu(
                 false,
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                if *hovered && view.control_center.set_open_flyout(None) {
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(|view, _, window, cx| {
                 view.set_scale_mode(ScaleMode::NativeOneToOne, Some(window), cx);
             })),
@@ -233,6 +259,11 @@ fn render_window_submenu(
                 false,
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                if *hovered && view.control_center.set_open_flyout(None) {
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(|view, _, _, cx| {
                 view.toggle_mini_window_mode(cx);
             })),
@@ -264,6 +295,11 @@ fn render_window_submenu(
         .child(
             submenu_option_row("sub-win-top", theme, "窗口置顶", view.always_on_top, false)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                    if *hovered && view.control_center.set_open_flyout(None) {
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.toggle_always_on_top(cx);
                 })),

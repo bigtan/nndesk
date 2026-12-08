@@ -104,21 +104,77 @@ fn background_downloading_stays_quiet_across_progress_ticks_then_reopens_when_re
     assert!(panel.is_open(), "下载完成进入待安装态时应自动浮出提醒");
 }
 
+/// 验证停留在「设置 → 关于」完整页时记录阶段抑制，切回其他页不重复弹窗但仍可手动点开顶栏图标。
 #[test]
 fn viewing_settings_about_tab_suppresses_duplicate_floating_panel_auto_open() {
     let avail = available_snapshot("0.1.9");
     let mut panel = UpdatePanelUiState::default();
 
-    // 当前正停留在「设置 → 关于」完整更新卡片页时，不自动叠弹右下角小浮层。
+    // 当前正停留在「设置 → 关于」完整更新卡片页时，不自动叠弹右下角小浮层且登记已阅抑制令牌。
     panel.sync_with_snapshot(&avail, true);
     assert!(!panel.is_open());
     assert!(avail.has_titlebar_indicator());
+    assert_eq!(panel.dismissed_token(), Some("available:v0.1.9"));
 
-    // 切回设备详情页后收到新状态或点击顶栏更新图标均可正常展开。
+    // 离开「设置 → 关于」回到设备页后，相同版本不再突兀弹出打扰用户。
+    panel.sync_with_snapshot(&avail, false);
+    assert!(!panel.is_open());
+
+    // 点击顶栏更新图标随时可手动展开。
     panel.toggle_from_titlebar(&avail);
     assert!(panel.is_open());
 }
 
+/// 验证错误态浮层点击「重试检查」期间维持展开不蒸发，检查结果已是最新时收起并抛出一次性成功提示，
+/// 以及同错不重弹、新错复弹闭环。
+#[test]
+fn update_panel_manual_retry_stays_open_during_checking_and_notifies_on_up_to_date() {
+    let mut err_snap = UpdateStatusSnapshot::configured_idle("0.1.8");
+    err_snap.phase = UpdatePhase::Error {
+        message: "用户取消了 UAC 管理员提权确认（退出码 1223）".to_owned(),
+    };
+    let mut panel = UpdatePanelUiState::from_initial_snapshot(&err_snap, false);
+    assert!(panel.is_open(), "启动错误态必须自动浮出展示原因");
+
+    // 1. 点击「重试检查」切入 Checking：浮层保持展开不瞬间蒸发。
+    panel.begin_manual_check_from_panel();
+    let mut checking = UpdateStatusSnapshot::configured_idle("0.1.8");
+    checking.phase = UpdatePhase::Checking;
+    panel.sync_with_snapshot(&checking, false);
+    assert!(panel.is_open());
+    assert!(panel.is_manual_check_in_progress());
+
+    // 2. 检查结果为已是最新：自动收起浮层并抛出一次性成功提示标记。
+    let mut up_to_date = UpdateStatusSnapshot::configured_idle("0.1.8");
+    up_to_date.phase = UpdatePhase::UpToDate {
+        checked_at: "12:00:00".to_owned(),
+    };
+    panel.sync_with_snapshot(&up_to_date, false);
+    assert!(!panel.is_open());
+    assert!(!panel.is_manual_check_in_progress());
+    assert!(panel.take_up_to_date_notice());
+    assert!(
+        !panel.take_up_to_date_notice(),
+        "成功提示标记必须一次性消费"
+    );
+
+    // 3. 收起旧错误后同错不重复弹窗，但出现新错误文案时自动复弹。
+    panel.sync_with_snapshot(&err_snap, false);
+    assert!(panel.is_open());
+    panel.dismiss(&err_snap);
+    assert!(!panel.is_open());
+    panel.sync_with_snapshot(&err_snap, false);
+    assert!(!panel.is_open(), "同一错误文案在用户关闭后不得反复弹窗");
+
+    let mut new_err = UpdateStatusSnapshot::configured_idle("0.1.8");
+    new_err.phase = UpdatePhase::Error {
+        message: "下载更新校验失败".to_owned(),
+    };
+    panel.sync_with_snapshot(&new_err, false);
+    assert!(panel.is_open(), "新错误文案必须自动浮出提醒");
+}
+
+/// 验证内存桥接驱动下载、取消、重启安装与只读包管理器手动发布页回退闭环。
 #[test]
 fn in_memory_bridge_drives_download_cancel_install_and_manual_release_fallback() {
     let local = EndpointIdentity::parse("nnd1localupd01").expect("valid local");

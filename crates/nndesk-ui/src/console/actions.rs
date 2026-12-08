@@ -69,6 +69,9 @@ impl MainConsoleView {
         let suppress_update_panel = self.is_viewing_about_settings();
         self.update_panel
             .sync_with_snapshot(&self.update_status, suppress_update_panel);
+        if self.update_panel.take_up_to_date_notice() {
+            self.show_notice(NoticeKind::Success, "当前已是最新版本", cx);
+        }
         self.host_service_status = self.bridge.host_service_status();
         if self.peripheral_driver_busy.is_none() {
             let next_drivers = self.bridge.peripheral_driver_snapshot();

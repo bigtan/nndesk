@@ -184,6 +184,18 @@ pub fn submenu_cascade_row(
     summary: Option<SharedString>,
     active: bool,
 ) -> Stateful<Div> {
+    submenu_cascade_row_with_check(id, theme, label, summary, false, active)
+}
+
+/// 构造支持可选强调色勾选符 `✓` 的级联触发行（如「其他分辨率」选中具体档位时复用同一套尺寸与圆角令牌）。
+pub fn submenu_cascade_row_with_check(
+    id: impl Into<ElementId>,
+    theme: ThemeTokens,
+    label: impl Into<SharedString>,
+    summary: Option<SharedString>,
+    checked: bool,
+    active: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .h(theme.metrics.cc_sub_item_height)
@@ -210,6 +222,14 @@ pub fn submenu_cascade_row(
                 .text_color(if active { theme.accent } else { theme.subtle })
                 .when_some(summary, |right, val| {
                     right.child(div().max_w(px(96.0)).truncate().child(val))
+                })
+                .when(checked, |right| {
+                    right.child(
+                        div()
+                            .text_color(theme.accent)
+                            .font_weight(FontWeight::BOLD)
+                            .child("✓"),
+                    )
                 })
                 .child("›"),
         )

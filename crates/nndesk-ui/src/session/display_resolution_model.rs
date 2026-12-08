@@ -283,21 +283,27 @@ pub const fn resolve_resolution_menu_selection(
     }
 }
 
-/// 根据最新显示器快照同步或按需刷新各非虚拟物理屏的原始基线分辨率 `(width, height)`。
+/// 根据最新显示器快照同步或按需刷新各非虚拟物理屏的原始基线分辨率 `(width, height)`；
+/// 观测到有效物理屏时同步清理已热拔除的陈旧物理 `display_id`，避免切超级屏后回退到过时基线。
 pub fn sync_baseline_display_resolutions(
     baselines: &mut HashMap<u16, (u32, u32)>,
     displays: &[DisplayDescriptor],
     force_refresh_physical: bool,
 ) -> bool {
     let mut saw_valid_physical = false;
+    let mut active_physical_ids = Vec::new();
     for display in displays {
         if display.is_virtual || display.width == 0 || display.height == 0 {
             continue;
         }
         saw_valid_physical = true;
+        active_physical_ids.push(display.id);
         if force_refresh_physical || !baselines.contains_key(&display.id) {
             baselines.insert(display.id, (display.width, display.height));
         }
+    }
+    if saw_valid_physical {
+        baselines.retain(|id, _| active_physical_ids.contains(id));
     }
     saw_valid_physical
 }

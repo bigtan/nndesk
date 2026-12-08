@@ -209,6 +209,7 @@ impl RemoteSessionView {
             self.display_resolution_modes.clear();
             self.pending_resolution_transition = None;
             self.display_modes_requested_for = None;
+            self.uac_secure_desktop_warning = false;
             self.uac_warning_dismissed = false;
             self.uipi_elevation.reset();
             self.last_negotiation_reasons.clear();
@@ -244,7 +245,10 @@ impl RemoteSessionView {
         let prev_active_id = self.snapshot.active_display_id.unwrap_or(0);
         self.snapshot = next;
         let next_active_id = self.snapshot.active_display_id.unwrap_or(0);
+        // 仅当确实存在在途分辨率切换（例如超物理上限自动回退超级屏产生新 `display_id`）时才迁移旧屏模式，
+        // 避免用户普通点击顶栏切到新建扩展虚拟屏时偷走物理屏显式分辨率记录。
         if next_active_id != prev_active_id
+            && self.pending_resolution_transition.is_some()
             && !self.display_resolution_modes.contains_key(&next_active_id)
             && let Some(new_disp) = self
                 .snapshot
