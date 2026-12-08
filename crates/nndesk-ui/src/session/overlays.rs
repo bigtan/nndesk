@@ -112,7 +112,7 @@ pub fn render_uac_warning_bar(theme: ThemeTokens) -> AnyElement {
                 .text_color(theme.warning),
         )
         .child(
-            "远端窗口权限高于被控端（UAC / 系统截屏 / 管理员程序），请以管理员或系统服务运行被控端",
+            "远端窗口权限高于被控端（UAC / 锁屏 / 管理员程序），请在被控端「设置 → 常规」启用「后台系统服务」",
         )
         .into_any_element()
 }

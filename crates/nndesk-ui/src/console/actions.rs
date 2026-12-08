@@ -66,6 +66,7 @@ impl MainConsoleView {
         self.refresh_port_forward_rules_for(pf_target);
         self.account_snapshot = self.bridge.account_snapshot();
         self.update_status = self.bridge.update_status();
+        self.host_service_status = self.bridge.host_service_status();
         if self.peripheral_driver_busy.is_none() {
             let next_drivers = self.bridge.peripheral_driver_snapshot();
             let preserve_error = next_drivers.last_error.is_none()

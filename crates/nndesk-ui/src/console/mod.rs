@@ -117,6 +117,8 @@ pub struct MainConsoleView {
     pub(crate) port_forward_rules: Vec<PortForwardRuleView>,
     pub(crate) account_snapshot: AccountSessionSnapshot,
     pub(crate) update_status: UpdateStatusSnapshot,
+    pub(crate) host_service_status: crate::bridge::HostServiceStatusSnapshot,
+    pub(crate) host_service_busy: Option<bool>,
     pub(crate) peripheral_drivers: PeripheralDriverSnapshot,
     pub(crate) peripheral_driver_busy: Option<settings_drivers::DriverBusyState>,
     pub(crate) display_driver_select: Entity<SelectState<Vec<settings_drivers::DriverSelectItem>>>,
@@ -207,6 +209,7 @@ impl MainConsoleView {
         let settings = bridge.settings();
         let account_snapshot = bridge.account_snapshot();
         let update_status = bridge.update_status();
+        let host_service_status = bridge.host_service_status();
         let peripheral_drivers = bridge.peripheral_driver_snapshot();
         let ui_prefs = bridge.ui_preferences();
         let committed_revision = settings.revision;
@@ -432,6 +435,8 @@ impl MainConsoleView {
             port_forward_rules,
             account_snapshot,
             update_status,
+            host_service_status,
+            host_service_busy: None,
             peripheral_drivers,
             peripheral_driver_busy: None,
             display_driver_select,

@@ -7,7 +7,7 @@
 use gpui_kit::{
     AnyElement, Context, FontWeight, SharedString,
     component::{
-        Sizable as _,
+        Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::Input,
         switch::Switch,
@@ -152,7 +152,9 @@ fn render_tabs_bar(
                 .hover(move |style| style.text_color(theme.foreground))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.settings_tab = tab;
-                    if tab == SettingsTab::About {
+                    if tab == SettingsTab::General {
+                        view.host_service_status = view.bridge.host_service_status();
+                    } else if tab == SettingsTab::About {
                         view.update_status = view.bridge.update_status();
                     } else if tab == SettingsTab::Drivers {
                         settings_drivers_actions::trigger_silent_refresh_peripheral_drivers(
@@ -221,8 +223,10 @@ fn render_general_tab(
     let settings = &view.settings_draft;
     let prefs = &view.ui_prefs;
     let current_theme = settings.theme;
+    let host_svc = &view.host_service_status;
+    let show_host_svc = host_svc.supported;
 
-    panel_card(theme)
+    let mut card = panel_card(theme)
         .child(section_header(theme, "常规与系统集成", None))
         .child(setting_row(
             "外观主题",
@@ -320,7 +324,7 @@ fn render_general_tab(
         .child(setting_row(
             "远程协助剪贴板口令自动识别",
             "粘贴包含票据与验证码的完整分享口令时自动拆填目标与 PIN",
-            false,
+            show_host_svc,
             theme,
             Switch::new("settings-clipboard-assist")
                 .checked(prefs.clipboard_assist_auto_detect)
@@ -329,8 +333,76 @@ fn render_general_tab(
                     view.commit_ui_prefs_change(|p| p.clipboard_assist_auto_detect = enabled, cx);
                 }))
                 .into_any_element(),
-        ))
-        .into_any_element()
+        ));
+
+    if show_host_svc {
+        let is_busy = view.host_service_busy.is_some();
+        let (dot_color, status_text) = if host_svc.running {
+            (theme.success, "运行中")
+        } else if host_svc.installed {
+            (theme.warning, "已停止")
+        } else {
+            (theme.muted, "未安装")
+        };
+        let action_button = if host_svc.running {
+            Button::new("settings-host-service-disable")
+                .ghost()
+                .small()
+                .disabled(is_busy)
+                .label(if view.host_service_busy == Some(false) {
+                    "停用中…"
+                } else {
+                    "停用服务"
+                })
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.toggle_host_service_async(false, window, cx);
+                }))
+                .into_any_element()
+        } else {
+            Button::new("settings-host-service-enable")
+                .primary()
+                .small()
+                .disabled(is_busy)
+                .label(if view.host_service_busy == Some(true) {
+                    "启用中…"
+                } else {
+                    "启用系统服务"
+                })
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.toggle_host_service_async(true, window, cx);
+                }))
+                .into_any_element()
+        };
+
+        card = card.child(setting_row(
+            "后台系统服务",
+            "允许息屏唤醒、锁屏界面远程解锁及操作 UAC 管理员窗口",
+            false,
+            theme,
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(theme.text_xs)
+                        .text_color(if host_svc.running {
+                            theme.foreground
+                        } else {
+                            theme.muted
+                        })
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
+                        .child(status_text),
+                )
+                .child(action_button)
+                .into_any_element(),
+        ));
+    }
+
+    card.into_any_element()
 }
 
 /// 渲染「安全」分页：同账号控制权限、允许远程协助、验证方式与无人值守密码、协助文件互传权限。

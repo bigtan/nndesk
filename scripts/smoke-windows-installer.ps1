@@ -15,7 +15,8 @@ param(
     [string]$Installer,
     [Parameter(Mandatory = $true)]
     [string]$ExpectedVersion,
-    [switch]$RunDriverSetup
+    [switch]$RunDriverSetup,
+    [switch]$RunHostServiceSetup
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,6 +74,9 @@ try {
     if (-not $RunDriverSetup) {
         $installArguments += '/SKIPDRIVERSETUP'
     }
+    if (-not $RunHostServiceSetup) {
+        $installArguments += '/SKIPHOSTSERVICE'
+    }
 
     Invoke-HiddenProcess -FilePath $installerPath -ArgumentList $installArguments
 
@@ -129,6 +133,9 @@ try {
     $uninstallArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
     if (-not $RunDriverSetup) {
         $uninstallArgs += '/SKIPDRIVERSETUP'
+    }
+    if (-not $RunHostServiceSetup) {
+        $uninstallArgs += '/SKIPHOSTSERVICE'
     }
     Invoke-HiddenProcess -FilePath $uninstaller -ArgumentList $uninstallArgs
 

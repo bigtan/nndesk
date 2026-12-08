@@ -161,3 +161,32 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
     assert!(matches!(recorded[1], HostServiceRequest::UpdateConfig(_)));
     assert!(matches!(recorded[2], HostServiceRequest::ClearCloudSession));
 }
+
+#[test]
+fn host_service_state_maps_cleanly_to_ui_snapshot() {
+    use nndesk_desktop::ui_bridge::map_host_service_state_to_snapshot;
+    use nndesk_infrastructure::HostServiceRuntimeState;
+
+    let unsupported =
+        map_host_service_state_to_snapshot(HostServiceRuntimeState::Unsupported, false);
+    assert!(!unsupported.supported);
+    assert!(!unsupported.installed);
+    assert!(!unsupported.running);
+
+    let not_installed =
+        map_host_service_state_to_snapshot(HostServiceRuntimeState::NotInstalled, false);
+    assert!(not_installed.supported);
+    assert!(!not_installed.installed);
+    assert!(!not_installed.running);
+
+    let stopped = map_host_service_state_to_snapshot(HostServiceRuntimeState::Stopped, false);
+    assert!(stopped.supported);
+    assert!(stopped.installed);
+    assert!(!stopped.running);
+
+    let running = map_host_service_state_to_snapshot(HostServiceRuntimeState::Running, true);
+    assert!(running.supported);
+    assert!(running.installed);
+    assert!(running.running);
+    assert!(running.delegated_active);
+}

@@ -110,6 +110,7 @@ Type: files; Name: "{app}\{#MyHostExeName}.old"
 Filename: "{app}\{#MyHostExeName}"; Parameters: "--setup-vdd"; Components: vdd; Check: ShouldRunVddSetup; StatusMsg: "Installing virtual display driver..."; Flags: runhidden waituntilterminated
 #endif
 Filename: "{app}\{#MyHostExeName}"; Parameters: "--setup-steam-audio"; Components: steam_audio; Check: ShouldRunSteamAudioSetup; StatusMsg: "Enabling Steam virtual audio driver..."; Flags: runhidden waituntilterminated
+Filename: "{app}\{#MyHostExeName}"; Parameters: "--install-service --config-root ""{commonappdata}\nnDesk\host"""; Check: ShouldSetupHostService; StatusMsg: "Configuring NNDesk background host service..."; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall runasoriginaluser skipifsilent
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser skipifnotsilent; Check: HasRelaunchSwitch
 
@@ -141,6 +142,7 @@ type
 
 var
   WasHostServiceRunning: Boolean;
+  HadMachineInstallBefore: Boolean;
 
 function OpenSCManager(lpMachineName, lpDatabaseName: Longint; dwDesiredAccess: DWORD): THandle;
   external 'OpenSCManagerW@advapi32.dll stdcall';
@@ -150,8 +152,6 @@ function QueryServiceStatus(hService: THandle; var lpServiceStatus: TServiceStat
   external 'QueryServiceStatus@advapi32.dll stdcall';
 function ControlService(hService: THandle; dwControl: DWORD; var lpServiceStatus: TServiceStatus): Boolean;
   external 'ControlService@advapi32.dll stdcall';
-function StartService(hService: THandle; dwNumServiceArgs: DWORD; lpServiceArgVectors: Longint): Boolean;
-  external 'StartServiceW@advapi32.dll stdcall';
 function CloseServiceHandle(hSCObject: THandle): Boolean;
   external 'CloseServiceHandle@advapi32.dll stdcall';
 
@@ -181,6 +181,21 @@ end;
 function ShouldSkipDriverSetup(): Boolean;
 begin
   Result := HasCommandLineSwitch('/SKIPDRIVERSETUP');
+end;
+
+// 判断命令行是否传入 /SKIPHOSTSERVICE（供自动化冒烟测试跳过向宿主机 SCM 注册或卸载系统服务）。
+function ShouldSkipHostService(): Boolean;
+begin
+  Result := HasCommandLineSwitch('/SKIPHOSTSERVICE');
+end;
+
+// 判断本次安装是否应在 [Run] 阶段幂等注册/校准并启动 NNDeskHostService：
+// - 全新安装或从旧版 HKCU 每用户安装迁移升级：默认自动启用后台系统服务，开箱支持息屏/锁屏/UAC；
+// - 已有系统级 HKLM 覆盖升级：仅当升级前服务处于运行态时恢复启用，尊重用户在设置中主动停用服务的意愿；
+// - 传入 /SKIPHOSTSERVICE 时彻底跳过。
+function ShouldSetupHostService(): Boolean;
+begin
+  Result := (not ShouldSkipHostService()) and ((not HadMachineInstallBefore) or WasHostServiceRunning);
 end;
 
 // 检测本机是否已存在 Steam 官方 WHQL 虚拟麦克风驱动 INF 文件（必须检测到 SteamStreamingMicrophone.inf，
@@ -338,67 +353,6 @@ begin
         Log('Confirmed {#MyHostServiceName} reached SERVICE_STOPPED.')
       else
         Log(Format('Timed out waiting 15s for {#MyHostServiceName} to stop (last state=%d); stale fallback may apply.', [Status.dwCurrentState]));
-    finally
-      CloseServiceHandle(Svc);
-    end;
-  finally
-    CloseServiceHandle(Scm);
-  end;
-end;
-
-// 安装/升级完成后，若升级前 NNDeskHostService 处于运行态则自动恢复启动。
-// 启动前先查询服务状态，若仍处于 STOP_PENDING 则短暂等待其退出停止过渡态后再调用 StartService，防止拉起失败。
-procedure StartHostServiceIfNeeded();
-var
-  Scm: THandle;
-  Svc: THandle;
-  Status: TServiceStatus;
-  Attempt: Integer;
-  LastErr: Longint;
-begin
-  if not WasHostServiceRunning then
-    Exit;
-  WasHostServiceRunning := False;
-
-  Scm := OpenSCManager(0, 0, SC_MANAGER_CONNECT);
-  if Scm = 0 then
-    Exit;
-  try
-    Svc := OpenService(Scm, '{#MyHostServiceName}', SERVICE_START or SERVICE_QUERY_STATUS);
-    if Svc = 0 then
-      Exit;
-    try
-      if QueryServiceStatus(Svc, Status) then
-      begin
-        if (Status.dwCurrentState = SERVICE_RUNNING) or
-           (Status.dwCurrentState = SERVICE_START_PENDING) then
-        begin
-          Log('{#MyHostServiceName} is already running after upgrade.');
-          Exit;
-        end;
-        if Status.dwCurrentState = SERVICE_STOP_PENDING then
-        begin
-          Log('{#MyHostServiceName} is still STOP_PENDING before restart; waiting briefly...');
-          for Attempt := 0 to 19 do
-          begin
-            Sleep(250);
-            if not QueryServiceStatus(Svc, Status) then
-              Break;
-            if Status.dwCurrentState <> SERVICE_STOP_PENDING then
-              Break;
-          end;
-          if Status.dwCurrentState = SERVICE_STOP_PENDING then
-            Log('{#MyHostServiceName} remained STOP_PENDING after 5s wait; attempting StartService anyway.');
-        end;
-      end;
-
-      Log('Restarting {#MyHostServiceName} after upgrade...');
-      if not StartService(Svc, 0, 0) then
-      begin
-        LastErr := DLLGetLastError;
-        if LastErr <> ERROR_SERVICE_ALREADY_RUNNING then
-          Log(Format('StartService for {#MyHostServiceName} failed (err=%d)', [LastErr]));
-      end;
     finally
       CloseServiceHandle(Svc);
     end;
@@ -690,17 +644,18 @@ begin
   end;
 end;
 
-// 安装主生命周期钩子：安装前停服并清理旧版每用户安装，安装完成后按需恢复宿主服务。
+// 安装主生命周期钩子：安装前记录是否为已有系统级安装、停服并清理旧版每用户安装；
+// 服务启动统一收敛在 [Run] 阶段执行 `nndesk-host.exe --install-service`，避免重复启动竞态。
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
   begin
-    StopHostServiceIfRunning(WasHostServiceRunning);
+    HadMachineInstallBefore := RegKeyExists(HKEY_LOCAL_MACHINE, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppIdRaw}_is1');
+    if not ShouldSkipHostService() then
+      StopHostServiceIfRunning(WasHostServiceRunning)
+    else
+      WasHostServiceRunning := False;
     CleanupLegacyPerUserInstall();
-  end
-  else if CurStep = ssPostInstall then
-  begin
-    StartHostServiceIfNeeded();
   end;
 end;
 
@@ -714,7 +669,8 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
-    StopHostServiceIfRunning(DummyWasRunning);
+    if not ShouldSkipHostService() then
+      StopHostServiceIfRunning(DummyWasRunning);
 
     HostExe := ExpandConstant('{app}\{#MyHostExeName}');
     if (not ShouldSkipDriverSetup()) and FileExists(HostExe) then
@@ -728,7 +684,7 @@ begin
       end;
     end;
 
-    if FileExists(HostExe) and HostServiceExists() then
+    if (not ShouldSkipHostService()) and FileExists(HostExe) and HostServiceExists() then
     begin
       Log('Invoking nndesk-host.exe --uninstall-service to remove {#MyHostServiceName} from SCM...');
       ResultCode := -1;

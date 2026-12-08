@@ -57,7 +57,7 @@ use nndesk_media::{
 use nndesk_transport::{
     EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
 };
-use nndesk_ui::PeripheralDriverSnapshot;
+use nndesk_ui::{HostServiceStatusSnapshot, PeripheralDriverSnapshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -135,6 +135,7 @@ pub struct DesktopRuntime {
     pub(super) cached_settings: Arc<Mutex<AppSettings>>,
     pub(crate) cached_driver_report: Mutex<Option<DriverHealthReport>>,
     pub(crate) cached_peripheral_drivers: Mutex<PeripheralDriverSnapshot>,
+    pub(crate) cached_host_service_status: Mutex<HostServiceStatusSnapshot>,
     pub(crate) cached_devices: RwLock<Vec<Device>>,
     pub(crate) devices_refreshed_at: Mutex<Instant>,
     pub(crate) port_forward_owners: Mutex<HashMap<Uuid, DeviceId>>,
@@ -572,6 +573,12 @@ impl DesktopRuntime {
         );
         update_manager.run_startup_maintenance(!loopback_only);
 
+        let initial_host_service_status = if isolated_env {
+            HostServiceStatusSnapshot::default()
+        } else {
+            crate::ui_bridge::probe_host_service_snapshot(service_host.is_some())
+        };
+
         let rt = Arc::new(Self {
             layout,
             runtime_handle,
@@ -609,6 +616,7 @@ impl DesktopRuntime {
             cached_settings,
             cached_driver_report: Mutex::new(initial_driver_report),
             cached_peripheral_drivers: Mutex::new(initial_peripheral_drivers),
+            cached_host_service_status: Mutex::new(initial_host_service_status),
             cached_devices: RwLock::new(Vec::new()),
             devices_refreshed_at: Mutex::new(Instant::now()),
             port_forward_owners: Mutex::new(pf_owners),

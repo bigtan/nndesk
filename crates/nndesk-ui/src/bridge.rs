@@ -32,9 +32,9 @@ pub use memory::InMemoryUiBridge;
 pub use session::{AudioDeviceItem, SessionCommandBridge};
 pub use types::{
     AccountSessionSnapshot, AssistAuthMode, DriverChoiceOption, DriverReadiness,
-    FsDirectoryListing, IncomingControllerSession, LocalNodeStatus, PeripheralDriverSnapshot,
-    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, SystemControlAck,
-    TransferProgressItem, UiExtraPreferences, VirtualAudioDriverSummary,
+    FsDirectoryListing, HostServiceStatusSnapshot, IncomingControllerSession, LocalNodeStatus,
+    PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
+    SystemControlAck, TransferProgressItem, UiExtraPreferences, VirtualAudioDriverSummary,
     VirtualDisplayDriverSummary,
 };
 
@@ -517,5 +517,20 @@ pub trait UiAppBridge: Send + Sync {
     /// 清除已完成/已取消/已失败的历史传输记录。
     fn clear_finished_transfers(&self) -> Result<(), String> {
         Ok(())
+    }
+
+    /// 读取本机 Windows 后台系统服务运行态快照（0ms 纯内存读取；非 Windows 返回 `supported = false`）。
+    fn host_service_status(&self) -> HostServiceStatusSnapshot {
+        HostServiceStatusSnapshot::default()
+    }
+
+    /// 触发受控 UAC 提权安装并启动 Windows 后台系统服务（完成后自动切换为服务委派模式）。
+    fn enable_host_service(&self) -> Result<String, String> {
+        Err("当前平台暂不支持 Windows 后台系统服务".to_owned())
+    }
+
+    /// 触发受控 UAC 提权停用并卸载 Windows 后台系统服务（完成后自动切回普通单进程模式）。
+    fn disable_host_service(&self) -> Result<String, String> {
+        Err("当前平台暂不支持 Windows 后台系统服务".to_owned())
     }
 }

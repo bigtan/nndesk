@@ -262,3 +262,16 @@ pub struct PeripheralDriverSnapshot {
     pub busy_action: Option<String>,
     pub last_error: Option<String>,
 }
+
+/// Windows 后台系统服务（`NNDeskHostService`）运行态只读快照，供「设置 → 常规」极简单行控件渲染。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HostServiceStatusSnapshot {
+    /// 当前平台是否支持后台系统服务管理（仅 Windows 为 `true`，macOS/Linux 自动隐藏该行）。
+    pub supported: bool,
+    /// Windows SCM 中是否已注册 `NNDeskHostService`。
+    pub installed: bool,
+    /// Windows SCM 中服务当前是否处于运行或启动中态。
+    pub running: bool,
+    /// 当前桌面实例是否已成功进入后台系统服务委派模式。
+    pub delegated_active: bool,
+}

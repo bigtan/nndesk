@@ -17,6 +17,8 @@ mod files_ports;
 mod incoming;
 #[path = "ui_bridge_ports.rs"]
 mod ports;
+#[path = "ui_bridge_service.rs"]
+mod service;
 
 use std::{
     future::Future,
@@ -34,10 +36,12 @@ use nndesk_application::{
 };
 use nndesk_domain::{Device, DeviceId, QuickLaunchApp, QuickLaunchPreset, SessionId, TransferId};
 use nndesk_ui::{
-    AccountSessionSnapshot, FsDirectoryListing, IncomingControllerSession, LocalNodeStatus,
-    PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
-    TransferProgressItem, UiAppBridge, UiExtraPreferences, UpdateStatusSnapshot,
+    AccountSessionSnapshot, FsDirectoryListing, HostServiceStatusSnapshot,
+    IncomingControllerSession, LocalNodeStatus, PeripheralDriverSnapshot, PortForwardRuleView,
+    ServerProbeResult, SessionLaunchRequest, TransferProgressItem, UiAppBridge, UiExtraPreferences,
+    UpdateStatusSnapshot,
 };
+pub use service::{map_host_service_state_to_snapshot, probe_host_service_snapshot};
 use uuid::Uuid;
 
 use crate::{
@@ -511,5 +515,17 @@ impl UiAppBridge for DesktopUiBridge {
 
     fn open_external_driver_url(&self, url: &str) -> Result<(), String> {
         self.open_external_driver_url_impl(url)
+    }
+
+    fn host_service_status(&self) -> HostServiceStatusSnapshot {
+        self.host_service_status_impl()
+    }
+
+    fn enable_host_service(&self) -> Result<String, String> {
+        self.enable_host_service_impl()
+    }
+
+    fn disable_host_service(&self) -> Result<String, String> {
+        self.disable_host_service_impl()
     }
 }

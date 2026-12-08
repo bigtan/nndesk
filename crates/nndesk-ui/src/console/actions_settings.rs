@@ -153,6 +153,51 @@ impl MainConsoleView {
         .detach();
     }
 
+    /// 在后台线程执行启用或停用 Windows 后台系统服务（受控 UAC 提权，避免阻塞 GPUI 渲染线程）。
+    pub(crate) fn toggle_host_service_async(
+        &mut self,
+        enable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.host_service_busy.is_some() {
+            return;
+        }
+        self.host_service_busy = Some(enable);
+        cx.notify();
+
+        let bridge = Arc::clone(&self.bridge);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if enable {
+                        bridge.enable_host_service()
+                    } else {
+                        bridge.disable_host_service()
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.host_service_busy = None;
+                view.host_service_status = view.bridge.host_service_status();
+                match result {
+                    Ok(msg) => {
+                        view.settings_save_error = None;
+                        view.settings_status_note = Some(msg.clone());
+                        view.show_notice(NoticeKind::Success, msg, cx);
+                    }
+                    Err(err) => {
+                        view.settings_save_error = Some(err.clone());
+                        view.show_notice(NoticeKind::Error, err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// 打开修改本机名称弹层，预填当前本机设备名并全选以便直接键入替换。
     pub(crate) fn open_rename_local_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let initial = self.settings_draft.device_name.clone();

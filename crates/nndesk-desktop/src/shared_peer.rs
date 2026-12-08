@@ -160,7 +160,7 @@ pub fn is_access_denied_or_uac_reason(reason: &str) -> bool {
 pub fn format_media_start_failure(err: &AppError) -> String {
     let raw = err.to_string();
     if is_access_denied_or_uac_reason(&raw) {
-        "被控端屏幕采集被系统拒绝访问（0x80070005）：远端可能正处于 UAC 提权界面、锁屏安全桌面或非交互会话，请切换至交互桌面或启用系统服务模式".to_owned()
+        "被控端屏幕采集被系统拒绝访问（0x80070005）：远端可能正处于息屏锁屏或 UAC 安全桌面，请在被控端「设置 → 常规」启用「后台系统服务」后重试".to_owned()
     } else {
         format!("被控端媒体管线启动失败：{raw}")
     }
