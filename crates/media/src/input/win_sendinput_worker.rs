@@ -37,16 +37,21 @@ use windows::Win32::UI::{
     },
 };
 
-use crate::input::{DesktopRect, NNDESK_INJECTED_EXTRA_INFO, VirtualDesktopBounds};
+pub(crate) use crate::input::win_desktop_attach::sync_current_thread_to_input_desktop_with_name;
+pub use crate::input::win_desktop_attach::{
+    DF_ALLOWOTHERACCOUNTHOOK_FLAG, GENERIC_ALL_DESKTOP_ACCESS, sync_current_thread_to_input_desktop,
+};
+use crate::input::{
+    DesktopRect, NNDESK_INJECTED_EXTRA_INFO, VirtualDesktopBounds,
+    win_desktop_attach::ThreadDesktopAttachment,
+};
 
 /// 专用零窗口输入注入 OS 线程标准名称。
 pub const WIN_INPUT_WORKER_THREAD_NAME: &str = "nndesk-win-input";
 /// 专用线程主动跟随当前活动输入桌面的节流间隔（200ms），兼顾切桌面响应速度与 240Hz 鼠标微秒级低开销。
 pub const INPUT_DESKTOP_SYNC_INTERVAL: Duration = Duration::from_millis(200);
-/// Win32 `DF_ALLOWOTHERACCOUNTHOOK`（`0x0001`），对齐 Sunshine `syncThreadDesktop` 打开输入桌面标志。
-pub const DF_ALLOWOTHERACCOUNTHOOK_FLAG: u32 = 0x0001;
-/// Win32 `GENERIC_ALL`（`0x1000_0000`）桌面访问掩码。
-pub const GENERIC_ALL_DESKTOP_ACCESS: u32 = 0x1000_0000;
+/// `OpenInputDesktop` 连续失败时（如非 SYSTEM 进程面对 UAC 安全桌面）的短冷却窗口（50ms），避免 240Hz 鼠标触发无效系统调用风暴。
+const INPUT_DESKTOP_SYNC_FAIL_COOLDOWN: Duration = Duration::from_millis(50);
 /// 专用输入线程同步有界通道容量，提供确定性背压并杜绝无界内存增长。
 const WORKER_CHANNEL_CAPACITY: usize = 64;
 
@@ -54,11 +59,12 @@ const WORKER_CHANNEL_CAPACITY: usize = 64;
 pub(crate) const UIPI_PERMISSION_DENIED_MSG: &str =
     "SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面、系统截屏覆盖层或管理员提权窗口）";
 
-/// 专用输入线程桌面同步节流状态机：跟踪上次同步时间戳，支持纯确定性时间推进测试。
+/// 专用输入线程桌面同步节流状态机：跟踪上次同步及失败冷却时间戳，支持纯确定性时间推进测试。
 #[derive(Clone, Debug)]
 pub struct DesktopSyncThrottle {
     interval: Duration,
     last_sync_at: Option<Instant>,
+    last_failed_sync_at: Option<Instant>,
 }
 
 impl Default for DesktopSyncThrottle {
@@ -73,6 +79,7 @@ impl DesktopSyncThrottle {
         Self {
             interval,
             last_sync_at: None,
+            last_failed_sync_at: None,
         }
     }
 
@@ -84,42 +91,87 @@ impl DesktopSyncThrottle {
         }
     }
 
+    /// 判断在 `SendInput == 0` 失败重试路径中是否允许立刻再次执行 `sync_desktop`：
+    /// 正常态允许无视 200ms 周期立刻重同步；若刚才 `OpenInputDesktop` 本身失败，则遵守 50ms 短冷却避免系统调用风暴。
+    fn should_retry_sync(&self, now: Instant) -> bool {
+        match self.last_failed_sync_at {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= INPUT_DESKTOP_SYNC_FAIL_COOLDOWN,
+        }
+    }
+
     /// 记录最近一次桌面同步尝试完成的时间戳。
     pub fn mark_synced(&mut self, now: Instant) {
         self.last_sync_at = Some(now);
+        self.last_failed_sync_at = None;
+    }
+
+    /// 记录桌面同步尝试时间戳及成败状态，用于控制失败短冷却。
+    fn mark_synced_result(&mut self, now: Instant, succeeded: bool) {
+        self.last_sync_at = Some(now);
+        self.last_failed_sync_at = if succeeded { None } else { Some(now) };
     }
 }
 
-/// 在专用输入线程上下文内执行单批输入事件的桌面跟随与失败重试闭环：
+/// 在专用输入线程上下文内执行多元素切片输入批次的桌面跟随、部分注入推进与失败重试闭环：
 /// 1. 若尚未同步或距上次同步已满节流窗口（200ms），先主动执行 `sync_desktop` 跟随最新活动输入桌面；
-/// 2. 执行 `send_fn` 下发输入批次，返回非零条数即成功；
-/// 3. 若 `send_fn` 返回 `0`（如节流窗口内刚切入 UAC / Winlogon 锁屏桌面），立即强制重同步一次并重试一次；
-/// 4. 重试仍返回 `0` 则返回 `AppError::PermissionDenied` 明确上报拦截。
+/// 2. 循环下发剩余切片 `&inputs[offset..]`，遇部分注入（`0 < sent < remaining`）只推进 `offset += sent`，
+///    绝不重复注入前缀，也绝不静默丢弃尾部修饰键抬起或 UTF-16 代理对；
+/// 3. 若某步返回 `0`，按失败冷却规则重同步桌面并仅重试剩余切片一次；仍返回 `0` 则返回 `AppError::PermissionDenied`。
+pub fn run_input_slice_with_desktop_follow<FSync, FSend>(
+    throttle: &mut DesktopSyncThrottle,
+    now: Instant,
+    total_len: usize,
+    mut sync_desktop: FSync,
+    mut send_from_offset: FSend,
+) -> Result<(), AppError>
+where
+    FSync: FnMut() -> bool,
+    FSend: FnMut(usize) -> u32,
+{
+    if total_len == 0 {
+        return Ok(());
+    }
+    if throttle.should_proactive_sync(now) {
+        let ok = sync_desktop();
+        throttle.mark_synced_result(now, ok);
+    }
+    let mut offset = 0usize;
+    while offset < total_len {
+        let remaining = total_len - offset;
+        let sent = (send_from_offset(offset) as usize).min(remaining);
+        if sent > 0 {
+            offset += sent;
+            continue;
+        }
+        if throttle.should_retry_sync(now) {
+            let ok = sync_desktop();
+            throttle.mark_synced_result(now, ok);
+            let retry_sent = (send_from_offset(offset) as usize).min(remaining);
+            if retry_sent > 0 {
+                offset += retry_sent;
+                continue;
+            }
+        }
+        return Err(AppError::PermissionDenied(
+            UIPI_PERMISSION_DENIED_MSG.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// 单元素/整体输入批次便捷封装，委托至 `run_input_slice_with_desktop_follow` 复用统一桌面跟随与重试策略。
 pub fn run_input_batch_with_desktop_follow<FSync, FSend>(
     throttle: &mut DesktopSyncThrottle,
     now: Instant,
-    mut sync_desktop: FSync,
+    sync_desktop: FSync,
     mut send_fn: FSend,
 ) -> Result<(), AppError>
 where
     FSync: FnMut() -> bool,
     FSend: FnMut() -> u32,
 {
-    if throttle.should_proactive_sync(now) {
-        let _ = sync_desktop();
-        throttle.mark_synced(now);
-    }
-    if send_fn() > 0 {
-        return Ok(());
-    }
-    let _ = sync_desktop();
-    throttle.mark_synced(now);
-    if send_fn() > 0 {
-        return Ok(());
-    }
-    Err(AppError::PermissionDenied(
-        UIPI_PERMISSION_DENIED_MSG.to_owned(),
-    ))
+    run_input_slice_with_desktop_follow(throttle, now, 1, sync_desktop, |_| send_fn())
 }
 
 /// 构造单个写入 `NNDESK_INJECTED_EXTRA_INFO` 自注入标识的 Win32 键盘 `INPUT` 结构。
@@ -263,28 +315,6 @@ pub(crate) fn query_virtual_desktop_bounds() -> VirtualDesktopBounds {
     }
 }
 
-/// 将当前纯净零窗口 OS 线程绑定至活动输入桌面（`OpenInputDesktop` + `SetThreadDesktop`）：
-/// 严格传入 `DF_ALLOWOTHERACCOUNTHOOK (0x0001)` 与 `GENERIC_ALL (0x1000_0000)`，句柄用完立即 `CloseDesktop` 零泄漏。
-pub fn sync_current_thread_to_input_desktop() -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
-        fn SetThreadDesktop(h_desktop: isize) -> i32;
-        fn CloseDesktop(h_desktop: isize) -> i32;
-    }
-
-    // SAFETY: 打开当前活动输入桌面句柄并在 `SetThreadDesktop` 后立即配对 `CloseDesktop`，绝不泄漏内核桌面对象。
-    unsafe {
-        let hdesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK_FLAG, 0, GENERIC_ALL_DESKTOP_ACCESS);
-        if hdesk == 0 {
-            return false;
-        }
-        let attached = SetThreadDesktop(hdesk) != 0;
-        let _ = CloseDesktop(hdesk);
-        attached
-    }
-}
-
 /// 专用输入线程运行时身份快照（供外置回归测试无副作用核验零窗口线程隔离与桌面附着能力）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkerThreadProbe {
@@ -392,25 +422,33 @@ impl Drop for WinSendInputWorker {
 /// 纯净零窗口输入线程主循环：绝不创建任何 `HWND`、消息泵或 COM 上下文，仅执行桌面同步与 `SendInput`。
 fn win_input_worker_loop(rx: Receiver<WorkerCommand>) {
     let mut throttle = DesktopSyncThrottle::default();
+    let mut desktop_attachment = ThreadDesktopAttachment::capture_current();
     while let Ok(cmd) = rx.recv() {
         match cmd {
             WorkerCommand::Dispatch { inputs, reply_tx } => {
                 let now = Instant::now();
-                let res = run_input_batch_with_desktop_follow(
+                let res = run_input_slice_with_desktop_follow(
                     &mut throttle,
                     now,
-                    sync_current_thread_to_input_desktop,
+                    inputs.len(),
                     || {
-                        // SAFETY: `inputs` 为非空连续有效切片，`cbSize` 严格等于 `size_of::<INPUT>()`。
-                        unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) }
+                        desktop_attachment
+                            .sync_with_flags(DF_ALLOWOTHERACCOUNTHOOK_FLAG)
+                            .0
+                    },
+                    |offset| {
+                        // SAFETY: `offset < inputs.len()` 由循环不变量保证，`&inputs[offset..]` 非空且 `cbSize` 严格匹配。
+                        unsafe { SendInput(&inputs[offset..], size_of::<INPUT>() as i32) }
                     },
                 );
                 let _ = reply_tx.send(res);
             }
             WorkerCommand::Probe { reply_tx } => {
                 let cur = thread::current();
-                let sync_ok = sync_current_thread_to_input_desktop();
-                throttle.mark_synced(Instant::now());
+                let sync_ok = desktop_attachment
+                    .sync_with_flags(DF_ALLOWOTHERACCOUNTHOOK_FLAG)
+                    .0;
+                throttle.mark_synced_result(Instant::now(), sync_ok);
                 let _ = reply_tx.send(WorkerThreadProbe {
                     thread_id: cur.id(),
                     thread_name: cur.name().map(str::to_owned),

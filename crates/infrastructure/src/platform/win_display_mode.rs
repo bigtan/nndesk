@@ -51,13 +51,18 @@ pub fn requires_virtual_display_fallback(err: &InfraError) -> bool {
     )
 }
 
-/// 按目标分辨率像素密度计算默认推荐的系统 DPI 缩放比例（如 `3840x2160 -> 150%`，`2560x1440 -> 100%`）。
+/// 按目标分辨率像素密度计算默认推荐的系统 DPI 缩放比例（按长短边对称判断，横屏 `3840x2160` 与竖屏 `2160x3840` 均推荐 `150%`，竖屏 2K `1440x2560` 保持 `100%`）。
 pub const fn recommended_dpi_for_resolution(width: u32, height: u32) -> u16 {
-    if width >= 5120 && height >= 2880 {
+    let (long_edge, short_edge) = if width >= height {
+        (width, height)
+    } else {
+        (height, width)
+    };
+    if long_edge >= 5120 && short_edge >= 2880 {
         200
-    } else if width >= 3840 || height >= 2160 {
+    } else if long_edge >= 3840 && short_edge >= 2160 {
         150
-    } else if width >= 2880 && height >= 1800 {
+    } else if long_edge >= 2880 && short_edge >= 1800 {
         125
     } else {
         100
@@ -156,7 +161,8 @@ pub fn filter_and_sort_display_modes(
     let mut seen = BTreeSet::new();
     let mut modes = Vec::new();
     for item in candidates {
-        if item.width < MIN_EXPOSED_DISPLAY_WIDTH || item.height < MIN_EXPOSED_DISPLAY_HEIGHT {
+        let (long_edge, short_edge) = (item.width.max(item.height), item.width.min(item.height));
+        if long_edge < MIN_EXPOSED_DISPLAY_WIDTH || short_edge < MIN_EXPOSED_DISPLAY_HEIGHT {
             continue;
         }
         let key = (item.width, item.height, item.refresh_hz);

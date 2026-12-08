@@ -11,6 +11,8 @@ pub mod linux_xtest;
 pub mod mac_cgevent;
 pub mod stub;
 #[cfg(windows)]
+pub(crate) mod win_desktop_attach;
+#[cfg(windows)]
 pub mod win_sendinput;
 #[cfg(windows)]
 pub mod win_sendinput_worker;

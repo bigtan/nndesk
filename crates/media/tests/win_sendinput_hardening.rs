@@ -33,7 +33,8 @@ mod windows_hardening_tests {
             WIN_INPUT_WORKER_THREAD_NAME, WinKeyAction, WinProcessPrivilege, WinSendInputInjector,
             WinSendInputWorker, build_keyboard_input, build_mouse_input, check_dual_uipi_targets,
             is_dual_uipi_blocked, plan_unicode_text_inputs, resolve_win_key,
-            run_input_batch_with_desktop_follow, scancode_to_virtual_key, win_key_action_to_input,
+            run_input_batch_with_desktop_follow, run_input_slice_with_desktop_follow,
+            scancode_to_virtual_key, win_key_action_to_input,
         },
     };
     use nndesk_protocol::hid::usage;
@@ -473,5 +474,136 @@ mod windows_hardening_tests {
             );
         }
         assert_eq!(sys_calls.get(), 0);
+    }
+
+    /// 验证部分 `SendInput` 注入严格推进剩余切片偏移、绝不重复发前缀也不静默丢失尾部抬起事件，且失败同步遵守 50ms 冷却防风暴。
+    #[test]
+    fn partial_sendinput_advances_offset_without_dropping_tail_and_throttles_failed_sync() {
+        let mut throttle = DesktopSyncThrottle::default();
+        let t0 = Instant::now();
+        let mut seen_offsets = Vec::new();
+        let mut step = 0usize;
+        let mut sync_calls = 0usize;
+
+        // 模拟 6 元素批次（如修饰键抬起或代理对序列）：第 1 步送出 2 项 -> 第 2 步遇切桌面返回 0 -> 重同步后送出 3 项 -> 第 3 步送出最后 1 项。
+        let res = run_input_slice_with_desktop_follow(
+            &mut throttle,
+            t0,
+            6,
+            || {
+                sync_calls += 1;
+                true
+            },
+            |offset| {
+                seen_offsets.push(offset);
+                step += 1;
+                match step {
+                    1 => 2,
+                    2 => 0,
+                    3 => 3,
+                    4 => 1,
+                    _ => unreachable!("6 元素送完后不应再次调用 SendInput"),
+                }
+            },
+        );
+        assert!(res.is_ok(), "部分注入补齐剩余切片后应返回 Ok");
+        assert_eq!(seen_offsets, vec![0, 2, 2, 5]);
+        assert_eq!(sync_calls, 2, "首帧主动同步 + 遇 0 立即重同步各 1 次");
+
+        // 若尾段重同步后仍持续返回 0，必须明确返回 PermissionDenied，绝不能误判成功吞掉尾段。
+        let mut tail_throttle = DesktopSyncThrottle::default();
+        let mut tail_step = 0usize;
+        let denied = run_input_slice_with_desktop_follow(
+            &mut tail_throttle,
+            t0,
+            4,
+            || true,
+            |offset| {
+                tail_step += 1;
+                if tail_step == 1 {
+                    assert_eq!(offset, 0);
+                    1
+                } else {
+                    assert_eq!(offset, 1);
+                    0
+                }
+            },
+        );
+        assert!(matches!(denied, Err(AppError::PermissionDenied(_))));
+
+        // 当 `OpenInputDesktop` 本身失败（如非 SYSTEM 面对 UAC 安全桌面）时，50ms 内高频鼠标事件不得重复触发 `sync_desktop`。
+        let mut fail_throttle = DesktopSyncThrottle::default();
+        let mut fail_syncs = 0usize;
+        let _ = run_input_slice_with_desktop_follow(
+            &mut fail_throttle,
+            t0,
+            1,
+            || {
+                fail_syncs += 1;
+                false
+            },
+            |_| 0,
+        );
+        assert_eq!(
+            fail_syncs, 1,
+            "首次主动同步已失败，同毫秒重试不得再刷一次 OpenInputDesktop"
+        );
+
+        let _ = run_input_slice_with_desktop_follow(
+            &mut fail_throttle,
+            t0 + Duration::from_millis(10),
+            1,
+            || {
+                fail_syncs += 1;
+                false
+            },
+            |_| 0,
+        );
+        assert_eq!(
+            fail_syncs, 1,
+            "50ms 失败冷却窗口内应跳过重复 OpenInputDesktop"
+        );
+
+        let _ = run_input_slice_with_desktop_follow(
+            &mut fail_throttle,
+            t0 + Duration::from_millis(55),
+            1,
+            || {
+                fail_syncs += 1;
+                false
+            },
+            |_| 0,
+        );
+        assert_eq!(fail_syncs, 2, "满 50ms 冷却后恢复探测桌面退出 UAC");
+    }
+
+    /// 真机验证专用输入线程高频重复执行 `probe_worker_thread`（含输入桌面同步）时内核句柄数保持平稳，绝不泄漏 `HDESK`。
+    #[test]
+    fn repeated_worker_desktop_sync_does_not_leak_kernel_handles() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn GetProcessHandleCount(h_process: isize, pdw_handle_count: *mut u32) -> i32;
+        }
+        let query_handles = || -> u32 {
+            let mut count = 0u32;
+            // SAFETY: 查询当前进程内核句柄总数，纯只读诊断 API。
+            let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+            assert_ne!(ok, 0);
+            count
+        };
+
+        let worker = WinSendInputWorker::new();
+        let _ = worker.probe_worker_thread().expect("预热专用输入线程");
+        let before = query_handles();
+        for _ in 0..80 {
+            let probe = worker.probe_worker_thread().expect("重复探测输入桌面");
+            assert!(probe.desktop_sync_attempted_ok);
+        }
+        let after = query_handles();
+        assert!(
+            after <= before + 8,
+            "重复 80 次桌面同步后句柄不应线性泄漏（before={before}, after={after}）"
+        );
     }
 }

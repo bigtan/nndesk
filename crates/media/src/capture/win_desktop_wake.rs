@@ -83,57 +83,15 @@ pub fn should_trigger_wake_pulse(
     }
 }
 
-/// 尝试将当前 OS 线程附着至活动输入桌面（`OpenInputDesktop` + `SetThreadDesktop`），返回桌面名（仅用于诊断日志）。
+/// 尝试将当前 OS 线程安全附着至活动输入桌面并返回桌面名（复用线程局部 RAII 守卫杜绝 `CloseDesktop` `ERROR_BUSY` 泄漏）。
 #[cfg(windows)]
 pub fn sync_current_thread_to_input_desktop() -> Option<String> {
-    const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
-    const UOI_NAME: i32 = 2;
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
-        fn SetThreadDesktop(h_desktop: isize) -> i32;
-        fn GetUserObjectInformationW(
-            h_obj: isize,
-            n_index: i32,
-            pv_info: *mut core::ffi::c_void,
-            n_length: u32,
-            lpn_length_needed: *mut u32,
-        ) -> i32;
-        fn CloseDesktop(h_desktop: isize) -> i32;
+    let (attached, name) =
+        crate::input::win_sendinput_worker::sync_current_thread_to_input_desktop_with_name(0);
+    if !attached {
+        tracing::debug!("当前线程 SetThreadDesktop 未切换（可能已附着目标桌面或存在窗口句柄）");
     }
-
-    // SAFETY: 打开当前活动输入桌面，附着至调用线程后立即配对关闭句柄，绝不泄漏内核对象。
-    unsafe {
-        let hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
-        if hdesk == 0 {
-            return None;
-        }
-        let mut name_buf = [0u16; 128];
-        let mut needed = 0u32;
-        let got_name = GetUserObjectInformationW(
-            hdesk,
-            UOI_NAME,
-            name_buf.as_mut_ptr().cast(),
-            std::mem::size_of_val(&name_buf) as u32,
-            &mut needed,
-        );
-        let attached = SetThreadDesktop(hdesk) != 0;
-        let _ = CloseDesktop(hdesk);
-
-        if !attached {
-            tracing::debug!("当前线程 SetThreadDesktop 未切换（可能已附着目标桌面或存在窗口句柄）");
-        }
-        if got_name == 0 {
-            return None;
-        }
-        let end = name_buf
-            .iter()
-            .position(|&unit| unit == 0)
-            .unwrap_or(name_buf.len());
-        let name = String::from_utf16_lossy(&name_buf[..end]);
-        (!name.trim().is_empty()).then_some(name)
-    }
+    name
 }
 
 /// 非 Windows 平台无需 Win32 线程桌面切换。
@@ -175,7 +133,7 @@ pub fn wake_windows_display() -> bool {
                 mouseData: 0,
                 dwFlags: MOUSEEVENTF_MOVE,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: crate::input::NNDESK_INJECTED_EXTRA_INFO,
             },
         },
     }];

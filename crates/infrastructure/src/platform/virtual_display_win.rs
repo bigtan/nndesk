@@ -197,10 +197,17 @@ pub(crate) fn enumerate_supported_modes(
         if !ok.as_bool() {
             break;
         }
-        if dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0 {
+        if dm.dmPelsWidth == 0
+            || dm.dmPelsHeight == 0
+            || (dm.dmBitsPerPel > 0 && dm.dmBitsPerPel < 16)
+        {
             continue;
         }
-        let refresh_hz = u16::try_from(dm.dmDisplayFrequency).unwrap_or(60);
+        // Win32 中 `dmDisplayFrequency` 为 0 或 1 表示驱动硬件默认刷新率，归一化为 60Hz 避免菜单展示 `@0Hz`/`@1Hz` 或误入窗口自适应匹配。
+        let refresh_hz = match u16::try_from(dm.dmDisplayFrequency) {
+            Ok(hz) if hz > 1 => hz,
+            _ => 60,
+        };
         let candidate = DisplayModeCandidate {
             width: dm.dmPelsWidth,
             height: dm.dmPelsHeight,

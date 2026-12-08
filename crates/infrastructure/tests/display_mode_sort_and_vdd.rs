@@ -10,6 +10,7 @@ use nndesk_domain::{
 use nndesk_infrastructure::{
     DisplayAdapterInfo, DisplayModeCandidate, VirtualDisplayDriverKind, classify_virtual_driver,
     filter_and_sort_display_modes, probe_from_adapters, rank_usable_virtual_adapters,
+    recommended_dpi_for_resolution,
 };
 
 /// 根因回归：验证 `filter_and_sort_display_modes` 严格按 `width` 降序、同宽按 `height` 降序、
@@ -270,6 +271,42 @@ fn two_pass_dxgi_enumeration_aligns_software_iddcx_display_id_and_preserves_vm_f
         select_two_pass_dxgi_device_names(&vm_only_basic),
         vec!["\\\\.\\DISPLAY1".to_owned()]
     );
+}
+
+/// 验证竖屏旋转分辨率（`720x1280` / `1440x2560` / `2880x5120`）按长短边对称保留并给出准确 DPI 推荐值。
+#[test]
+fn portrait_display_modes_survive_filter_and_receive_symmetric_dpi_recommendations() {
+    let raw = vec![
+        DisplayModeCandidate {
+            width: 720,
+            height: 1280,
+            refresh_hz: 60,
+            bits_per_pel: 32,
+        },
+        DisplayModeCandidate {
+            width: 1440,
+            height: 2560,
+            refresh_hz: 144,
+            bits_per_pel: 32,
+        },
+        DisplayModeCandidate {
+            width: 480,
+            height: 640,
+            refresh_hz: 60,
+            bits_per_pel: 32,
+        },
+    ];
+    let sorted = filter_and_sort_display_modes(&raw);
+    let pairs: Vec<(u32, u32)> = sorted.iter().map(|m| (m.width, m.height)).collect();
+    assert_eq!(
+        pairs,
+        vec![(1440, 2560), (720, 1280)],
+        "竖屏 720x1280 与 1440x2560 应保留，低于 800x600 的 480x640 应被过滤"
+    );
+
+    assert_eq!(recommended_dpi_for_resolution(1440, 2560), 100);
+    assert_eq!(recommended_dpi_for_resolution(2160, 3840), 150);
+    assert_eq!(recommended_dpi_for_resolution(2880, 5120), 200);
 }
 
 /// Windows 真机只读冒烟验证：活跃主屏模式列表枚举成功，且结果严格满足宽度降序、同宽高度降序不变量。

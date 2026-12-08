@@ -289,3 +289,24 @@ fn active_monitor_filter_and_two_pass_dxgi_order_skip_inactive_ghosts_and_basic_
         vec!["\\\\.\\DISPLAY1".to_owned(), "\\\\.\\DISPLAY2".to_owned()]
     );
 }
+
+/// 验证物理便携副屏（含 `"Mobile Monitor"` 字样但非虚拟屏）绝不被误判，同时新版 `VDD by MTT` 与 `Root\Parsec\VDA` 精确命中。
+#[test]
+fn portable_physical_mobile_monitor_not_misclassified_and_new_vdd_signatures_recognized() {
+    assert_eq!(
+        classify_virtual_driver(
+            "ASUS ZenScreen Mobile Monitor",
+            "MONITOR\\AUS1560\\{4d36e96e}"
+        ),
+        None,
+        "USB-C 便携物理副屏包含 Mobile Monitor 时不得误判为虚拟屏"
+    );
+    assert_eq!(
+        classify_virtual_driver("VDD by MTT", "ROOT\\MTTVDD\\0000"),
+        Some(VirtualDisplayDriverKind::IddSampleOrMttVdd)
+    );
+    assert_eq!(
+        classify_virtual_driver("Generic Display", "Root\\Parsec\\VDA"),
+        Some(VirtualDisplayDriverKind::ParsecVdd)
+    );
+}

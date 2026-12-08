@@ -140,6 +140,7 @@ pub fn classify_virtual_driver(
     }
     if has_either("parsec virtual display")
         || has_either("parsecvda")
+        || hw_id.contains("parsec\\vda")
         || desc.contains("parsec vdd")
         || desc.contains("parsec idd")
         || hw_id.contains("parsec_vdd")
@@ -155,6 +156,7 @@ pub fn classify_virtual_driver(
     if has_either("iddsampledriver")
         || has_either("mttvdd")
         || has_either("mikethetech")
+        || desc.contains("vdd by mtt")
         || has_either("virtual display driver")
         || has_either("indirect display")
     {
@@ -163,7 +165,6 @@ pub fn classify_virtual_driver(
     if has_either("spacedesk")
         || has_either("amyuni")
         || has_either("usbmmidd")
-        || has_either("mobile monitor")
         || desc.contains("virtual display")
         || desc.contains("virtual monitor")
     {

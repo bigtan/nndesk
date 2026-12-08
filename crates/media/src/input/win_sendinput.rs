@@ -39,8 +39,8 @@ pub use crate::input::win_sendinput_worker::{
     DF_ALLOWOTHERACCOUNTHOOK_FLAG, DesktopSyncThrottle, GENERIC_ALL_DESKTOP_ACCESS,
     INPUT_DESKTOP_SYNC_INTERVAL, WIN_INPUT_WORKER_THREAD_NAME, WinSendInputWorker,
     WorkerThreadProbe, build_keyboard_input, build_mouse_input,
-    run_input_batch_with_desktop_follow, scancode_to_virtual_key,
-    sync_current_thread_to_input_desktop,
+    run_input_batch_with_desktop_follow, run_input_slice_with_desktop_follow,
+    scancode_to_virtual_key, sync_current_thread_to_input_desktop,
 };
 pub use uipi::{
     SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_LOW_RID, SECURITY_MANDATORY_MEDIUM_RID,
@@ -397,10 +397,11 @@ impl InputInjector for WinSendInputInjector {
                 let pressed = *state == KeyState::Pressed;
                 if pressed {
                     self.pressed_keys.insert(resolved);
+                    self.send_resolved_key(resolved, true)?;
                 } else {
+                    self.send_resolved_key(resolved, false)?;
                     self.pressed_keys.remove(&resolved);
                 }
-                self.send_resolved_key(resolved, pressed)?;
                 self.uipi_probe.check_foreground()
             }
             ReliableInputEvent::UnicodeText { text } => {
