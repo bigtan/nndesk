@@ -53,13 +53,13 @@ use media_ops::{
 
 use crate::{
     host_control_os::{
-        OS_CONTROL_OP_TIMEOUT, spawn_bounded_system_ack_op, spawn_list_display_modes_op,
-        spawn_list_installed_apps_op, spawn_privacy_mode_op, spawn_set_display_mode_op,
-        spawn_set_display_scale_op,
+        spawn_bounded_system_ack_op, spawn_list_display_modes_op, spawn_list_installed_apps_op,
+        spawn_privacy_mode_op, spawn_set_display_mode_op, spawn_set_display_scale_op,
     },
     host_pumps::subordinate::SubordinateDisplayMap,
     host_service::HostRuntimeDeps,
     shared_peer::now_unix_us,
+    viewer_pumps::LatestClipboardWriter,
 };
 
 /// Plane 0 控制流接收泵构造参数。
@@ -185,6 +185,11 @@ impl From<ControlRxArgs> for ControlRxContext {
 pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
     let ctx = Arc::new(ControlRxContext::from(args));
     tokio::spawn(async move {
+        let clip_writer = ctx.clipboard.clone().map(|clip| {
+            let writer = LatestClipboardWriter::default();
+            let handle = writer.spawn_worker(clip, ctx.cancel_ctrl.clone());
+            (writer, handle)
+        });
         let mut handled_closing = false;
         loop {
             let msg = tokio::select! {
@@ -209,7 +214,11 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             }
 
             let closing = matches!(msg, ControlMessage::SessionClosing { .. });
-            let is_input_msg = matches!(msg, ControlMessage::InputReliable(_));
+            let is_interactive_input_msg = matches!(
+                msg,
+                ControlMessage::InputReliable(ref ev)
+                    if !matches!(ev, nndesk_protocol::ReliableInputEvent::ReleaseAllModifiers)
+            );
             let handle_res = {
                 let mut inj = ctx
                     .injector_for_ctrl
@@ -220,7 +229,9 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             };
             match handle_res {
                 Ok(()) => {
-                    if is_input_msg && ctx.input_uipi_blocked.swap(false, Ordering::AcqRel) {
+                    if is_interactive_input_msg
+                        && ctx.input_uipi_blocked.swap(false, Ordering::AcqRel)
+                    {
                         enqueue_system_control_ack(
                             &ctx.peer_ctrl,
                             SystemControlKind::InputElevationRequired,
@@ -228,11 +239,15 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
                             None,
                         );
                     }
-                    dispatch_authorized_side_effects(&ctx, msg);
+                    dispatch_authorized_side_effects(
+                        &ctx,
+                        clip_writer.as_ref().map(|(w, _)| w),
+                        msg,
+                    );
                 }
                 Err(err) => {
                     debug!(session_id = %ctx.session_id, "处理控制消息被拒绝或失败：{err}");
-                    if is_input_msg
+                    if is_interactive_input_msg
                         && ctx.granted_mode == AccessMode::FullControl
                         && matches!(err, nndesk_application::AppError::PermissionDenied(_))
                         && !ctx.input_uipi_blocked.swap(true, Ordering::AcqRel)
@@ -257,6 +272,9 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
                 handled_closing = true;
                 break;
             }
+        }
+        if let Some((_, handle)) = clip_writer {
+            handle.abort();
         }
 
         cleanup_voice_state_on_disconnect(
@@ -343,7 +361,11 @@ pub(crate) async fn send_system_control_ack(
         .await;
 }
 
-fn dispatch_authorized_side_effects(ctx: &Arc<ControlRxContext>, msg: ControlMessage) {
+fn dispatch_authorized_side_effects(
+    ctx: &Arc<ControlRxContext>,
+    clip_writer: Option<&LatestClipboardWriter>,
+    msg: ControlMessage,
+) {
     match msg {
         ControlMessage::RequestIdr { display_id, .. } => {
             let hit_sub = ctx.subordinate_runners.request_idr_for(display_id);
@@ -431,10 +453,8 @@ fn dispatch_authorized_side_effects(ctx: &Arc<ControlRxContext>, msg: ControlMes
             if ctx.granted_mode == AccessMode::FullControl
                 && ctx.clipboard_sync.load(Ordering::Relaxed) =>
         {
-            if let Some(clip) = ctx.clipboard.clone() {
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(OS_CONTROL_OP_TIMEOUT, clip.write(&payload)).await;
-                });
+            if let Some(writer) = clip_writer {
+                writer.submit(payload);
             }
         }
         ControlMessage::PowerAction(action) if ctx.granted_mode == AccessMode::FullControl => {

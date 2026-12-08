@@ -75,6 +75,14 @@ impl VramEncoderBackend {
         }
     }
 
+    /// 连续编码异常或 GPU 设备重置后重建全新硬件编码会话（含 D3D11 上下文），恢复推流。
+    pub(crate) fn reset_session(&mut self) -> Result<(), AppError> {
+        match self {
+            Self::Mf(e) => e.reset_hardware_session(),
+            Self::NativeNvenc(e) => e.reset_hardware_session(),
+        }
+    }
+
     pub(crate) fn encode_d3d11_texture(
         &mut self,
         texture: &ID3D11Texture2D,

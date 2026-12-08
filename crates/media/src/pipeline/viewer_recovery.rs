@@ -27,6 +27,10 @@ const VIEWER_IDR_CALLBACK_COALESCE: Duration = Duration::from_millis(150);
 
 /// 尚未收到任何 IDR 参考帧时连续非关键帧返回 `Ok(None)` 触发即时 IDR 请求的门限（2 帧）。
 pub(crate) const ORPHAN_NONE_STREAK_THRESHOLD: u32 = 2;
+/// 连续收到有效非空视频包却始终返回 `Ok(None)`（零输出帧）触发静默卡死重建的包数门限。
+pub const DECODER_SILENT_STALL_PACKET_THRESHOLD: u32 = 12;
+/// 连续收到带 IDR 关键帧的有效包却仍返回 `Ok(None)` 触发静默卡死重建的关键帧门限。
+pub const DECODER_SILENT_STALL_IDR_THRESHOLD: u32 = 2;
 
 /// 解码侧零冻结 IDR 自愈追踪器：统一覆盖报错、入站丢包、孤立 P 帧 `Ok(None)`、`Flush` 空窗及 `500ms` 周期重试。
 #[derive(Default)]
@@ -133,6 +137,23 @@ pub(crate) fn publish_decoded_frame(
         if let Some(pool) = recycle_pool {
             pool.recycle(overwritten.data);
         }
+    }
+}
+
+/// 计算本次原地重建应尝试的硬件偏好序列：
+/// - 首次硬件解码器重建先保持硬件直通，快速自愈瞬态 TDR / DPB 错乱；
+/// - 若已连续原地重建过硬件解码器仍未产出任何有效帧，优先回退软件解码器避免在故障硬件 MFT 中死循环，
+///   若该编解码格式无软件实现（如 HEVC）再兜底重试硬件重建。
+pub(crate) fn rebuild_hardware_preference_order(
+    current_is_hardware: bool,
+    consecutive_hw_rebuilds: u32,
+) -> [bool; 2] {
+    if current_is_hardware && consecutive_hw_rebuilds >= 1 {
+        [false, true]
+    } else if current_is_hardware {
+        [true, false]
+    } else {
+        [false, false]
     }
 }
 

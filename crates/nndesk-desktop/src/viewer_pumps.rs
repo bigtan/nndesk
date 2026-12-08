@@ -29,6 +29,7 @@ use nndesk_protocol::{DatagramPacket, FrameFlags};
 use nndesk_transport::VideoRecvEvent;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use control::LatestClipboardWriter;
 pub use control::ViewerAudioCommand;
 use control::{ViewerControlRxArgs, spawn_viewer_audio_worker, spawn_viewer_control_rx};
 pub use telemetry::{FrameRecoveryDecision, ViewerFrameRecoveryGate, resolve_measured_rtt_ms};

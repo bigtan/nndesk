@@ -12,20 +12,23 @@ use std::{
 
 use nndesk_application::{
     ControlMessage, StreamNegotiation,
-    ports::{system::HostPowerControlPort, transport::PeerTransport},
+    ports::{
+        system::{ClipboardPort, HostPowerControlPort},
+        transport::PeerTransport,
+    },
 };
 use nndesk_domain::{AccessMode, ChromaSubsampling, ColorDepth, PrivacyScreenMode, VideoCodecKind};
 use nndesk_infrastructure::SystemClipboardPort;
-use nndesk_protocol::SystemControlKind;
+use nndesk_protocol::{ClipboardPayload, SystemControlKind};
 use nndesk_transport::IrohPeerTransport;
-use tokio::task::JoinHandle;
+use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::{ControlContext, enqueue_system_control_ack};
 use crate::session_control_os::{
-    spawn_attach_virtual_display_op, spawn_detach_virtual_display_op, spawn_restore_displays_op,
-    spawn_virtual_display_op,
+    OS_CONTROL_OP_TIMEOUT, spawn_attach_virtual_display_op, spawn_detach_virtual_display_op,
+    spawn_restore_displays_op, spawn_virtual_display_op,
 };
 
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -206,6 +209,57 @@ pub(crate) fn spawn_clipboard_tx_task(
             }
         }
     })
+}
+
+/// 无头被控端单槽最新优先异步剪贴板写入器：
+/// - 串行落盘最新剪贴板载荷，避免突发更新乱序与无界 `tokio::spawn`；
+/// - 绑定会话 `cancel` 与单次写入超时，会话断开后绝不写入残留远端数据。
+#[derive(Clone, Default)]
+pub(crate) struct HostLatestClipboardWriter {
+    latest: Arc<Mutex<Option<ClipboardPayload>>>,
+    notify: Arc<Notify>,
+}
+
+impl HostLatestClipboardWriter {
+    /// 非阻塞提交最新主控端剪贴板载荷（覆盖尚未写入的陈旧值）。
+    pub(crate) fn submit(&self, payload: ClipboardPayload) {
+        *self.latest.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload);
+        self.notify.notify_one();
+    }
+
+    /// 启动唯一受 `cancel` 约束的有界串行剪贴板写入协程。
+    pub(crate) fn spawn_worker(
+        &self,
+        clip: Arc<SystemClipboardPort>,
+        cancel: CancellationToken,
+    ) -> JoinHandle<()> {
+        let latest = Arc::clone(&self.latest);
+        let notify = Arc::clone(&self.notify);
+        tokio::spawn(async move {
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let payload = latest.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let Some(payload) = payload else {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = notified => continue,
+                    }
+                };
+                if cancel.is_cancelled() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::timeout(OS_CONTROL_OP_TIMEOUT, clip.write(&payload)) => {}
+                }
+            }
+        })
+    }
 }
 
 /// 按本会话原子脏标记在阻塞线程池中有界恢复宿主机安全交互态。

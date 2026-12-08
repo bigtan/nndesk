@@ -134,6 +134,9 @@ struct StillFrameCache {
     display_id: u16,
 }
 
+/// 连续 VRAM 硬件编码失败达到阈值后自动重建全新 D3D11/编码器会话，避免 GPU TDR 或 MFT 假死导致画面永久停帧。
+const VRAM_ENCODE_REBUILD_ERROR_THRESHOLD: u32 = 3;
+
 struct VramLoopState {
     capturer: DxgiScreenCapturer,
     encoder: VramEncoderBackend,
@@ -149,6 +152,7 @@ struct VramLoopState {
     still_pacing: StillPacingTracker,
     pending_idr_reencode: bool,
     idr_reencode_non_keyframe_attempts: u8,
+    consecutive_encode_errors: u32,
 }
 
 impl VramLoopState {
@@ -176,6 +180,7 @@ impl VramLoopState {
 
         match encode_res {
             Ok(meta) if !self.encoded_scratch.is_empty() => {
+                self.consecutive_encode_errors = 0;
                 let outcome = dispatch_encoded_packet(
                     &mut self.frame_seq,
                     &mut self.pending_idr_reencode,
@@ -205,11 +210,38 @@ impl VramLoopState {
             }
             Ok(_) => (false, device_changed),
             Err(err) => {
-                warn!("VRAM 零拷贝单帧编码失败：{err}");
+                self.consecutive_encode_errors = self.consecutive_encode_errors.saturating_add(1);
+                warn!(
+                    consecutive_errors = self.consecutive_encode_errors,
+                    "VRAM 零拷贝单帧编码失败：{err}"
+                );
+                let mut rebuilt_device_changed = device_changed;
+                if self.consecutive_encode_errors >= VRAM_ENCODE_REBUILD_ERROR_THRESHOLD {
+                    let before_reset_dev = device_raw_addr(self.encoder.d3d11_device());
+                    match self.encoder.reset_session() {
+                        Ok(()) => {
+                            self.consecutive_encode_errors = 0;
+                            let reset_changed =
+                                device_raw_addr(self.encoder.d3d11_device()) != before_reset_dev;
+                            sync_capturer_device_if_changed(
+                                &mut self.capturer,
+                                &self.encoder,
+                                before_reset_dev,
+                            );
+                            rebuilt_device_changed |= reset_changed;
+                            self.clear_still_cache();
+                            warn!("连续 VRAM 编码失败达阈值，已原地重建全新硬件编码会话");
+                        }
+                        Err(reset_err) => {
+                            self.consecutive_encode_errors = 0;
+                            warn!("原地重建 VRAM 硬件编码会话失败，保持重试：{reset_err}");
+                        }
+                    }
+                }
                 self.encoder.request_keyframe();
                 self.pending_idr_reencode = true;
                 self.idr_reencode_non_keyframe_attempts = 0;
-                (false, device_changed)
+                (false, rebuilt_device_changed)
             }
         }
     }
@@ -374,6 +406,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         still_pacing: StillPacingTracker::new(ctx.config.keepalive_interval, Instant::now()),
         pending_idr_reencode: false,
         idr_reencode_non_keyframe_attempts: 0,
+        consecutive_encode_errors: 0,
     };
 
     while !ctx.stop_flag.load(Ordering::Acquire) {

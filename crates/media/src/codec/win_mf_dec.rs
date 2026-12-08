@@ -240,14 +240,11 @@ impl MfHardwareDecoder {
                     break;
                 }
             }
-            if self.events.need_input > 0 {
-                self.events.need_input -= 1;
-            }
         }
 
-        // SAFETY: 将编码包样本递交至解码器输入流 0。
+        // SAFETY: 将编码包样本递交至解码器输入流 0；仅在成功接收后扣减异步 `need_input` 令牌防止计数漂移。
         let res = unsafe { self.transform.ProcessInput(0, &sample, 0) };
-        match res {
+        let accepted = match res {
             Ok(()) => Ok(()),
             Err(err) if err.code() == MF_E_NOTACCEPTING => {
                 let _ = self.poll_decoded_sample()?;
@@ -257,7 +254,11 @@ impl MfHardwareDecoder {
             Err(err) => Err(AppError::Media(format!(
                 "MF 解码器 ProcessInput 失败：{err}"
             ))),
+        };
+        if accepted.is_ok() && self.events.is_async() {
+            self.events.need_input = self.events.need_input.saturating_sub(1);
         }
+        accepted
     }
 
     /// 拉取一个已解码样本，自动处理 `MF_E_TRANSFORM_STREAM_CHANGE` 输出重协商，异步事件等待严格有界。
@@ -612,15 +613,24 @@ impl VideoDecoder for MfHardwareDecoder {
     }
 
     fn flush(&mut self) {
-        // SAFETY: 向硬件解码器发送冲刷命令清空参考帧缓存。
+        // SAFETY: 先冲刷解码器并排空冲刷前遗留的旧异步事件，清零计数后再重启流并同步新事件，
+        // 避免陈旧 `METransformHaveOutput` 或丢失同步发出的 `METransformNeedInput` 引发计数器失步。
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        }
+        if self.events.is_async() {
+            let _ = self.events.drain_nonblocking();
+        }
+        self.events.need_input = 0;
+        self.events.have_output = 0;
+        unsafe {
             let _ = self
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         }
-        self.events.need_input = 0;
-        self.events.have_output = 0;
+        if self.events.is_async() {
+            let _ = self.events.drain_nonblocking();
+        }
     }
 }
 

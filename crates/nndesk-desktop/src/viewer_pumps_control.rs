@@ -39,20 +39,20 @@ const VIEWER_CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(6);
 /// - 仅保留最新待写载荷，彻底杜绝并发多任务乱序覆盖旧剪贴板与多 MB 大图并发滞留内存；
 /// - 绑定会话 `cancel`，断开后不再向本机剪贴板写入残留远端数据。
 #[derive(Clone, Default)]
-struct LatestClipboardWriter {
+pub(crate) struct LatestClipboardWriter {
     latest: Arc<Mutex<Option<ClipboardPayload>>>,
     notify: Arc<Notify>,
 }
 
 impl LatestClipboardWriter {
     /// 非阻塞提交最新远端剪贴板载荷（覆盖尚未落盘的旧值）。
-    fn submit(&self, payload: ClipboardPayload) {
+    pub(crate) fn submit(&self, payload: ClipboardPayload) {
         *self.latest.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload);
         self.notify.notify_one();
     }
 
     /// 启动唯一受 `cancel` 约束的有界串行剪贴板写入协程。
-    fn spawn_worker(
+    pub(crate) fn spawn_worker(
         &self,
         clip: Arc<dyn ClipboardPort>,
         cancel: CancellationToken,
@@ -109,6 +109,29 @@ pub(super) struct ViewerControlRxArgs {
     pub(super) idr_dispatcher: IdrRequestDispatcher,
     pub(super) generation: nndesk_domain::SessionGeneration,
     pub(super) cancel: CancellationToken,
+}
+
+/// 将麦克风硬件打开与推流启动下沉到独立串行异步任务（由 `voice_op_lock` 保序并受会话 `cancel` 约束），
+/// 彻底避免 WASAPI/CoreAudio 设备初始化阻塞 Plane 0 控制接收主循环。
+fn spawn_serialized_voice_capture_start(
+    session: Arc<LiveViewerSession>,
+    action: nndesk_application::SystemControlKind,
+    detail: Option<String>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let _guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            guard = session.voice_op_lock.lock() => guard,
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
+        session
+            .confirm_and_start_voice_capture(action, detail, cancel)
+            .await;
+    });
 }
 
 /// 生成主控端 Plane 0 控制消息接收任务，完整处理剪贴板、显示器拓扑、光标形状、热切解码器与异常断线收尾。
@@ -193,12 +216,12 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     }
                     if action == nndesk_application::SystemControlKind::MicPassthrough {
                         if accepted && args.session.is_mic_requested() {
-                            args.session
-                                .confirm_and_start_voice_capture(
-                                    nndesk_application::SystemControlKind::MicPassthrough,
-                                    detail,
-                                )
-                                .await;
+                            spawn_serialized_voice_capture_start(
+                                Arc::clone(&args.session),
+                                nndesk_application::SystemControlKind::MicPassthrough,
+                                detail,
+                                args.cancel.clone(),
+                            );
                             continue;
                         }
                         args.session.mic_passthrough.store(false, Ordering::Release);
@@ -209,12 +232,12 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     }
                     if action == nndesk_application::SystemControlKind::VoiceIntercom {
                         if accepted && args.session.is_voice_intercom_requested() {
-                            args.session
-                                .confirm_and_start_voice_capture(
-                                    nndesk_application::SystemControlKind::VoiceIntercom,
-                                    detail,
-                                )
-                                .await;
+                            spawn_serialized_voice_capture_start(
+                                Arc::clone(&args.session),
+                                nndesk_application::SystemControlKind::VoiceIntercom,
+                                detail,
+                                args.cancel.clone(),
+                            );
                             continue;
                         }
                         args.session.voice_intercom.store(false, Ordering::Release);

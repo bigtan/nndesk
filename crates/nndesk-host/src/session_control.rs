@@ -5,7 +5,7 @@
 #[path = "session_control_guard.rs"]
 mod guard_ops;
 
-use guard_ops::try_intercept_blocking_display_msg;
+use guard_ops::{HostLatestClipboardWriter, try_intercept_blocking_display_msg};
 pub(crate) use guard_ops::{
     SessionControlState, enforce_software_codec_clamp, restore_system_control_bounded,
     spawn_clipboard_tx_task,
@@ -23,7 +23,7 @@ use nndesk_application::{
     CodecCapabilities, ControlMessage, HostSessionOrchestrator, ShutdownDeadline,
     ports::{
         media::{AudioPlayer, CursorInfo, EncoderConfig, InputInjector},
-        system::{ClipboardPort, HostPowerControlPort},
+        system::HostPowerControlPort,
         transport::PeerTransport,
     },
 };
@@ -41,9 +41,9 @@ use tracing::debug;
 
 use crate::{
     session_control_os::{
-        OS_CONTROL_OP_TIMEOUT, new_async_op_lock, spawn_bounded_system_ack_op,
-        spawn_list_display_modes_op, spawn_list_installed_apps_op, spawn_privacy_mode_op,
-        spawn_set_display_mode_op, spawn_set_display_scale_op,
+        new_async_op_lock, spawn_bounded_system_ack_op, spawn_list_display_modes_op,
+        spawn_list_installed_apps_op, spawn_privacy_mode_op, spawn_set_display_mode_op,
+        spawn_set_display_scale_op,
     },
     session_media_reconfig::{
         cleanup_voice_state_on_disconnect, spawn_hardware_codec_toggle_op,
@@ -173,6 +173,11 @@ impl From<ControlRxArgs> for ControlContext {
 pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
     let ctx = Arc::new(ControlContext::from(args));
     tokio::spawn(async move {
+        let clip_writer = ctx.clipboard.clone().map(|clip| {
+            let writer = HostLatestClipboardWriter::default();
+            let handle = writer.spawn_worker(clip, ctx.cancel.clone());
+            (writer, handle)
+        });
         let mut handled_closing = false;
         loop {
             let msg = tokio::select! {
@@ -197,7 +202,11 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             }
 
             let closing = matches!(msg, ControlMessage::SessionClosing { .. });
-            let is_input_msg = matches!(msg, ControlMessage::InputReliable(_));
+            let is_interactive_input_msg = matches!(
+                msg,
+                ControlMessage::InputReliable(ref ev)
+                    if !matches!(ev, nndesk_protocol::ReliableInputEvent::ReleaseAllModifiers)
+            );
             let handle_res = {
                 let mut inj = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
                 ctx.orchestrator
@@ -205,7 +214,7 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             };
             if let Err(err) = handle_res {
                 debug!(session_id = %ctx.session_id, "控制消息处理被拒绝或失败：{err}");
-                if is_input_msg
+                if is_interactive_input_msg
                     && ctx.granted_mode == AccessMode::FullControl
                     && matches!(err, nndesk_application::AppError::PermissionDenied(_))
                     && !ctx.input_uipi_blocked.swap(true, Ordering::AcqRel)
@@ -225,7 +234,7 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
                 }
                 continue;
             }
-            if is_input_msg && ctx.input_uipi_blocked.swap(false, Ordering::AcqRel) {
+            if is_interactive_input_msg && ctx.input_uipi_blocked.swap(false, Ordering::AcqRel) {
                 enqueue_system_control_ack(
                     &ctx.peer,
                     SystemControlKind::InputElevationRequired,
@@ -234,12 +243,19 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
                 );
             }
 
-            dispatch_authorized_control_side_effects(&ctx, msg);
+            dispatch_authorized_control_side_effects(
+                &ctx,
+                clip_writer.as_ref().map(|(w, _)| w),
+                msg,
+            );
 
             if closing {
                 handled_closing = true;
                 break;
             }
+        }
+        if let Some((_, handle)) = clip_writer {
+            handle.abort();
         }
 
         cleanup_voice_state_on_disconnect(
@@ -327,7 +343,11 @@ pub(crate) async fn send_system_control_ack(
         .await;
 }
 
-fn dispatch_authorized_control_side_effects(ctx: &Arc<ControlContext>, msg: ControlMessage) {
+fn dispatch_authorized_control_side_effects(
+    ctx: &Arc<ControlContext>,
+    clip_writer: Option<&HostLatestClipboardWriter>,
+    msg: ControlMessage,
+) {
     match msg {
         ControlMessage::RequestIdr { display_id, .. } => {
             let hit_sub = ctx.subordinate_runners.request_idr_for(display_id);
@@ -416,10 +436,8 @@ fn dispatch_authorized_control_side_effects(ctx: &Arc<ControlContext>, msg: Cont
             if ctx.granted_mode == AccessMode::FullControl
                 && ctx.clipboard_sync_enabled.load(Ordering::SeqCst) =>
         {
-            if let Some(clip) = ctx.clipboard.clone() {
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(OS_CONTROL_OP_TIMEOUT, clip.write(&payload)).await;
-                });
+            if let Some(writer) = clip_writer {
+                writer.submit(payload);
             }
         }
         ControlMessage::PowerAction(action) if ctx.granted_mode == AccessMode::FullControl => {

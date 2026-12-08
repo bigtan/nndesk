@@ -252,7 +252,11 @@ impl LiveViewerSession {
         self: &Arc<Self>,
         action: SystemControlKind,
         detail: Option<String>,
+        session_cancel: CancellationToken,
     ) {
+        if session_cancel.is_cancelled() || !self.is_voice_kind_requested(action) {
+            return;
+        }
         let Some(transport) = self.active_transport() else {
             self.clear_voice_kind_state(action);
             self.stop_mic_capture_if_idle();
@@ -267,6 +271,9 @@ impl LiveViewerSession {
 
         // 互斥切换热复用：若本机麦克风采集流已在运行，直接平滑接管模式状态并确认，不中断采集。
         if self.is_mic_capture_running() {
+            if session_cancel.is_cancelled() || !self.is_voice_kind_requested(action) {
+                return;
+            }
             self.commit_exclusive_voice_active(action);
             self.push_system_control_ack(SystemControlAck {
                 action,
@@ -305,7 +312,10 @@ impl LiveViewerSession {
             }
         };
 
-        if !self.is_voice_kind_requested(action) || self.active_transport().is_none() {
+        if session_cancel.is_cancelled()
+            || !self.is_voice_kind_requested(action)
+            || self.active_transport().is_none()
+        {
             drop(capturer);
             self.clear_voice_kind_active(action);
             return;
@@ -313,7 +323,7 @@ impl LiveViewerSession {
         // 在拉起发送任务前先原子提交目标语音模式，避免采集流瞬时断开时读不到活跃通道标记。
         self.commit_exclusive_voice_active(action);
 
-        let cancel = CancellationToken::new();
+        let cancel = session_cancel.child_token();
         let (frame_tx, mut frame_rx) = mpsc::channel(16);
         let (dev_cmd_tx, dev_cmd_rx) = crossbeam_channel::bounded::<Option<String>>(4);
         let cap_cancel = cancel.clone();
@@ -405,6 +415,11 @@ impl LiveViewerSession {
             .unwrap_or_else(|p| p.into_inner()) = Some(dev_cmd_tx);
         *self.mic_cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(cancel);
         *self.mic_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(send_task);
+        if session_cancel.is_cancelled() || !self.is_voice_kind_requested(action) {
+            self.clear_voice_kind_active(action);
+            self.stop_mic_capture_if_idle();
+            return;
+        }
         self.push_system_control_ack(SystemControlAck {
             action,
             accepted: true,
@@ -476,7 +491,11 @@ impl LiveViewerSession {
             SystemControlKind::VoiceIntercom => ControlMessage::SetVoiceIntercom { enabled: false },
             _ => ControlMessage::SetMicPassthrough { enabled: false },
         };
-        let _ = transport.send_control(&close_msg).await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            transport.send_control(&close_msg),
+        )
+        .await;
     }
 
     /// 立即停止并回收本机麦克风采集与发送任务，并清空两路语音活跃标记。

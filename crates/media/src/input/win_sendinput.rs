@@ -34,6 +34,16 @@ use windows::Win32::UI::{
 
 use crate::input::{DesktopRect, VirtualDesktopBounds, map_normalized_to_virtual_desktop};
 
+#[path = "win_sendinput_uipi.rs"]
+mod uipi;
+
+pub use uipi::{
+    SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_LOW_RID, SECURITY_MANDATORY_MEDIUM_RID,
+    SECURITY_MANDATORY_SYSTEM_RID, SECURITY_MANDATORY_UNTRUSTED_RID, TargetPrivilegeProbe,
+    WinProcessPrivilege, current_process_privilege, is_uipi_target_blocked,
+};
+use uipi::{UIPI_PERMISSION_DENIED_MSG, UipiTargetProbe};
+
 /// Win32 `VK_PAUSE` 虚拟键码：用于替代无单字节 Set-1 扫描码的 `Pause/Break`，避免被系统误判为 `NumLock (0x45)`。
 pub const VK_PAUSE_CODE: u16 = 0x13;
 /// Win32 `VK_LWIN` / `VK_RWIN` 虚拟键码。
@@ -212,6 +222,7 @@ pub struct WinSendInputInjector {
     displays: HashMap<u16, DesktopRect>,
     primary_display_id: Option<u16>,
     pressed_keys: HashSet<ResolvedWinKey>,
+    uipi_probe: UipiTargetProbe,
 }
 
 impl WinSendInputInjector {
@@ -221,6 +232,7 @@ impl WinSendInputInjector {
             displays: HashMap::new(),
             primary_display_id: None,
             pressed_keys: HashSet::new(),
+            uipi_probe: UipiTargetProbe::default(),
         };
         injector.apply_display_topology(displays);
         injector
@@ -286,6 +298,26 @@ impl WinSendInputInjector {
         dispatch_inputs(&[input])
     }
 
+    /// 仅执行绝对鼠标移动 `SendInput` 并返回目标虚拟桌面像素坐标，供按键与移动路径复用。
+    fn dispatch_mouse_move_raw(
+        &self,
+        display_id: u16,
+        x_norm: u16,
+        y_norm: u16,
+    ) -> Result<(i32, i32), AppError> {
+        let vdesk = query_virtual_desktop_bounds();
+        let display_rect = self.resolve_display_rect(display_id, vdesk);
+        let (dx, dy) = map_normalized_to_virtual_desktop(display_rect, vdesk, x_norm, y_norm);
+        let input = build_mouse_input(
+            dx,
+            dy,
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        );
+        dispatch_inputs(&[input])?;
+        Ok(map_normalized_to_screen_pixel(display_rect, x_norm, y_norm))
+    }
+
     /// 通过 `KEYEVENTF_UNICODE` 注入任意 UTF-8 字符串（精确拆分 UTF-16 码元以支持中文与 Emoji 代理对）。
     fn send_unicode_text(&self, text: &str) -> Result<(), AppError> {
         if text.is_empty() {
@@ -326,18 +358,28 @@ impl InputInjector for WinSendInputInjector {
                 } else {
                     self.pressed_keys.remove(&resolved);
                 }
-                self.send_resolved_key(resolved, pressed)
+                self.send_resolved_key(resolved, pressed)?;
+                self.uipi_probe.check_foreground()
             }
-            ReliableInputEvent::UnicodeText { text } => self.send_unicode_text(text),
+            ReliableInputEvent::UnicodeText { text } => {
+                self.send_unicode_text(text)?;
+                if text.is_empty() {
+                    Ok(())
+                } else {
+                    self.uipi_probe.check_foreground()
+                }
+            }
             ReliableInputEvent::MouseButton {
                 button,
                 state,
                 display_id,
                 pos,
             } => {
-                if let Some(coord) = pos {
-                    self.inject_mouse_move(*display_id, coord.x, coord.y)?;
-                }
+                let target_screen_pt = if let Some(coord) = pos {
+                    Some(self.dispatch_mouse_move_raw(*display_id, coord.x, coord.y)?)
+                } else {
+                    None
+                };
                 let pressed = *state == KeyState::Pressed;
                 let (flags, mouse_data) = match button {
                     MouseButton::Left => (
@@ -382,7 +424,11 @@ impl InputInjector for WinSendInputInjector {
                     ),
                 };
                 let input = build_mouse_input(0, 0, mouse_data, flags);
-                dispatch_inputs(&[input])
+                dispatch_inputs(&[input])?;
+                match target_screen_pt {
+                    Some((sx, sy)) => self.uipi_probe.check_point(sx, sy),
+                    None => self.uipi_probe.check_cursor_point(),
+                }
             }
             ReliableInputEvent::MouseWheel {
                 delta_x,
@@ -400,6 +446,7 @@ impl InputInjector for WinSendInputInjector {
                 }
                 if !batch.is_empty() {
                     dispatch_inputs(&batch)?;
+                    self.uipi_probe.check_cursor_point()?;
                 }
                 Ok(())
             }
@@ -413,16 +460,8 @@ impl InputInjector for WinSendInputInjector {
         x_norm: u16,
         y_norm: u16,
     ) -> Result<(), AppError> {
-        let vdesk = query_virtual_desktop_bounds();
-        let display_rect = self.resolve_display_rect(display_id, vdesk);
-        let (dx, dy) = map_normalized_to_virtual_desktop(display_rect, vdesk, x_norm, y_norm);
-        let input = build_mouse_input(
-            dx,
-            dy,
-            0,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        );
-        dispatch_inputs(&[input])
+        let (screen_x, screen_y) = self.dispatch_mouse_move_raw(display_id, x_norm, y_norm)?;
+        self.uipi_probe.check_point(screen_x, screen_y)
     }
 
     fn inject_mouse_relative(&mut self, dx: i16, dy: i16) -> Result<(), AppError> {
@@ -430,7 +469,8 @@ impl InputInjector for WinSendInputInjector {
             return Ok(());
         }
         let input = build_mouse_input(i32::from(dx), i32::from(dy), 0, MOUSEEVENTF_MOVE);
-        dispatch_inputs(&[input])
+        dispatch_inputs(&[input])?;
+        self.uipi_probe.check_foreground()
     }
 
     fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
@@ -469,6 +509,17 @@ fn win_key_action_to_input(action: WinKeyAction) -> INPUT {
             build_keyboard_input(VIRTUAL_KEY(vk), 0, flags)
         }
     }
+}
+
+/// 将指定显示器内的归一化坐标（`0..=65535`）换算为 Windows 虚拟桌面整数像素坐标，供 `WindowFromPoint` 定位目标窗口。
+fn map_normalized_to_screen_pixel(display: DesktopRect, x_norm: u16, y_norm: u16) -> (i32, i32) {
+    let px = display.left
+        + ((u64::from(x_norm) * u64::from(display.width.saturating_sub(1)) + 32_767)
+            / u64::from(u16::MAX)) as i32;
+    let py = display.top
+        + ((u64::from(y_norm) * u64::from(display.height.saturating_sub(1)) + 32_767)
+            / u64::from(u16::MAX)) as i32;
+    (px, py)
 }
 
 /// 读取当前 Windows 多显示器虚拟桌面边界。
@@ -561,7 +612,6 @@ fn dispatch_inputs(inputs: &[INPUT]) -> Result<(), AppError> {
         }
     }
     Err(AppError::PermissionDenied(
-        "SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面、系统截屏覆盖层或管理员提权窗口）"
-            .to_owned(),
+        UIPI_PERMISSION_DENIED_MSG.to_owned(),
     ))
 }

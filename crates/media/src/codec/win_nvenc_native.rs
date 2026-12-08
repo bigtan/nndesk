@@ -341,6 +341,17 @@ impl NvencNativeEncoder {
             fallback_pool: FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES),
         })
     }
+
+    /// 连续编码异常或 GPU 设备丢失后彻底重建全新 D3D11 上下文与原生 NVENC 会话，恢复正常推流。
+    pub(crate) fn reset_hardware_session(&mut self) -> Result<(), AppError> {
+        let preserved_index = self.frame_index;
+        let mut rebuilt =
+            Self::new_with_profile_hint(self.codec, self.config.clone(), self.h264_profile_hint)?;
+        rebuilt.frame_index = preserved_index;
+        rebuilt.force_next_keyframe = true;
+        *self = rebuilt;
+        Ok(())
+    }
 }
 
 impl VideoEncoder for NvencNativeEncoder {

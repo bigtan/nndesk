@@ -251,6 +251,29 @@ impl MfHardwareEncoder {
         Ok(())
     }
 
+    /// 连续编码异常或 GPU 设备丢失后彻底重建全新 D3D11 上下文与 MFT 会话，恢复正常推流。
+    pub(crate) fn reset_hardware_session(&mut self) -> Result<(), AppError> {
+        let cap_w = self.max_width.max(self.config.width) & !1;
+        let cap_h = self.max_height.max(self.config.height) & !1;
+        let explicit_cap = self.explicit_cap_set;
+        let hint = self.h264_profile_hint;
+        let preserved_time = self.next_sample_time_100ns;
+        let mut rebuilt = Self::new_internal(self.codec, self.config.clone(), hint, None)?;
+        if explicit_cap {
+            rebuilt.max_width = cap_w;
+            rebuilt.max_height = cap_h;
+            rebuilt.explicit_cap_set = true;
+        } else {
+            rebuilt.max_width = cap_w.max(MF_HARDWARE_DEFAULT_MAX_WIDTH);
+            rebuilt.max_height = cap_h.max(MF_HARDWARE_DEFAULT_MAX_HEIGHT);
+            rebuilt.explicit_cap_set = false;
+        }
+        rebuilt.next_sample_time_100ns = preserved_time;
+        rebuilt.force_next_keyframe = true;
+        *self = rebuilt;
+        Ok(())
+    }
+
     /// 激活单个候选 `IMFActivate`，配置低延迟输出/输入媒体类型并启动流式会话。
     fn activate_candidate(
         activate: IMFActivate,
@@ -377,7 +400,13 @@ impl MfHardwareEncoder {
             Ok(()) => Ok(()),
             Err(err) if err.code() == MF_E_NOTACCEPTING => {
                 let mut discard = Vec::new();
-                let _ = self.poll_output_once(&mut discard);
+                if matches!(self.poll_output_once(&mut discard), Ok((true, _)))
+                    && self.events.is_async()
+                {
+                    // 先同步刚刚到达的异步输出事件再扣减，避免 `METransformHaveOutput` 滞留队列导致计数虚增。
+                    let _ = self.events.drain_nonblocking();
+                    self.events.have_output = self.events.have_output.saturating_sub(1);
+                }
                 unsafe { self.transform.ProcessInput(0, sample, 0) }
                     .map_err(|e| AppError::Media(format!("MF 编码器 ProcessInput 失败：{e}")))
             }

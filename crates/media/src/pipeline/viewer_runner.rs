@@ -30,8 +30,9 @@ use crate::{
     pipeline::{
         HighResTimerGuard, elevate_current_thread_priority, join_with_deadline,
         viewer_recovery::{
+            DECODER_SILENT_STALL_IDR_THRESHOLD, DECODER_SILENT_STALL_PACKET_THRESHOLD,
             ORPHAN_NONE_STREAK_THRESHOLD, ViewerIdrRecoveryState, prime_rebuilt_decoder,
-            publish_decoded_frame,
+            publish_decoded_frame, rebuild_hardware_preference_order,
         },
     },
 };
@@ -326,6 +327,9 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
     } = ctx;
 
     let mut consecutive_errors: u32 = 0;
+    let mut consecutive_none_packets: u32 = 0;
+    let mut consecutive_none_idrs: u32 = 0;
+    let mut consecutive_hw_rebuilds: u32 = 0;
     let mut param_cache = ParameterSetCache::new();
     let mut idr_guard = ViewerIdrRecoveryState::default();
     let mut pending_cmds: VecDeque<ViewerCommand> = VecDeque::with_capacity(16);
@@ -360,6 +364,8 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
             ViewerCommand::Stop => break,
             ViewerCommand::Flush => {
                 consecutive_errors = 0;
+                consecutive_none_packets = 0;
+                consecutive_none_idrs = 0;
                 idr_guard.on_flush(Instant::now());
                 decoder.flush();
                 if let Some(old) = latest_slot.clear()
@@ -377,6 +383,10 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
                     param_cache.clear();
                     idr_guard.saw_idr_since_reset = false;
                     idr_guard.orphan_none_streak = 0;
+                    consecutive_errors = 0;
+                    consecutive_none_packets = 0;
+                    consecutive_none_idrs = 0;
+                    consecutive_hw_rebuilds = 0;
                     if let Ok(switched) = rebuilder(pkt_codec, decoder.is_hardware()) {
                         decoder = switched;
                         counters.decoder_rebuilds.fetch_add(1, Ordering::Relaxed);
@@ -393,9 +403,13 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
                     idr_guard.orphan_none_streak = 0;
                 }
 
+                let mut trigger_rebuild_reason: Option<&'static str> = None;
                 match decoder.decode(&packet) {
                     Ok(Some(decoded)) => {
                         consecutive_errors = 0;
+                        consecutive_none_packets = 0;
+                        consecutive_none_idrs = 0;
+                        consecutive_hw_rebuilds = 0;
                         idr_guard.orphan_none_streak = 0;
                         idr_guard.post_flush_deadline = None;
                         if pkt_is_idr {
@@ -411,19 +425,42 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
                     }
                     Ok(None) => {
                         consecutive_errors = 0;
-                        if !pkt_is_idr
-                            && packet.header.frame_seq > 0
-                            && !packet.payload.is_empty()
-                            && !idr_guard.saw_idr_since_reset
-                        {
-                            idr_guard.orphan_none_streak =
-                                idr_guard.orphan_none_streak.saturating_add(1);
-                            if idr_guard.orphan_none_streak >= ORPHAN_NONE_STREAK_THRESHOLD {
-                                idr_guard.mark_idr_needed(
-                                    &needs_idr,
-                                    &on_idr_needed,
-                                    Instant::now(),
-                                );
+                        if packet.header.frame_seq > 0 && !packet.payload.is_empty() {
+                            if !pkt_is_idr && !idr_guard.saw_idr_since_reset {
+                                // 尚未收到首帧 IDR 前的孤立 P 帧属于正常等待（如高 RTT 广域网/中继切屏后），
+                                // 仅触发 IDR 催促而绝不计入静默卡死重建，避免误将健康硬解降级为软解。
+                                idr_guard.orphan_none_streak =
+                                    idr_guard.orphan_none_streak.saturating_add(1);
+                                if idr_guard.orphan_none_streak >= ORPHAN_NONE_STREAK_THRESHOLD {
+                                    idr_guard.mark_idr_needed(
+                                        &needs_idr,
+                                        &on_idr_needed,
+                                        Instant::now(),
+                                    );
+                                }
+                            } else {
+                                consecutive_none_packets =
+                                    consecutive_none_packets.saturating_add(1);
+                                if pkt_is_idr {
+                                    consecutive_none_idrs = consecutive_none_idrs.saturating_add(1);
+                                }
+                                if consecutive_none_idrs >= DECODER_SILENT_STALL_IDR_THRESHOLD
+                                    || consecutive_none_packets
+                                        >= DECODER_SILENT_STALL_PACKET_THRESHOLD
+                                {
+                                    warn!(
+                                        consecutive_none_packets,
+                                        consecutive_none_idrs,
+                                        frame_seq = packet.header.frame_seq,
+                                        "主控端解码器连续吞包无输出，判定为静默卡死并触发重建与 IDR 自愈"
+                                    );
+                                    idr_guard.mark_idr_needed(
+                                        &needs_idr,
+                                        &on_idr_needed,
+                                        Instant::now(),
+                                    );
+                                    trigger_rebuild_reason = Some("静默卡死达阈值");
+                                }
                             }
                         }
                     }
@@ -438,42 +475,69 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
                         idr_guard.mark_idr_needed(&needs_idr, &on_idr_needed, Instant::now());
 
                         if consecutive_errors >= DECODER_REBUILD_ERROR_THRESHOLD {
-                            let prefer_hw = decoder.is_hardware();
-                            match rebuilder(pkt_codec, prefer_hw) {
-                                Ok(new_dec) => {
-                                    decoder = new_dec;
-                                    consecutive_errors = 0;
-                                    counters.decoder_rebuilds.fetch_add(1, Ordering::Relaxed);
-                                    info!(
-                                        ?pkt_codec,
-                                        prefer_hw,
-                                        "连续解码报错达阈值，已完成解码器原地重建并注入缓存参数集"
-                                    );
-                                    if let Some(recovered) = prime_rebuilt_decoder(
-                                        decoder.as_mut(),
-                                        pkt_codec,
-                                        &param_cache,
-                                        &packet,
-                                        pkt_is_idr,
-                                    ) {
-                                        if pkt_is_idr {
-                                            idr_guard.on_idr_decoded(&needs_idr);
-                                        }
-                                        publish_decoded_frame(
-                                            recovered,
-                                            packet.header.encode_time_us,
-                                            &latest_slot,
-                                            recycle_pool.as_ref(),
-                                            &counters,
-                                        );
-                                    }
+                            trigger_rebuild_reason = Some("连续解码报错达阈值");
+                        }
+                    }
+                }
+                if let Some(reason) = trigger_rebuild_reason {
+                    let prefs = rebuild_hardware_preference_order(
+                        decoder.is_hardware(),
+                        consecutive_hw_rebuilds,
+                    );
+                    let rebuilt = rebuilder(pkt_codec, prefs[0]).or_else(|first_err| {
+                        if prefs[1] != prefs[0] {
+                            rebuilder(pkt_codec, prefs[1])
+                        } else {
+                            Err(first_err)
+                        }
+                    });
+                    match rebuilt {
+                        Ok(new_dec) => {
+                            let new_is_hw = new_dec.is_hardware();
+                            decoder = new_dec;
+                            consecutive_errors = 0;
+                            consecutive_none_packets = 0;
+                            consecutive_none_idrs = 0;
+                            consecutive_hw_rebuilds = if new_is_hw {
+                                consecutive_hw_rebuilds.saturating_add(1)
+                            } else {
+                                0
+                            };
+                            counters.decoder_rebuilds.fetch_add(1, Ordering::Relaxed);
+                            info!(
+                                ?pkt_codec,
+                                reason,
+                                hardware = new_is_hw,
+                                "已完成解码器原地重建并注入缓存参数集"
+                            );
+                            if let Some(recovered) = prime_rebuilt_decoder(
+                                decoder.as_mut(),
+                                pkt_codec,
+                                &param_cache,
+                                &packet,
+                                pkt_is_idr,
+                            ) {
+                                consecutive_hw_rebuilds = 0;
+                                if pkt_is_idr {
+                                    idr_guard.on_idr_decoded(&needs_idr);
                                 }
-                                Err(rebuild_err) => {
-                                    warn!("原地重建解码器失败，回退 flush 清空 DPB：{rebuild_err}");
-                                    decoder.flush();
-                                    consecutive_errors = 0;
-                                }
+                                publish_decoded_frame(
+                                    recovered,
+                                    packet.header.encode_time_us,
+                                    &latest_slot,
+                                    recycle_pool.as_ref(),
+                                    &counters,
+                                );
                             }
+                        }
+                        Err(rebuild_err) => {
+                            warn!(
+                                "原地重建解码器失败（{reason}），回退 flush 清空 DPB：{rebuild_err}"
+                            );
+                            decoder.flush();
+                            consecutive_errors = 0;
+                            consecutive_none_packets = 0;
+                            consecutive_none_idrs = 0;
                         }
                     }
                 }

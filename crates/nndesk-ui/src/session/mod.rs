@@ -14,7 +14,7 @@ use gpui_kit::{
     prelude::*,
 };
 use nndesk_application::{
-    RemotePowerAction, ViewerSessionSnapshot, ports::media::VirtualDisplaySpec,
+    IdrReason, RemotePowerAction, ViewerSessionSnapshot, ports::media::VirtualDisplaySpec,
 };
 use nndesk_domain::{AccessMode, CursorMode, StreamProfile};
 
@@ -274,18 +274,29 @@ impl RemoteSessionView {
             view.reset_os_input_hooks();
             view.release_input_guard(cx);
         });
-        // 监听 OS 级窗口失活/激活（如本机截图冻结覆盖层弹出、切窗、系统弹窗）：
-        // 即使 GPUI 内部 focus_handle 尚未触发 on_blur，失活瞬间也必须立刻恢复本机系统光标、
-        // 解除低级键盘钩子与指针锁，并释放远端已按下键与修饰键，彻底杜绝截屏冻结后本地/远端卡死。
-        let activation_sub = cx.observe_window_activation(window, |view, window, cx| {
-            if !window.is_window_active() {
+        // 监听 OS 级窗口失活/激活（如本机截图冻结覆盖层弹出、切窗、系统弹窗、最小化切回前台）：
+        // - 失活瞬间立刻恢复本机系统光标、解除低级键盘钩子与指针锁，并释放远端已按下键与修饰键；
+        // - 切回前台时即使 GPUI 在后台失活期间清空了焦点，也立刻恢复画布焦点与键鼠钩子，
+        //   并在真实 `false -> true` 前台恢复边沿非阻塞补发一次 `ManualRefresh` IDR，确保画面瞬间鲜活。
+        let mut was_window_active = window.is_window_active();
+        let activation_sub = cx.observe_window_activation(window, move |view, window, cx| {
+            let is_active = window.is_window_active();
+            if !is_active {
                 view.local_pointer_canvas = None;
                 view.sync_local_cursor_visibility();
                 view.reset_os_input_hooks();
                 view.release_input_guard(cx);
-            } else if view.focus_handle.is_focused(window) {
-                view.restore_canvas_capture_state(window, cx);
+            } else {
+                if !view.has_blocking_overlay()
+                    && (view.focus_handle.is_focused(window) || window.focused(cx).is_none())
+                {
+                    view.restore_canvas_capture_state(window, cx);
+                }
+                if !was_window_active && view.is_streaming() {
+                    let _ = view.bridge.request_idr(IdrReason::ManualRefresh);
+                }
             }
+            was_window_active = is_active;
         });
         let appearance_sub = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
         let release_sub = cx.on_release(move |view: &mut Self, app| {
