@@ -20,11 +20,7 @@ mod ports;
 #[path = "ui_bridge_service.rs"]
 mod service;
 
-use std::{
-    future::Future,
-    sync::{Arc, mpsc},
-    time::Duration,
-};
+use std::sync::Arc;
 
 pub use drivers::{
     map_driver_health_to_snapshot, map_driver_health_to_snapshot_with_prefs,
@@ -41,38 +37,15 @@ use nndesk_ui::{
     ServerProbeResult, SessionLaunchRequest, TransferProgressItem, UiAppBridge, UiExtraPreferences,
     UpdateStatusSnapshot,
 };
+pub(crate) use service::{await_off_gui, is_isolated_runtime, schedule_self_relaunch_and_quit};
 pub use service::{map_host_service_state_to_snapshot, probe_host_service_snapshot};
 use uuid::Uuid;
 
+pub(super) use crate::runtime::map_ui_assist_auth_mode;
 use crate::{
     file_browser_client::{create_local_dir, list_local_dir, list_local_roots, local_hostname},
-    runtime::{DesktopRuntime, WindowCommand, map_ui_assist_auth_mode},
-    session_bridge::is_real_gui_thread,
+    runtime::DesktopRuntime,
 };
-
-/// 在非 GPUI 主渲染线程（后台执行器或无头测试线程）有界等待 Tokio 异步任务完成，全模块严禁使用 `block_on`。
-pub(crate) fn await_off_gui<T, Fut>(
-    runtime_handle: &tokio::runtime::Handle,
-    timeout: Duration,
-    fut: Fut,
-) -> Result<T, String>
-where
-    T: Send + 'static,
-    Fut: Future<Output = Result<T, String>> + Send + 'static,
-{
-    if is_real_gui_thread() {
-        return Err("内部安全拦截：禁止在 GPUI 主渲染线程同步等待网络或磁盘 I/O".to_owned());
-    }
-    let (tx, rx) = mpsc::sync_channel(1);
-    runtime_handle.spawn(async move {
-        let _ = tx.send(fut.await);
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(res) => res,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err("等待后台异步操作响应超时".to_owned()),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err("后台异步运行时已关闭".to_owned()),
-    }
-}
 
 /// 注入 `MainConsoleView` 与 `FileTransferView` 的生产级 `UiAppBridge` 实现。
 pub struct DesktopUiBridge {
@@ -108,22 +81,7 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn refresh_temporary_pin(&self) -> Result<String, String> {
-        if let Some(ref svc) = self.runtime.service_host {
-            if is_real_gui_thread() {
-                let svc_bg = Arc::clone(svc);
-                self.runtime.runtime_handle.spawn(async move {
-                    let _ = svc_bg.rotate_pin().await;
-                });
-                return Ok(svc.temporary_pin());
-            }
-            let svc_bg = Arc::clone(svc);
-            return await_off_gui(
-                &self.runtime.runtime_handle,
-                Duration::from_secs(4),
-                async move { svc_bg.rotate_pin().await },
-            );
-        }
-        self.runtime.rotate_pin().map_err(|err| err.to_string())
+        self.refresh_temporary_pin_impl()
     }
 
     fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
@@ -214,12 +172,7 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn open_port_forward(&self, device_id: DeviceId) -> Result<(), String> {
-        self.runtime
-            .window_command_sender()
-            .send(WindowCommand::OpenConsolePortForwardDrawer {
-                device_id: Some(device_id),
-            })
-            .map_err(|err| format!("发送打开端口映射抽屉指令失败：{err}"))
+        self.open_port_forward_impl(device_id)
     }
 
     fn start_file_upload(
@@ -396,10 +349,7 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn open_file_transfer_window(&self, device_id: DeviceId) -> Result<(), String> {
-        self.runtime
-            .window_command_sender()
-            .send(WindowCommand::OpenFileTransferWindow { device_id })
-            .map_err(|err| format!("发送打开文件传输窗口指令失败：{err}"))
+        self.open_file_transfer_window_impl(device_id)
     }
 
     fn local_hostname(&self) -> String {

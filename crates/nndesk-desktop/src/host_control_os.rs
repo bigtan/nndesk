@@ -11,8 +11,9 @@ mod elevation;
 mod topology;
 
 pub use elevation::{
+    AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL, AUTO_SWITCH_QUIC_FLUSH_DELAY,
     PHYSICAL_DISPLAY_FALLBACK_USER_HINT, execute_input_elevation_with,
-    is_physical_display_mode_mismatch,
+    finalize_elevation_success_with, is_physical_display_mode_mismatch,
 };
 pub(crate) use elevation::{
     spawn_list_display_modes_op, spawn_list_installed_apps_op, spawn_request_input_elevation_op,

@@ -355,7 +355,7 @@ impl LiveViewerSession {
         }
     }
 
-    /// 执行建链或重连：支持强制安全中转（清空直连候选）与 6 位数字密码回退 `UnattendedPassword`。
+    /// 执行建链或重连：支持强制安全中转（清空直连候选）、终态（`Closed`/`Failed`）自动走 `begin_connect` 推进代次重连，以及 6 位数字密码回退 `UnattendedPassword`。
     async fn connect_or_reconnect_with_fallback(
         &self,
         is_reconnect: bool,
@@ -383,7 +383,7 @@ impl LiveViewerSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
 
-        let first = if is_reconnect {
+        let first = if is_reconnect && !self.orchestrator.snapshot().phase.is_terminal() {
             self.orchestrator
                 .reconnect(reason, req.clone(), deadline)
                 .await

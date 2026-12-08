@@ -21,7 +21,9 @@ use nndesk_desktop::{
         UpdateManager, apply_silent_check_release, is_silent_check_eligible,
     },
 };
-use nndesk_infrastructure::updater::{UpdateArchiveFormat, VerifiedUpdateRelease};
+use nndesk_infrastructure::updater::{
+    LAST_UPDATE_ERROR_FILE_NAME, UpdateArchiveFormat, VerifiedUpdateRelease,
+};
 
 /// 构造指定版本号的已验签更新候选夹具。
 fn sample_release(version: &str) -> VerifiedUpdateRelease {
@@ -229,4 +231,110 @@ async fn periodic_silent_check_loop_detects_new_releases_and_stops_cleanly_on_sh
         2,
         "仅在首次发现 9.9.1 与升级发现 9.9.2 时通知主控台刷新，相同版本重复轮询不得扰动界面"
     );
+}
+
+/// 验证启动维护优先一次性消费 `last-update-error.txt` 切入 `UpdatePhase::Error` 并推送主控台刷新，
+/// 同时正常清理残留暂存目录且绝不阻塞后续后台静默更新探测。
+#[tokio::test]
+async fn startup_maintenance_consumes_last_update_failure_notice_once_and_keeps_silent_check_active()
+ {
+    if nndesk_infrastructure::updater::current_platform_key().is_none() {
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let updates_root = temp.path().join("updates");
+    std::fs::create_dir_all(updates_root.join("staging").join("run-stale")).expect("staging dir");
+    std::fs::create_dir_all(updates_root.join("apply")).expect("apply dir");
+    std::fs::write(updates_root.join("apply").join("apply-old.ps1"), "# stale").expect("stale ps1");
+
+    let expected_notice = "用户取消了 UAC 管理员提权确认（退出码 1223）";
+    let notice_path = updates_root.join(LAST_UPDATE_ERROR_FILE_NAME);
+    std::fs::write(&notice_path, format!("\u{feff}{expected_notice}\r\n")).expect("write notice");
+
+    let (win_tx, win_rx) = unbounded();
+    let manager = UpdateManager::new_with_public_key(
+        updates_root.clone(),
+        tokio::runtime::Handle::current(),
+        win_tx.clone(),
+        Some(VALID_TEST_PUBLIC_KEY_BASE64),
+    );
+    manager.run_startup_maintenance(false);
+
+    let snap = manager.status_snapshot();
+    assert!(snap.is_error());
+    assert!(snap.has_titlebar_indicator());
+    assert_eq!(
+        snap.phase,
+        UpdatePhase::Error {
+            message: expected_notice.to_owned(),
+        }
+    );
+    assert!(matches!(
+        win_rx.try_recv(),
+        Ok(WindowCommand::RefreshConsoleSnapshots)
+    ));
+    assert!(!notice_path.exists(), "失败回显文件必须一次性消费并删除");
+    assert!(!updates_root.join("staging").exists());
+    assert!(!updates_root.join("apply").exists());
+
+    // 同一目录再次启动维护不得重复弹出已消费过的旧错误。
+    let (win_tx2, win_rx2) = unbounded();
+    let second_manager = UpdateManager::new_with_public_key(
+        updates_root,
+        tokio::runtime::Handle::current(),
+        win_tx2,
+        Some(VALID_TEST_PUBLIC_KEY_BASE64),
+    );
+    second_manager.run_startup_maintenance(false);
+    assert_eq!(second_manager.status_snapshot().phase, UpdatePhase::Idle);
+    assert!(win_rx2.try_recv().is_err());
+
+    // 处于 Error 回显态时不得阻塞后续后台静默检查：无新版时保持 Error 原文不变，有更高版本时平滑切入 Available。
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+    let step = Arc::new(AtomicUsize::new(0));
+    manager.spawn_silent_check_loop_with(
+        Duration::from_millis(5),
+        Duration::from_millis(15),
+        move || {
+            let n = step.fetch_add(1, Ordering::SeqCst) + 1;
+            let tx = done_tx.clone();
+            async move {
+                let out = if n == 1 {
+                    Ok(None)
+                } else {
+                    Ok(Some(sample_release("9.9.9")))
+                };
+                let _ = tx.send(n);
+                out
+            }
+        },
+    );
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+            .await
+            .expect("round 1")
+            .expect("round 1 val"),
+        1
+    );
+    assert_eq!(
+        manager.status_snapshot().phase,
+        UpdatePhase::Error {
+            message: expected_notice.to_owned(),
+        }
+    );
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+            .await
+            .expect("round 2")
+            .expect("round 2 val"),
+        2
+    );
+    manager.shutdown();
+    assert!(matches!(
+        manager.status_snapshot().phase,
+        UpdatePhase::Available { ref version, .. } if version == "9.9.9"
+    ));
 }

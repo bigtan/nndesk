@@ -4,6 +4,8 @@
 //!
 //! @author kongweiguang
 
+#[path = "runtime_bootstrap.rs"]
+mod bootstrap;
 #[path = "runtime_lightweight.rs"]
 mod lightweight;
 #[path = "runtime_sessions.rs"]
@@ -35,39 +37,38 @@ use nndesk_application::{
         audio::AudioEndpointPort,
         media::{DisplayInfo, VirtualDisplayPort},
         storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore},
-        system::{ClipboardPort, HostPowerControlPort, PlatformPermissionPort, WakeOnLanPort},
+        system::{HostPowerControlPort, PlatformPermissionPort, WakeOnLanPort},
         terminal::PersistentTerminalPort,
         transport::{LanDiscovery, PeerTransport},
     },
 };
-use nndesk_domain::{Device, DeviceId, EndpointIdentity, PortMappingRule};
+use nndesk_domain::{Device, DeviceId, EndpointIdentity};
 use nndesk_infrastructure::{
-    DataDirLayout, DriverHealthReport, EncryptedSecretVault, HostServiceConfigPatch,
-    LocalSealedKeyFileProvider, NNDESK_SERVICE_NAME, NodeIdentityStore, SqliteDeviceRepository,
-    SystemClipboardPort, SystemVirtualDisplayPort, TomlSettingsStore, UdpWakeOnLanPort,
-    UnattendedPasswordStore, create_audio_endpoint_port, create_host_power_control,
-    create_permission_checker, create_persistent_terminal_port, create_sleep_inhibitor,
-    encode_host_secret_b64, probe_driver_health, query_windows_service_status,
+    DataDirLayout, DriverHealthReport, EncryptedSecretVault, LocalSealedKeyFileProvider,
+    NodeIdentityStore, SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort,
+    TomlSettingsStore, UdpWakeOnLanPort, UnattendedPasswordStore, create_audio_endpoint_port,
+    create_host_power_control, create_permission_checker, create_persistent_terminal_port,
     virtual_display_state_path,
 };
-use nndesk_media::{
-    CaptureFactory, CodecProbeReport, has_audio_capture_endpoint, has_audio_playback_endpoint,
-    has_paired_virtual_mic_endpoint, probe_local_codecs,
-};
-use nndesk_transport::{
-    EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
-};
+use nndesk_media::{CaptureFactory, CodecProbeReport, probe_local_codecs};
+use nndesk_transport::{EndpointConfig, IrohTransportEndpoint, MdnsLanDiscovery};
 use nndesk_ui::{HostServiceStatusSnapshot, PeripheralDriverSnapshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use bootstrap::{
+    HostServiceStartParams, ServiceHostBootstrapArgs, build_and_start_host_service,
+    connect_service_host_and_select_seed, init_lan_discovery, init_transfer_and_port_forward,
+    probe_drivers_and_apply_host_capabilities, spawn_temporary_pin_watchdog,
+};
+
 use crate::{
     account_sync::{ACCOUNT_SESSION_VAULT_KEY, AccountSyncInit, AccountSyncManager},
     desktop_prefs::DesktopPrefsManager,
-    host_service::{HostRuntimeDeps, HostRuntimeService},
+    host_service::HostRuntimeService,
     port_forward_runtime::PortForwardRuntime,
-    service_host_client::{ServiceHostClient, map_ui_auth_mode_to_dto},
+    service_host_client::ServiceHostClient,
     shared_peer::{
         current_device_os, display_infos_to_descriptors, generate_pin_entropy,
         resolve_effective_device_name,
@@ -79,7 +80,7 @@ use crate::{
 
 const STARTUP_RELAY_WARMUP: Duration = Duration::from_secs(4);
 pub(crate) const VIEWER_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
-const PIN_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
+pub(super) const PIN_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 加密 Vault 中持久化无人值守挑战响应密钥的命名键。
 pub const UNATTENDED_CHALLENGE_SECRET_VAULT_KEY: &str = "nndesk/unattended/challenge-secret/v1";
@@ -213,54 +214,19 @@ impl DesktopRuntime {
             .and_then(|raw| String::from_utf8(raw).ok())
             .filter(|s| !s.trim().is_empty());
 
-        // Windows 生产环境若后台系统服务处于 Running / StartPending，则进入“服务委派模式”：
-        // 1. 先有界连接控制面命名管道并平滑移交 `host_seed` 与全套配置给服务（老设备 ID 零变化）；
-        // 2. 桌面端改用独立持久化 `viewer_seed` 绑定 P2P 端点，仅作主控端，彻底杜绝与系统服务双监听脑裂。
-        let service_host: Option<Arc<ServiceHostClient>> = if cfg!(windows) && !isolated_env {
-            let service_active = query_windows_service_status(NNDESK_SERVICE_NAME)
-                .map(|state| state.is_active_or_starting())
-                .unwrap_or(false);
-            if service_active {
-                let initial_patch = HostServiceConfigPatch {
-                    device_name: Some(settings.device_name.clone()),
-                    relay_policy: Some(settings.relay_policy.clone()),
-                    access_policy: Some(settings.access_policy.clone()),
-                    enable_lan_discovery: Some(settings.enable_lan_discovery),
-                    assist_auth_mode: Some(map_ui_auth_mode_to_dto(ui_prefs.assist_auth_mode)),
-                    allow_file_transfer: Some(ui_prefs.allow_assist_file_transfer),
-                    allow_same_account: Some(ui_prefs.allow_same_account_control),
-                    unattended_secret_b64: Some(
-                        saved_unattended_secret
-                            .as_ref()
-                            .map(|sec| encode_host_secret_b64(sec.as_slice())),
-                    ),
-                    account_session_json: Some(saved_account_session_json.clone()),
-                    preferred_virtual_display: Some(
-                        ui_prefs.preferred_virtual_display_driver.clone(),
-                    ),
-                    preferred_virtual_audio: Some(ui_prefs.preferred_virtual_audio_driver.clone()),
-                };
-                Some(
-                    ServiceHostClient::connect_and_adopt(
-                        runtime_handle.clone(),
-                        *host_seed,
-                        settings.device_name.clone(),
-                        initial_patch,
-                        window_cmd_tx.clone(),
-                    )
-                    .await,
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let endpoint_seed = if service_host.is_some() {
-            load_or_create_viewer_seed(&vault).await?
-        } else {
-            host_seed
-        };
+        let (service_host, endpoint_seed) =
+            connect_service_host_and_select_seed(ServiceHostBootstrapArgs {
+                runtime_handle: &runtime_handle,
+                isolated_env,
+                vault: &vault,
+                host_seed,
+                settings: &settings,
+                ui_prefs: &ui_prefs,
+                saved_unattended_secret: saved_unattended_secret.as_ref(),
+                saved_account_session_json,
+                window_cmd_tx: &window_cmd_tx,
+            })
+            .await?;
 
         let permission_checker = create_permission_checker();
         let power_control = create_host_power_control();
@@ -304,33 +270,19 @@ impl DesktopRuntime {
                 .with_mdns(false)
                 .with_online_timeout(STARTUP_RELAY_WARMUP)
         };
-        // 委派模式下桌面端仅作为纯主控端，从 QUIC ALPN 层直接关闭入站监听，杜绝任何外部误连桌面节点。
         if service_host.is_some() {
             ep_config.accept_incoming = false;
         }
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 
-        let lan_discovery = if !loopback_only {
-            match MdnsLanDiscovery::attach_to_transport(&endpoint, LanDiscoveryConfig::default())
-                .await
-            {
-                Ok(mdns) => {
-                    // 委派模式下由系统服务对外 mDNS 广播真实被控节点，桌面端仅做被动局域网发现，不广播纯主控身份。
-                    if settings.enable_lan_discovery && service_host.is_none() {
-                        let _ = mdns
-                            .start_advertising(&settings.device_name, current_device_os())
-                            .await;
-                    }
-                    Some(mdns)
-                }
-                Err(err) => {
-                    warn!("局域网 mDNS 发现初始化失败，已降级继续运行：{err}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let lan_discovery = init_lan_discovery(
+            loopback_only,
+            settings.enable_lan_discovery,
+            service_host.is_some(),
+            &settings.device_name,
+            &endpoint,
+        )
+        .await;
 
         let lan_port: Option<Arc<dyn LanDiscovery>> = lan_discovery
             .as_ref()
@@ -340,35 +292,13 @@ impl DesktopRuntime {
         let directory = Arc::new(DeviceDirectoryService::new(repo_port, lan_port, wol_port));
         let raw_initial_devices = directory.list_merged_devices().await.unwrap_or_default();
 
-        let file_transfer = Arc::new(FileTransferService::new());
-        let transfer_manager = TransferManager::new(Arc::clone(&file_transfer));
-        {
-            let tx_transfer = window_cmd_tx.clone();
-            let last_notified = Mutex::new(Instant::now() - Duration::from_millis(200));
-            transfer_manager.set_on_progress_change(Arc::new(move || {
-                let mut guard = last_notified.lock().unwrap_or_else(|p| p.into_inner());
-                if guard.elapsed() >= Duration::from_millis(80) {
-                    *guard = Instant::now();
-                    let _ = tx_transfer.send(WindowCommand::RefreshTransferSnapshots);
-                }
-            }));
-        }
-
-        let port_forward = Arc::new(PortForwardService::new());
-        let mut pf_owners = HashMap::new();
-        for persisted in prefs.persisted_port_forward_rules() {
-            if let Some(dev_id) = persisted.device_id {
-                pf_owners.insert(persisted.rule.id, dev_id);
-            }
-            let restored = PortMappingRule {
-                enabled: false,
-                ..persisted.rule
-            };
-            if let Err(err) = port_forward.upsert_rule(restored) {
-                warn!("恢复持久化端口映射规则失败，已跳过：{err}");
-            }
-        }
-        let port_forward_runtime = Arc::new(PortForwardRuntime::new());
+        let bootstrap::TransferAndPortForwardServices {
+            file_transfer,
+            transfer_manager,
+            port_forward,
+            pf_owners,
+            port_forward_runtime,
+        } = init_transfer_and_port_forward(&prefs, &window_cmd_tx);
 
         let host_config = HostSessionConfig {
             host_name: settings.device_name.clone(),
@@ -384,63 +314,14 @@ impl DesktopRuntime {
             Arc::new(DefaultHostAuthVerifier),
             Some(vdisp_port),
         )?);
-        // 冷启动仅探测一次外设驱动健康状态，并复用同一份报告同时构建 UI 快照与宿主能力矩阵，
-        // 消除重复探测与 `PermissionRestricted` 场景下的冷启动/刷新能力位漂移。
-        let init_pref_display = ui_prefs.preferred_virtual_display_driver.clone();
-        let init_pref_audio = ui_prefs.preferred_virtual_audio_driver.clone();
-        let (
-            initial_peripheral_drivers,
-            initial_driver_report,
-            media_mic_ok,
-            playback_ok,
-            capture_ok,
-        ) = tokio::task::spawn_blocking(move || {
-            let report = probe_driver_health();
-            let snapshot = crate::ui_bridge::map_driver_health_to_snapshot_with_prefs(
-                &report,
-                init_pref_display.as_deref(),
-                init_pref_audio.as_deref(),
-            );
-            (
-                snapshot,
-                Some(report),
-                has_paired_virtual_mic_endpoint(),
-                has_audio_playback_endpoint(),
-                has_audio_capture_endpoint(),
+        let (initial_peripheral_drivers, initial_driver_report) =
+            probe_drivers_and_apply_host_capabilities(
+                &ui_prefs,
+                &power_control,
+                &permission_checker,
+                &host_orchestrator,
             )
-        })
-        .await
-        .unwrap_or_else(|_| {
-            (
-                PeripheralDriverSnapshot::default(),
-                None,
-                false,
-                false,
-                false,
-            )
-        });
-
-        let mut platform_caps = power_control.capabilities();
-        if let Some(ref report) = initial_driver_report {
-            crate::ui_bridge::sync_host_capabilities_from_driver_report(
-                &mut platform_caps,
-                report,
-                media_mic_ok,
-                playback_ok,
-                capture_ok,
-            );
-        } else {
-            platform_caps.supports_system_audio = capture_ok;
-            platform_caps.supports_mic_passthrough = media_mic_ok;
-            platform_caps.supports_voice_intercom = playback_ok;
-        }
-        platform_caps.supports_clipboard = true;
-        platform_caps.supports_remote_terminal = true;
-        if platform_caps.missing_permissions.is_empty() {
-            platform_caps.missing_permissions =
-                permission_checker.check_permissions().missing_permissions;
-        }
-        host_orchestrator.set_platform_capabilities(platform_caps);
+            .await;
 
         let mut has_unattended_secret = false;
         if let Some(secret) = saved_unattended_secret {
@@ -459,61 +340,25 @@ impl DesktopRuntime {
             .rotate_temporary_pin_with_policy(generate_pin_entropy()?, Utc::now())?;
 
         let allow_file_transfer = Arc::new(AtomicBool::new(ui_prefs.allow_assist_file_transfer));
-        let clip_port: Option<Arc<dyn ClipboardPort>> = Some(clipboard.clone());
-        let mut host_deps = HostRuntimeDeps::production(
-            Arc::clone(&endpoint),
-            Arc::clone(&host_orchestrator),
-            Arc::clone(&file_transfer),
-            clip_port,
-            displays.clone(),
-            prefs.resolve_download_dir(),
-        );
-        host_deps.system_control = Arc::clone(&power_control);
-        host_deps.audio_endpoint = (!loopback_only).then(|| Arc::clone(&audio_endpoint));
-        host_deps.terminal_port = Some(Arc::clone(&terminal_port));
-        host_deps.sleep_inhibitor = (!loopback_only).then(create_sleep_inhibitor);
-        let prefs_for_dir = Arc::clone(&prefs);
-        host_deps.download_dir_resolver = Arc::new(move || prefs_for_dir.resolve_download_dir());
-        host_deps.allow_file_transfer = Arc::clone(&allow_file_transfer);
-        host_deps.apply_acceptance_capturer_fallback(use_acceptance_capturer);
-        let tx_host_state = window_cmd_tx.clone();
-        host_deps.on_sessions_changed = Some(Arc::new(move || {
-            let _ = tx_host_state.send(WindowCommand::SyncIncomingHostState);
-        }));
-        let host_service = if service_host.is_some() {
-            HostRuntimeService::start_inactive(host_deps)
-        } else {
-            let svc = HostRuntimeService::start(&runtime_handle, host_deps);
-            svc.set_preferred_virtual_mic(ui_prefs.preferred_virtual_audio_driver.clone());
-            svc
-        };
-        if !isolated_env && service_host.is_none() {
-            let fallback_displays = displays.clone();
-            host_service.set_drop_target_resolver(Arc::new(
-                move |display_id, x_norm, y_norm, fallback_dir| {
-                    let live_displays = CaptureFactory::enumerate_displays()
-                        .ok()
-                        .filter(|list| !list.is_empty())
-                        .unwrap_or_else(|| fallback_displays.clone());
-                    if let Some((screen_x, screen_y)) =
-                        nndesk_infrastructure::normalized_drop_to_screen_point(
-                            &live_displays,
-                            display_id,
-                            x_norm,
-                            y_norm,
-                        )
-                    {
-                        nndesk_infrastructure::resolve_drop_target_dir_at_point(
-                            screen_x,
-                            screen_y,
-                            fallback_dir,
-                        )
-                    } else {
-                        nndesk_infrastructure::resolve_system_default_drop_dir(fallback_dir)
-                    }
-                },
-            ));
-        }
+        let host_service = build_and_start_host_service(HostServiceStartParams {
+            runtime_handle: runtime_handle.clone(),
+            loopback_only,
+            isolated_env,
+            use_acceptance_capturer,
+            is_service_delegated: service_host.is_some(),
+            preferred_virtual_audio: ui_prefs.preferred_virtual_audio_driver.clone(),
+            endpoint: Arc::clone(&endpoint),
+            host_orchestrator: Arc::clone(&host_orchestrator),
+            file_transfer: Arc::clone(&file_transfer),
+            clipboard: Arc::clone(&clipboard),
+            power_control: Arc::clone(&power_control),
+            audio_endpoint: Arc::clone(&audio_endpoint),
+            terminal_port: Arc::clone(&terminal_port),
+            prefs: Arc::clone(&prefs),
+            displays: displays.clone(),
+            allow_file_transfer: Arc::clone(&allow_file_transfer),
+            window_cmd_tx: window_cmd_tx.clone(),
+        });
 
         let cached_settings = Arc::new(Mutex::new(settings.clone()));
         let account_sync = AccountSyncManager::new(AccountSyncInit {
@@ -549,26 +394,12 @@ impl DesktopRuntime {
         let current_pin = Arc::new(Mutex::new(initial_pin.code().to_owned()));
         let pin_watchdog_cancel = CancellationToken::new();
         if service_host.is_none() {
-            let pin_orch = Arc::clone(&host_orchestrator);
-            let pin_cache = Arc::clone(&current_pin);
-            let cancel = pin_watchdog_cancel.clone();
-            runtime_handle.spawn(async move {
-                let mut interval = tokio::time::interval(PIN_WATCHDOG_INTERVAL);
-                interval.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = interval.tick() => {
-                            if let Ok(entropy) = generate_pin_entropy()
-                                && let Ok(pin) = pin_orch.ensure_fresh_temporary_pin(entropy, Utc::now())
-                            {
-                                *pin_cache.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    pin.code().to_owned();
-                            }
-                        }
-                    }
-                }
-            });
+            spawn_temporary_pin_watchdog(
+                &runtime_handle,
+                Arc::clone(&host_orchestrator),
+                Arc::clone(&current_pin),
+                pin_watchdog_cancel.clone(),
+            );
         }
 
         let update_manager = UpdateManager::new(
@@ -637,22 +468,4 @@ impl DesktopRuntime {
         rt.set_cached_devices(raw_initial_devices);
         Ok(rt)
     }
-}
-
-/// 加载或创建桌面端在系统服务委派模式下专用的 32 字节纯主控 Ed25519 种子（独立于被控端 `host_seed`）。
-async fn load_or_create_viewer_seed(
-    vault: &EncryptedSecretVault,
-) -> Result<zeroize::Zeroizing<[u8; 32]>, AppError> {
-    if let Ok(Some(raw)) = vault.load_secret(VIEWER_IDENTITY_SEED_VAULT_KEY).await
-        && let Ok(existing) = <[u8; 32]>::try_from(raw.as_slice())
-    {
-        return Ok(zeroize::Zeroizing::new(existing));
-    }
-    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-    getrandom::fill(seed.as_mut_slice())
-        .map_err(|err| AppError::Internal(format!("生成桌面主控端随机身份种子失败：{err}")))?;
-    vault
-        .store_secret(VIEWER_IDENTITY_SEED_VAULT_KEY, seed.as_slice())
-        .await?;
-    Ok(seed)
 }

@@ -3,6 +3,7 @@
 //! @author kongweiguang
 
 use std::{
+    future::Future,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -22,10 +23,20 @@ use super::{
     run_blocking_bounded,
     topology::{enumerate_displays_blocking, switch_runner_and_broadcast_topology},
 };
-use crate::host_control::{ControlRxContext, restore_power_guard_bounded, send_system_control_ack};
+use crate::{
+    host_control::{ControlRxContext, restore_power_guard_bounded, send_system_control_ack},
+    ui_bridge::{is_isolated_runtime, schedule_self_relaunch_and_quit},
+};
 
 /// 远程请求 UAC 提权安装并启动系统服务的有界等待上限（预留被控端用户阅读并点击 UAC 弹窗的时间，同时防止永久挂起）。
 const ELEVATION_CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// 生产环境确认 `NNDeskHostService` 已进入运行/启动中状态、即将自重启切入服务托管前向主控端回发的权威提示文案。
+pub const AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL: &str =
+    "被控端高权限系统服务已就绪，正在自动切换至服务托管并重连…";
+
+/// 触发被控端桌面进程自重启前用于确保 QUIC 控制回执帧刷出的有界让步时长（300ms）。
+pub const AUTO_SWITCH_QUIC_FLUSH_DELAY: Duration = Duration::from_millis(300);
 
 /// 当物理屏不支持请求分辨率且被控端未启用虚拟屏驱动导致超级屏回退亦不可用时，返回给终端用户的统一中文提示（严禁裸露内部英文标识）。
 pub const PHYSICAL_DISPLAY_FALLBACK_USER_HINT: &str =
@@ -77,6 +88,38 @@ where
             "被控端系统服务安装已执行，但当前服务状态仍为 {other:?}，请在被控端检查权限或服务日志"
         )),
         Err(err) => Err(format!("被控端系统服务安装后回读状态失败：{err}")),
+    }
+}
+
+/// 执行远程一键提权成功后的回执下发与生产环境桌面端服务托管自重启编排。
+///
+/// 设计原因、约束与取舍：
+/// - 生产环境（`can_auto_relaunch == true`，即 `!is_isolated_runtime()` 且持有 `window_cmd_tx`）确认
+///   `NNDeskHostService` 进入 `Running | StartPending` 后，必须**先发送** `AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL`
+///   回执并让步 `flush_delay`（300ms）刷出 QUIC 帧，随后再拉起延迟自重启并退出旧非服务宿主进程，从而把 `host_seed`
+///   平滑移交给系统服务并触发主控端自动重连；
+/// - 隔离测试环境或无窗口控制通道时仅回发静态成功文案，绝不误触发测试运行器自重启。
+pub async fn finalize_elevation_success_with<S, F, R>(
+    can_auto_relaunch: bool,
+    fallback_detail: String,
+    flush_delay: Duration,
+    send_ack: S,
+    relaunch_fn: R,
+) -> bool
+where
+    S: FnOnce(String) -> F,
+    F: Future<Output = ()>,
+    R: FnOnce() -> bool,
+{
+    if can_auto_relaunch {
+        send_ack(AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL.to_owned()).await;
+        if !flush_delay.is_zero() {
+            tokio::time::sleep(flush_delay).await;
+        }
+        relaunch_fn()
+    } else {
+        send_ack(fallback_detail).await;
+        false
     }
 }
 
@@ -132,12 +175,29 @@ pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
         };
 
         match outcome {
-            Ok(detail) => {
-                send_system_control_ack(
-                    &ctx.peer_ctrl,
-                    SystemControlKind::InputElevationRequired,
-                    true,
-                    Some(detail),
+            Ok(fallback_detail) => {
+                let relaunch_tx = (!is_isolated_runtime())
+                    .then(|| ctx.window_cmd_tx.clone())
+                    .flatten();
+                let peer_ctrl = Arc::clone(&ctx.peer_ctrl);
+                finalize_elevation_success_with(
+                    relaunch_tx.is_some(),
+                    fallback_detail,
+                    AUTO_SWITCH_QUIC_FLUSH_DELAY,
+                    |detail| async move {
+                        send_system_control_ack(
+                            &peer_ctrl,
+                            SystemControlKind::InputElevationRequired,
+                            true,
+                            Some(detail),
+                        )
+                        .await;
+                    },
+                    move || {
+                        relaunch_tx
+                            .as_ref()
+                            .is_some_and(schedule_self_relaunch_and_quit)
+                    },
                 )
                 .await;
             }

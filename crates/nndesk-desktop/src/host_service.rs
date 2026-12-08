@@ -132,6 +132,8 @@ pub struct HostRuntimeService {
     pub(super) pre_handshake_hook: StdMutex<Option<PreHandshakeHook>>,
     pub(super) drop_target_resolver: StdMutex<Option<DropTargetDirResolver>>,
     pub(super) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
+    pub(super) window_cmd_tx:
+        StdMutex<Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>>,
 }
 
 impl HostRuntimeService {
@@ -155,6 +157,7 @@ impl HostRuntimeService {
             pre_handshake_hook: StdMutex::new(None),
             drop_target_resolver: StdMutex::new(None),
             preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
+            window_cmd_tx: StdMutex::new(None),
         });
 
         let svc_for_loop = Arc::clone(&service);
@@ -178,7 +181,16 @@ impl HostRuntimeService {
             pre_handshake_hook: StdMutex::new(None),
             drop_target_resolver: StdMutex::new(None),
             preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
+            window_cmd_tx: StdMutex::new(None),
         })
+    }
+
+    /// 绑定主窗口控制指令发送端，供生产环境远程一键提权确认后自动调度延迟自重启并优雅退出切换至服务托管态。
+    pub fn set_window_command_sender(
+        &self,
+        tx: crossbeam_channel::Sender<crate::runtime::WindowCommand>,
+    ) {
+        *self.window_cmd_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     }
 
     /// 设置本机用户在「设置 → 驱动」选定的默认首选虚拟麦克风标识（热更新免重启，全部在途与新会话即时可见）。
@@ -260,6 +272,11 @@ impl HostRuntimeService {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        let window_cmd_tx = self
+            .window_cmd_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
 
         let is_video_session = !record.peer_capabilities.supported_codecs.is_empty();
         // 对桌面视频会话，在建立 DXGI 采集前提前启用防休眠并主动发送亮屏唤醒脉冲，
@@ -283,6 +300,7 @@ impl HostRuntimeService {
             Arc::clone(&peer),
             drop_target_resolver,
             Arc::clone(&self.preferred_virtual_mic),
+            window_cmd_tx,
         )
         .await
         {

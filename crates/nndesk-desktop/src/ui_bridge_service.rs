@@ -1,4 +1,4 @@
-//! 主控制台「后台系统服务」桥接实现（`ui_bridge` 子模块）：
+//! 主控制台「后台系统服务」桥接实现、非 GUI 线程异步等待与生产环境延迟自重启辅助模块（`ui_bridge` 子模块）：
 //! - 0ms 读内存缓存的 `HostServiceStatusSnapshot`（不阻塞 GPUI 渲染线程）；
 //! - 点击「启用系统服务」或「停用服务」经受控 UAC 白名单动作（`DriverSetupAction::InstallHostService` /
 //!   `UninstallHostService`）调用 `nndesk-host.exe` 完成 SCM 注册或卸载，并回读 SCM 真实状态据实反馈；
@@ -8,10 +8,12 @@
 //! @author kongweiguang
 
 use std::{
-    sync::Arc,
+    future::Future,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
+use nndesk_domain::DeviceId;
 use nndesk_infrastructure::{
     CONFIG_ROOT_ENV_VAR, DriverSetupAction, HostServiceRuntimeState, NNDESK_SERVICE_NAME,
     launch_elevated_host_driver_setup, query_windows_service_status,
@@ -19,7 +21,31 @@ use nndesk_infrastructure::{
 use nndesk_ui::HostServiceStatusSnapshot;
 
 use super::DesktopUiBridge;
-use crate::runtime::WindowCommand;
+use crate::{runtime::WindowCommand, session_bridge::is_real_gui_thread};
+
+/// 在非 GPUI 主渲染线程（后台执行器或无头测试线程）有界等待 Tokio 异步任务完成，全模块严禁使用 `block_on`。
+pub(crate) fn await_off_gui<T, Fut>(
+    runtime_handle: &tokio::runtime::Handle,
+    timeout: Duration,
+    fut: Fut,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, String>> + Send + 'static,
+{
+    if is_real_gui_thread() {
+        return Err("内部安全拦截：禁止在 GPUI 主渲染线程同步等待网络或磁盘 I/O".to_owned());
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    runtime_handle.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err("等待后台异步操作响应超时".to_owned()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("后台异步运行时已关闭".to_owned()),
+    }
+}
 
 /// 纯函数：将基础设施层 `HostServiceRuntimeState` 与当前桌面委派状态映射为 UI 只读快照。
 pub fn map_host_service_state_to_snapshot(
@@ -69,6 +95,44 @@ pub fn probe_host_service_snapshot(delegated_active: bool) -> HostServiceStatusS
 }
 
 impl DesktopUiBridge {
+    /// 轮换本机临时验证码：服务委派模式下经命名管道通知系统服务轮换（GUI 主线程零阻塞投递），内嵌模式下本地同步轮换。
+    pub(super) fn refresh_temporary_pin_impl(&self) -> Result<String, String> {
+        if let Some(ref svc) = self.runtime.service_host {
+            if is_real_gui_thread() {
+                let svc_bg = Arc::clone(svc);
+                self.runtime.runtime_handle.spawn(async move {
+                    let _ = svc_bg.rotate_pin().await;
+                });
+                return Ok(svc.temporary_pin());
+            }
+            let svc_bg = Arc::clone(svc);
+            return await_off_gui(
+                &self.runtime.runtime_handle,
+                Duration::from_secs(4),
+                async move { svc_bg.rotate_pin().await },
+            );
+        }
+        self.runtime.rotate_pin().map_err(|err| err.to_string())
+    }
+
+    /// 向主窗口事件循环投递打开指定设备端口映射抽屉指令。
+    pub(super) fn open_port_forward_impl(&self, device_id: DeviceId) -> Result<(), String> {
+        self.runtime
+            .window_command_sender()
+            .send(WindowCommand::OpenConsolePortForwardDrawer {
+                device_id: Some(device_id),
+            })
+            .map_err(|err| format!("发送打开端口映射抽屉指令失败：{err}"))
+    }
+
+    /// 向主窗口事件循环投递打开指定设备独立文件传输窗口指令。
+    pub(super) fn open_file_transfer_window_impl(&self, device_id: DeviceId) -> Result<(), String> {
+        self.runtime
+            .window_command_sender()
+            .send(WindowCommand::OpenFileTransferWindow { device_id })
+            .map_err(|err| format!("发送打开文件传输窗口指令失败：{err}"))
+    }
+
     /// 0ms 读取内存缓存的 Windows 后台系统服务状态快照，并在生产环境下按 2s 节流后台静默刷新 SCM 状态，
     /// 确保用户在系统服务管理器外部启停服务时界面能实时同步而绝不阻塞 GPUI 主线程。
     pub(super) fn host_service_status_impl(&self) -> HostServiceStatusSnapshot {
@@ -182,13 +246,15 @@ impl DesktopUiBridge {
     }
 }
 
-fn is_isolated_runtime() -> bool {
+/// 判断当前进程是否通过 `NNDESK_CONFIG_ROOT` 运行在显式隔离目录模式（如双开测试或验收沙盒），
+/// 隔离模式下禁止自动切入机器级 SCM 系统服务或拉起自重启。
+pub(crate) fn is_isolated_runtime() -> bool {
     std::env::var_os(CONFIG_ROOT_ENV_VAR).is_some_and(|v| !v.is_empty())
 }
 
 /// 在 Windows 生产环境通过绝对路径 PowerShell 与环境变量传递目标可执行路径，延迟拉起新实例并请求当前实例优雅退出：
 /// 彻底规避 `cmd.exe /C` 对含空格路径（如 `C:\Program Files\nnDesk\nnDesk.exe`）的引号转义失效及元字符注入风险。
-fn schedule_self_relaunch_and_quit(
+pub(crate) fn schedule_self_relaunch_and_quit(
     window_cmd_tx: &crossbeam_channel::Sender<WindowCommand>,
 ) -> bool {
     #[cfg(windows)]
