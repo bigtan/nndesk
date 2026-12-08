@@ -45,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
+    cloud_sync::HostCloudSyncManager,
     session_pumps::{
         CapturerFactoryFn, InjectorFactoryFn, RunningHostSession, SessionPumpDeps,
         spawn_session_pumps,
@@ -76,6 +77,8 @@ pub struct HeadlessHostRuntime {
     pub(crate) endpoint: Arc<IrohTransportEndpoint>,
     lan_discovery: Option<Arc<MdnsLanDiscovery>>,
     pub(crate) orchestrator: Arc<HostSessionOrchestrator>,
+    pub(crate) cloud_sync: Option<Arc<HostCloudSyncManager>>,
+    pub(crate) loopback_only: bool,
     pump_deps: SessionPumpDeps,
     pub(crate) initial_pin: String,
     pub(crate) unattended_secret_loaded: bool,
@@ -276,6 +279,26 @@ impl HeadlessHostRuntime {
             injector_factory,
         };
 
+        let cloud_sync = if !config.loopback_only {
+            match HostCloudSyncManager::new(
+                runtime.clone(),
+                Arc::clone(&vault),
+                Arc::clone(&endpoint),
+                Arc::clone(&orchestrator),
+                settings.access_policy.clone(),
+                true,
+                settings.device_name.clone(),
+            ) {
+                Ok(mgr) => Some(mgr),
+                Err(err) => {
+                    warn!("初始化无头被控端云端同步管理器失败，降级为纯局域网/票据模式：{err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let host = Arc::new(Self {
             layout: config.layout,
             device_repo,
@@ -290,6 +313,8 @@ impl HeadlessHostRuntime {
             endpoint,
             lan_discovery,
             orchestrator,
+            cloud_sync: cloud_sync.clone(),
+            loopback_only: config.loopback_only,
             pump_deps,
             initial_pin,
             unattended_secret_loaded,
@@ -298,6 +323,12 @@ impl HeadlessHostRuntime {
             active_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             shutdown_completed: AtomicBool::new(false),
         });
+
+        if let Some(mgr) = cloud_sync {
+            runtime.spawn(async move {
+                mgr.restore_saved_session().await;
+            });
+        }
 
         let host_for_loop = Arc::clone(&host);
         let accept_handle = runtime.spawn(async move {
@@ -345,9 +376,17 @@ impl HeadlessHostRuntime {
 
     async fn handle_accepted_peer(self: Arc<Self>, peer: Arc<IrohPeerTransport>) {
         self.reap_stale_sessions().await;
-        // 生产无头/服务模式下，入站连接握手前先主动亮屏并动态刷新显示器拓扑与音频能力，
-        // 避免开机熄屏首次枚举为空时将协商分辨率锁死在兜底 1080p。
+        // 生产无头/服务模式下，入站连接握手前先刷新同账号云端白名单、解析真实登录用户接收目录，
+        // 并主动亮屏刷新显示器拓扑与音频能力，避免开机熄屏首次枚举为空时将协商分辨率锁死在兜底 1080p。
+        if let Some(ref mgr) = self.cloud_sync {
+            mgr.refresh_trust_for_incoming_peer(&peer.remote_endpoint_id())
+                .await;
+        }
         let mut effective_deps = self.pump_deps.clone();
+        if !self.loopback_only {
+            effective_deps.download_dir =
+                resolve_runtime_download_dir(&self.pump_deps.download_dir);
+        }
         if self.sleep_inhibitor.is_some() {
             let existing_count = self.active_sessions.lock().await.len();
             self.sync_sleep_inhibition(existing_count.saturating_add(1));
@@ -513,6 +552,9 @@ impl HeadlessHostRuntime {
         }
 
         let orch_res = self.orchestrator.shutdown_all(deadline).await;
+        if let Some(ref mgr) = self.cloud_sync {
+            mgr.shutdown().await;
+        }
         if let Some(mdns) = &self.lan_discovery {
             let _ = mdns.stop_advertising().await;
         }
@@ -542,4 +584,27 @@ impl Drop for HeadlessHostRuntime {
             let _ = self.system_control.restore_display_settings();
         }
     }
+}
+
+/// 在生产运行态动态解析文件接收默认目录：
+/// - Windows `LocalSystem` 服务模式下通过 `WTSQueryUserToken` 优先落入当前真实登录用户的桌面或下载目录，
+///   无登录用户时安全回退至 `C:\Users\Public\Downloads`，绝不写入仅 `SYSTEM` 可读的 `%ProgramData%\nnDesk\host`；
+/// - 非 Windows 或普通用户态优先系统默认桌面/下载目录。
+fn resolve_runtime_download_dir(fallback: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(dirs) = nndesk_infrastructure::resolve_active_console_user_known_dirs() {
+            if let Some(desktop) = dirs.desktop.filter(|p| p.is_dir()) {
+                return desktop;
+            }
+            if let Some(downloads) = dirs.downloads.filter(|p| p.is_dir()) {
+                return downloads;
+            }
+        }
+        let public_downloads = std::path::PathBuf::from(r"C:\Users\Public\Downloads");
+        if public_downloads.is_dir() {
+            return public_downloads;
+        }
+    }
+    nndesk_infrastructure::resolve_system_default_drop_dir(fallback)
 }

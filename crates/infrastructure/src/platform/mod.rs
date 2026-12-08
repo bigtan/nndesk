@@ -186,17 +186,18 @@ pub use win_display_mode::{
 #[cfg(feature = "desktop")]
 pub use win_driver_setup::{
     BUILTIN_USERS_SID, BUNDLED_VDD_RELATIVE_DIR, DetectedVirtualDisplayDriver,
-    DriverHealthProbeInputs, DriverHealthReport, DriverSetupAction, HOST_SETUP_STEAM_AUDIO_ARG,
-    HOST_SETUP_VDD_ARG, MANAGED_VDD_MARKER_SCHEMA_VERSION, MTT_VDD_CONFIG_DIR,
-    MTT_VDD_DEFAULT_HARDWARE_ID, MTT_VDD_OFFICIAL_URL, ManagedVddMarker,
-    NNDESK_MANAGED_VDD_MARKER_FILENAME, VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth,
-    VirtualDisplayDriverHealth, find_bundled_vdd_dir, find_bundled_vdd_dir_near,
-    find_inf_files_in_dir, find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs,
-    find_steam_audio_driver_infs_in, find_steam_audio_driver_infs_in_roots, is_valid_inf_filename,
-    is_valid_oem_inf_name, launch_elevated_host_driver_setup, parse_inf_catalog_filename,
-    parse_inf_root_hardware_id, parse_published_oem_inf, probe_driver_health,
-    resolve_host_exe_path_from, setup_bundled_vdd_driver, setup_steam_virtual_audio,
-    summarize_driver_health, uninstall_managed_vdd_driver,
+    DriverHealthProbeInputs, DriverHealthReport, DriverSetupAction, HOST_INSTALL_SERVICE_ARG,
+    HOST_SETUP_STEAM_AUDIO_ARG, HOST_SETUP_VDD_ARG, HOST_UNINSTALL_SERVICE_ARG,
+    MANAGED_VDD_MARKER_SCHEMA_VERSION, MTT_VDD_CONFIG_DIR, MTT_VDD_DEFAULT_HARDWARE_ID,
+    MTT_VDD_OFFICIAL_URL, ManagedVddMarker, NNDESK_MANAGED_VDD_MARKER_FILENAME,
+    VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth, VirtualDisplayDriverHealth,
+    find_bundled_vdd_dir, find_bundled_vdd_dir_near, find_inf_files_in_dir,
+    find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs, find_steam_audio_driver_infs_in,
+    find_steam_audio_driver_infs_in_roots, is_valid_inf_filename, is_valid_oem_inf_name,
+    launch_elevated_host_driver_setup, parse_inf_catalog_filename, parse_inf_root_hardware_id,
+    parse_published_oem_inf, probe_driver_health, resolve_host_exe_path_from,
+    setup_bundled_vdd_driver, setup_steam_virtual_audio, summarize_driver_health,
+    uninstall_managed_vdd_driver,
 };
 #[cfg(feature = "desktop")]
 pub use win_drop_target::{
@@ -236,17 +237,20 @@ pub use win_privacy_curtain::{
 };
 #[cfg(feature = "desktop")]
 pub use win_service::{
-    NNDESK_SERVICE_DISPLAY_NAME, NNDESK_SERVICE_NAME, ServiceDispatchHooks, WindowsServiceConfig,
-    install_windows_service, run_windows_service_dispatcher, uninstall_windows_service,
-    validate_service_name,
+    HostServiceRuntimeState, NNDESK_SERVICE_DISPLAY_NAME, NNDESK_SERVICE_NAME,
+    ServiceDispatchHooks, WindowsServiceConfig, ensure_service_data_dir_acl,
+    install_or_update_windows_service, install_windows_service, query_windows_service_status,
+    run_windows_service_dispatcher, uninstall_windows_service, validate_service_name,
 };
 #[cfg(feature = "desktop")]
 pub use win_session::{
-    DesktopKind, ManagedWorkerProcess, SessionSnapshot, SessionSupervisorBackend,
-    SpawnedWorkerHandle, WINDOWS_DEFAULT_DESKTOP, WINDOWS_WINLOGON_DESKTOP,
-    WindowsSessionSupervisorBackend, active_console_session_id, build_worker_command_line,
-    detect_input_desktop, is_session_locked, query_host_session_snapshot,
-    quote_windows_command_arg, should_use_system_token_for_desktop, spawn_worker_in_session,
+    ActiveConsoleUserDirs, DesktopKind, ManagedWorkerProcess, SessionSnapshot,
+    SessionSupervisorBackend, SpawnedWorkerHandle, WINDOWS_DEFAULT_DESKTOP,
+    WINDOWS_WINLOGON_DESKTOP, WindowsSessionSupervisorBackend, active_console_session_id,
+    build_worker_command_line, detect_input_desktop, is_session_locked,
+    query_host_session_snapshot, quote_windows_command_arg, resolve_active_console_user_known_dirs,
+    should_use_system_token_for_desktop, spawn_worker_in_session,
+    sync_current_thread_to_active_input_desktop,
 };
 pub use wol::{MAGIC_PACKET_LEN, UdpWakeOnLanPort, build_magic_packet};
 

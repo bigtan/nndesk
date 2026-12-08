@@ -346,7 +346,7 @@ async fn supervisor_preserves_terminal_helper_across_uac_restarts_blocks_system_
     assert_eq!(helper_spawner.spawns.load(Ordering::SeqCst), 1);
     assert!(TerminalPipeManifest::read_validated(tmp.path(), 1).is_some());
 
-    // 弹 UAC 安全桌面 -> 返回 Default：--worker 重建两次，但 --terminal-helper 绝不被杀死！
+    // 弹 UAC 安全桌面 -> 返回 Default：--worker 与 --terminal-helper 均保持常驻不断线、绝不被杀死！
     let spawns_before_uac = backend.worker_spawns.load(Ordering::SeqCst);
     backend.set_snapshot(SessionSnapshot {
         active_console_session_id: Some(1),
@@ -362,7 +362,10 @@ async fn supervisor_preserves_terminal_helper_across_uac_restarts_blocks_system_
     });
     wake.notify_one();
     tokio::time::sleep(Duration::from_millis(70)).await;
-    assert!(backend.worker_spawns.load(Ordering::SeqCst) >= spawns_before_uac + 2);
+    assert_eq!(
+        backend.worker_spawns.load(Ordering::SeqCst),
+        spawns_before_uac
+    );
     assert_eq!(helper_spawner.spawns.load(Ordering::SeqCst), 1);
     assert_eq!(helper_spawner.terminates.load(Ordering::SeqCst), 0);
 

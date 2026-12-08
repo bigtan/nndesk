@@ -4,6 +4,8 @@
 //!
 //! @author kongweiguang
 
+#[cfg(feature = "desktop")]
+pub mod cloud;
 pub mod error;
 pub mod paths;
 pub mod platform;

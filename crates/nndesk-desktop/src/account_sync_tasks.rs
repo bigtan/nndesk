@@ -82,6 +82,7 @@ impl AccountSyncManager {
             endpoint_id: local_id.as_str().to_owned(),
             name: effective_name,
             os: device_os_to_api(current_device_os()).to_owned(),
+            role: None,
             favorite: None,
             wol_mac: None,
             wol_broadcast: None,

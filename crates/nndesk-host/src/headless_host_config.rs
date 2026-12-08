@@ -22,14 +22,13 @@ use nndesk_infrastructure::{
 use nndesk_media::{has_audio_playback_endpoint, has_paired_virtual_mic_endpoint};
 use nndesk_protocol::HostPlatformCapabilities;
 use nndesk_transport::IrohTransportEndpoint;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use super::HeadlessHostRuntime;
 use crate::{
     session_pumps::{CapturerFactoryFn, InjectorFactoryFn},
     shared_peer::generate_pin_entropy,
     terminal_ipc::RemoteTerminalBackend,
-    terminal_security::sync_thread_to_active_input_desktop,
 };
 
 /// 按当前操作系统与启用模块构建真实宿主机平台能力声明：
@@ -259,11 +258,11 @@ impl HeadlessHostRuntime {
     }
 }
 
-/// 启动临时 PIN 自动续期任务与（可选）服务 Worker 输入安全桌面跟随任务。
+/// 启动临时 PIN 自动续期任务（输入桌面跟随已下沉至各专用采集/输入/剪贴板线程内部，避免在随机 Tokio 池线程空切桌面）。
 pub(super) fn spawn_maintenance_tasks(
     runtime: &tokio::runtime::Handle,
     host: &Arc<HeadlessHostRuntime>,
-    follow_input_desktop: bool,
+    _follow_input_desktop: bool,
 ) {
     let pin_orch = Arc::clone(&host.orchestrator);
     let pin_cancel = host.cancel.clone();
@@ -281,29 +280,6 @@ pub(super) fn spawn_maintenance_tasks(
             }
         }
     });
-
-    if follow_input_desktop {
-        let desktop_cancel = host.cancel.clone();
-        runtime.spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(400));
-            let mut last_desktop = String::new();
-            loop {
-                tokio::select! {
-                    _ = desktop_cancel.cancelled() => break,
-                    _ = interval.tick() => {
-                        if let Ok(Some(name)) = tokio::task::spawn_blocking(sync_thread_to_active_input_desktop)
-                            .await
-                            .unwrap_or(Ok(None))
-                            && !name.eq_ignore_ascii_case(&last_desktop)
-                        {
-                            debug!(desktop = %name, "服务 Worker 已同步跟踪当前输入桌面");
-                            last_desktop = name;
-                        }
-                    }
-                }
-            }
-        });
-    }
 }
 
 pub(super) fn format_peer_ticket_summary(endpoint: &IrohTransportEndpoint) -> String {

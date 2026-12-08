@@ -21,7 +21,6 @@ use nndesk_application::{
 };
 use nndesk_infrastructure::{
     ManagedWorkerProcess, SessionSnapshot, SessionSupervisorBackend, WINDOWS_DEFAULT_DESKTOP,
-    WINDOWS_WINLOGON_DESKTOP,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -259,37 +258,28 @@ impl Session0Supervisor {
                 .fetch_add(1, Ordering::Relaxed);
         }
 
-        let target_desktop = if curr_secure {
-            WINDOWS_WINLOGON_DESKTOP
-        } else {
-            WINDOWS_DEFAULT_DESKTOP
-        };
+        // 同一物理控制台会话内的 `Default` ↔ `Winlogon`（锁屏/解锁/UAC）跃迁不再杀死并重启 Worker：
+        // 常驻 `LocalSystem + TokenUIAccess=1` Worker 的采集线程、输入线程、剪贴板线程与防窥幕均在自身线程内
+        // 动态执行 `OpenInputDesktop + SetThreadDesktop` 原地跟随，确保锁屏输入密码解锁进入桌面全程不断连。
         if let Some(worker) = active_worker.as_ref() {
             if worker.is_alive() {
-                if prev_secure != curr_secure
-                    || !worker.desktop().eq_ignore_ascii_case(target_desktop)
-                {
-                    if let Some(mut old) = active_worker.take() {
-                        let _ = old.terminate(self.config.worker_stop_timeout);
-                    }
-                    *current_backoff = self.config.initial_restart_backoff;
-                } else {
-                    *current_backoff = self.config.initial_restart_backoff;
-                    return self.config.poll_interval;
-                }
-            } else {
-                warn!(
-                    pid = worker.pid(),
-                    session_id = worker.session_id(),
-                    "交互式 Worker 异常退出，触发虚拟屏与默认麦克风兜底还原并重建"
-                );
-                let _ = active_worker.take();
-                self.metrics.crash_restarts.fetch_add(1, Ordering::Relaxed);
-                self.restore_host_safety_guards("Worker 异常退出");
+                *current_backoff = self.config.initial_restart_backoff;
+                return self.config.poll_interval;
             }
+            warn!(
+                pid = worker.pid(),
+                session_id = worker.session_id(),
+                "交互式 Worker 异常退出，触发虚拟屏与默认麦克风兜底还原并重建"
+            );
+            let _ = active_worker.take();
+            self.metrics.crash_restarts.fetch_add(1, Ordering::Relaxed);
+            self.restore_host_safety_guards("Worker 异常退出");
         }
 
-        match self.backend.spawn_worker(target_session_id, target_desktop) {
+        match self
+            .backend
+            .spawn_worker(target_session_id, WINDOWS_DEFAULT_DESKTOP)
+        {
             Ok(spawned) => {
                 self.metrics.worker_spawns.fetch_add(1, Ordering::Relaxed);
                 *active_worker = Some(spawned);

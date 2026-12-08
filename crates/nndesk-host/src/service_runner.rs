@@ -9,11 +9,12 @@ use nndesk_application::{
     AppError, AudioEndpointPort, ShutdownDeadline, ports::media::VirtualDisplayPort,
 };
 use nndesk_infrastructure::{
-    DataDirLayout, InfraError, ServiceDispatchHooks, SystemVirtualDisplayPort,
-    WindowsServiceConfig, WindowsSessionSupervisorBackend, create_audio_endpoint_port,
-    create_persistent_terminal_port, find_bundled_vdd_dir, install_windows_service,
-    run_windows_service_dispatcher, setup_bundled_vdd_driver, setup_steam_virtual_audio,
-    uninstall_managed_vdd_driver, uninstall_windows_service, virtual_display_state_path,
+    DataDirLayout, InfraError, LocalSealedKeyFileProvider, ServiceDispatchHooks,
+    SystemVirtualDisplayPort, WindowsServiceConfig, WindowsSessionSupervisorBackend,
+    create_audio_endpoint_port, create_persistent_terminal_port, ensure_service_data_dir_acl,
+    find_bundled_vdd_dir, install_or_update_windows_service, run_windows_service_dispatcher,
+    setup_bundled_vdd_driver, setup_steam_virtual_audio, uninstall_managed_vdd_driver,
+    uninstall_windows_service, virtual_display_state_path,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -74,9 +75,20 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
         }
         HostRunMode::InstallService => {
             let mut config = WindowsServiceConfig::for_current_exe(&options.service_name)?;
-            config.config_root = options.config_root;
-            install_windows_service(&config)?;
-            info!(service = %config.service_name, "Windows 宿主服务已安装");
+            let resolved_root = match options.config_root {
+                Some(root) => root,
+                None if cfg!(windows) => DataDirLayout::resolve_windows_service_default()?
+                    .root()
+                    .to_path_buf(),
+                None => DataDirLayout::resolve_default()?.root().to_path_buf(),
+            };
+            config.config_root = Some(resolved_root);
+            install_or_update_windows_service(&config)?;
+            info!(
+                service = %config.service_name,
+                config_root = ?config.config_root,
+                "Windows 宿主服务已安装并启动"
+            );
             Ok(())
         }
         HostRunMode::UninstallService => {
@@ -125,10 +137,18 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
     }
 }
 
-/// 解析本次启动应使用的 `DataDirLayout`。
+/// 解析本次启动应使用的 `DataDirLayout`（服务/Worker 模式在 Windows 下默认落于 `%ProgramData%\nnDesk\host`）。
 pub fn resolve_layout(options: &HostCliOptions) -> Result<DataDirLayout, AppError> {
     match &options.config_root {
         Some(root) => Ok(DataDirLayout::from_root(root.clone())?),
+        None if cfg!(windows)
+            && matches!(
+                options.mode,
+                HostRunMode::RunService | HostRunMode::RunWorker { .. }
+            ) =>
+        {
+            Ok(DataDirLayout::resolve_windows_service_default()?)
+        }
         None => Ok(DataDirLayout::resolve_default()?),
     }
 }
@@ -213,7 +233,14 @@ fn run_headless_until_signal(
                 "交互式用户会话 Worker 进程启动"
             );
         }
-        let mut cfg = HeadlessHostConfig::production(layout, options.loopback_only);
+        let mut cfg = HeadlessHostConfig::production(layout.clone(), options.loopback_only);
+        if is_service_worker {
+            // 系统服务 Worker 运行在 `LocalSystem` 令牌下，强制使用受目录 ACL 保护的本地密钥文件，
+            // 彻底规避每用户 Windows Credential Manager 不可读写导致的 `VaultKeyMismatch`。
+            cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+                layout.local_vault_key_path(),
+            )));
+        }
         cfg.virtual_display = Some(Arc::clone(&virtual_display));
         cfg.audio_endpoint = (!options.loopback_only).then(|| Arc::clone(&audio_endpoint));
         cfg.terminal_backend = terminal_backend;
@@ -229,6 +256,9 @@ fn run_headless_until_signal(
 
 fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
     let layout = resolve_layout(&options)?;
+    if !options.loopback_only {
+        let _ = ensure_service_data_dir_acl(layout.root());
+    }
     let exe_path = std::env::current_exe()
         .map_err(|err| AppError::from(InfraError::storage_io("获取服务可执行路径", err)))?;
     let mut base_worker_args = vec![

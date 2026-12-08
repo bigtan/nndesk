@@ -7,6 +7,14 @@
 //!
 //! @author kongweiguang
 
+#[path = "win_service_ops.rs"]
+mod ops;
+
+pub use ops::{
+    HostServiceRuntimeState, ensure_service_data_dir_acl, install_or_update_windows_service,
+    query_windows_service_status,
+};
+
 #[cfg(windows)]
 use std::sync::Mutex;
 use std::{path::PathBuf, sync::Arc};
@@ -188,10 +196,11 @@ pub fn uninstall_windows_service(service_name: &str) -> Result<(), InfraError> {
     })?;
     let _svc_guard = ScHandleGuard(service);
 
-    // 卸载前先尽力请求停止服务；若服务本就未运行则忽略停止失败继续删除。
+    // 卸载前先尽力请求停止服务并有界等待落盘停止；若服务本就未运行则忽略停止失败继续删除。
     let mut status = SERVICE_STATUS::default();
     // SAFETY: `status` 已有效初始化。
     let _ = unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) };
+    ops::wait_service_stopped_bounded(service);
 
     // SAFETY: 句柄持有 `DELETE` 权限且受守卫管理。
     unsafe { DeleteService(service) }.map_err(|err| InfraError::InvalidInput {
@@ -299,7 +308,7 @@ pub fn run_windows_service_dispatcher(
 }
 
 #[cfg(windows)]
-struct ScHandleGuard(windows::Win32::System::Services::SC_HANDLE);
+pub(super) struct ScHandleGuard(pub(super) windows::Win32::System::Services::SC_HANDLE);
 
 #[cfg(windows)]
 impl Drop for ScHandleGuard {
@@ -471,6 +480,6 @@ fn report_service_status(
 
 /// 将 Rust 字符串编码为以 NUL 结尾的 UTF-16 宽字符缓冲区。
 #[cfg(windows)]
-fn to_wide_null(value: &str) -> Vec<u16> {
+pub(super) fn to_wide_null(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }

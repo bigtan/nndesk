@@ -325,6 +325,131 @@ pub fn sync_current_thread_to_active_input_desktop() -> bool {
     false
 }
 
+/// 当前物理控制台已登录交互式用户的标准目录集合（供 `LocalSystem` 服务定位真实用户桌面/下载/文档目录）。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ActiveConsoleUserDirs {
+    pub profile: Option<PathBuf>,
+    pub desktop: Option<PathBuf>,
+    pub downloads: Option<PathBuf>,
+    pub documents: Option<PathBuf>,
+}
+
+/// 在 Windows `LocalSystem` 服务上下文中通过 `WTSGetActiveConsoleSessionId` + `WTSQueryUserToken`
+/// + `SHGetKnownFolderPath` 动态解析当前物理控制台登录用户的真实桌面、下载与文档目录；
+/// 无登录用户或非 `SYSTEM` 进程调用 `WTSQueryUserToken` 失败时安全返回 `None`。
+#[cfg(windows)]
+pub fn resolve_active_console_user_known_dirs() -> Option<ActiveConsoleUserDirs> {
+    use core::ffi::c_void;
+    use windows::Win32::Foundation::HANDLE;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GuidRaw {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // FOLDERID_Profile  {5E6C858F-0E22-4760-9AFE-EA3317B67173}
+    const FOLDERID_PROFILE: GuidRaw = GuidRaw {
+        data1: 0x5E6C_858F,
+        data2: 0x0E22,
+        data3: 0x4760,
+        data4: [0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73],
+    };
+    // FOLDERID_Desktop  {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
+    const FOLDERID_DESKTOP: GuidRaw = GuidRaw {
+        data1: 0xB4BF_CC3A,
+        data2: 0xDB2C,
+        data3: 0x424C,
+        data4: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41],
+    };
+    // FOLDERID_Downloads {374DE290-123F-4565-9164-39C4925E467B}
+    const FOLDERID_DOWNLOADS: GuidRaw = GuidRaw {
+        data1: 0x374D_E290,
+        data2: 0x123F,
+        data3: 0x4565,
+        data4: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
+    };
+    // FOLDERID_Documents {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+    const FOLDERID_DOCUMENTS: GuidRaw = GuidRaw {
+        data1: 0xFDD3_9AD0,
+        data2: 0x238F,
+        data3: 0x46AF,
+        data4: [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7],
+    };
+
+    #[link(name = "wtsapi32")]
+    unsafe extern "system" {
+        fn WTSQueryUserToken(session_id: u32, ph_token: *mut *mut c_void) -> i32;
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const GuidRaw,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    unsafe fn query_folder(token: *mut c_void, guid: &GuidRaw) -> Option<PathBuf> {
+        let mut raw_ptr: *mut u16 = core::ptr::null_mut();
+        // SAFETY: `guid` 指向有效静态 GUID，`token` 为已打开的用户令牌，返回指针立即通过 `CoTaskMemFree` 释放。
+        let hr = unsafe { SHGetKnownFolderPath(guid, 0, token, &mut raw_ptr) };
+        if hr != 0 || raw_ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while unsafe { *raw_ptr.add(len) } != 0 && len < 32_768 {
+            len += 1;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(raw_ptr, len) };
+        let path_str = String::from_utf16_lossy(slice);
+        unsafe { CoTaskMemFree(raw_ptr.cast()) };
+        let trimmed = path_str.trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    }
+
+    let session_id = active_console_session_id()?;
+    let mut raw_token: *mut c_void = core::ptr::null_mut();
+    // SAFETY: 仅查询当前活动物理控制台会话的真实登录用户令牌，并立即交由 `OwnedWinHandle` 托管关闭。
+    let ok = unsafe { WTSQueryUserToken(session_id, &mut raw_token) };
+    if ok == 0 || raw_token.is_null() {
+        return None;
+    }
+    let token_guard = OwnedWinHandle(HANDLE(raw_token));
+    // SAFETY: `token_guard.0.0` 在整个查询期间存活有效。
+    let dirs = unsafe {
+        ActiveConsoleUserDirs {
+            profile: query_folder(token_guard.0.0, &FOLDERID_PROFILE),
+            desktop: query_folder(token_guard.0.0, &FOLDERID_DESKTOP),
+            downloads: query_folder(token_guard.0.0, &FOLDERID_DOWNLOADS),
+            documents: query_folder(token_guard.0.0, &FOLDERID_DOCUMENTS),
+        }
+    };
+    if dirs.profile.is_none()
+        && dirs.desktop.is_none()
+        && dirs.downloads.is_none()
+        && dirs.documents.is_none()
+    {
+        None
+    } else {
+        Some(dirs)
+    }
+}
+
+/// 非 Windows 平台无 Windows 控制台会话令牌概念，返回 `None`。
+#[cfg(not(windows))]
+pub fn resolve_active_console_user_known_dirs() -> Option<ActiveConsoleUserDirs> {
+    None
+}
+
 /// 跨会话派生的真实 Windows 子进程句柄，退出作用域时自动 `CloseHandle` 绝不泄漏内核句柄。
 pub struct SpawnedWorkerHandle {
     pid: u32,

@@ -35,6 +35,35 @@ impl DataDirLayout {
         )
     }
 
+    /// 解析 Windows 机器级后台系统服务默认数据根目录（优先 `NNDESK_CONFIG_ROOT`，
+    /// 否则落于 `%ProgramData%\nnDesk\host`，确保 `LocalSystem` 服务在无用户登录开机阶段独立可读可写）。
+    pub fn resolve_windows_service_default() -> Result<Self, InfraError> {
+        let env_override = env::var_os(CONFIG_ROOT_ENV_VAR);
+        let program_data = env::var_os("ProgramData");
+        Self::resolve_windows_service_with_inputs(
+            env_override.as_deref().and_then(|v| v.to_str()),
+            program_data.as_deref().and_then(|v| v.to_str()),
+        )
+    }
+
+    /// 纯函数式 Windows 系统服务默认根目录解析，便于跨平台零副作用单测校验优先级。
+    pub fn resolve_windows_service_with_inputs(
+        env_override: Option<&str>,
+        program_data: Option<&str>,
+    ) -> Result<Self, InfraError> {
+        if let Some(raw) = env_override {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Self::from_root(PathBuf::from(trimmed));
+            }
+        }
+        let base = program_data
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(r"C:\ProgramData");
+        Self::from_root(PathBuf::from(base).join("nnDesk").join("host"))
+    }
+
     /// 显式绑定指定根目录，供依赖注入与 `tempfile` 隔离测试使用，绝不触碰用户真实主目录。
     pub fn from_root(root: impl Into<PathBuf>) -> Result<Self, InfraError> {
         let root = root.into();

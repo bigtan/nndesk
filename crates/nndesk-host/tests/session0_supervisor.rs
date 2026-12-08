@@ -19,7 +19,7 @@ use nndesk_application::{
 use nndesk_host::{Session0Supervisor, SupervisorConfig};
 use nndesk_infrastructure::{
     DesktopKind, InfraError, ManagedWorkerProcess, SessionSnapshot, SessionSupervisorBackend,
-    WINDOWS_DEFAULT_DESKTOP, WINDOWS_WINLOGON_DESKTOP,
+    WINDOWS_DEFAULT_DESKTOP,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -226,7 +226,7 @@ async fn supervisor_handles_session_switch_uac_crash_and_shutdown_restore() -> T
     assert_eq!(first.session_id, 1);
     assert_eq!(first.desktop, WINDOWS_DEFAULT_DESKTOP);
 
-    // 2. 模拟切入 UAC/锁屏安全桌面，记录跃迁并主动终止旧 Worker、在会话 1 的 `winsta0\winlogon` 重建新 Worker。
+    // 2. 模拟切入 UAC/锁屏安全桌面：记录跃迁但不杀死活跃 Worker（由 Worker 内采集/输入线程动态跟随，锁屏/解锁全程不断线）。
     let first_terminated = Arc::clone(&backend.spawns()[0].terminated);
     backend.set_snapshot(SessionSnapshot {
         active_console_session_id: Some(1),
@@ -236,25 +236,25 @@ async fn supervisor_handles_session_switch_uac_crash_and_shutdown_restore() -> T
     wake.notify_one();
     assert!(
         wait_until(Duration::from_secs(1), || {
-            supervisor.metrics().secure_desktop_transitions >= 1 && backend.spawns().len() == 2
+            supervisor.metrics().secure_desktop_transitions >= 1
         })
         .await
     );
-    assert!(first_terminated.load(Ordering::SeqCst));
-    assert_eq!(backend.spawns()[1].session_id, 1);
-    assert_eq!(backend.spawns()[1].desktop, WINDOWS_WINLOGON_DESKTOP);
+    assert!(!first_terminated.load(Ordering::SeqCst));
+    assert_eq!(backend.spawns().len(), 1);
 
-    // 3. 模拟安全桌面期间 Worker 意外崩溃：看门狗立即触发 `restore_all()` 并在 `winsta0\winlogon` 重建 Worker。
+    // 3. 模拟安全桌面期间 Worker 意外崩溃：看门狗立即触发 `restore_all()` 并在会话 1 重建常驻 Worker。
     let restores_before_crash = vdisp.restore_all_calls.load(Ordering::SeqCst);
-    backend.spawns()[1].alive.store(false, Ordering::SeqCst);
+    backend.spawns()[0].alive.store(false, Ordering::SeqCst);
     wake.notify_one();
-    assert!(wait_until(Duration::from_secs(1), || backend.spawns().len() == 3).await);
+    assert!(wait_until(Duration::from_secs(1), || backend.spawns().len() == 2).await);
     assert!(vdisp.restore_all_calls.load(Ordering::SeqCst) > restores_before_crash);
     assert_eq!(supervisor.metrics().crash_restarts, 1);
-    assert_eq!(backend.spawns()[2].desktop, WINDOWS_WINLOGON_DESKTOP);
+    assert_eq!(backend.spawns()[1].session_id, 1);
+    assert_eq!(backend.spawns()[1].desktop, WINDOWS_DEFAULT_DESKTOP);
 
-    // 4. 模拟同会话从安全桌面回到常规交互桌面：Worker 切回 `winsta0\default`。
-    let winlogon_terminated = Arc::clone(&backend.spawns()[2].terminated);
+    // 4. 模拟同会话从安全桌面解锁回到常规交互桌面：保持同一 Worker 存活不断线，仅累加跃迁指标。
+    let recovered_terminated = Arc::clone(&backend.spawns()[1].terminated);
     backend.set_snapshot(SessionSnapshot {
         active_console_session_id: Some(1),
         desktop: DesktopKind::InteractiveDefault,
@@ -263,30 +263,29 @@ async fn supervisor_handles_session_switch_uac_crash_and_shutdown_restore() -> T
     wake.notify_one();
     assert!(
         wait_until(Duration::from_secs(1), || {
-            supervisor.metrics().secure_desktop_transitions >= 2 && backend.spawns().len() == 4
+            supervisor.metrics().secure_desktop_transitions >= 2
         })
         .await
     );
-    assert!(winlogon_terminated.load(Ordering::SeqCst));
-    assert_eq!(backend.spawns()[3].session_id, 1);
-    assert_eq!(backend.spawns()[3].desktop, WINDOWS_DEFAULT_DESKTOP);
+    assert!(!recovered_terminated.load(Ordering::SeqCst));
+    assert_eq!(backend.spawns().len(), 2);
 
     // 5. 模拟控制台会话从 1 切换至 2：终止旧 Worker、触发 `restore_all()` 并在会话 2 重建。
-    let old_terminated = Arc::clone(&backend.spawns()[3].terminated);
+    let old_terminated = Arc::clone(&backend.spawns()[1].terminated);
     backend.set_snapshot(SessionSnapshot {
         active_console_session_id: Some(2),
         desktop: DesktopKind::InteractiveDefault,
         session_locked: false,
     });
     wake.notify_one();
-    assert!(wait_until(Duration::from_secs(1), || backend.spawns().len() == 5).await);
+    assert!(wait_until(Duration::from_secs(1), || backend.spawns().len() == 3).await);
     assert!(old_terminated.load(Ordering::SeqCst));
-    assert_eq!(backend.spawns()[4].session_id, 2);
-    assert_eq!(backend.spawns()[4].desktop, WINDOWS_DEFAULT_DESKTOP);
+    assert_eq!(backend.spawns()[2].session_id, 2);
+    assert_eq!(backend.spawns()[2].desktop, WINDOWS_DEFAULT_DESKTOP);
     assert_eq!(supervisor.metrics().session_switches, 1);
 
     // 6. 触发停机信号：活跃 Worker 被干净终止且无条件执行 `restore_all()`。
-    let last_terminated = Arc::clone(&backend.spawns()[4].terminated);
+    let last_terminated = Arc::clone(&backend.spawns()[2].terminated);
     let restores_before_stop = vdisp.restore_all_calls.load(Ordering::SeqCst);
     cancel.cancel();
     sup_task.await??;
