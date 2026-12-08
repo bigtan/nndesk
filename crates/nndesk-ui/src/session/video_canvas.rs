@@ -13,8 +13,8 @@ use std::sync::{
 
 use gpui_kit::{
     AnyElement, Bounds, Context, Corners, ExternalPaths, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent, Window,
-    canvas, div, point, prelude::*, px, size,
+    MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent,
+    Window, canvas, div, point, prelude::*, px, size,
 };
 use nndesk_application::{
     CursorShapeUpdate, KeyState, NormalizedCoord, ReliableInputEvent,
@@ -811,6 +811,9 @@ pub fn render(
         .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
             handle_scroll(view, event, cx);
         }))
+        .on_pinch(cx.listener(|view, event: &PinchEvent, _, cx| {
+            handle_pinch(view, event, cx);
+        }))
         .on_key_down(
             cx.listener(|view, event: &gpui_kit::KeyDownEvent, window, cx| {
                 view.handle_key_down(event, window, cx);
@@ -909,8 +912,49 @@ fn handle_scroll(
     if !view.can_control_remote() {
         return;
     }
-    if let Some(wheel_event) = map_scroll_delta_to_wheel(event.delta) {
-        let _ = view.bridge.send_reliable_input(wheel_event);
+    let events = view.input_bridge.on_scroll(
+        event.delta,
+        event.modifiers,
+        view.snapshot.access_mode,
+        view.is_streaming(),
+    );
+    if !events.is_empty() {
+        for item in events {
+            let _ = view.bridge.send_reliable_input(item);
+        }
+        cx.stop_propagation();
+    }
+}
+
+/// 处理笔记本触摸板双指捏合缩放手势：先同步远端指针位置以锚定缩放中心，再透传 `Ctrl + 高精度滚轮` 序列。
+fn handle_pinch(
+    view: &mut RemoteSessionView,
+    event: &PinchEvent,
+    cx: &mut Context<RemoteSessionView>,
+) {
+    if !view.can_control_remote() || view.has_blocking_overlay() {
+        return;
+    }
+    if let Some(coord) = map_window_point(view, event.position)
+        && let Some(allowed) = view
+            .input_bridge
+            .on_mouse_move(coord, view.snapshot.access_mode)
+    {
+        let display_id = view.snapshot.active_display_id.unwrap_or(0);
+        let _ = view
+            .bridge
+            .send_mouse_move(display_id, allowed.x, allowed.y);
+    }
+    let events = view.input_bridge.on_pinch(
+        event.delta,
+        event.phase,
+        view.snapshot.access_mode,
+        view.is_streaming(),
+    );
+    if !events.is_empty() {
+        for item in events {
+            let _ = view.bridge.send_reliable_input(item);
+        }
         cx.stop_propagation();
     }
 }

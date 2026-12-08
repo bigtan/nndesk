@@ -357,3 +357,179 @@ fn game_relative_mouse_computes_deltas_blocks_view_only_and_resets_on_focus_loss
         None
     );
 }
+
+#[test]
+fn touchpad_pinch_zoom_accumulates_synthesizes_ctrl_and_releases_cleanly() {
+    use nndesk_application::hid;
+    use nndesk_ui::gpui_kit::TouchPhase;
+
+    let mut bridge = InputBridge::new();
+
+    // 1. 观看模式与非推流态必须静默忽略捏合缩放且绝不激活合成 Ctrl
+    assert!(
+        bridge
+            .on_pinch(0.25, TouchPhase::Moved, AccessMode::ViewOnly, true)
+            .is_empty()
+    );
+    assert!(
+        bridge
+            .on_pinch(0.25, TouchPhase::Moved, AccessMode::FullControl, false)
+            .is_empty()
+    );
+    assert!(!bridge.is_pinch_zoom_modifier_active());
+
+    // 2. 正常放大流程：Started 清零 -> 微小 Move 累积不丢步 -> 首次非零步合成 LCtrl Down + 高精度滚轮 -> Ended 释放 LCtrl
+    assert!(
+        bridge
+            .on_pinch(0.0, TouchPhase::Started, AccessMode::FullControl, true)
+            .is_empty()
+    );
+    // 0.001 * 600 = 0.6（不足 1 微步），暂存到累积器
+    assert!(
+        bridge
+            .on_pinch(0.001, TouchPhase::Moved, AccessMode::FullControl, true)
+            .is_empty()
+    );
+    assert!(!bridge.is_pinch_zoom_modifier_active());
+
+    // 再叠加 0.001（合计 1.2 微步 -> 产出 +1 微步，余 0.2），首次按下合成 LCtrl
+    let first_move = bridge.on_pinch(0.001, TouchPhase::Moved, AccessMode::FullControl, true);
+    assert_eq!(first_move.len(), 2);
+    assert!(matches!(
+        first_move[0],
+        ReliableInputEvent::Key {
+            hid_usage: Some(hid::usage::CONTROL_LEFT),
+            state: KeyState::Pressed,
+            ..
+        }
+    ));
+    assert_eq!(
+        first_move[1],
+        ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 1,
+            high_resolution: true,
+        }
+    );
+    assert!(bridge.is_pinch_zoom_modifier_active());
+
+    // 后续缩小移动不再重复按下 LCtrl，仅发送负向高精度滚轮
+    let second_move = bridge.on_pinch(-0.20, TouchPhase::Moved, AccessMode::FullControl, true);
+    assert_eq!(second_move.len(), 1);
+    assert_eq!(
+        second_move[0],
+        ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: -119,
+            high_resolution: true,
+        }
+    );
+
+    // 手势结束精准成对释放合成 LCtrl，绝不卡键
+    let ended = bridge.on_pinch(0.0, TouchPhase::Ended, AccessMode::FullControl, true);
+    assert_eq!(ended.len(), 1);
+    assert!(matches!(
+        ended[0],
+        ReliableInputEvent::Key {
+            hid_usage: Some(hid::usage::CONTROL_LEFT),
+            state: KeyState::Released,
+            ..
+        }
+    ));
+    assert!(!bridge.is_pinch_zoom_modifier_active());
+}
+
+#[test]
+fn touchpad_pinch_coexists_with_physical_ctrl_and_clears_on_focus_loss() {
+    use nndesk_application::hid;
+    use nndesk_ui::gpui_kit::TouchPhase;
+
+    // 1. 物理 Ctrl 已按住时：不重复按合成 Ctrl，手势结束也不误释放物理 Ctrl
+    let mut bridge = InputBridge::new();
+    let _ = bridge.on_modifiers_changed(
+        Modifiers {
+            control: true,
+            ..Modifiers::none()
+        },
+        AccessMode::FullControl,
+    );
+    let moved = bridge.on_pinch(0.20, TouchPhase::Moved, AccessMode::FullControl, true);
+    assert_eq!(
+        moved,
+        vec![ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 120,
+            high_resolution: true,
+        }]
+    );
+    assert!(!bridge.is_pinch_zoom_modifier_active());
+    assert!(
+        bridge
+            .on_pinch(0.0, TouchPhase::Ended, AccessMode::FullControl, true)
+            .is_empty()
+    );
+
+    // 2. 缩放中途失焦：on_focus_lost 必须清理合成状态并下发 ReleaseAllModifiers
+    let mut bridge2 = InputBridge::new();
+    let _ = bridge2.on_pinch(0.10, TouchPhase::Moved, AccessMode::FullControl, true);
+    assert!(bridge2.is_pinch_zoom_modifier_active());
+    let guard_events = bridge2.on_focus_lost(AccessMode::FullControl);
+    assert!(guard_events.contains(&ReliableInputEvent::ReleaseAllModifiers));
+    assert!(!bridge2.is_pinch_zoom_modifier_active());
+
+    // 3. 旧式触摸板直接合成 MK_CONTROL + Scroll（物理 Ctrl 未按）：自动补齐 Ctrl 按下与释放闭环
+    let mut bridge3 = InputBridge::new();
+    let scroll_events = bridge3.on_scroll(
+        nndesk_ui::gpui_kit::ScrollDelta::Lines(nndesk_ui::gpui_kit::point(0.0, 1.0)),
+        Modifiers {
+            control: true,
+            ..Modifiers::none()
+        },
+        AccessMode::FullControl,
+        true,
+    );
+    assert_eq!(scroll_events.len(), 3);
+    assert!(matches!(
+        scroll_events[0],
+        ReliableInputEvent::Key {
+            hid_usage: Some(hid::usage::CONTROL_LEFT),
+            state: KeyState::Pressed,
+            ..
+        }
+    ));
+    assert_eq!(
+        scroll_events[1],
+        ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 1,
+            high_resolution: false,
+        }
+    );
+    assert!(matches!(
+        scroll_events[2],
+        ReliableInputEvent::Key {
+            hid_usage: Some(hid::usage::CONTROL_LEFT),
+            state: KeyState::Released,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn input_elevation_required_ack_is_silent_in_tracker() {
+    use nndesk_ui::{SystemControlAck, SystemControlAckTracker, SystemControlKind};
+
+    let mut tracker = SystemControlAckTracker::default();
+    let blocked = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::InputElevationRequired,
+        accepted: false,
+        detail: Some("SendInput 被系统 UIPI 拦截".to_owned()),
+    });
+    assert!(blocked.message.is_empty());
+    let recovered = tracker.apply_ack(&SystemControlAck {
+        action: SystemControlKind::InputElevationRequired,
+        accepted: true,
+        detail: None,
+    });
+    assert!(recovered.message.is_empty());
+}

@@ -13,8 +13,11 @@ use nndesk_application::{
 };
 use nndesk_domain::{AccessMode, DeviceOs};
 
+#[path = "input_gesture.rs"]
+mod gesture;
 #[path = "input_keymap.rs"]
 mod keymap;
+pub use gesture::{MAX_PINCH_STEPS_PER_EVENT, PINCH_MICRO_STEPS_PER_UNIT};
 pub use keymap::{
     current_local_os, format_local_shortcut, format_shortcut_for_os, hid_to_wire_scancode,
     is_modifier_hid, key_name_to_scancode, map_mouse_button, resolve_key_name_to_hid,
@@ -92,6 +95,8 @@ pub struct InputBridge {
     pub(super) pressed_mouse_buttons: HashSet<ProtocolMouseButton>,
     pub(super) last_pointer: Option<NormalizedCoord>,
     pub(super) last_window_cursor: Option<(f32, f32)>,
+    pub(super) pinch_accumulator: f32,
+    pub(super) synthetic_pinch_modifier: Option<TrackedKey>,
 }
 
 impl Default for InputBridge {
@@ -121,6 +126,8 @@ impl InputBridge {
             pressed_mouse_buttons: HashSet::new(),
             last_pointer: None,
             last_window_cursor: None,
+            pinch_accumulator: 0.0,
+            synthetic_pinch_modifier: None,
         }
     }
 
@@ -327,11 +334,23 @@ impl InputBridge {
             if !next.platform {
                 self.cmd_held_keys.clear();
             }
+            self.pinch_accumulator = 0.0;
+            self.synthetic_pinch_modifier = None;
             return Vec::new();
         }
 
         let policy = self.modifier_policy();
         let mut events = Vec::new();
+
+        // 若触摸板捏合手势曾合成过 `LCtrl`，当物理修饰键发生切换时优先释放合成态，避免与真实 Ctrl 交错卡键。
+        if self.synthetic_pinch_modifier.is_some() && next.control != old.control {
+            if next.control {
+                // 物理 Ctrl 已接管，仅清掉合成标记，后续由物理 Ctrl 松开统一释放。
+                self.synthetic_pinch_modifier = None;
+            } else {
+                events.extend(self.release_synthetic_pinch_modifier());
+            }
+        }
 
         // 1. macOS Command 吞 KeyUp 补偿：必须先释放所有受影响的非修饰键，再释放 Command 本身。
         if self.local_os == DeviceOs::MacOs

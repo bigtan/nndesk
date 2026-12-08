@@ -41,8 +41,9 @@ pub use session::{
     fullscreen_hud::{FULLSCREEN_INITIAL_REVEAL_DURATION, FullscreenHudState},
     input_bridge::{
         InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, LocalShortcutAction,
-        current_local_os, format_local_shortcut, format_shortcut_for_os, hid_to_wire_scancode,
-        is_modifier_hid, key_name_to_scancode, map_mouse_button, resolve_key_name_to_hid,
+        MAX_PINCH_STEPS_PER_EVENT, PINCH_MICRO_STEPS_PER_UNIT, current_local_os,
+        format_local_shortcut, format_shortcut_for_os, hid_to_wire_scancode, is_modifier_hid,
+        key_name_to_scancode, map_mouse_button, resolve_key_name_to_hid,
         settings_shortcut_labels_for_os, to_modifier_flags,
     },
     video_canvas::{

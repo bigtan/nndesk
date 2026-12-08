@@ -1,0 +1,177 @@
+//! 触摸板双指捏合缩放（`PinchEvent`）与旧式触摸板合成 `Ctrl+滚轮` 透传桥接（`input_bridge` 子模块）。
+//!
+//! 设计原因与约束：
+//! - Windows Precision Touchpad（经 GPUI `IDirectManipulation`）与 macOS 触控板（`magnifyWithEvent`）
+//!   均通过 `PinchEvent { delta, phase }` 上报双指缩放，不会向窗口合成 `Ctrl+WM_MOUSEWHEEL`；
+//! - 将连续小数 `delta` 按 `PINCH_MICRO_STEPS_PER_UNIT` 累积转换为协议 `high_resolution = true`
+//!   的 `1/120` 滚轮微步，并仅在活跃手势区间内合成 `LCtrl` 按下/释放（与物理 `Ctrl` 状态协调，
+//!   在 `Ended`、修饰键变化、失焦或断线时严格清零释放，杜绝粘滞卡键）；
+//! - 同时兼容直接发送 `MK_CONTROL + WM_MOUSEWHEEL` 而不先发 `KeyDown(Ctrl)` 的旧式触摸板驱动。
+//!
+//! @author kongweiguang
+
+use gpui_kit::{Modifiers, ScrollDelta, TouchPhase};
+use nndesk_application::{KeyState, ModifierFlags, ReliableInputEvent, hid};
+use nndesk_domain::AccessMode;
+
+use super::{InputBridge, TrackedKey, hid_to_wire_scancode};
+use crate::session::video_canvas::map_scroll_delta_to_wheel;
+
+/// 双指捏合缩放单位增量（`delta = 1.0` 即 100% 缩放变化）对应的高精度滚轮微步数：
+/// `600` 微步 = `5` 个标准 `Ctrl+滚轮` 刻度（每 `20%` 双指缩放对应 `1` 格标准缩放，手感线性跟手）。
+pub const PINCH_MICRO_STEPS_PER_UNIT: f32 = 600.0;
+
+/// 单次 `PinchEvent` 允许下发的滚轮微步幅值上限，防止异常驱动跳变导致画面瞬间缩放到极限。
+pub const MAX_PINCH_STEPS_PER_EVENT: i16 = 360;
+
+impl InputBridge {
+    /// 处理笔记本触摸板双指捏合缩放事件，将其平滑转换为远端 `Ctrl + 高精度滚轮` 缩放序列。
+    ///
+    /// - 观看模式或非推流态直接忽略并清理可能残留的合成缩放状态；
+    /// - 若用户本地已物理按住 `Ctrl`，复用物理修饰键且不在手势结束时误放物理 `Ctrl`；
+    /// - 仅在首次产出非零微步时按下合成 `Ctrl`，并在 `TouchPhase::Ended` 精准成对释放。
+    pub fn on_pinch(
+        &mut self,
+        delta: f32,
+        phase: TouchPhase,
+        access_mode: AccessMode,
+        streaming: bool,
+    ) -> Vec<ReliableInputEvent> {
+        if !streaming || access_mode == AccessMode::ViewOnly {
+            self.pinch_accumulator = 0.0;
+            self.synthetic_pinch_modifier = None;
+            return Vec::new();
+        }
+
+        match phase {
+            TouchPhase::Started => {
+                self.pinch_accumulator = 0.0;
+                self.release_synthetic_pinch_modifier()
+            }
+            TouchPhase::Moved => {
+                if !delta.is_finite() || delta == 0.0 {
+                    return Vec::new();
+                }
+                self.pinch_accumulator += delta * PINCH_MICRO_STEPS_PER_UNIT;
+                let whole = self.pinch_accumulator.trunc();
+                if whole == 0.0 {
+                    return Vec::new();
+                }
+                self.pinch_accumulator -= whole;
+                let steps = whole.clamp(
+                    -f32::from(MAX_PINCH_STEPS_PER_EVENT),
+                    f32::from(MAX_PINCH_STEPS_PER_EVENT),
+                ) as i16;
+                if steps == 0 {
+                    return Vec::new();
+                }
+
+                let mut events = Vec::with_capacity(2);
+                let ctrl_held_physically = self.modifiers.control;
+                if !ctrl_held_physically && self.synthetic_pinch_modifier.is_none() {
+                    let tracked = self.build_pinch_zoom_modifier_key();
+                    self.synthetic_pinch_modifier = Some(tracked);
+                    events.push(ReliableInputEvent::Key {
+                        scancode: tracked.scancode,
+                        hid_usage: Some(tracked.hid_usage),
+                        state: KeyState::Pressed,
+                        modifiers: self.pinch_zoom_modifier_flags(),
+                    });
+                }
+                events.push(ReliableInputEvent::MouseWheel {
+                    delta_x: 0,
+                    delta_y: steps,
+                    high_resolution: true,
+                });
+                events
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                self.pinch_accumulator = 0.0;
+                self.release_synthetic_pinch_modifier()
+            }
+        }
+    }
+
+    /// 处理画布滚轮事件：按协议契约转换为 `MouseWheel`，同时兼容旧式触摸板驱动直接注入
+    /// `MK_CONTROL + WM_MOUSEWHEEL`（未前置 `KeyDown(Ctrl)`）的场景，自动补齐合成 `Ctrl` 闭环。
+    pub fn on_scroll(
+        &mut self,
+        delta: ScrollDelta,
+        event_modifiers: Modifiers,
+        access_mode: AccessMode,
+        streaming: bool,
+    ) -> Vec<ReliableInputEvent> {
+        if !streaming || access_mode == AccessMode::ViewOnly {
+            return Vec::new();
+        }
+        let Some(wheel) = map_scroll_delta_to_wheel(delta) else {
+            return Vec::new();
+        };
+
+        let needs_synthetic_ctrl = event_modifiers.control
+            && !self.modifiers.control
+            && self.synthetic_pinch_modifier.is_none();
+        if !needs_synthetic_ctrl {
+            return vec![wheel];
+        }
+
+        let tracked = self.build_pinch_zoom_modifier_key();
+        let down_flags = self.pinch_zoom_modifier_flags();
+        let policy = self.modifier_policy();
+        let up_flags = self.effective_mapped_flags(self.modifiers, policy);
+        vec![
+            ReliableInputEvent::Key {
+                scancode: tracked.scancode,
+                hid_usage: Some(tracked.hid_usage),
+                state: KeyState::Pressed,
+                modifiers: down_flags,
+            },
+            wheel,
+            ReliableInputEvent::Key {
+                scancode: tracked.scancode,
+                hid_usage: Some(tracked.hid_usage),
+                state: KeyState::Released,
+                modifiers: up_flags,
+            },
+        ]
+    }
+
+    /// 释放当前活跃的合成缩放修饰键（若存在且未被物理 `Ctrl` 接管），确保手势结束或中途切修饰键时零卡键。
+    pub(super) fn release_synthetic_pinch_modifier(&mut self) -> Vec<ReliableInputEvent> {
+        let Some(tracked) = self.synthetic_pinch_modifier.take() else {
+            return Vec::new();
+        };
+        if self.modifiers.control {
+            return Vec::new();
+        }
+        let policy = self.modifier_policy();
+        let release_flags = self.effective_mapped_flags(self.modifiers, policy);
+        vec![ReliableInputEvent::Key {
+            scancode: tracked.scancode,
+            hid_usage: Some(tracked.hid_usage),
+            state: KeyState::Released,
+            modifiers: release_flags,
+        }]
+    }
+
+    /// 返回当前是否正在为触摸板缩放手势维持合成缩放修饰键（供回归测试核验防卡键闭环）。
+    pub const fn is_pinch_zoom_modifier_active(&self) -> bool {
+        self.synthetic_pinch_modifier.is_some()
+    }
+
+    /// 构造远端缩放所需的标准左 Control 键线缆编码（跨 Windows / Linux / macOS 通用 `Ctrl+滚轮` 缩放约定）。
+    fn build_pinch_zoom_modifier_key(&self) -> TrackedKey {
+        let hid_usage = hid::usage::CONTROL_LEFT;
+        TrackedKey {
+            scancode: hid_to_wire_scancode(hid_usage),
+            hid_usage,
+        }
+    }
+
+    /// 构造包含缩放 `CTRL` 位图的有效修饰键标志。
+    fn pinch_zoom_modifier_flags(&self) -> ModifierFlags {
+        let policy = self.modifier_policy();
+        self.effective_mapped_flags(self.modifiers, policy)
+            .with(ModifierFlags::CTRL)
+    }
+}
