@@ -222,7 +222,9 @@ fn open_console_window(
             if quit_flag.get() || !tray_active {
                 true
             } else {
-                window.minimize_window();
+                if !crate::win_window_ops::hide_console_window_to_tray(window) {
+                    window.minimize_window();
+                }
                 false
             }
         });
@@ -257,7 +259,7 @@ fn open_console_window(
     }
 }
 
-/// 激活并前置已有主控制台窗口；若窗口已销毁则自动重新打开。
+/// 激活并前置已有主控制台窗口（自动恢复已隐藏至托盘或最小化的窗口）；若窗口已销毁则自动重新打开。
 fn focus_or_reopen_console_window(
     desktop_runtime: Arc<DesktopRuntime>,
     registry: &Rc<RefCell<WindowRegistry>>,
@@ -267,13 +269,24 @@ fn focus_or_reopen_console_window(
 ) {
     let entry = registry.borrow().console.clone();
     if let Some((handle, weak_console)) = entry {
-        let ok = handle
-            .update(cx, |_, window, cx| {
-                window.activate_window();
-                let _ = weak_console.update(cx, |view, cx| view.refresh_snapshots(cx));
-            })
-            .is_ok();
-        if ok {
+        let restored = handle.update(cx, |_, window, cx| {
+            let was_hidden = crate::win_window_ops::restore_console_window_from_tray(window);
+            window.activate_window();
+            let _ = weak_console.update(cx, |view, cx| view.refresh_snapshots(cx));
+            was_hidden
+        });
+        if let Ok(was_hidden) = restored {
+            if was_hidden {
+                cx.spawn(async move |app| {
+                    app.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                    app.update(|cx| {
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    });
+                })
+                .detach();
+            }
             return;
         }
         registry.borrow_mut().console = None;
