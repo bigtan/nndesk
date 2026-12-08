@@ -42,11 +42,13 @@ use nndesk_application::{
 };
 use nndesk_domain::{Device, DeviceId, EndpointIdentity, PortMappingRule};
 use nndesk_infrastructure::{
-    DataDirLayout, DriverHealthReport, EncryptedSecretVault, LocalSealedKeyFileProvider,
-    NodeIdentityStore, SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort,
-    TomlSettingsStore, UdpWakeOnLanPort, UnattendedPasswordStore, create_audio_endpoint_port,
-    create_host_power_control, create_permission_checker, create_persistent_terminal_port,
-    create_sleep_inhibitor, probe_driver_health, virtual_display_state_path,
+    DataDirLayout, DriverHealthReport, EncryptedSecretVault, HostServiceConfigPatch,
+    LocalSealedKeyFileProvider, NNDESK_SERVICE_NAME, NodeIdentityStore, SqliteDeviceRepository,
+    SystemClipboardPort, SystemVirtualDisplayPort, TomlSettingsStore, UdpWakeOnLanPort,
+    UnattendedPasswordStore, create_audio_endpoint_port, create_host_power_control,
+    create_permission_checker, create_persistent_terminal_port, create_sleep_inhibitor,
+    encode_host_secret_b64, probe_driver_health, query_windows_service_status,
+    virtual_display_state_path,
 };
 use nndesk_media::{
     CaptureFactory, CodecProbeReport, has_audio_capture_endpoint, has_audio_playback_endpoint,
@@ -61,10 +63,11 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    account_sync::{AccountSyncInit, AccountSyncManager},
+    account_sync::{ACCOUNT_SESSION_VAULT_KEY, AccountSyncInit, AccountSyncManager},
     desktop_prefs::DesktopPrefsManager,
     host_service::{HostRuntimeDeps, HostRuntimeService},
     port_forward_runtime::PortForwardRuntime,
+    service_host_client::{ServiceHostClient, map_ui_auth_mode_to_dto},
     shared_peer::{
         current_device_os, display_infos_to_descriptors, generate_pin_entropy,
         resolve_effective_device_name,
@@ -80,6 +83,8 @@ const PIN_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 加密 Vault 中持久化无人值守挑战响应密钥的命名键。
 pub const UNATTENDED_CHALLENGE_SECRET_VAULT_KEY: &str = "nndesk/unattended/challenge-secret/v1";
+/// 系统服务委派模式下桌面端作为独立主控端使用的持久化 Ed25519 种子键名（避免与系统服务复用同一 `EndpointId`）。
+pub const VIEWER_IDENTITY_SEED_VAULT_KEY: &str = "nndesk/identity/viewer-ed25519-seed/v1";
 
 /// 未打开远程桌面窗口时按设备缓存的免视频轻量 Plane 0+3 连接句柄。
 pub(crate) struct CachedFileTransport {
@@ -121,6 +126,7 @@ pub struct DesktopRuntime {
     pub port_forward_runtime: Arc<PortForwardRuntime>,
     pub host_orchestrator: Arc<HostSessionOrchestrator>,
     pub host_service: Arc<HostRuntimeService>,
+    pub service_host: Option<Arc<ServiceHostClient>>,
     pub account_sync: Arc<AccountSyncManager>,
     pub update_manager: Arc<UpdateManager>,
     allow_file_transfer: Arc<AtomicBool>,
@@ -179,12 +185,80 @@ impl DesktopRuntime {
         let vault_port: Arc<dyn SecretVault> = vault.clone();
         let identity_store = NodeIdentityStore::new(Arc::clone(&vault_port));
         let password_store = UnattendedPasswordStore::new(Arc::clone(&vault_port));
-        let seed = identity_store.load_or_create_seed().await?;
+        let host_seed = identity_store.load_or_create_seed().await?;
         let prefs = Arc::new(DesktopPrefsManager::load_with_isolation(
             layout.root(),
             loopback_only,
         ));
         let ui_prefs = prefs.ui_preferences();
+        let (window_cmd_tx, window_cmd_rx) = unbounded();
+        let isolated_env = loopback_only
+            || std::env::var_os(nndesk_infrastructure::CONFIG_ROOT_ENV_VAR)
+                .is_some_and(|v| !v.is_empty());
+
+        let saved_unattended_secret = vault
+            .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
+            .await
+            .ok()
+            .flatten()
+            .map(zeroize::Zeroizing::new)
+            .filter(|secret| !secret.is_empty());
+        let saved_account_session_json = vault
+            .load_secret(ACCOUNT_SESSION_VAULT_KEY)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .filter(|s| !s.trim().is_empty());
+
+        // Windows 生产环境若后台系统服务处于 Running / StartPending，则进入“服务委派模式”：
+        // 1. 先有界连接控制面命名管道并平滑移交 `host_seed` 与全套配置给服务（老设备 ID 零变化）；
+        // 2. 桌面端改用独立持久化 `viewer_seed` 绑定 P2P 端点，仅作主控端，彻底杜绝与系统服务双监听脑裂。
+        let service_host: Option<Arc<ServiceHostClient>> = if cfg!(windows) && !isolated_env {
+            let service_active = query_windows_service_status(NNDESK_SERVICE_NAME)
+                .map(|state| state.is_active_or_starting())
+                .unwrap_or(false);
+            if service_active {
+                let initial_patch = HostServiceConfigPatch {
+                    device_name: Some(settings.device_name.clone()),
+                    relay_policy: Some(settings.relay_policy.clone()),
+                    access_policy: Some(settings.access_policy.clone()),
+                    enable_lan_discovery: Some(settings.enable_lan_discovery),
+                    assist_auth_mode: Some(map_ui_auth_mode_to_dto(ui_prefs.assist_auth_mode)),
+                    allow_file_transfer: Some(ui_prefs.allow_assist_file_transfer),
+                    allow_same_account: Some(ui_prefs.allow_same_account_control),
+                    unattended_secret_b64: Some(
+                        saved_unattended_secret
+                            .as_ref()
+                            .map(|sec| encode_host_secret_b64(sec.as_slice())),
+                    ),
+                    account_session_json: Some(saved_account_session_json.clone()),
+                    preferred_virtual_display: Some(
+                        ui_prefs.preferred_virtual_display_driver.clone(),
+                    ),
+                    preferred_virtual_audio: Some(ui_prefs.preferred_virtual_audio_driver.clone()),
+                };
+                Some(
+                    ServiceHostClient::connect_and_adopt(
+                        runtime_handle.clone(),
+                        *host_seed,
+                        settings.device_name.clone(),
+                        initial_patch,
+                        window_cmd_tx.clone(),
+                    )
+                    .await,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let endpoint_seed = if service_host.is_some() {
+            load_or_create_viewer_seed(&vault).await?
+        } else {
+            host_seed
+        };
 
         let permission_checker = create_permission_checker();
         let power_control = create_host_power_control();
@@ -220,10 +294,10 @@ impl DesktopRuntime {
         );
 
         let ep_config = if loopback_only {
-            EndpointConfig::loopback().with_secret_key(*seed)
+            EndpointConfig::loopback().with_secret_key(*endpoint_seed)
         } else {
             EndpointConfig::default()
-                .with_secret_key(*seed)
+                .with_secret_key(*endpoint_seed)
                 .with_relay_policy(settings.relay_policy.clone())
                 .with_mdns(false)
                 .with_online_timeout(STARTUP_RELAY_WARMUP)
@@ -235,7 +309,8 @@ impl DesktopRuntime {
                 .await
             {
                 Ok(mdns) => {
-                    if settings.enable_lan_discovery {
+                    // 委派模式下由系统服务对外 mDNS 广播真实被控节点，桌面端仅做被动局域网发现，不广播纯主控身份。
+                    if settings.enable_lan_discovery && service_host.is_none() {
                         let _ = mdns
                             .start_advertising(&settings.device_name, current_device_os())
                             .await;
@@ -259,7 +334,6 @@ impl DesktopRuntime {
         let directory = Arc::new(DeviceDirectoryService::new(repo_port, lan_port, wol_port));
         let raw_initial_devices = directory.list_merged_devices().await.unwrap_or_default();
 
-        let (window_cmd_tx, window_cmd_rx) = unbounded();
         let file_transfer = Arc::new(FileTransferService::new());
         let transfer_manager = TransferManager::new(Arc::clone(&file_transfer));
         {
@@ -363,15 +437,9 @@ impl DesktopRuntime {
         host_orchestrator.set_platform_capabilities(platform_caps);
 
         let mut has_unattended_secret = false;
-        if let Ok(Some(raw_secret)) = vault
-            .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
-            .await
-        {
-            let secret = zeroize::Zeroizing::new(raw_secret);
-            if !secret.is_empty() {
-                host_orchestrator.set_unattended_secret(Some(secret.to_vec()));
-                has_unattended_secret = true;
-            }
+        if let Some(secret) = saved_unattended_secret {
+            host_orchestrator.set_unattended_secret(Some(secret.to_vec()));
+            has_unattended_secret = true;
         }
         let effective_auth_mode = if prefs.has_explicit_ui_preferences() {
             map_ui_assist_auth_mode(ui_prefs.assist_auth_mode)
@@ -406,12 +474,14 @@ impl DesktopRuntime {
         host_deps.on_sessions_changed = Some(Arc::new(move || {
             let _ = tx_host_state.send(WindowCommand::SyncIncomingHostState);
         }));
-        let host_service = HostRuntimeService::start(&runtime_handle, host_deps);
-        host_service.set_preferred_virtual_mic(ui_prefs.preferred_virtual_audio_driver.clone());
-        let isolated_env = loopback_only
-            || std::env::var_os(nndesk_infrastructure::CONFIG_ROOT_ENV_VAR)
-                .is_some_and(|v| !v.is_empty());
-        if !isolated_env {
+        let host_service = if service_host.is_some() {
+            HostRuntimeService::start_inactive(host_deps)
+        } else {
+            let svc = HostRuntimeService::start(&runtime_handle, host_deps);
+            svc.set_preferred_virtual_mic(ui_prefs.preferred_virtual_audio_driver.clone());
+            svc
+        };
+        if !isolated_env && service_host.is_none() {
             let fallback_displays = displays.clone();
             host_service.set_drop_target_resolver(Arc::new(
                 move |display_id, x_norm, y_norm, fallback_dir| {
@@ -451,16 +521,19 @@ impl DesktopRuntime {
             initial_policy: settings.access_policy.clone(),
             allow_same_account: ui_prefs.allow_same_account_control,
             device_name: settings.device_name.clone(),
+            service_host: service_host.clone(),
         })
         .map_err(AppError::Internal)?;
 
-        let sync_for_hook = Arc::clone(&account_sync);
-        host_service.set_pre_handshake_hook(Arc::new(move |peer_ep| {
-            let sync = Arc::clone(&sync_for_hook);
-            Box::pin(async move {
-                sync.refresh_trust_for_incoming_peer(&peer_ep).await;
-            })
-        }));
+        if service_host.is_none() {
+            let sync_for_hook = Arc::clone(&account_sync);
+            host_service.set_pre_handshake_hook(Arc::new(move |peer_ep| {
+                let sync = Arc::clone(&sync_for_hook);
+                Box::pin(async move {
+                    sync.refresh_trust_for_incoming_peer(&peer_ep).await;
+                })
+            }));
+        }
 
         let sync_restore = Arc::clone(&account_sync);
         runtime_handle.spawn(async move {
@@ -469,7 +542,7 @@ impl DesktopRuntime {
 
         let current_pin = Arc::new(Mutex::new(initial_pin.code().to_owned()));
         let pin_watchdog_cancel = CancellationToken::new();
-        {
+        if service_host.is_none() {
             let pin_orch = Arc::clone(&host_orchestrator);
             let pin_cache = Arc::clone(&current_pin);
             let cancel = pin_watchdog_cancel.clone();
@@ -527,6 +600,7 @@ impl DesktopRuntime {
             port_forward_runtime,
             host_orchestrator,
             host_service,
+            service_host,
             account_sync,
             update_manager,
             allow_file_transfer,
@@ -549,4 +623,22 @@ impl DesktopRuntime {
         rt.set_cached_devices(raw_initial_devices);
         Ok(rt)
     }
+}
+
+/// 加载或创建桌面端在系统服务委派模式下专用的 32 字节纯主控 Ed25519 种子（独立于被控端 `host_seed`）。
+async fn load_or_create_viewer_seed(
+    vault: &EncryptedSecretVault,
+) -> Result<zeroize::Zeroizing<[u8; 32]>, AppError> {
+    if let Ok(Some(raw)) = vault.load_secret(VIEWER_IDENTITY_SEED_VAULT_KEY).await
+        && let Ok(existing) = <[u8; 32]>::try_from(raw.as_slice())
+    {
+        return Ok(zeroize::Zeroizing::new(existing));
+    }
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(seed.as_mut_slice())
+        .map_err(|err| AppError::Internal(format!("生成桌面主控端随机身份种子失败：{err}")))?;
+    vault
+        .store_secret(VIEWER_IDENTITY_SEED_VAULT_KEY, seed.as_slice())
+        .await?;
+    Ok(seed)
 }

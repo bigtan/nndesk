@@ -75,10 +75,11 @@ pub struct HeadlessHostRuntime {
     pub(super) sleep_inhibitor: Option<Arc<dyn SleepInhibitPort>>,
     system_control: Arc<dyn HostPowerControlPort>,
     pub(crate) endpoint: Arc<IrohTransportEndpoint>,
-    lan_discovery: Option<Arc<MdnsLanDiscovery>>,
+    pub(crate) lan_discovery: Option<Arc<MdnsLanDiscovery>>,
     pub(crate) orchestrator: Arc<HostSessionOrchestrator>,
     pub(crate) cloud_sync: Option<Arc<HostCloudSyncManager>>,
     pub(crate) loopback_only: bool,
+    pub(crate) allow_file_transfer: Arc<AtomicBool>,
     pump_deps: SessionPumpDeps,
     pub(crate) initial_pin: String,
     pub(crate) unattended_secret_loaded: bool,
@@ -299,6 +300,7 @@ impl HeadlessHostRuntime {
             None
         };
 
+        let allow_file_transfer = Arc::new(AtomicBool::new(config.allow_file_transfer));
         let host = Arc::new(Self {
             layout: config.layout,
             device_repo,
@@ -315,6 +317,7 @@ impl HeadlessHostRuntime {
             orchestrator,
             cloud_sync: cloud_sync.clone(),
             loopback_only: config.loopback_only,
+            allow_file_transfer,
             pump_deps,
             initial_pin,
             unattended_secret_loaded,
@@ -383,6 +386,7 @@ impl HeadlessHostRuntime {
                 .await;
         }
         let mut effective_deps = self.pump_deps.clone();
+        effective_deps.allow_file_transfer = self.allow_file_transfer.load(Ordering::Relaxed);
         if !self.loopback_only {
             effective_deps.download_dir =
                 resolve_runtime_download_dir(&self.pump_deps.download_dir);
@@ -490,7 +494,7 @@ impl HeadlessHostRuntime {
         }
     }
 
-    async fn reclaim_session(&self, session_id: SessionId) {
+    pub(crate) async fn reclaim_session(&self, session_id: SessionId) {
         let (removed, count) = {
             let mut guard = self.active_sessions.lock().await;
             let r = guard.remove(&session_id);

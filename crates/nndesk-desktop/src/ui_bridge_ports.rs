@@ -336,6 +336,16 @@ impl DesktopUiBridge {
         self.runtime
             .account_sync
             .set_allow_same_account_control(prefs.allow_same_account_control)?;
+        if let Some(ref svc) = self.runtime.service_host {
+            svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
+                assist_auth_mode: Some(crate::service_host_client::map_ui_auth_mode_to_dto(
+                    prefs.assist_auth_mode,
+                )),
+                allow_file_transfer: Some(prefs.allow_assist_file_transfer),
+                allow_same_account: Some(prefs.allow_same_account_control),
+                ..nndesk_infrastructure::HostServiceConfigPatch::default()
+            });
+        }
         Ok(())
     }
 

@@ -67,6 +67,8 @@ pub mod win_driver_setup;
 #[cfg(feature = "desktop")]
 pub mod win_drop_target;
 #[cfg(feature = "desktop")]
+pub mod win_host_ipc;
+#[cfg(feature = "desktop")]
 pub mod win_idd_driver;
 #[cfg(feature = "desktop")]
 pub(crate) mod win_idd_ioctl;
@@ -204,6 +206,17 @@ pub use win_drop_target::{
     normalized_drop_to_screen_point, resolve_drop_target_dir_at_point,
     resolve_system_default_drop_dir,
 };
+#[cfg(feature = "desktop")]
+pub use win_host_ipc::{
+    HOST_CONTROL_PIPE_NAME, HOST_CONTROL_PIPE_SDDL, HostAssistAuthModeDto,
+    HostIncomingControllerDto, HostServiceAdoptPayload, HostServiceConfigPatch, HostServiceRequest,
+    HostServiceResponse, HostServiceSnapshot, MAX_HOST_CONTROL_IPC_FRAME_BYTES,
+    decode_host_ipc_frame, decode_host_secret_b64, encode_host_ipc_frame, encode_host_secret_b64,
+    endpoint_id_from_ed25519_seed, read_host_ipc_frame, send_host_control_request,
+    write_host_ipc_frame,
+};
+#[cfg(all(feature = "desktop", windows))]
+pub use win_host_ipc::{create_host_control_pipe_server, verify_host_control_pipe_client};
 #[cfg(feature = "desktop")]
 pub use win_idd_driver::{
     AMYUNI_IOCTL_PLUG, AMYUNI_USBMMIDD_GUID_U128, IddDriverController, IddDriverProtocol,

@@ -24,9 +24,18 @@ use crate::{
 };
 
 impl DesktopUiBridge {
-    /// 生成携带本机生效设备名与操作系统的 `nnd1:` 分享票据。
+    /// 生成携带本机生效设备名与操作系统的 `nnd1:` 分享票据（委派模式下自动编码系统服务 `H` 的节点地址）。
     pub(super) fn local_share_ticket_impl(&self) -> String {
         let settings = self.runtime.cached_settings();
+        if let Some(ref svc) = self.runtime.service_host {
+            let addr = svc.peer_address();
+            let fallback = addr.endpoint_id.to_string();
+            return self
+                .runtime
+                .directory
+                .generate_share_ticket(addr, Some(settings.device_name), Some(current_device_os()))
+                .unwrap_or(fallback);
+        }
         match self.runtime.endpoint.local_peer_address() {
             Ok(addr) => self
                 .runtime
@@ -57,6 +66,9 @@ impl DesktopUiBridge {
 
     /// 读取当前正在远控或观看本机的全部入站会话只读快照（0ms 纯内存读取）。
     pub(super) fn incoming_controllers_impl(&self) -> Vec<IncomingControllerSession> {
+        if let Some(ref svc) = self.runtime.service_host {
+            return svc.incoming_controllers();
+        }
         self.runtime.host_service.incoming_controller_snapshots()
     }
 
@@ -65,6 +77,36 @@ impl DesktopUiBridge {
         &self,
         session_id: SessionId,
     ) -> Result<(), String> {
+        if let Some(ref svc) = self.runtime.service_host {
+            if is_real_gui_thread() {
+                if !svc.mark_session_disconnecting(session_id) {
+                    return Err("当前无匹配的入站远控会话可断开".to_owned());
+                }
+                let _ = self
+                    .runtime
+                    .window_cmd_tx
+                    .send(WindowCommand::SyncIncomingHostState);
+                let svc_bg = Arc::clone(svc);
+                let tx = self.runtime.window_cmd_tx.clone();
+                self.runtime.runtime_handle.spawn(async move {
+                    let _ = svc_bg.kick_session(session_id).await;
+                    let _ = tx.send(WindowCommand::SyncIncomingHostState);
+                });
+                return Ok(());
+            }
+            let svc_bg = Arc::clone(svc);
+            let tx = self.runtime.window_cmd_tx.clone();
+            return await_off_gui(
+                &self.runtime.runtime_handle,
+                Duration::from_secs(6),
+                async move {
+                    svc_bg.kick_session(session_id).await?;
+                    let _ = tx.send(WindowCommand::SyncIncomingHostState);
+                    Ok(())
+                },
+            );
+        }
+
         if is_real_gui_thread() {
             if !self
                 .runtime
@@ -110,6 +152,34 @@ impl DesktopUiBridge {
 
     /// 主动断开全部正在远控本机的入站会话（GPUI 线程同步标记全部活跃桌面会话进入断开中状态）。
     pub(super) fn disconnect_all_incoming_controllers_impl(&self) -> Result<(), String> {
+        if let Some(ref svc) = self.runtime.service_host {
+            if is_real_gui_thread() {
+                let _ = svc.mark_all_sessions_disconnecting();
+                let _ = self
+                    .runtime
+                    .window_cmd_tx
+                    .send(WindowCommand::SyncIncomingHostState);
+                let svc_bg = Arc::clone(svc);
+                let tx = self.runtime.window_cmd_tx.clone();
+                self.runtime.runtime_handle.spawn(async move {
+                    let _ = svc_bg.kick_all_sessions().await;
+                    let _ = tx.send(WindowCommand::SyncIncomingHostState);
+                });
+                return Ok(());
+            }
+            let svc_bg = Arc::clone(svc);
+            let tx = self.runtime.window_cmd_tx.clone();
+            return await_off_gui(
+                &self.runtime.runtime_handle,
+                Duration::from_secs(6),
+                async move {
+                    svc_bg.kick_all_sessions().await?;
+                    let _ = tx.send(WindowCommand::SyncIncomingHostState);
+                    Ok(())
+                },
+            );
+        }
+
         if is_real_gui_thread() {
             let _ = self.runtime.host_service.mark_all_sessions_disconnecting();
             let _ = self
@@ -159,7 +229,7 @@ impl DesktopUiBridge {
             .parse_connect_target(token)
             .map_err(|e| format!("解析最近连接目标失败：{e}"))?;
         let ep = ticket.address.endpoint_id.clone();
-        if ep == self.runtime.endpoint.local_endpoint_id() {
+        if self.runtime.is_local_self_endpoint(&ep) {
             return Err("不能将本机自身加入远端收藏设备".to_owned());
         }
 

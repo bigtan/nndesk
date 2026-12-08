@@ -19,7 +19,7 @@ use nndesk_application::{
     HostSessionOrchestrator,
     ports::{
         storage::{AppSettings, SecretVault},
-        transport::PeerAddress,
+        transport::{PeerAddress, TransportEndpoint},
     },
 };
 use nndesk_domain::{AccessPolicy, EndpointIdentity};
@@ -33,6 +33,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     server_client::{PatchDeviceRequest, ServerApiClient, parse_pem_certs_to_der},
+    service_host_client::ServiceHostClient,
     shared_peer::resolve_effective_device_name,
 };
 use tasks::urls_contain_relay;
@@ -84,6 +85,7 @@ pub struct AccountSyncManager {
     pub(crate) cached_settings: Arc<Mutex<AppSettings>>,
     pub(crate) endpoint: Arc<IrohTransportEndpoint>,
     pub(crate) host_orchestrator: Arc<HostSessionOrchestrator>,
+    pub(crate) service_host: Option<Arc<ServiceHostClient>>,
     pub(crate) state: Mutex<AccountRuntimeState>,
     pub(crate) base_policy: Mutex<AccessPolicy>,
     pub(crate) allow_same_account: Mutex<bool>,
@@ -104,6 +106,7 @@ pub struct AccountSyncInit {
     pub initial_policy: AccessPolicy,
     pub allow_same_account: bool,
     pub device_name: String,
+    pub service_host: Option<Arc<ServiceHostClient>>,
 }
 
 impl AccountSyncManager {
@@ -120,6 +123,7 @@ impl AccountSyncManager {
             cached_settings: init.cached_settings,
             endpoint: init.endpoint,
             host_orchestrator: init.host_orchestrator,
+            service_host: init.service_host,
             state: Mutex::new(AccountRuntimeState::default()),
             base_policy: Mutex::new(init.initial_policy),
             allow_same_account: Mutex::new(init.allow_same_account),
@@ -154,6 +158,7 @@ impl AccountSyncManager {
                     self.record_discovered_health(&health);
                     self.update_session_relay_metadata(&health);
                 }
+                self.push_current_session_to_service_host();
                 self.reapply_matching_custom_relay_hint().await;
                 let _ = self.register_local_and_sync().await;
                 self.restart_heartbeat_task().await;
@@ -179,7 +184,7 @@ impl AccountSyncManager {
                     format!("已同步 {} 台账号设备 · 30s 在线心跳", guard.last_sync_count)
                 } else {
                     format!(
-                        "已同步 {} 台账号设备（含 {} 台移动端免密主控）· 30s 在线心跳",
+                        "已同步 {} 台账号设备（含 {} 台免密主控端）· 30s 在线心跳",
                         guard.last_sync_count,
                         guard.controller_endpoints.len()
                     )
@@ -259,10 +264,17 @@ impl AccountSyncManager {
         device_name: String,
     ) -> Result<(), String> {
         let effective = resolve_effective_device_name(&device_name);
-        *self.base_policy.lock().unwrap_or_else(|p| p.into_inner()) = policy;
+        *self.base_policy.lock().unwrap_or_else(|p| p.into_inner()) = policy.clone();
         *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = effective.clone();
         self.host_orchestrator.update_host_name(&effective);
         self.apply_effective_access_policy()?;
+        if let Some(ref svc) = self.service_host {
+            svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
+                device_name: Some(effective),
+                access_policy: Some(policy),
+                ..nndesk_infrastructure::HostServiceConfigPatch::default()
+            });
+        }
         let signed_in = self
             .state
             .lock()
@@ -284,6 +296,12 @@ impl AccountSyncManager {
             .allow_same_account
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = allow;
+        if let Some(ref svc) = self.service_host {
+            svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
+                allow_same_account: Some(allow),
+                ..nndesk_infrastructure::HostServiceConfigPatch::default()
+            });
+        }
         self.apply_effective_access_policy()
     }
 
@@ -344,7 +362,10 @@ impl AccountSyncManager {
             .await
     }
 
-    /// 退出登录：尽力调用服务端 `/api/v1/auth/logout` 吊销令牌、停止心跳、清理加密 Vault 与白名单。
+    /// 退出登录（服务委派安全时序）：
+    /// 1. 委派模式下先趁 Bearer 有效 `DELETE /api/v1/devices/{viewer_id}` 清理纯主控记录；
+    /// 2. 再经命名管道通知系统服务立即停止 30s 心跳并清空服务侧云端会话；
+    /// 3. 最后由桌面端统一调用一次 `/api/v1/auth/logout` 吊销令牌并清空本地 Vault 与白名单。
     pub async fn logout(&self) -> Result<(), String> {
         let active = self
             .state
@@ -352,12 +373,49 @@ impl AccountSyncManager {
             .unwrap_or_else(|p| p.into_inner())
             .session
             .clone();
-        if let Some(sess) = active
-            && let Err(err) = self.api.logout(&sess.server_url, &sess.token).await
-        {
-            debug!("退出登录通知服务端吊销令牌失败（仍继续本地清理）：{err}");
+        if let Some(sess) = active {
+            if let Some(ref svc) = self.service_host {
+                let viewer_id = self.endpoint.local_endpoint_id();
+                if let Err(err) = self
+                    .api
+                    .delete_device(&sess.server_url, &sess.token, viewer_id.as_str())
+                    .await
+                {
+                    debug!("退出登录清理桌面纯主控节点记录失败（继续注销）：{err}");
+                }
+                if let Err(err) = svc.clear_cloud_session().await {
+                    debug!("通知系统服务清理云端会话失败（继续注销）：{err}");
+                }
+            }
+            if let Err(err) = self.api.logout(&sess.server_url, &sess.token).await {
+                debug!("退出登录通知服务端吊销令牌失败（仍继续本地清理）：{err}");
+            }
         }
         self.clear_local_session().await
+    }
+
+    /// 判断目标 `EndpointIdentity` 是否归属本机自身（桌面 `V` 或委派系统服务 `H`）。
+    pub(crate) fn is_self_endpoint(&self, ep: &EndpointIdentity) -> bool {
+        *ep == self.endpoint.local_endpoint_id()
+            || self
+                .service_host
+                .as_ref()
+                .is_some_and(|svc| svc.endpoint_id() == *ep)
+    }
+
+    /// 若当前处于服务委派模式，将最新账号会话 JSON 非阻塞同步到系统服务。
+    pub(crate) fn push_current_session_to_service_host(&self) {
+        let Some(ref svc) = self.service_host else {
+            return;
+        };
+        let sess_json = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .as_ref()
+            .and_then(|s| serde_json::to_string(s).ok());
+        svc.push_account_session_async(sess_json);
     }
 
     /// 立即向服务端上报本机心跳并拉取同步账号设备列表，返回同步到的设备总数。

@@ -18,6 +18,7 @@ pub mod host_service;
 pub mod port_forward_runtime;
 pub mod runtime;
 pub mod server_client;
+pub mod service_host_client;
 pub mod session_bridge;
 pub mod shared_peer;
 pub mod single_instance;

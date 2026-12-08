@@ -43,16 +43,15 @@ impl DesktopUiBridge {
         self.runtime.cached_devices()
     }
 
-    /// 读取局域网 mDNS 发现节点列表，过滤掉与本机 `EndpointIdentity` 相同的网卡反射广播并清洗占位设备名。
+    /// 读取局域网 mDNS 发现节点列表，过滤掉与本机（桌面 `V` 或委派系统服务 `H`）相同的网卡反射广播并清洗占位设备名。
     pub(super) fn discovered_lan_peers_impl(&self) -> Vec<DiscoveredLanPeer> {
-        let local_id = self.runtime.endpoint.local_endpoint_id();
         self.runtime
             .lan_discovery
             .as_ref()
             .map(|mdns| {
                 mdns.discovered_peers_at(Instant::now())
                     .into_iter()
-                    .filter(|p| p.endpoint_id != local_id)
+                    .filter(|p| !self.runtime.is_local_self_endpoint(&p.endpoint_id))
                     .map(|mut p| {
                         p.device_name = clean_peer_display_name_for_os(&p.device_name, p.os);
                         p
@@ -62,8 +61,105 @@ impl DesktopUiBridge {
             .unwrap_or_default()
     }
 
-    /// 构建本机 P2P 节点与中继连通状态摘要（0ms 纯内存快照）。
+    /// 构建本机 P2P 节点与中继连通状态摘要（0ms 纯内存快照；委派模式下透传系统服务 `H` 状态）。
     pub(super) fn local_node_status_impl(&self) -> LocalNodeStatus {
+        if let Some(ref svc) = self.runtime.service_host {
+            let snap = svc.snapshot();
+            let endpoint_id = snap.endpoint_id;
+            if !svc.is_online() {
+                return LocalNodeStatus {
+                    ready: false,
+                    path_summary: "正在连接后台系统服务…".to_owned(),
+                    detail_tooltip: format!(
+                        "Windows 后台系统服务正在初始化控制通道\n本机 EndpointId：{}",
+                        endpoint_id.as_str()
+                    ),
+                    endpoint_id,
+                };
+            }
+            let policy = self.runtime.cached_settings().relay_policy;
+            let (ready, path_summary, detail_tooltip) = match policy {
+                RelayPolicy::Disabled => (
+                    true,
+                    "系统服务就绪 · 仅局域网直连".to_owned(),
+                    format!(
+                        "Windows 后台系统服务在线（支持息屏唤醒/锁屏解锁/UAC）\n已禁用公网中继\n本机 EndpointId：{}",
+                        endpoint_id.as_str()
+                    ),
+                ),
+                RelayPolicy::DefaultN0 => {
+                    if snap.relay_connected {
+                        let host = snap.relay_url.as_deref().unwrap_or("N0 默认中继");
+                        (
+                            true,
+                            "系统服务就绪 · N0 中继已连".to_owned(),
+                            format!(
+                                "Windows 后台系统服务在线（支持息屏唤醒/锁屏解锁/UAC）\n公网 N0 中继已连通：{host}（直连候选 {} 个）\n点击复制本机 EndpointId：{}",
+                                snap.observed_public_addrs,
+                                endpoint_id.as_str()
+                            ),
+                        )
+                    } else if let Some(err) = snap.relay_last_error {
+                        (
+                            false,
+                            "系统服务 · N0 中继未连通".to_owned(),
+                            format!(
+                                "后台系统服务在线，但未能连接 N0 公共中继：{err}\n本机 EndpointId：{}",
+                                endpoint_id.as_str()
+                            ),
+                        )
+                    } else {
+                        (
+                            true,
+                            "系统服务就绪 · 连接 N0 中继…".to_owned(),
+                            format!(
+                                "Windows 后台系统服务在线，正在连接 N0 中继\n本机 EndpointId：{}",
+                                endpoint_id.as_str()
+                            ),
+                        )
+                    }
+                }
+                RelayPolicy::Custom(_) => {
+                    if snap.relay_connected {
+                        let host = snap.relay_url.as_deref().unwrap_or("自定义中继");
+                        (
+                            true,
+                            "系统服务就绪 · 自建中继已连".to_owned(),
+                            format!(
+                                "Windows 后台系统服务在线（支持息屏唤醒/锁屏解锁/UAC）\n自定义私有中继已连通：{host}（直连候选 {} 个）\n点击复制本机 EndpointId：{}",
+                                snap.observed_public_addrs,
+                                endpoint_id.as_str()
+                            ),
+                        )
+                    } else if let Some(err) = snap.relay_last_error {
+                        (
+                            false,
+                            "系统服务 · 自建中继重试中".to_owned(),
+                            format!(
+                                "后台系统服务在线，自定义中继连接失败：{err}\n本机 EndpointId：{}",
+                                endpoint_id.as_str()
+                            ),
+                        )
+                    } else {
+                        (
+                            true,
+                            "系统服务就绪 · 连接自建中继…".to_owned(),
+                            format!(
+                                "Windows 后台系统服务在线，正在连接自定义中继\n本机 EndpointId：{}",
+                                endpoint_id.as_str()
+                            ),
+                        )
+                    }
+                }
+            };
+            return LocalNodeStatus {
+                ready,
+                path_summary,
+                detail_tooltip,
+                endpoint_id,
+            };
+        }
+
         let endpoint_id = self.runtime.endpoint.local_endpoint_id();
         if self.runtime.endpoint.is_closed() {
             return LocalNodeStatus {

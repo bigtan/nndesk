@@ -21,6 +21,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     cli::{HostCliOptions, HostRunMode, format_usage},
+    control_ipc::{default_control_pipe_name, run_host_control_pipe_server},
     headless_host::{HeadlessHostConfig, HeadlessHostRuntime},
     supervisor::{Session0Supervisor, SupervisorConfig},
     terminal_ipc::{RemoteTerminalBackend, run_terminal_helper_pipe_server},
@@ -247,8 +248,41 @@ fn run_headless_until_signal(
         cfg.follow_input_desktop = is_service_worker;
         let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg).await?;
 
-        wait_for_shutdown_signal().await;
-        info!("收到停机信号，开始按 ShutdownDeadline 优雅回收无头被控端");
+        let restart_trigger = CancellationToken::new();
+        let control_cancel = CancellationToken::new();
+        let control_task = if is_service_worker && !options.loopback_only {
+            let host_for_ipc = Arc::clone(&host);
+            let restart_for_ipc = restart_trigger.clone();
+            let cancel_for_ipc = control_cancel.clone();
+            Some(tokio::spawn(async move {
+                if let Err(err) = run_host_control_pipe_server(
+                    default_control_pipe_name(),
+                    host_for_ipc,
+                    restart_for_ipc,
+                    true,
+                    cancel_for_ipc,
+                )
+                .await
+                {
+                    warn!("系统服务控制面命名管道退出异常：{err}");
+                }
+            }))
+        } else {
+            None
+        };
+
+        tokio::select! {
+            _ = wait_for_shutdown_signal() => {
+                info!("收到停机信号，开始按 ShutdownDeadline 优雅回收无头被控端");
+            }
+            _ = restart_trigger.cancelled() => {
+                info!("控制面请求身份切换重启，开始优雅退出等待 Session 0 监管器无缝拉起新实例");
+            }
+        }
+        control_cancel.cancel();
+        if let Some(task) = control_task {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
         host.shutdown(ShutdownDeadline::from_timeout(DEFAULT_SHUTDOWN_TIMEOUT))
             .await
     })

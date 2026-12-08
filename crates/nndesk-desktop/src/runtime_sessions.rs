@@ -191,8 +191,11 @@ impl DesktopRuntime {
         }
     }
 
-    /// 返回当前有效的 6 位临时访问 PIN；若到期或已消耗则即时自动续签。
+    /// 返回当前有效的 6 位临时访问 PIN；委派模式直接 0ms 读取系统服务缓存快照，单进程模式自动续签。
     pub fn temporary_pin(&self) -> String {
+        if let Some(ref svc) = self.service_host {
+            return svc.temporary_pin();
+        }
         if let Ok(entropy) = generate_pin_entropy()
             && let Ok(pin) = self
                 .host_orchestrator
@@ -233,6 +236,16 @@ impl DesktopRuntime {
         launch_app: Option<QuickLaunchApp>,
     ) -> Result<Arc<LiveViewerSession>, AppError> {
         let mut ticket = self.directory.parse_connect_target(&req.target_input)?;
+        if let Some(ref svc) = self.service_host
+            && ticket.address.endpoint_id == svc.endpoint_id()
+        {
+            let svc_addr = svc.peer_address();
+            crate::shared_peer::enrich_peer_address_with_hints(
+                &mut ticket.address,
+                Some(&svc_addr),
+                &svc_addr.direct_addrs,
+            );
+        }
         if let Some(saved_dev) = self.cached_devices().into_iter().find(|d| {
             req.device_id.is_some_and(|id| d.id == id)
                 || d.endpoint_id == ticket.address.endpoint_id
@@ -399,6 +412,9 @@ impl DesktopRuntime {
     /// 按统一绝对 `ShutdownDeadline` 有界回收所有主控会话、缓存通道、终端池、端口映射、被控宿主服务与传输层。
     pub async fn shutdown(&self, deadline: ShutdownDeadline) -> Result<(), AppError> {
         self.pin_watchdog_cancel.cancel();
+        if let Some(ref svc) = self.service_host {
+            svc.shutdown();
+        }
         let _ = self.update_manager.cancel_download();
         self.account_sync.shutdown().await;
         self.port_forward_runtime.shutdown_all().await;

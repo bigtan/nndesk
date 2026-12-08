@@ -5,6 +5,7 @@
 pub mod bulk_handler;
 pub mod cli;
 pub mod cloud_sync;
+pub mod control_ipc;
 pub mod file_transfer_io;
 pub mod fs_browser;
 pub mod headless_host;

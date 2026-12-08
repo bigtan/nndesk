@@ -167,6 +167,20 @@ impl HostRuntimeService {
         service
     }
 
+    /// 构造仅占位、不启动入站监听循环的静默 `HostRuntimeService`（当本机被控职责已委派给 Windows 系统服务时使用，杜绝双监听分裂）。
+    pub fn start_inactive(deps: HostRuntimeDeps) -> Arc<Self> {
+        Arc::new(Self {
+            deps,
+            cancel: CancellationToken::new(),
+            accept_task: AsyncMutex::new(None),
+            active_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            disconnecting_ids: StdMutex::new(HashSet::new()),
+            pre_handshake_hook: StdMutex::new(None),
+            drop_target_resolver: StdMutex::new(None),
+            preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
+        })
+    }
+
     /// 设置本机用户在「设置 → 驱动」选定的默认首选虚拟麦克风标识（热更新免重启，全部在途与新会话即时可见）。
     pub fn set_preferred_virtual_mic(&self, preferred: Option<String>) {
         let normalized = preferred

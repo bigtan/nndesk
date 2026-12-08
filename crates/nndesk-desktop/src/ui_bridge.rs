@@ -104,6 +104,21 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn refresh_temporary_pin(&self) -> Result<String, String> {
+        if let Some(ref svc) = self.runtime.service_host {
+            if is_real_gui_thread() {
+                let svc_bg = Arc::clone(svc);
+                self.runtime.runtime_handle.spawn(async move {
+                    let _ = svc_bg.rotate_pin().await;
+                });
+                return Ok(svc.temporary_pin());
+            }
+            let svc_bg = Arc::clone(svc);
+            return await_off_gui(
+                &self.runtime.runtime_handle,
+                Duration::from_secs(4),
+                async move { svc_bg.rotate_pin().await },
+            );
+        }
         self.runtime.rotate_pin().map_err(|err| err.to_string())
     }
 

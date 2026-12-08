@@ -88,7 +88,15 @@ impl DesktopUiBridge {
                             .endpoint
                             .apply_relay_policy_with_hint(saved.relay_policy.clone(), relay_hint)
                             .await;
-                        if let Some(mdns) = &rt.lan_discovery {
+                        if let Some(ref svc) = rt.service_host {
+                            svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
+                                device_name: Some(saved.device_name.clone()),
+                                relay_policy: Some(saved.relay_policy.clone()),
+                                access_policy: Some(saved.access_policy.clone()),
+                                enable_lan_discovery: Some(saved.enable_lan_discovery),
+                                ..nndesk_infrastructure::HostServiceConfigPatch::default()
+                            });
+                        } else if let Some(mdns) = &rt.lan_discovery {
                             let _ = if saved.enable_lan_discovery {
                                 mdns.start_advertising(&saved.device_name, current_device_os())
                                     .await
@@ -131,7 +139,17 @@ impl DesktopUiBridge {
                     saved.device_name.clone(),
                 )?;
                 rt.prefs.apply_auto_start(saved.launch_on_startup)?;
-                if let Some(mdns) = &rt.lan_discovery {
+                if let Some(ref svc) = rt.service_host {
+                    let _ = svc
+                        .update_config(nndesk_infrastructure::HostServiceConfigPatch {
+                            device_name: Some(saved.device_name.clone()),
+                            relay_policy: Some(saved.relay_policy.clone()),
+                            access_policy: Some(saved.access_policy.clone()),
+                            enable_lan_discovery: Some(saved.enable_lan_discovery),
+                            ..nndesk_infrastructure::HostServiceConfigPatch::default()
+                        })
+                        .await;
+                } else if let Some(mdns) = &rt.lan_discovery {
                     let mdns_res = if saved.enable_lan_discovery {
                         mdns.start_advertising(&saved.device_name, current_device_os())
                             .await
@@ -166,14 +184,31 @@ impl DesktopUiBridge {
         }
         if trimmed.is_empty() {
             self.runtime.host_orchestrator.set_unattended_secret(None);
+            if let Some(ref svc) = self.runtime.service_host {
+                svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
+                    unattended_secret_b64: Some(None),
+                    ..nndesk_infrastructure::HostServiceConfigPatch::default()
+                });
+            }
         } else {
             self.runtime
                 .host_orchestrator
                 .set_unattended_secret(Some(trimmed.as_bytes().to_vec()));
-            if !self.runtime.prefs.has_explicit_ui_preferences() {
+            let auto_both = !self.runtime.prefs.has_explicit_ui_preferences();
+            if auto_both {
                 self.runtime
                     .host_orchestrator
                     .set_assist_auth_mode(nndesk_application::AssistAuthMode::Both);
+            }
+            if let Some(ref svc) = self.runtime.service_host {
+                svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
+                    unattended_secret_b64: Some(Some(
+                        nndesk_infrastructure::encode_host_secret_b64(trimmed.as_bytes()),
+                    )),
+                    assist_auth_mode: auto_both
+                        .then_some(nndesk_infrastructure::HostAssistAuthModeDto::Both),
+                    ..nndesk_infrastructure::HostServiceConfigPatch::default()
+                });
             }
         }
         let rt = Arc::clone(&self.runtime);

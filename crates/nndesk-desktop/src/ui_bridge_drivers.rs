@@ -391,10 +391,14 @@ impl DesktopUiBridge {
         self.runtime
             .host_orchestrator
             .set_platform_capabilities(caps);
-        let host_service = std::sync::Arc::clone(&self.runtime.host_service);
-        self.runtime.runtime_handle.spawn(async move {
-            let _ = host_service.broadcast_host_info().await;
-        });
+        if let Some(ref svc) = self.runtime.service_host {
+            svc.refresh_drivers_and_broadcast_async();
+        } else {
+            let host_service = std::sync::Arc::clone(&self.runtime.host_service);
+            self.runtime.runtime_handle.spawn(async move {
+                let _ = host_service.broadcast_host_info().await;
+            });
+        }
         Ok(snapshot)
     }
 

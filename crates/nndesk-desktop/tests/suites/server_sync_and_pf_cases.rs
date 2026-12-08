@@ -73,6 +73,7 @@ fn account_http_sync_vault_restore_and_same_account_pinless_handshake() {
         endpoint_id: ep_b.as_str().to_owned(),
         name: "Self-Node".to_owned(),
         os: "windows".to_owned(),
+        role: None,
         favorite: None,
         wol_mac: None,
         wol_broadcast: None,

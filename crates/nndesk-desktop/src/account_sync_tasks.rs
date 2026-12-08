@@ -82,7 +82,9 @@ impl AccountSyncManager {
             endpoint_id: local_id.as_str().to_owned(),
             name: effective_name,
             os: device_os_to_api(current_device_os()).to_owned(),
-            role: None,
+            // 系统服务委派模式下，桌面端以 `role = "controller"` 注册纯主控身份（不污染其他设备的主机列表，
+            // 同时自动进入同账号 `controller_endpoint_ids` 免密白名单）；由系统服务独立以 `role = "host"` 注册。
+            role: self.service_host.as_ref().map(|_| "controller".to_owned()),
             favorite: None,
             wol_mac: None,
             wol_broadcast: None,
@@ -224,6 +226,7 @@ impl AccountSyncManager {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard.session = Some(stored);
         }
+        self.push_current_session_to_service_host();
 
         if let Some(url) = &relay_url {
             self.auto_apply_advertised_relay(url).await;
@@ -286,8 +289,14 @@ impl AccountSyncManager {
                         .unwrap_or_else(|p| p.into_inner()) = saved.clone();
                     let _ = self
                         .endpoint
-                        .apply_relay_policy_with_hint(saved.relay_policy, hint)
+                        .apply_relay_policy_with_hint(saved.relay_policy.clone(), hint)
                         .await;
+                    if let Some(ref svc) = self.service_host {
+                        svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
+                            relay_policy: Some(saved.relay_policy),
+                            ..nndesk_infrastructure::HostServiceConfigPatch::default()
+                        });
+                    }
                     info!(%relay_url, "已从默认 N0 自动切换并持久化为自建中继");
                 }
             }

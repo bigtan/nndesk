@@ -157,6 +157,28 @@ impl DesktopRuntime {
         self.window_cmd_tx.clone()
     }
 
+    /// 判断当前桌面端是否处于 Windows 后台系统服务委派模式。
+    pub fn is_service_delegated(&self) -> bool {
+        self.service_host.is_some()
+    }
+
+    /// 返回本机对外作为被控端使用的有效 `EndpointIdentity`（委派模式返回系统服务 `H`，单进程模式返回本进程 `V`）。
+    pub fn effective_host_endpoint_id(&self) -> EndpointIdentity {
+        self.service_host
+            .as_ref()
+            .map(|svc| svc.endpoint_id())
+            .unwrap_or_else(|| self.endpoint.local_endpoint_id())
+    }
+
+    /// 判断指定 `EndpointIdentity` 是否归属本机自身（涵盖桌面主控端 `V` 与委派系统服务被控端 `H`）。
+    pub fn is_local_self_endpoint(&self, ep: &EndpointIdentity) -> bool {
+        *ep == self.endpoint.local_endpoint_id()
+            || self
+                .service_host
+                .as_ref()
+                .is_some_and(|svc| svc.endpoint_id() == *ep)
+    }
+
     /// 构造注入 `MainConsoleView` 的真实 `UiAppBridge` 句柄。
     pub fn ui_bridge(self: &Arc<Self>) -> Arc<dyn UiAppBridge> {
         DesktopUiBridge::new(Arc::clone(self))
@@ -193,6 +215,13 @@ impl DesktopRuntime {
             .set_preferred_driver(preferred_display.clone());
         self.host_service
             .set_preferred_virtual_mic(preferred_audio.clone());
+        if let Some(ref svc) = self.service_host {
+            svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
+                preferred_virtual_display: Some(preferred_display.clone()),
+                preferred_virtual_audio: Some(preferred_audio.clone()),
+                ..nndesk_infrastructure::HostServiceConfigPatch::default()
+            });
+        }
         if let Some(report) = self
             .cached_driver_report
             .lock()
@@ -230,7 +259,7 @@ impl DesktopRuntime {
     /// 过滤掉与本机 `EndpointIdentity` 相同的记录以及高置信度本机旧密钥幽灵记录，
     /// 并仅从本地 SQLite 异步清理残留条目（绝不向云端发起删除请求，彻底杜绝跨局域网同网段误伤）。
     pub(crate) fn filter_out_self_devices(&self, devices: Vec<Device>) -> Vec<Device> {
-        let local_id = self.endpoint.local_endpoint_id();
+        let effective_host_id = self.effective_host_endpoint_id();
         let local_os = current_device_os();
         let local_name = self.cached_settings().device_name;
         let local_ips = self
@@ -244,11 +273,11 @@ impl DesktopRuntime {
         let mut ghost_ids = Vec::new();
         let mut sanitized_legacy = Vec::new();
         for mut dev in devices {
-            if dev.endpoint_id == local_id {
+            if self.is_local_self_endpoint(&dev.endpoint_id) {
                 stale_self_ids.push(dev.id);
                 continue;
             }
-            if is_ghost_local_device(&dev, &local_id, local_os, &local_name, &local_ips) {
+            if is_ghost_local_device(&dev, &effective_host_id, local_os, &local_name, &local_ips) {
                 ghost_ids.push(dev.id);
                 continue;
             }

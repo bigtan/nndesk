@@ -82,6 +82,7 @@ pub struct SessionPumpDeps {
 /// 单个入站会话运行句柄。
 pub struct RunningHostSession {
     session_id: SessionId,
+    peer: Arc<IrohPeerTransport>,
     granted_mode: AccessMode,
     cancel: CancellationToken,
     media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
@@ -100,6 +101,10 @@ pub struct RunningHostSession {
 impl RunningHostSession {
     pub fn session_id(&self) -> SessionId {
         self.session_id
+    }
+
+    pub fn peer(&self) -> &Arc<IrohPeerTransport> {
+        &self.peer
     }
 
     pub fn cancel_token(&self) -> CancellationToken {
@@ -450,6 +455,7 @@ pub async fn spawn_session_pumps(
 
     Ok(RunningHostSession {
         session_id: record.session_id,
+        peer,
         granted_mode: record.granted_mode,
         cancel: session_cancel,
         media_runner,

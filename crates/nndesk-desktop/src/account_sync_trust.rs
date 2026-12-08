@@ -17,10 +17,7 @@ use std::{
 use chrono::{Local, Utc};
 use nndesk_application::{
     clean_peer_display_name_for_os, is_placeholder_device_name,
-    ports::{
-        storage::DeviceRepository,
-        transport::{PeerAddress, TransportEndpoint},
-    },
+    ports::{storage::DeviceRepository, transport::PeerAddress},
 };
 use nndesk_domain::{AccessMode, Device, EndpointIdentity, TrustRecord};
 use tracing::{debug, warn};
@@ -44,7 +41,6 @@ impl AccountSyncManager {
         cloud: &ServerDevicesListResponse,
     ) -> Result<(), String> {
         let now = Utc::now();
-        let local_id = self.endpoint.local_endpoint_id();
         let existing = self
             .device_repo
             .list_devices()
@@ -60,7 +56,7 @@ impl AccountSyncManager {
             let Ok(ep) = EndpointIdentity::parse(raw_ctrl_id) else {
                 continue;
             };
-            if ep == local_id || controller_endpoints.contains(&ep) {
+            if self.is_self_endpoint(&ep) || controller_endpoints.contains(&ep) {
                 continue;
             }
             controller_endpoints.push(ep);
@@ -73,7 +69,7 @@ impl AccountSyncManager {
             let Ok(ep) = EndpointIdentity::parse(&item.endpoint_id) else {
                 continue;
             };
-            if ep == local_id {
+            if self.is_self_endpoint(&ep) {
                 // 心跳拉取时若发现云端本机条目仍为历史占位名（如旧版 NNDesk-Host 或截断短码），
                 // 而本机已解析出真实计算机名，则主动异步回补云端，无需等待重启。
                 if is_placeholder_device_name(&item.name) {
@@ -186,7 +182,6 @@ impl AccountSyncManager {
             .allow_same_account
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let local_id = self.endpoint.local_endpoint_id();
         let (signed_in, synced_eps, controller_eps) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             (
@@ -207,7 +202,7 @@ impl AccountSyncManager {
                         .map(|ep| (ep, "同账号信任移动设备")),
                 )
             {
-                if ep == local_id {
+                if self.is_self_endpoint(&ep) {
                     continue;
                 }
                 if !policy
@@ -235,7 +230,7 @@ impl AccountSyncManager {
     /// 入站连接进入鉴权握手前按需刷新云端同账号信任白名单：
     /// 既解决手机刚登录尚未等到 30s 心跳时的首连免密，又确保手机刚退出登录 `DELETE` 吊销后即时撤销信任。
     pub async fn refresh_trust_for_incoming_peer(&self, peer: &EndpointIdentity) {
-        if *peer == self.endpoint.local_endpoint_id() {
+        if self.is_self_endpoint(peer) {
             return;
         }
         let allow_same = *self

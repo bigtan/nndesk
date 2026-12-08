@@ -260,7 +260,7 @@ impl DesktopRuntime {
             return Ok((endpoint_id, transport, false));
         }
 
-        if endpoint_id == self.endpoint.local_endpoint_id() {
+        if self.is_local_self_endpoint(&endpoint_id) {
             return Err(
                 "目标设备指向本机自身节点，请先通过本机协助码建立回环桌面会话后再打开文件传输、端口映射或远程终端"
                     .to_owned(),
