@@ -16,7 +16,12 @@ use nndesk_application::ports::media::VirtualDisplaySpec;
 #[path = "control_center_display_flyouts.rs"]
 mod flyouts;
 
-pub use flyouts::{render_other_resolutions_flyout, render_other_scales_flyout};
+pub(super) use flyouts::active_display_menu_label;
+pub use flyouts::{
+    ControlCenterCascadeGeometry, OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX,
+    compute_control_center_cascade_geometry, is_flyout_resolution_selected,
+    render_other_resolutions_flyout, render_other_scales_flyout,
+};
 
 use crate::{
     session::{

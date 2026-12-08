@@ -14,9 +14,11 @@ use crate::{
     session::{
         DEFERRED_PRIORITY_CC_FLYOUT, DEFERRED_PRIORITY_CC_MAIN, DEFERRED_PRIORITY_CC_SUBMENU,
         RemoteSessionView,
+        control_center_display::{
+            active_display_menu_label, compute_control_center_cascade_geometry,
+        },
         control_center_submenus::{render_flyout, render_submenu, submenu_width_for},
         input_bridge::{LocalShortcutAction, current_local_os, format_local_shortcut},
-        topbar::{effective_display_tabs, format_display_tab_title},
     },
     theme::{
         ThemeTokens,
@@ -176,7 +178,11 @@ pub fn submenu_top_offset(entry: ControlCenterEntry, theme: ThemeTokens) -> Pixe
     px(raw.min(max_offset))
 }
 
-/// 渲染控制中心主菜单、二级子菜单与可选三级飞出面板（全部经 `deferred(anchored().snap_to_window_with_margin(px(8.0)))` 防裁切）。
+/// 渲染控制中心主菜单、二级子菜单与可选三级飞出面板。
+///
+/// 设计原因与防遮挡约束：
+/// - 所有弹出面板均收敛在 36px 顶栏下方的安全高度预算（`compute_control_center_cascade_geometry`），
+///   确保 `snap_to_window_with_margin(px(8.0))` 永远不会把长飞出面板向上顶入顶栏页签区。
 pub fn render(
     view: &RemoteSessionView,
     theme: ThemeTokens,
@@ -188,7 +194,6 @@ pub fn render(
     let viewport = window.viewport_size();
     let vw = f32::from(viewport.width).max(320.0);
     let vh = f32::from(viewport.height).max(220.0);
-    let max_panel_h = (vh - 16.0).max(180.0);
     let menu_w = f32::from(theme.metrics.cc_menu_width);
 
     let main_x = if fullscreen {
@@ -257,10 +262,14 @@ pub fn render(
             .with_priority(DEFERRED_PRIORITY_CC_MAIN),
         )
         .when_some(submenu_entry, |layer, entry| {
-            let sub_top = (top_offset_px + f32::from(submenu_top_offset(entry, theme)))
-                .clamp(8.0, (vh - 180.0).max(8.0));
+            let cascade = compute_control_center_cascade_geometry(
+                vh,
+                top_offset_px,
+                f32::from(submenu_top_offset(entry, theme)),
+                flyout_kind,
+            );
             let main_target = Bounds::new(
-                point(px(main_x), px(sub_top)),
+                point(px(main_x), px(cascade.submenu_top_px)),
                 size(px(menu_w), theme.metrics.cc_item_height),
             );
             let sub_w = f32::from(submenu_width_for(entry, theme));
@@ -279,15 +288,20 @@ pub fn render(
                         .anchor(Anchor::TopRight)
                         .offset(point(px(-6.0), px(0.0)))
                         .snap_to_window_with_margin(px(8.0))
-                        .child(render_submenu(view, entry, px(max_panel_h), theme, cx)),
+                        .child(render_submenu(
+                            view,
+                            entry,
+                            px(cascade.submenu_max_height_px),
+                            theme,
+                            cx,
+                        )),
                 )
                 .with_priority(DEFERRED_PRIORITY_CC_SUBMENU),
             );
 
             if let Some(flyout) = flyout_kind {
-                let flyout_top = (sub_top + 28.0).clamp(8.0, (vh - 160.0).max(8.0));
                 let sub_target = Bounds::new(
-                    point(px(predicted_sub_x), px(flyout_top)),
+                    point(px(predicted_sub_x), px(cascade.flyout_top_px)),
                     size(px(sub_w), theme.metrics.cc_sub_item_height),
                 );
                 layer.child(
@@ -297,7 +311,13 @@ pub fn render(
                             .anchor(Anchor::TopRight)
                             .offset(point(px(-6.0), px(0.0)))
                             .snap_to_window_with_margin(px(8.0))
-                            .child(render_flyout(view, flyout, px(max_panel_h), theme, cx)),
+                            .child(render_flyout(
+                                view,
+                                flyout,
+                                px(cascade.flyout_max_height_px),
+                                theme,
+                                cx,
+                            )),
                     )
                     .with_priority(DEFERRED_PRIORITY_CC_FLYOUT),
                 )
@@ -306,33 +326,6 @@ pub fn render(
             }
         })
         .into_any_element()
-}
-
-/// 解析控制中心首行「显示屏 N (型号)」的真实标题，与顶栏页签命名保持 1:1 一致。
-fn active_display_menu_label(view: &RemoteSessionView) -> String {
-    let tabs = effective_display_tabs(&view.snapshot.displays);
-    let physical_count = tabs.iter().filter(|d| !d.is_virtual).count();
-    let active_id = view.snapshot.active_display_id.unwrap_or(0);
-    let mut virtual_ord = 0usize;
-    for (idx, disp) in tabs.iter().enumerate() {
-        if disp.is_virtual {
-            virtual_ord += 1;
-        }
-        if disp.id == active_id {
-            let is_super = disp.is_virtual && (physical_count == 0 || disp.name.contains("超级屏"));
-            return format_display_tab_title(disp, idx, virtual_ord, is_super);
-        }
-    }
-    tabs.first()
-        .map(|d| {
-            format_display_tab_title(
-                d,
-                0,
-                usize::from(d.is_virtual),
-                d.is_virtual && physical_count == 0,
-            )
-        })
-        .unwrap_or_else(|| "显示屏 1".to_owned())
 }
 
 /// 返回主菜单条目的组件 ID、图标、展示文案、尾部提示与危险态标记。

@@ -58,6 +58,10 @@ mod topbar_tabs;
 pub mod uipi_elevation_model;
 pub mod video_canvas;
 
+pub use control_center_display::{
+    ControlCenterCascadeGeometry, OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX,
+    compute_control_center_cascade_geometry, is_flyout_resolution_selected,
+};
 pub use control_center_quality::{
     BitrateChoice, SOFTWARE_CODEC_LIMIT_NOTE, guard_software_codec_profile_change,
     resolve_bitrate_slider_event as evaluate_bitrate_slider_event, resolve_chroma_hdr_transition,

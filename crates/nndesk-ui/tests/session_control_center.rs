@@ -346,3 +346,118 @@ fn video_frame_store_push_owned_zero_copy_preserves_bgra_pixels_for_screenshot()
     assert_eq!(store.last_frame_seq(), 7);
     assert_eq!(rendered.as_bytes(0), Some(pixels.as_slice()));
 }
+
+/// 回归测试（B1 + B2）：
+/// 1. `VirtualDisplay` 二级子菜单宽度扩至 `288px`，容纳 `显示屏 1 (PHL 279P1)（3840 × 2160）` + `✓` 不截断；
+/// 2. 二/三级面板最大高度收敛在 36px 顶栏下方安全区，`OtherResolutions` 封顶 `440px` 且对齐 `sub_top`，
+///    经 `snap_to_window_with_margin(8.0)` 贴边修正后顶部 `y` 仍恒 `>= top_offset_px > 36.0`，绝不遮挡顶栏页签。
+#[test]
+fn control_center_cascade_geometry_keeps_flyout_below_topbar_and_widens_display_submenu() {
+    use nndesk_ui::{
+        ThemeTokens,
+        gpui_kit::px,
+        session::{
+            OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX, compute_control_center_cascade_geometry,
+            control_center::{ControlCenterEntry, ControlCenterFlyout, submenu_top_offset},
+            control_center_submenus::submenu_width_for,
+        },
+    };
+
+    let theme = ThemeTokens::from_dark(true, px(16.0));
+    assert_eq!(
+        submenu_width_for(ControlCenterEntry::VirtualDisplay, theme),
+        px(288.0)
+    );
+    assert_eq!(
+        submenu_width_for(ControlCenterEntry::Peripherals, theme),
+        px(264.0)
+    );
+
+    let vdisp_offset = f32::from(submenu_top_offset(
+        ControlCenterEntry::VirtualDisplay,
+        theme,
+    ));
+    for (vh, top_offset_px) in [
+        (340.0_f32, 40.0_f32),
+        (720.0, 40.0),
+        (800.0, 40.0),
+        (1080.0, 40.0),
+        (1080.0, 44.0),
+        (2160.0, 44.0),
+    ] {
+        let geom = compute_control_center_cascade_geometry(
+            vh,
+            top_offset_px,
+            vdisp_offset,
+            Some(ControlCenterFlyout::OtherResolutions),
+        );
+        assert!(geom.flyout_max_height_px <= OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX);
+        assert_eq!(geom.flyout_top_px, geom.submenu_top_px);
+        assert!(geom.flyout_top_px >= top_offset_px);
+
+        let snapped_sub_top = geom
+            .submenu_top_px
+            .min(vh - 8.0 - geom.submenu_max_height_px);
+        let snapped_flyout_top = geom.flyout_top_px.min(vh - 8.0 - geom.flyout_max_height_px);
+        assert!(
+            snapped_sub_top >= top_offset_px && snapped_sub_top > 36.0,
+            "submenu overlapped 36px topbar at vh={vh}: y={snapped_sub_top}"
+        );
+        assert!(
+            snapped_flyout_top >= top_offset_px && snapped_flyout_top > 36.0,
+            "OtherResolutions overlapped 36px topbar at vh={vh}: y={snapped_flyout_top}"
+        );
+    }
+}
+
+/// 回归测试（B3）：
+/// 二级子菜单 4 种模式勾选保持严格互斥，同时三级「其他分辨率」列表在 `!adaptive_window_resolution` 时
+/// 对当前生效分辨率（含 `FollowRemote` / `FollowLocalDisplay` 态）单选高亮 `✓`。
+#[test]
+fn other_resolutions_flyout_marks_active_resolution_while_keeping_level2_modes_exclusive() {
+    use nndesk_ui::session::{
+        DisplayResolutionMode, is_flyout_resolution_selected, resolve_resolution_menu_selection,
+    };
+
+    let follow_remote_sel = resolve_resolution_menu_selection(DisplayResolutionMode::FollowRemote);
+    assert!(follow_remote_sel.follow_remote_checked);
+    assert!(!follow_remote_sel.follow_local_checked);
+    assert!(!follow_remote_sel.adaptive_window_checked);
+    assert_eq!(follow_remote_sel.custom_selected, None);
+
+    // 跟随被控端 4K 时：二级级联行不标 Custom 摘要，但三级飞出列表内的 3840×2160 高亮 `✓`
+    assert!(is_flyout_resolution_selected(
+        follow_remote_sel.custom_selected,
+        false,
+        (3840, 2160),
+        (3840, 2160),
+    ));
+    assert!(!is_flyout_resolution_selected(
+        follow_remote_sel.custom_selected,
+        false,
+        (3840, 2160),
+        (1920, 1080),
+    ));
+
+    // 显式切往 1920×1080 在途（快照仍为 3840×2160）时：仅目标 1920×1080 单选高亮，绝不出现双 `✓`
+    assert!(is_flyout_resolution_selected(
+        Some((1920, 1080)),
+        false,
+        (3840, 2160),
+        (1920, 1080),
+    ));
+    assert!(!is_flyout_resolution_selected(
+        Some((1920, 1080)),
+        false,
+        (3840, 2160),
+        (3840, 2160),
+    ));
+
+    // 自适应当前窗口开启时：三级飞出列表内不勾选固定档位
+    assert!(!is_flyout_resolution_selected(
+        None,
+        true,
+        (1920, 1080),
+        (1920, 1080),
+    ));
+}

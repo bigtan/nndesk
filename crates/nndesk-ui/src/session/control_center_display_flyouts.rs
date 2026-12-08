@@ -1,7 +1,8 @@
-//! 控制中心显示屏设置的三级飞出面板渲染：极简纯净`其他分辨率 ›`与`其他缩放 ›`。
+//! 控制中心显示屏设置的三级飞出面板渲染、级联防遮挡高度预算与当前档位高亮逻辑。
 //!
-//! 拆离自 `session/control_center_display.rs`（对齐 `control_center_quality_flyout.rs` 拆分惯例）以保持单文件 `< 500` 行：
-//! - `其他分辨率 ›`：无冗余标题、无 `(4K)`/`@ 60Hz` 后缀噪音，物理屏仅展示真实支持模式，虚拟屏融合标准预设，按宽优先降序完整滚动；
+//! 拆离自 `session/control_center_display.rs` 与 `session/control_center.rs` 以保持单文件 `< 500` 行：
+//! - 级联几何纯函数：将二/三级面板最大高度收敛在 36px 顶栏下方安全区，并将 `其他分辨率` 封顶在 `440px` 且对齐 `sub_top`，根绝遮挡顶栏；
+//! - `其他分辨率 ›`：无冗余标题与后缀噪音，且在 `!adaptive_window_resolution` 时对当前生效分辨率高亮 `✓`；
 //! - 点击任意分辨率或高 DPI 缩放档位后立即收起菜单并将键盘焦点与系统热键钩子归还远控画布。
 //!
 //! @author kongweiguang
@@ -12,17 +13,125 @@ use super::{EXTRA_SCALE_STEPS, active_resolution_mode_for};
 use crate::{
     session::{
         RemoteSessionView,
+        control_center::ControlCenterFlyout,
         display_resolution_model::{
             OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX, build_clean_resolution_candidates,
             format_clean_resolution_label, resolve_baseline_resolution,
             resolve_resolution_menu_selection,
         },
+        topbar::{effective_display_tabs, format_display_tab_title},
     },
     theme::{
         ThemeTokens,
         ui_popup::{compact_pill, submenu_group_title, submenu_option_row},
     },
 };
+
+/// 「其他分辨率 ›」三级飞出面板的最大垂直高度上限（像素）：约容纳 13~14 行，避免 20+ 模式撑满全窗。
+pub const OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX: f32 = 440.0;
+
+/// 控制中心二级级联子菜单与三级飞出面板的垂直锚定坐标与最大可滚动高度预算。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlCenterCascadeGeometry {
+    /// 二级级联子菜单的最大高度（严格收敛在 36px 顶栏下方安全区内）。
+    pub submenu_max_height_px: f32,
+    /// 二级级联子菜单的目标顶部 Y 坐标（正常窗口下严格 `>= top_offset_px`）。
+    pub submenu_top_px: f32,
+    /// 三级飞出面板的最大高度（`OtherResolutions` 进一步封顶为 `440px`）。
+    pub flyout_max_height_px: f32,
+    /// 三级飞出面板的目标顶部 Y 坐标（`OtherResolutions` 与 `submenu_top_px` 齐平）。
+    pub flyout_top_px: f32,
+}
+
+/// 计算控制中心二级子菜单与三级飞出面板的垂直定位与最大高度预算。
+///
+/// 设计原因与防遮挡约束：
+/// - 旧逻辑 `max_panel_h = vh - 16.0` 会让 20+ 项的「其他分辨率」撑满整窗高度，随后被 `snap_to_window_with_margin(px(8.0))`
+///   向上顶到 `y = 8.0`，遮挡 36px 顶栏页签且贴底局促；
+/// - 现统一收敛至顶栏下方安全高度 `below_topbar_max_h = (vh - top_offset_px - 12.0).max(180.0)`：
+///   因为 `(vh - 8.0) - (vh - top_offset_px - 12.0) = top_offset_px + 4.0 > top_offset_px`，即便触发底边 `8px` 防裁切上移，
+///   面板顶部 `y` 仍恒 `>= top_offset_px`，从数学上保证绝不侵入 36px 顶栏；
+/// - `OtherResolutions` 额外将高度封顶为 `below_topbar_max_h.min(440.0)` 并锚定在 `sub_top`，保持紧凑悬浮比例。
+pub fn compute_control_center_cascade_geometry(
+    viewport_height_px: f32,
+    top_offset_px: f32,
+    submenu_offset_px: f32,
+    flyout: Option<ControlCenterFlyout>,
+) -> ControlCenterCascadeGeometry {
+    let vh = viewport_height_px.max(220.0);
+    let below_topbar_max_h = (vh - top_offset_px - 12.0).max(180.0);
+    let min_top = top_offset_px.min((vh - 180.0).max(8.0));
+    let max_sub_top = (vh - 180.0).max(min_top);
+    let sub_top = (top_offset_px + submenu_offset_px).clamp(min_top, max_sub_top);
+    let (flyout_top_px, flyout_max_height_px) = match flyout {
+        Some(ControlCenterFlyout::OtherResolutions) => (
+            sub_top,
+            below_topbar_max_h.min(OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX),
+        ),
+        Some(_) => {
+            let max_flyout_top = (vh - 160.0).max(min_top);
+            (
+                (sub_top + 28.0).clamp(min_top, max_flyout_top),
+                below_topbar_max_h,
+            )
+        }
+        None => (sub_top, below_topbar_max_h),
+    };
+    ControlCenterCascadeGeometry {
+        submenu_max_height_px: below_topbar_max_h,
+        submenu_top_px: sub_top,
+        flyout_max_height_px,
+        flyout_top_px,
+    }
+}
+
+/// 判断「其他分辨率 ›」三级飞出列表内某一行候选分辨率是否应展示右侧勾选符 `✓`。
+///
+/// 设计原因与互斥约束：
+/// - 二级子菜单中 4 项分辨率模式（跟随当前屏 / 跟随被控端 / 自适应当前窗口 / 其他分辨率）维持 `ResolutionMenuSelectionState` 严格四选一互斥；
+/// - 但在三级飞出长列表内部，只要未开启「自适应当前窗口」（`!adaptive_window_resolution`），无论当前处于显式选定态还是跟随态，
+///   均对当前生效档位高亮单个 `✓`（若正处于显式切换在途态，则优先高亮目标 `custom_selected` 避免出现双勾），方便用户一眼定位当前分辨率。
+pub const fn is_flyout_resolution_selected(
+    custom_selected: Option<(u32, u32)>,
+    adaptive_window_resolution: bool,
+    current_res: (u32, u32),
+    candidate_res: (u32, u32),
+) -> bool {
+    if adaptive_window_resolution {
+        return false;
+    }
+    match custom_selected {
+        Some((cw, ch)) => cw == candidate_res.0 && ch == candidate_res.1,
+        None => current_res.0 == candidate_res.0 && current_res.1 == candidate_res.1,
+    }
+}
+
+/// 解析控制中心首行「显示屏 N (型号)」的真实标题，与顶栏页签及二级切换列表命名保持 1:1 一致。
+pub(in crate::session) fn active_display_menu_label(view: &RemoteSessionView) -> String {
+    let tabs = effective_display_tabs(&view.snapshot.displays);
+    let physical_count = tabs.iter().filter(|d| !d.is_virtual).count();
+    let active_id = view.snapshot.active_display_id.unwrap_or(0);
+    let mut virtual_ord = 0usize;
+    for (idx, disp) in tabs.iter().enumerate() {
+        if disp.is_virtual {
+            virtual_ord += 1;
+        }
+        if disp.id == active_id {
+            let is_super = disp.is_virtual && (physical_count == 0 || disp.name.contains("超级屏"));
+            return format_display_tab_title(disp, idx, virtual_ord, is_super);
+        }
+    }
+    tabs.first()
+        .map(|d| {
+            format_display_tab_title(
+                d,
+                0,
+                usize::from(d.is_virtual),
+                d.is_virtual && physical_count == 0,
+            )
+        })
+        .unwrap_or_else(|| "显示屏 1".to_owned())
+}
 
 /// 渲染极简纯净的`其他分辨率 ›`三级飞出面板：
 /// 物理屏仅展示被控端真实支持的模式，虚拟屏合并标准高分预设，按宽度优先降序完整滚动呈现。
@@ -66,7 +175,12 @@ pub fn render_other_resolutions_flyout(
         let w = mode.width;
         let h = mode.height;
         let hz = mode.refresh_hz;
-        let selected = selection.custom_selected == Some((w, h));
+        let selected = is_flyout_resolution_selected(
+            selection.custom_selected,
+            view.adaptive_window_resolution,
+            current_res,
+            (w, h),
+        );
         let label = format_clean_resolution_label(w, h);
         let stable_id = SharedString::from(format!("flyout-res-{w}x{h}"));
         panel = panel.child(

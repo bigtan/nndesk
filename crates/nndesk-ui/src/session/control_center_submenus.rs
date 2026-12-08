@@ -29,6 +29,7 @@ use crate::{
             render_more_submenu, render_mouse_mode_flyout, render_peripherals_submenu,
             render_tools_submenu,
         },
+        display_resolution_model::OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX,
         input_bridge::{LocalShortcutAction, format_local_shortcut},
         video_canvas::ScaleMode,
     },
@@ -46,12 +47,16 @@ use crate::{
 pub const MINI_OPACITY_STEPS: [u8; 4] = [100, 80, 60, 40];
 
 /// 返回指定二级子菜单的预设宽度，供主菜单与三级飞出面板计算锚定边界。
+///
+/// 设计原因与防截断约束：
+/// - `VirtualDisplay`（显示屏设置）需在多屏「切换显示器」区块完整容纳 `显示屏 1 (PHL 279P1)（3840 × 2160）` + 右侧 `✓`，
+///   `264px` 会导致末尾右括号被 `...` 截断，故扩至 `288px`（同步驱动三级飞出锚点 `predicted_sub_x` 无缝左移）；
+/// - 其余子菜单维持紧凑宽度预算，兼顾 `520×340` 小窗模式横向空间。
 pub fn submenu_width_for(entry: ControlCenterEntry, theme: ThemeTokens) -> Pixels {
     match entry {
+        ControlCenterEntry::VirtualDisplay => px(288.0),
         ControlCenterEntry::Quality | ControlCenterEntry::Security => px(276.0),
-        ControlCenterEntry::VirtualDisplay
-        | ControlCenterEntry::Peripherals
-        | ControlCenterEntry::Audio => px(264.0),
+        ControlCenterEntry::Peripherals | ControlCenterEntry::Audio => px(264.0),
         _ => theme.metrics.cc_submenu_width,
     }
 }
@@ -135,7 +140,7 @@ pub fn render_flyout(
 ) -> AnyElement {
     let width = match flyout {
         ControlCenterFlyout::CustomBitrate => px(252.0),
-        ControlCenterFlyout::OtherResolutions => px(244.0),
+        ControlCenterFlyout::OtherResolutions => px(OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX),
         _ => px(216.0),
     };
     let mut panel = popup_surface(theme, width).p(px(8.0));
