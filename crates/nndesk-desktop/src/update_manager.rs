@@ -22,7 +22,7 @@ use std::{
 
 use chrono::Local;
 use crossbeam_channel::Sender;
-pub use helpers::DownloadCancelHandle;
+pub use helpers::{DownloadCancelHandle, apply_silent_check_release, is_silent_check_eligible};
 use helpers::{
     MISSING_KEY_UNAVAILABLE_REASON, UpdateTrustConfig, build_initial_state, fetch_latest_release,
     phase_available,
@@ -34,6 +34,7 @@ use nndesk_infrastructure::updater::{
     current_platform_key, detect_current_install_kind, download_and_verify_archive,
     open_url_in_browser, prepare_update_payload,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -42,7 +43,10 @@ use crate::runtime::WindowCommand;
 /// 编译期注入官方 Ed25519 更新签名公钥（Base64 编码 32 字节）所使用的环境变量名。
 pub const UPDATE_PUBLIC_KEY_ENV: &str = "NNDESK_UPDATE_PUBLIC_KEY_BASE64";
 
-const STARTUP_SILENT_CHECK_DELAY: Duration = Duration::from_secs(5);
+/// 应用启动后首次后台静默检查更新的避让延迟（5 秒），避免与首屏渲染争抢资源。
+pub const STARTUP_SILENT_CHECK_DELAY: Duration = Duration::from_secs(5);
+/// 桌面端长期常驻托盘/后台时的周期性静默检查间隔（6 小时）。
+pub const PERIODIC_SILENT_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(150);
 
 /// 更新管理器内部状态机数据，仅在短临界区内读写，严禁跨 `.await` 持锁。
@@ -61,6 +65,7 @@ pub struct UpdateManager {
     current_version: String,
     install_kind: CurrentInstallKind,
     trust_config: Option<UpdateTrustConfig>,
+    background_cancel: CancellationToken,
     state: Mutex<UpdateManagerState>,
 }
 
@@ -72,11 +77,26 @@ impl UpdateManager {
         runtime_handle: tokio::runtime::Handle,
         window_cmd_tx: Sender<WindowCommand>,
     ) -> Arc<Self> {
+        Self::new_with_public_key(
+            updates_root,
+            runtime_handle,
+            window_cmd_tx,
+            option_env!("NNDESK_UPDATE_PUBLIC_KEY_BASE64"),
+        )
+    }
+
+    /// 按显式传入的 Base64 Ed25519 公钥构造更新管理器，供编译期环境注入与确定性集成测试共用同一信任根初始化路径。
+    pub fn new_with_public_key(
+        updates_root: PathBuf,
+        runtime_handle: tokio::runtime::Handle,
+        window_cmd_tx: Sender<WindowCommand>,
+        raw_public_key: Option<&str>,
+    ) -> Arc<Self> {
         let current_version = env!("CARGO_PKG_VERSION").to_owned();
         let install_kind = detect_current_install_kind();
         let (snapshot, trust_config) = build_initial_state(
             &current_version,
-            option_env!("NNDESK_UPDATE_PUBLIC_KEY_BASE64"),
+            raw_public_key,
             current_platform_key(),
             &install_kind,
         );
@@ -87,6 +107,7 @@ impl UpdateManager {
             current_version,
             install_kind,
             trust_config,
+            background_cancel: CancellationToken::new(),
             state: Mutex::new(UpdateManagerState {
                 snapshot,
                 available_release: None,
@@ -96,7 +117,14 @@ impl UpdateManager {
         })
     }
 
-    /// 执行启动维护：清理历史 `.old` 备份与过期暂存目录，并在正式模式且已配置公钥时延迟 5 秒静默检查新版本。
+    /// 停止后台定时静默检查循环并取消在途更新包下载，供应用退出时无残留回收。
+    pub fn shutdown(&self) {
+        self.background_cancel.cancel();
+        let _ = self.cancel_download();
+    }
+
+    /// 执行启动维护：清理历史 `.old` 备份与过期暂存目录，并在正式模式且已配置公钥时启动
+    /// “延迟 5 秒首次静默检查 + 每 6 小时后台周期静默检查”循环。
     pub fn run_startup_maintenance(self: &Arc<Self>, enable_silent_check: bool) {
         cleanup_stale_update_files(&self.updates_root, std::env::current_exe().ok().as_deref());
 
@@ -106,44 +134,96 @@ impl UpdateManager {
         let Some(trust) = self.trust_config.clone() else {
             return;
         };
+        let current_version = self.current_version.clone();
+        self.spawn_silent_check_loop_with(
+            STARTUP_SILENT_CHECK_DELAY,
+            PERIODIC_SILENT_CHECK_INTERVAL,
+            move || {
+                let trust = trust.clone();
+                let current_version = current_version.clone();
+                async move { fetch_latest_release(&trust, &current_version).await }
+            },
+        );
+    }
 
+    /// 启动受 `CancellationToken` 管控的后台静默更新检查循环：
+    /// 首次等待 `initial_delay` 后执行检查，随后按 `periodic_interval` 固定间隔睡眠重检（避免系统休眠唤醒后并发突发请求）。
+    pub fn spawn_silent_check_loop_with<F, Fut>(
+        self: &Arc<Self>,
+        initial_delay: Duration,
+        periodic_interval: Duration,
+        mut fetcher: F,
+    ) where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Option<VerifiedUpdateRelease>, String>> + Send,
+    {
         let manager = Arc::clone(self);
+        let cancel = self.background_cancel.clone();
         self.runtime_handle.spawn(async move {
-            tokio::time::sleep(STARTUP_SILENT_CHECK_DELAY).await;
-            {
-                let state = manager.state.lock().unwrap_or_else(|p| p.into_inner());
-                if !matches!(state.snapshot.phase, UpdatePhase::Idle) {
-                    return;
-                }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(initial_delay) => {}
             }
+            manager.run_silent_check_iteration(&mut fetcher).await;
 
-            match fetch_latest_release(&trust, &manager.current_version).await {
-                Ok(Some(release)) => {
-                    let updated = {
-                        let mut state = manager.state.lock().unwrap_or_else(|p| p.into_inner());
-                        if matches!(state.snapshot.phase, UpdatePhase::Idle) {
-                            info!(
-                                version = %release.version,
-                                release_tag = %release.release_tag,
-                                "启动静默检查发现新版本"
-                            );
-                            state.snapshot.phase = phase_available(&release);
-                            state.available_release = Some(release);
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if updated {
-                        manager.notify_console_refresh();
-                    }
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(periodic_interval) => {}
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!("启动静默检查更新失败（保持空闲态不打扰用户）：{err}");
-                }
+                manager.run_silent_check_iteration(&mut fetcher).await;
             }
         });
+    }
+
+    /// 执行单轮无打扰后台静默探测：不切入 `Checking` 闪烁界面，网络异常仅记日志不打扰用户，发现更高版本时通知界面刷新。
+    async fn run_silent_check_iteration<F, Fut>(&self, fetcher: &mut F)
+    where
+        F: FnMut() -> Fut + Send,
+        Fut: std::future::Future<Output = Result<Option<VerifiedUpdateRelease>, String>> + Send,
+    {
+        if self.background_cancel.is_cancelled() {
+            return;
+        }
+        {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !state.snapshot.configured || !is_silent_check_eligible(&state.snapshot.phase) {
+                return;
+            }
+        }
+
+        match fetcher().await {
+            Ok(Some(release)) => {
+                if self.background_cancel.is_cancelled() {
+                    return;
+                }
+                let release_ver = release.version.clone();
+                let release_tag = release.release_tag.clone();
+                let updated = {
+                    let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let state = &mut *guard;
+                    apply_silent_check_release(
+                        &mut state.snapshot.phase,
+                        &mut state.available_release,
+                        release,
+                    )
+                };
+                if updated {
+                    info!(
+                        version = %release_ver,
+                        release_tag = %release_tag,
+                        "后台静默检查发现新版本"
+                    );
+                    self.notify_console_refresh();
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!("后台静默检查更新失败（保持原状态不打扰用户）：{err}");
+            }
+        }
     }
 
     /// 返回当前更新状态只读快照，供设置页与主控制台徽标轮询渲染。

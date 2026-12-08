@@ -1,12 +1,47 @@
-//! `UpdateManager` 生命周期与取消令牌外置回归测试：
-//! 验证 `DownloadCancelHandle` 电平触发绝不丢唤醒，以及 `install_and_restart` 阶段守卫与取消幂等性。
+//! `UpdateManager` 生命周期、取消令牌与后台周期静默检查外置回归测试：
+//! 验证 `DownloadCancelHandle` 电平触发绝不丢唤醒、`install_and_restart` 阶段守卫、
+//! 后台静默检查版本去重与平滑升级，以及 `shutdown()` 终止常驻定时轮询。
 //!
 //! @author kongweiguang
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use crossbeam_channel::unbounded;
-use nndesk_desktop::update_manager::{DownloadCancelHandle, UpdateManager};
+use nndesk_application::UpdatePhase;
+use nndesk_desktop::{
+    runtime::WindowCommand,
+    update_manager::{
+        DownloadCancelHandle, PERIODIC_SILENT_CHECK_INTERVAL, STARTUP_SILENT_CHECK_DELAY,
+        UpdateManager, apply_silent_check_release, is_silent_check_eligible,
+    },
+};
+use nndesk_infrastructure::updater::{UpdateArchiveFormat, VerifiedUpdateRelease};
+
+/// 构造指定版本号的已验签更新候选夹具。
+fn sample_release(version: &str) -> VerifiedUpdateRelease {
+    VerifiedUpdateRelease {
+        version: version.to_owned(),
+        release_tag: format!("v{version}"),
+        published_at: "2026-12-08".to_owned(),
+        notes: format!("Release {version}"),
+        platform_key: "windows-x86_64".to_owned(),
+        download_url: format!(
+            "https://github.com/kongweiguang/nndesk/releases/download/v{version}/nnDesk-v{version}-windows-x86_64-setup.exe"
+        ),
+        sha256: "a".repeat(64),
+        size_bytes: 24 * 1024 * 1024,
+        archive_format: UpdateArchiveFormat::WindowsSetupExe,
+    }
+}
+
+/// 返回标准 RFC 8032 测试向量对应的 32 字节 Base64 Ed25519 公钥常量。
+const VALID_TEST_PUBLIC_KEY_BASE64: &str = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
 
 #[tokio::test]
 async fn download_cancel_handle_is_level_triggered_without_lost_wakeup() {
@@ -21,10 +56,12 @@ async fn download_cancel_handle_is_level_triggered_without_lost_wakeup() {
     // 先进入 await 再从另一任务触发取消，同样必须立即唤醒。
     let live = DownloadCancelHandle::new();
     let live_clone = live.clone();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let waker = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        let _ = ready_rx.await;
         live_clone.trigger();
     });
+    let _ = ready_tx.send(());
     tokio::time::timeout(Duration::from_secs(1), live.cancelled())
         .await
         .expect("live cancel handle must wake on trigger");
@@ -53,4 +90,143 @@ async fn update_manager_guards_install_before_ready_and_keeps_cancel_idempotent(
     manager
         .cancel_download()
         .expect("idle cancel_download must be idempotent");
+}
+
+#[test]
+fn silent_check_state_policy_covers_up_to_date_deduplicates_same_version_and_protects_active_work()
+{
+    assert_eq!(STARTUP_SILENT_CHECK_DELAY, Duration::from_secs(5));
+    assert_eq!(
+        PERIODIC_SILENT_CHECK_INTERVAL,
+        Duration::from_secs(6 * 60 * 60)
+    );
+
+    assert!(is_silent_check_eligible(&UpdatePhase::Idle));
+    assert!(is_silent_check_eligible(&UpdatePhase::UpToDate {
+        checked_at: "12:00:00".to_owned(),
+    }));
+    assert!(is_silent_check_eligible(&UpdatePhase::Error {
+        message: "offline".to_owned(),
+    }));
+    assert!(!is_silent_check_eligible(&UpdatePhase::Checking));
+    assert!(!is_silent_check_eligible(&UpdatePhase::Downloading {
+        version: "0.1.9".to_owned(),
+        received_bytes: 10,
+        total_bytes: 100,
+    }));
+    assert!(!is_silent_check_eligible(&UpdatePhase::ReadyToInstall {
+        version: "0.1.9".to_owned(),
+        release_tag: "v0.1.9".to_owned(),
+        notes: String::new(),
+    }));
+    assert!(!is_silent_check_eligible(&UpdatePhase::Installing {
+        version: "0.1.9".to_owned(),
+    }));
+
+    // 从 UpToDate 命中新版本必须切入 Available 并触发刷新。
+    let mut phase = UpdatePhase::UpToDate {
+        checked_at: "12:00:00".to_owned(),
+    };
+    let mut slot = None;
+    assert!(apply_silent_check_release(
+        &mut phase,
+        &mut slot,
+        sample_release("0.1.9")
+    ));
+    assert!(matches!(phase, UpdatePhase::Available { ref version, .. } if version == "0.1.9"));
+
+    // 下一轮定时检查命中同一 0.1.9 版本时必须静默去重（不重复通知界面刷新）。
+    assert!(!apply_silent_check_release(
+        &mut phase,
+        &mut slot,
+        sample_release("0.1.9")
+    ));
+
+    // 后续发布了更高的 0.1.10 时必须平滑推进至最新版本并通知刷新。
+    assert!(apply_silent_check_release(
+        &mut phase,
+        &mut slot,
+        sample_release("0.1.10")
+    ));
+    assert!(matches!(phase, UpdatePhase::Available { ref version, .. } if version == "0.1.10"));
+
+    // 若用户已开始下载，延迟返回的静默检查结果绝不能覆盖下载进度。
+    let mut downloading = UpdatePhase::Downloading {
+        version: "0.1.10".to_owned(),
+        received_bytes: 512,
+        total_bytes: 1024,
+    };
+    assert!(!apply_silent_check_release(
+        &mut downloading,
+        &mut slot,
+        sample_release("0.1.11")
+    ));
+}
+
+#[tokio::test]
+async fn periodic_silent_check_loop_detects_new_releases_and_stops_cleanly_on_shutdown() {
+    if nndesk_infrastructure::updater::current_platform_key().is_none() {
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (win_tx, win_rx) = unbounded();
+    let manager = UpdateManager::new_with_public_key(
+        temp.path().join("updates"),
+        tokio::runtime::Handle::current(),
+        win_tx,
+        Some(VALID_TEST_PUBLIC_KEY_BASE64),
+    );
+    assert!(manager.status_snapshot().configured);
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+    let count_for_loop = Arc::clone(&call_count);
+
+    manager.spawn_silent_check_loop_with(
+        Duration::from_millis(5),
+        Duration::from_millis(10),
+        move || {
+            let round = count_for_loop.fetch_add(1, Ordering::SeqCst) + 1;
+            let tx = tick_tx.clone();
+            async move {
+                let res = match round {
+                    1 => Ok(None),
+                    2 | 3 => Ok(Some(sample_release("9.9.1"))),
+                    _ => Ok(Some(sample_release("9.9.2"))),
+                };
+                let _ = tx.send(round);
+                res
+            }
+        },
+    );
+
+    // 等待前 4 轮静默检查依次执行：
+    // 第 1 轮无更新（保持 Idle），第 2 轮发现 9.9.1（刷新 1 次），第 3 轮同为 9.9.1（去重 0 次），第 4 轮升级 9.9.2（刷新 1 次）。
+    for expected_round in 1..=4 {
+        let round = tokio::time::timeout(Duration::from_secs(2), tick_rx.recv())
+            .await
+            .expect("silent check round must complete within timeout")
+            .expect("channel open");
+        assert_eq!(round, expected_round);
+    }
+
+    manager.shutdown();
+
+    // 等最后一个循环响应取消信号，确认最终状态落在 9.9.2 且仅发送了实质版本变更对应的刷新指令。
+    let snap = manager.status_snapshot();
+    assert!(matches!(
+        snap.phase,
+        UpdatePhase::Available { ref version, .. } if version == "9.9.2"
+    ));
+
+    let refresh_events: Vec<_> = win_rx
+        .try_iter()
+        .filter(|cmd| matches!(cmd, WindowCommand::RefreshConsoleSnapshots))
+        .collect();
+    assert_eq!(
+        refresh_events.len(),
+        2,
+        "仅在首次发现 9.9.1 与升级发现 9.9.2 时通知主控台刷新，相同版本重复轮询不得扰动界面"
+    );
 }

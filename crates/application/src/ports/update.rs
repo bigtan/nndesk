@@ -96,6 +96,79 @@ impl UpdateStatusSnapshot {
             UpdatePhase::Available { .. } | UpdatePhase::ReadyToInstall { .. }
         )
     }
+
+    /// 判断主控制台标题栏右侧是否应按需渲染「更新」快捷图标。
+    ///
+    /// 设计约束：仅在已配置更新信任根（`self.configured`）且处于待关注或进行中的阶段
+    /// （`Available`、`Downloading`、`ReadyToInstall`、`Installing`、`Error`）时显示；
+    /// 空闲、后台检查中、已是最新或未配置信任根的开发构建一律隐藏，确保日常使用零视觉噪点。
+    pub fn has_titlebar_indicator(&self) -> bool {
+        self.configured
+            && matches!(
+                self.phase,
+                UpdatePhase::Available { .. }
+                    | UpdatePhase::Downloading { .. }
+                    | UpdatePhase::ReadyToInstall { .. }
+                    | UpdatePhase::Installing { .. }
+                    | UpdatePhase::Error { .. }
+            )
+    }
+
+    /// 判断当前更新阶段是否处于可恢复错误态，供顶栏角标与浮层区分强调色与错误告警色。
+    pub fn is_error(&self) -> bool {
+        matches!(self.phase, UpdatePhase::Error { .. })
+    }
+
+    /// 生成标题栏「更新」快捷图标的语义化悬停提示文案；隐藏态返回 `None`。
+    pub fn titlebar_tooltip(&self) -> Option<String> {
+        if !self.has_titlebar_indicator() {
+            return None;
+        }
+        match &self.phase {
+            UpdatePhase::Available { version, .. } => {
+                Some(format!("发现新版本 {}", normalize_version_tag(version)))
+            }
+            UpdatePhase::Downloading {
+                version,
+                received_bytes,
+                total_bytes,
+            } => {
+                let tag = normalize_version_tag(version);
+                if *total_bytes > 0 {
+                    let ratio = (*received_bytes as f64 / *total_bytes as f64).clamp(0.0, 1.0);
+                    let pct = (ratio * 100.0).round() as u32;
+                    Some(format!("正在下载更新 {tag} ({pct}%)"))
+                } else {
+                    Some(format!("正在下载更新 {tag}"))
+                }
+            }
+            UpdatePhase::ReadyToInstall { version, .. } => Some(format!(
+                "更新 {} 已就绪，点击重启并安装",
+                normalize_version_tag(version)
+            )),
+            UpdatePhase::Installing { version } => Some(format!(
+                "正在安装更新 {} 并准备重启…",
+                normalize_version_tag(version)
+            )),
+            UpdatePhase::Error { .. } => Some("应用更新异常，点击查看或重试".to_owned()),
+            UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::UpToDate { .. } => None,
+        }
+    }
+}
+
+/// 将版本号规范化为单 `v` 前缀标签，避免来源字符串已含 `v`/`V` 时出现重复前缀。
+pub fn normalize_version_tag(version: &str) -> String {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        "v0.0.0".to_owned()
+    } else if let Some(rest) = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+    {
+        format!("v{rest}")
+    } else {
+        format!("v{trimmed}")
+    }
 }
 
 impl Default for UpdateStatusSnapshot {

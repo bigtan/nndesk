@@ -156,6 +156,7 @@ fn render_tabs_bar(
                         view.host_service_status = view.bridge.host_service_status();
                     } else if tab == SettingsTab::About {
                         view.update_status = view.bridge.update_status();
+                        view.update_panel.dismiss(&view.update_status);
                     } else if tab == SettingsTab::Drivers {
                         settings_drivers_actions::trigger_silent_refresh_peripheral_drivers(
                             view, window, cx,

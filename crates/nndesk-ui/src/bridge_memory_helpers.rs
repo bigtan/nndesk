@@ -54,6 +54,9 @@ pub(crate) struct InMemoryBridgeState {
     pub(crate) remote_fs: HashMap<String, Vec<RemoteFsEntry>>,
     pub(crate) peripheral_drivers: PeripheralDriverSnapshot,
     pub(crate) opened_driver_urls: Vec<String>,
+    pub(crate) update_status: crate::bridge::UpdateStatusSnapshot,
+    pub(crate) opened_releases_count: usize,
+    pub(crate) install_restart_count: usize,
 }
 
 impl InMemoryUiBridge {
@@ -101,6 +104,9 @@ impl InMemoryUiBridge {
                 remote_fs: ext::fs::default_remote_fs(),
                 peripheral_drivers: PeripheralDriverSnapshot::default(),
                 opened_driver_urls: Vec::new(),
+                update_status: crate::bridge::UpdateStatusSnapshot::default(),
+                opened_releases_count: 0,
+                install_restart_count: 0,
             }),
         }
     }
@@ -267,6 +273,23 @@ impl InMemoryUiBridge {
             .lock()
             .map(|g| g.opened_driver_urls.clone())
             .unwrap_or_default()
+    }
+
+    /// 注入应用内签名自更新状态快照，供测试验证顶栏按需更新图标、非阻塞浮层与「关于」页交互闭环。
+    pub fn set_update_status(&self, status: crate::bridge::UpdateStatusSnapshot) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.update_status = status;
+        }
+    }
+
+    /// 返回测试期间请求打开官方 GitHub Releases 页面的累计次数。
+    pub fn opened_releases_count(&self) -> usize {
+        self.read_or_default(|g| g.opened_releases_count)
+    }
+
+    /// 返回测试期间触发“重启并安装更新”的累计次数。
+    pub fn install_restart_count(&self) -> usize {
+        self.read_or_default(|g| g.install_restart_count)
     }
 
     /// 将指定内存传输任务推进到 `InProgress` 并写入已传字节与吞吐率。

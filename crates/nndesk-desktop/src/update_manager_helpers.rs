@@ -119,6 +119,47 @@ pub(super) fn phase_available(release: &VerifiedUpdateRelease) -> UpdatePhase {
     }
 }
 
+/// 判断当前更新阶段是否允许执行一次无打扰的后台静默更新探测。
+///
+/// 设计原因：
+/// - `Idle` 与 `UpToDate` 允许常规静默检查（覆盖用户曾手动检查过且长期常驻不重启的场景）；
+/// - `Available` 允许探测更高补丁版本（若远端版本未变，`apply_silent_check_release` 会静默去重不打扰 UI）；
+/// - `Error` 允许在网络恢复后静默自愈发现新版（失败时保持原状态不重复刷屏）；
+/// - `Checking`、`Downloading`、`ReadyToInstall`、`Installing` 严格跳过，绝不干扰在途任务或已就绪载荷。
+pub fn is_silent_check_eligible(phase: &UpdatePhase) -> bool {
+    matches!(
+        phase,
+        UpdatePhase::Idle
+            | UpdatePhase::UpToDate { .. }
+            | UpdatePhase::Available { .. }
+            | UpdatePhase::Error { .. }
+    )
+}
+
+/// 将后台静默检查命中的候选版本安全合入当前状态机，返回是否产生了需要通知界面刷新的新版本状态变更。
+///
+/// 设计约束：
+/// - 若检查返回期间用户已进入 `Checking` / `Downloading` / `ReadyToInstall` / `Installing`，绝不覆写并返回 `false`；
+/// - 若当前已处于同一 `version` 的 `Available` 态，仅刷新候选元数据并返回 `false`，防止定时轮询重复弹开用户已点“稍后”收起的更新浮层。
+pub fn apply_silent_check_release(
+    phase: &mut UpdatePhase,
+    slot: &mut Option<VerifiedUpdateRelease>,
+    release: VerifiedUpdateRelease,
+) -> bool {
+    if !is_silent_check_eligible(phase) {
+        return false;
+    }
+    if let UpdatePhase::Available { version, .. } = phase
+        && version == &release.version
+    {
+        *slot = Some(release);
+        return false;
+    }
+    *phase = phase_available(&release);
+    *slot = Some(release);
+    true
+}
+
 /// 从官方更新源拉取签名清单、执行 Ed25519 严格验签并完成 SemVer 与平台产物策略校验。
 pub(super) async fn fetch_latest_release(
     trust: &UpdateTrustConfig,

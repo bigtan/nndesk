@@ -66,6 +66,9 @@ impl MainConsoleView {
         self.refresh_port_forward_rules_for(pf_target);
         self.account_snapshot = self.bridge.account_snapshot();
         self.update_status = self.bridge.update_status();
+        let suppress_update_panel = self.is_viewing_about_settings();
+        self.update_panel
+            .sync_with_snapshot(&self.update_status, suppress_update_panel);
         self.host_service_status = self.bridge.host_service_status();
         if self.peripheral_driver_busy.is_none() {
             let next_drivers = self.bridge.peripheral_driver_snapshot();
@@ -150,6 +153,9 @@ impl MainConsoleView {
                 self.pending_driver_silent_refresh = true;
             }
         }
+        if self.is_viewing_about_settings() && self.update_panel.is_open() {
+            self.update_panel.dismiss(&self.update_status);
+        }
         self.device_menu_open = false;
         self.more_actions_open = false;
         self.file_drawer_open = false;
@@ -200,6 +206,35 @@ impl MainConsoleView {
             }
             self.select_nav(ConsoleNav::Settings, cx);
         }
+    }
+
+    /// 判断当前主视图是否正停留在「设置 → 关于」完整更新卡片页（此时抑制右下角小浮层自动重复弹出）。
+    pub(crate) fn is_viewing_about_settings(&self) -> bool {
+        self.active_nav == ConsoleNav::Settings
+            && self.settings_tab == crate::console::settings_view::SettingsTab::About
+    }
+
+    /// 响应标题栏按需「更新」图标点击：刷新更新快照并切换右下角非阻塞更新浮层的展开/收起。
+    pub(crate) fn toggle_update_panel_from_titlebar(&mut self, cx: &mut Context<Self>) {
+        self.update_status = self.bridge.update_status();
+        self.update_panel.toggle_from_titlebar(&self.update_status);
+        cx.notify();
+    }
+
+    /// 点击更新浮层「稍后 / 后台下载 / ×」或按 `Esc` 收起当前阶段浮层，保留顶栏更新图标以便随时再次点开。
+    pub(crate) fn dismiss_update_panel(&mut self, cx: &mut Context<Self>) {
+        self.update_panel.dismiss(&self.update_status);
+        cx.notify();
+    }
+
+    /// 从轻量更新浮层点击「更新详情」直达主控台「设置 → 关于」完整应用更新卡片，并收起右下角浮层避免双卡片重叠。
+    pub fn open_about_settings_tab(&mut self, cx: &mut Context<Self>) {
+        self.active_modal = None;
+        self.pending_root_focus = true;
+        self.update_status = self.bridge.update_status();
+        self.update_panel.dismiss(&self.update_status);
+        self.settings_tab = crate::console::settings_view::SettingsTab::About;
+        self.select_nav(ConsoleNav::Settings, cx);
     }
 
     /// 记录最近一次手动发起远程协助的目标并按对端 `EndpointIdentity` 保序去重（最多保留 6 条），同步持久化。

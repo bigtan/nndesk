@@ -10,7 +10,7 @@ use crate::{
     console::{
         ConsoleNav, MainConsoleView, NoticeKind, account_view, controlled_view, device_detail,
         file_drawer, modals, quick_assist, settings_drivers_actions, settings_view, sidebar,
-        titlebar,
+        titlebar, update_panel,
     },
     theme::ThemeTokens,
 };
@@ -69,6 +69,9 @@ impl Render for MainConsoleView {
                         view.more_actions_open = false;
                         cx.notify();
                         handled = true;
+                    } else if view.update_panel.is_open() {
+                        view.dismiss_update_panel(cx);
+                        handled = true;
                     }
                     if handled {
                         window.focus(&view.focus_handle, cx);
@@ -90,6 +93,9 @@ impl Render for MainConsoleView {
             )
             .when(self.file_drawer_open, |root| {
                 root.child(file_drawer::render(self, theme, cx))
+            })
+            .when_some(update_panel::render(self, theme, cx), |root, panel| {
+                root.child(panel)
             })
             .when_some(self.active_modal.clone(), |root, modal| {
                 root.child(modals::render_console_modal(

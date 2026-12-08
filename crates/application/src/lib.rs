@@ -41,7 +41,7 @@ pub use ports::{
         is_placeholder_device_name,
     },
     terminal::{PersistentTerminalPort, TerminalOutputChunk},
-    update::{UpdatePhase, UpdateStatusSnapshot},
+    update::{UpdatePhase, UpdateStatusSnapshot, normalize_version_tag},
 };
 pub use tools::{
     DEFAULT_SCROLLBACK_LINES, FileTransferService, PortForwardService, SendBytesOptions,

@@ -415,7 +415,7 @@ impl DesktopRuntime {
         if let Some(ref svc) = self.service_host {
             svc.shutdown();
         }
-        let _ = self.update_manager.cancel_download();
+        self.update_manager.shutdown();
         self.account_sync.shutdown().await;
         self.port_forward_runtime.shutdown_all().await;
         self.prefs.reset_sleep_state();

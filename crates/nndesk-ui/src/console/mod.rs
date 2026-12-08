@@ -56,6 +56,7 @@ mod settings_update;
 pub mod settings_view;
 pub mod sidebar;
 pub mod titlebar;
+pub mod update_panel;
 
 /// 主控制台当前激活的目标页签或设备。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,6 +118,7 @@ pub struct MainConsoleView {
     pub(crate) port_forward_rules: Vec<PortForwardRuleView>,
     pub(crate) account_snapshot: AccountSessionSnapshot,
     pub(crate) update_status: UpdateStatusSnapshot,
+    pub(crate) update_panel: update_panel::UpdatePanelUiState,
     pub(crate) host_service_status: crate::bridge::HostServiceStatusSnapshot,
     pub(crate) host_service_busy: Option<bool>,
     pub(crate) peripheral_drivers: PeripheralDriverSnapshot,
@@ -420,6 +422,8 @@ impl MainConsoleView {
 
         let allow_remote_assist = settings.access_policy.allow_incoming;
         let recent_assist_targets = bridge.recent_assist_targets();
+        let update_panel =
+            update_panel::UpdatePanelUiState::from_initial_snapshot(&update_status, false);
 
         Self {
             bridge,
@@ -435,6 +439,7 @@ impl MainConsoleView {
             port_forward_rules,
             account_snapshot,
             update_status,
+            update_panel,
             host_service_status,
             host_service_busy: None,
             peripheral_drivers,

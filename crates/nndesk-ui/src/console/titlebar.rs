@@ -1,11 +1,13 @@
-//! 主控制台 `40px` 自定义无框极简标题栏：2B 陶瓷白·苹果蓝品牌图标 + `nnDesk`、拖动区、`[账号]` 与原生窗口控制。
+//! 主控制台 `40px` 自定义无框极简标题栏：2B 陶瓷白·苹果蓝品牌图标 + `nnDesk`、拖动区、按需 `[更新]`、`[账号]` 与原生窗口控制。
 //!
-//! 左侧彻底去除冗余技术状态胶囊，右侧仅保留「账号与同步」快捷图标，应用设置统一收敛至左侧导航栏底部入口。
+//! 左侧彻底去除冗余技术状态胶囊，右侧常驻「账号与同步」快捷图标，并在检测到新版本、下载/待安装或更新异常时
+//! 于账号图标紧左侧按需展示带语义圆点的「更新」图标（对齐 `GMark` 零噪点策略）；应用设置统一收敛至左侧导航栏底部入口。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton, SharedString, Window, WindowControlArea,
+    AnyElement, Context, FontWeight, Hsla, MouseButton, Role, SharedString, Window,
+    WindowControlArea,
     assets::IconName,
     component::{Icon, Sizable as _, tooltip::Tooltip},
     div,
@@ -35,6 +37,18 @@ pub fn render(
 ) -> AnyElement {
     let height = theme.metrics.titlebar_height;
     let account_active = view.active_nav == ConsoleNav::Account;
+    let show_update = view.update_status.has_titlebar_indicator();
+    let update_active = show_update && view.update_panel.is_open();
+    let update_is_error = view.update_status.is_error();
+    let update_tip = view
+        .update_status
+        .titlebar_tooltip()
+        .unwrap_or_else(|| "应用更新".to_owned());
+    let update_dot_color = if update_is_error {
+        theme.danger
+    } else {
+        theme.accent
+    };
     let budget = console_titlebar_budget(
         current_local_os(),
         f32::from(theme.metrics.window_control_width),
@@ -85,11 +99,31 @@ pub fn render(
                 .h_full()
                 .flex_shrink_0()
                 .gap(px(2.0))
+                .when(show_update, |right| {
+                    right.child(titlebar_icon_button(
+                        TitlebarIconButtonSpec {
+                            id: "titlebar-update",
+                            icon: IconName::CircleArrowUp,
+                            tooltip: SharedString::from(update_tip),
+                            active: update_active,
+                            active_color: update_dot_color,
+                            badge_dot_color: Some(update_dot_color),
+                        },
+                        theme,
+                        cx.listener(|view, _, _, cx| {
+                            view.toggle_update_panel_from_titlebar(cx);
+                        }),
+                    ))
+                })
                 .child(titlebar_icon_button(
-                    "titlebar-account",
-                    IconName::User,
-                    "账号与设备同步",
-                    account_active,
+                    TitlebarIconButtonSpec {
+                        id: "titlebar-account",
+                        icon: IconName::User,
+                        tooltip: SharedString::from("账号与设备同步"),
+                        active: account_active,
+                        active_color: theme.accent,
+                        badge_dot_color: None,
+                    },
                     theme,
                     cx.listener(|view, _, _, cx| {
                         view.toggle_account_nav(cx);
@@ -109,18 +143,27 @@ pub fn render(
         .into_any_element()
 }
 
-/// 渲染标题栏右侧 `32×30` 图标功能按钮，激活态采用选中底色与强调色，悬停保持中性叠层。
-fn titlebar_icon_button(
+/// 标题栏右侧单个 `32×30` 图标功能按钮的渲染参数集合。
+struct TitlebarIconButtonSpec {
     id: &'static str,
     icon: IconName,
-    tooltip: &'static str,
+    tooltip: SharedString,
     active: bool,
+    active_color: Hsla,
+    badge_dot_color: Option<Hsla>,
+}
+
+/// 渲染标题栏右侧 `32×30` 图标功能按钮，激活态采用选中底色与语义色，悬停保持中性叠层，可选右上角状态圆点。
+fn titlebar_icon_button(
+    spec: TitlebarIconButtonSpec,
     theme: ThemeTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
-    let tip = SharedString::from(tooltip);
+    let tip = spec.tooltip.clone();
     div()
-        .id(id)
+        .id(spec.id)
+        .role(Role::Button)
+        .aria_label(spec.tooltip)
         .relative()
         .w(px(32.0))
         .h(px(30.0))
@@ -128,13 +171,29 @@ fn titlebar_icon_button(
         .flex()
         .items_center()
         .justify_center()
-        .cursor_pointer()
-        .text_color(if active { theme.accent } else { theme.muted })
-        .when(active, |btn| btn.bg(theme.selected))
+        .text_color(if spec.active {
+            spec.active_color
+        } else {
+            theme.muted
+        })
+        .when(spec.active, |btn| btn.bg(theme.selected))
         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
-        .child(Icon::new(icon).small())
+        .child(Icon::new(spec.icon).small())
+        .when_some(spec.badge_dot_color, |btn, dot_color| {
+            btn.child(
+                div()
+                    .id((spec.id, 1u32))
+                    .absolute()
+                    .top(px(5.0))
+                    .right(px(5.0))
+                    .w(px(5.5))
+                    .h(px(5.5))
+                    .rounded_full()
+                    .bg(dot_color),
+            )
+        })
         .into_any_element()
 }

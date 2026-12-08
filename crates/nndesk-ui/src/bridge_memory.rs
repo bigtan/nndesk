@@ -587,4 +587,105 @@ impl UiAppBridge for InMemoryUiBridge {
             Ok(())
         })
     }
+
+    fn update_status(&self) -> crate::bridge::UpdateStatusSnapshot {
+        self.read_or_default(|g| g.update_status.clone())
+    }
+
+    fn check_for_updates(&self) -> Result<(), String> {
+        self.with_mut(|guard| {
+            if !guard.update_status.configured {
+                return Err(guard
+                    .update_status
+                    .unavailable_reason
+                    .clone()
+                    .unwrap_or_else(|| "当前构建未配置更新信任根".to_owned()));
+            }
+            match guard.update_status.phase {
+                crate::bridge::UpdatePhase::Checking => Ok(()),
+                crate::bridge::UpdatePhase::Downloading { .. } => {
+                    Err("正在下载更新包，请等待下载完成或先取消下载".to_owned())
+                }
+                crate::bridge::UpdatePhase::Installing { .. } => {
+                    Err("正在安装更新并准备重启，请稍候".to_owned())
+                }
+                _ => {
+                    guard.update_status.phase = crate::bridge::UpdatePhase::Checking;
+                    Ok(())
+                }
+            }
+        })
+    }
+
+    fn download_update(&self) -> Result<(), String> {
+        self.with_mut(|guard| {
+            if !guard.update_status.can_self_install {
+                return Err(guard
+                    .update_status
+                    .manual_update_reason
+                    .clone()
+                    .unwrap_or_else(|| "当前安装形态需前往发布页手动更新".to_owned()));
+            }
+            match &guard.update_status.phase {
+                crate::bridge::UpdatePhase::Available {
+                    version,
+                    size_bytes,
+                    ..
+                } => {
+                    guard.update_status.phase = crate::bridge::UpdatePhase::Downloading {
+                        version: version.clone(),
+                        received_bytes: 0,
+                        total_bytes: *size_bytes,
+                    };
+                    Ok(())
+                }
+                crate::bridge::UpdatePhase::Downloading { .. }
+                | crate::bridge::UpdatePhase::ReadyToInstall { .. } => Ok(()),
+                _ => Err("当前无待下载的更新版本".to_owned()),
+            }
+        })
+    }
+
+    fn cancel_update_download(&self) -> Result<(), String> {
+        self.with_mut(|guard| {
+            if let crate::bridge::UpdatePhase::Downloading {
+                version,
+                total_bytes,
+                ..
+            } = &guard.update_status.phase
+            {
+                let ver = version.clone();
+                let tag = nndesk_application::normalize_version_tag(&ver);
+                let size = *total_bytes;
+                guard.update_status.phase = crate::bridge::UpdatePhase::Available {
+                    version: ver,
+                    release_tag: tag,
+                    notes: String::new(),
+                    published_at: String::new(),
+                    size_bytes: size,
+                };
+            }
+            Ok(())
+        })
+    }
+
+    fn install_update_and_restart(&self) -> Result<(), String> {
+        self.with_mut(|guard| match &guard.update_status.phase {
+            crate::bridge::UpdatePhase::ReadyToInstall { version, .. } => {
+                let ver = version.clone();
+                guard.install_restart_count = guard.install_restart_count.saturating_add(1);
+                guard.update_status.phase = crate::bridge::UpdatePhase::Installing { version: ver };
+                Ok(())
+            }
+            crate::bridge::UpdatePhase::Installing { .. } => Ok(()),
+            _ => Err("当前无已就绪的更新包可供安装".to_owned()),
+        })
+    }
+
+    fn open_releases_page(&self) -> Result<(), String> {
+        self.with_mut(|guard| {
+            guard.opened_releases_count = guard.opened_releases_count.saturating_add(1);
+            Ok(())
+        })
+    }
 }

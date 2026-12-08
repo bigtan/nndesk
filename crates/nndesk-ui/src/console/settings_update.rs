@@ -727,36 +727,29 @@ fn render_error_body(
         .into_any_element()
 }
 
-/// 在点击更新动作后立即同步桥接状态快照；失败时通过底部错误轻提示反馈并刷新界面。
-fn run_update_action(
+/// 在点击更新动作后立即同步桥接状态快照与浮层可见性；失败时通过底部错误轻提示反馈并刷新界面。
+pub(crate) fn run_update_action(
     view: &mut MainConsoleView,
     result: Result<(), String>,
     cx: &mut Context<MainConsoleView>,
 ) {
     view.update_status = view.bridge.update_status();
+    let suppress_auto_open = view.is_viewing_about_settings();
+    view.update_panel
+        .sync_with_snapshot(&view.update_status, suppress_auto_open);
     if let Err(err) = result {
         view.show_notice(NoticeKind::Error, err, cx);
     }
     cx.notify();
 }
 
-/// 将版本号规范化为单 `v` 前缀标签，避免来源字符串已含 `v` 时出现重复前缀。
+/// 将版本号规范化为单 `v` 前缀标签，统一委托应用层规范化逻辑避免重复实现。
 pub(crate) fn format_version_tag(version: &str) -> String {
-    let trimmed = version.trim();
-    if trimmed.is_empty() {
-        "v0.0.0".to_owned()
-    } else if let Some(rest) = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-    {
-        format!("v{rest}")
-    } else {
-        format!("v{trimmed}")
-    }
+    nndesk_application::normalize_version_tag(version)
 }
 
 /// 将更新包字节数格式化为紧凑的 MB / KB / B 展示文案。
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     const KIB: f64 = 1024.0;
     let val = bytes as f64;
@@ -769,8 +762,8 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 提炼最多 3 行更新说明摘要，按字符边界安全截断以防超长 Release Notes 撑破设置卡片。
-fn summarize_release_notes(notes: &str) -> Vec<String> {
+/// 提炼最多 3 行更新说明摘要，按字符边界安全截断以防超长 Release Notes 撑破设置卡片或更新浮层。
+pub(crate) fn summarize_release_notes(notes: &str) -> Vec<String> {
     const MAX_LINES: usize = 3;
     const MAX_CHARS_PER_LINE: usize = 120;
 

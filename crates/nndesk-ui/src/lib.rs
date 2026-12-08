@@ -28,7 +28,7 @@ pub use bridge::{
 };
 pub use console::{
     ConsoleNav, MainConsoleView, quick_assist_local::permission_banner_summary,
-    settings_view::SettingsTab,
+    settings_view::SettingsTab, update_panel::UpdatePanelUiState,
 };
 pub use controlled_banner::{HostControlledBannerView, format_duration_hms};
 pub use file_transfer::FileTransferView;
