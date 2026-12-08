@@ -263,12 +263,22 @@ impl AccountSyncManager {
         policy: AccessPolicy,
         device_name: String,
     ) -> Result<(), String> {
+        self.update_base_policy_and_name_with_service_sync(policy, device_name, true)
+    }
+
+    /// 供完整设置保存路径调用：由外层统一合并发送单次 `UpdateConfig` 时跳过重复异步推送，避免乱序覆盖。
+    pub(crate) fn update_base_policy_and_name_with_service_sync(
+        self: &Arc<Self>,
+        policy: AccessPolicy,
+        device_name: String,
+        push_to_service: bool,
+    ) -> Result<(), String> {
         let effective = resolve_effective_device_name(&device_name);
         *self.base_policy.lock().unwrap_or_else(|p| p.into_inner()) = policy.clone();
         *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = effective.clone();
         self.host_orchestrator.update_host_name(&effective);
         self.apply_effective_access_policy()?;
-        if let Some(ref svc) = self.service_host {
+        if push_to_service && let Some(ref svc) = self.service_host {
             svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
                 device_name: Some(effective),
                 access_policy: Some(policy),
@@ -363,10 +373,12 @@ impl AccountSyncManager {
     }
 
     /// 退出登录（服务委派安全时序）：
+    /// 0. 先停止桌面端 30s 心跳，杜绝心跳在 `DELETE` 与 `logout` 窗口内触发 `not_found` 自动重注册；
     /// 1. 委派模式下先趁 Bearer 有效 `DELETE /api/v1/devices/{viewer_id}` 清理纯主控记录；
     /// 2. 再经命名管道通知系统服务立即停止 30s 心跳并清空服务侧云端会话；
     /// 3. 最后由桌面端统一调用一次 `/api/v1/auth/logout` 吊销令牌并清空本地 Vault 与白名单。
     pub async fn logout(&self) -> Result<(), String> {
+        self.shutdown().await;
         let active = self
             .state
             .lock()

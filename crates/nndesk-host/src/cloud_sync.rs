@@ -118,7 +118,8 @@ impl HostCloudSyncManager {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard.session = Some(stored.clone());
         }
-        self.apply_session_relay_hint(&stored).await;
+        self.apply_relay_policy_with_matching_hint(&self.endpoint.relay_policy())
+            .await;
         match self.register_and_sync_once().await {
             Ok(count) => info!(
                 username = %stored.username,
@@ -153,9 +154,8 @@ impl HostCloudSyncManager {
             .map_err(|err| format!("写入服务加密 Vault 账号会话失败：{err}"))?;
         {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.session = Some(stored.clone());
+            guard.session = Some(stored);
         }
-        self.apply_session_relay_hint(&stored).await;
         let _ = self.register_and_sync_once().await;
         self.restart_heartbeat_task().await;
         Ok(())
@@ -178,19 +178,21 @@ impl HostCloudSyncManager {
         self.apply_effective_access_policy()
     }
 
-    /// 更新基础访问策略、同账号免密开关与设备名称，并即时重算有效白名单。
+    /// 更新基础访问策略、可选同账号免密开关（`None` 时保留现有设置）与设备名称，并即时重算有效白名单。
     pub fn update_policy_and_name(
         self: &Arc<Self>,
         policy: AccessPolicy,
-        allow_same_account: bool,
+        allow_same_account: Option<bool>,
         device_name: String,
     ) -> Result<(), String> {
         let effective = resolve_effective_device_name(&device_name);
         *self.base_policy.lock().unwrap_or_else(|p| p.into_inner()) = policy;
-        *self
-            .allow_same_account
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = allow_same_account;
+        if let Some(allow) = allow_same_account {
+            *self
+                .allow_same_account
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = allow;
+        }
         *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = effective.clone();
         self.orchestrator.update_host_name(&effective);
         self.apply_effective_access_policy()?;
@@ -207,6 +209,55 @@ impl HostCloudSyncManager {
             });
         }
         Ok(())
+    }
+
+    /// 返回当前是否允许同账号免密控制本机（供控制面与测试校验）。
+    pub fn allow_same_account(&self) -> bool {
+        *self
+            .allow_same_account
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// 按自定义中继 URL 列表查询已保存云端会话中匹配的 QAD UDP 端口与固定证书 DER 提示。
+    pub fn custom_relay_hint_for(&self, urls: &[String]) -> CustomRelayHint {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(sess) = &guard.session else {
+            return CustomRelayHint::default();
+        };
+        let Some(advertised) = sess.relay_url.as_deref() else {
+            return CustomRelayHint::default();
+        };
+        let target = advertised.trim().trim_end_matches('/');
+        if target.is_empty()
+            || !urls.iter().any(|entry| {
+                entry
+                    .trim()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(target)
+            })
+        {
+            return CustomRelayHint::default();
+        }
+        CustomRelayHint {
+            quic_port: sess.relay_quic_port,
+            extra_root_certs_der: parse_pem_certs_to_der(sess.relay_quic_cert_pem.as_deref()),
+        }
+    }
+
+    /// 应用中继策略并按已保存云端会话自动匹配挂载自建中继 QAD 端口与固定证书提示，避免裸 `apply_relay_policy` 清空证书提示。
+    pub async fn apply_relay_policy_with_matching_hint(&self, policy: &RelayPolicy) {
+        let hint = match policy {
+            RelayPolicy::Custom(urls) => self.custom_relay_hint_for(urls),
+            RelayPolicy::DefaultN0 | RelayPolicy::Disabled => CustomRelayHint::default(),
+        };
+        if let Err(err) = self
+            .endpoint
+            .apply_relay_policy_with_hint(policy.clone(), hint)
+            .await
+        {
+            debug!("服务应用中继策略与 QAD 提示失败：{err}");
+        }
     }
 
     /// 入站连接握手前按需短超时刷新同账号信任白名单（兼顾新登录秒连与退出即时吊销）。
@@ -279,23 +330,6 @@ impl HostCloudSyncManager {
     pub async fn shutdown(&self) {
         if let Some(cancel) = self.heartbeat_cancel.lock().await.take() {
             cancel.cancel();
-        }
-    }
-
-    async fn apply_session_relay_hint(&self, sess: &StoredHostAccountSession) {
-        let Some(relay_url) = sess.relay_url.as_deref().filter(|s| !s.trim().is_empty()) else {
-            return;
-        };
-        let hint = CustomRelayHint {
-            quic_port: sess.relay_quic_port,
-            extra_root_certs_der: parse_pem_certs_to_der(sess.relay_quic_cert_pem.as_deref()),
-        };
-        if let Err(err) = self
-            .endpoint
-            .apply_relay_policy_with_hint(RelayPolicy::Custom(vec![relay_url.to_owned()]), hint)
-            .await
-        {
-            debug!("服务挂载自建中继 QAD 提示失败：{err}");
         }
     }
 

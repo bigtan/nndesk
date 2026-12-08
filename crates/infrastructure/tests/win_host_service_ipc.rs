@@ -50,8 +50,8 @@ async fn host_control_named_pipe_roundtrip_succeeds_with_self_client_verificatio
     };
 
     let pipe_name = format!(r"\\.\pipe\nndesk-test-host-ctrl-{}", uuid::Uuid::new_v4());
-    let server = create_host_control_pipe_server(&pipe_name).expect("create server pipe");
-    let expected_ep = EndpointIdentity::parse(&"a".repeat(64)).expect("valid ep");
+    let server = create_host_control_pipe_server(&pipe_name, true).expect("create server pipe");
+    let expected_ep = EndpointIdentity::parse("a".repeat(64)).expect("valid ep");
     let expected_snap = HostServiceSnapshot {
         endpoint_id: expected_ep.clone(),
         direct_addrs: vec!["127.0.0.1:4567".to_owned()],
@@ -66,7 +66,7 @@ async fn host_control_named_pipe_roundtrip_succeeds_with_self_client_verificatio
         identity_adopted: true,
         incoming_controllers: vec![HostIncomingControllerDto {
             session_id: SessionId::new(),
-            peer_endpoint: EndpointIdentity::parse(&"b".repeat(64)).expect("peer ep"),
+            peer_endpoint: EndpointIdentity::parse("b".repeat(64)).expect("peer ep"),
             client_name: "MacBook".to_owned(),
             client_os: DeviceOs::MacOs,
             access_mode: AccessMode::FullControl,

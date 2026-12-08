@@ -59,7 +59,7 @@ impl ServiceHostClient {
     ) -> Arc<Self> {
         let pipe_name = HOST_CONTROL_PIPE_NAME.to_owned();
         let fallback_ep = endpoint_id_from_ed25519_seed(&host_seed)
-            .unwrap_or_else(|_| EndpointIdentity::parse(&"0".repeat(64)).expect("zero hex ep"));
+            .unwrap_or_else(|_| EndpointIdentity::parse("0".repeat(64)).expect("zero hex ep"));
         let adopt_payload = HostServiceAdoptPayload {
             node_seed_b64: encode_host_secret_b64(&host_seed),
             config: initial_patch.clone(),
@@ -68,7 +68,7 @@ impl ServiceHostClient {
         let mut connected_online = false;
         let mut pending_adopt = Some(adopt_payload.clone());
         let mut initial_snapshot = HostServiceSnapshot {
-            endpoint_id: fallback_ep,
+            endpoint_id: fallback_ep.clone(),
             direct_addrs: Vec::new(),
             relay_url: None,
             relay_connected: false,
@@ -94,8 +94,12 @@ impl ServiceHostClient {
                 .await
                 {
                     Ok(HostServiceResponse::AdoptedRestarting) => {
-                        if let Some(respawned) =
-                            wait_for_adopted_snapshot(&pipe_name, ADOPT_RESPAWN_WAIT_BUDGET).await
+                        if let Some(respawned) = wait_for_adopted_snapshot(
+                            &pipe_name,
+                            &fallback_ep,
+                            ADOPT_RESPAWN_WAIT_BUDGET,
+                        )
+                        .await
                         {
                             info!(
                                 endpoint_id = %respawned.endpoint_id.short_label(),
@@ -528,10 +532,11 @@ async fn wait_for_snapshot(pipe_name: &str, budget: Duration) -> Option<HostServ
 
 async fn wait_for_adopted_snapshot(
     pipe_name: &str,
+    expected_endpoint_id: &EndpointIdentity,
     budget: Duration,
 ) -> Option<HostServiceSnapshot> {
     let deadline = tokio::time::Instant::now() + budget;
-    // 先等待旧 Worker 优雅关闭管道，再轮询新 Worker 就绪且 `identity_adopted == true`。
+    // 先等待旧 Worker 优雅关闭管道，再精确核验新 Worker 已按目标移交种子上线，避免读到旧实例残留快照。
     tokio::time::sleep(Duration::from_millis(300)).await;
     loop {
         if let Ok(HostServiceResponse::Snapshot(snap)) = send_host_control_request(
@@ -541,6 +546,7 @@ async fn wait_for_adopted_snapshot(
         )
         .await
             && snap.identity_adopted
+            && snap.endpoint_id == *expected_endpoint_id
         {
             return Some(snap);
         }

@@ -66,10 +66,7 @@ impl DesktopUiBridge {
 
     /// 读取当前正在远控或观看本机的全部入站会话只读快照（0ms 纯内存读取）。
     pub(super) fn incoming_controllers_impl(&self) -> Vec<IncomingControllerSession> {
-        if let Some(ref svc) = self.runtime.service_host {
-            return svc.incoming_controllers();
-        }
-        self.runtime.host_service.incoming_controller_snapshots()
+        self.runtime.incoming_controller_snapshots()
     }
 
     /// 主动断开单个正在远控本机的入站会话（GPUI 线程同步写入 `disconnecting_ids` 实现 0ms 乐观移除防连点报错）。

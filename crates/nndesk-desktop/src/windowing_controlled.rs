@@ -37,7 +37,7 @@ pub(super) fn sync_incoming_host_banner(
         });
     }
 
-    let controllers = desktop_runtime.host_service.incoming_controller_snapshots();
+    let controllers = desktop_runtime.incoming_controller_snapshots();
     if controllers.is_empty() {
         let existing = registry.borrow_mut().controlled_banner.take();
         if let Some((handle, _)) = existing {
@@ -118,11 +118,7 @@ pub(super) fn sync_incoming_host_banner(
                 app.background_executor()
                     .timer(Duration::from_secs(1))
                     .await;
-                if rt_tick
-                    .host_service
-                    .incoming_controller_snapshots()
-                    .is_empty()
-                {
+                if rt_tick.incoming_controller_snapshots().is_empty() {
                     let rt_close = Arc::clone(&rt_tick);
                     let reg_close = Rc::clone(&reg_tick);
                     app.update(|cx| sync_incoming_host_banner(rt_close, &reg_close, cx));

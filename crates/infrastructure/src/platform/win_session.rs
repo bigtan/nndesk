@@ -334,8 +334,8 @@ pub struct ActiveConsoleUserDirs {
     pub documents: Option<PathBuf>,
 }
 
-/// 在 Windows `LocalSystem` 服务上下文中通过 `WTSGetActiveConsoleSessionId` + `WTSQueryUserToken`
-/// + `SHGetKnownFolderPath` 动态解析当前物理控制台登录用户的真实桌面、下载与文档目录；
+/// 在 Windows `LocalSystem` 服务上下文中通过 `WTSGetActiveConsoleSessionId`、`WTSQueryUserToken`
+/// 与 `SHGetKnownFolderPath` 动态解析当前物理控制台登录用户的真实桌面、下载与文档目录；
 /// 无登录用户或非 `SYSTEM` 进程调用 `WTSQueryUserToken` 失败时安全返回 `None`。
 #[cfg(windows)]
 pub fn resolve_active_console_user_known_dirs() -> Option<ActiveConsoleUserDirs> {

@@ -58,10 +58,13 @@ impl DesktopUiBridge {
             self.runtime
                 .host_orchestrator
                 .update_host_name(&optimistic.device_name);
-            self.runtime.account_sync.update_base_policy_and_name(
-                optimistic.access_policy.clone(),
-                optimistic.device_name.clone(),
-            )?;
+            self.runtime
+                .account_sync
+                .update_base_policy_and_name_with_service_sync(
+                    optimistic.access_policy.clone(),
+                    optimistic.device_name.clone(),
+                    false,
+                )?;
             self.runtime
                 .prefs
                 .apply_auto_start(optimistic.launch_on_startup)?;
@@ -134,10 +137,12 @@ impl DesktopUiBridge {
                     .apply_relay_policy_with_hint(saved.relay_policy.clone(), relay_hint)
                     .await
                     .map_err(|err| err.to_string())?;
-                rt.account_sync.update_base_policy_and_name(
-                    saved.access_policy.clone(),
-                    saved.device_name.clone(),
-                )?;
+                rt.account_sync
+                    .update_base_policy_and_name_with_service_sync(
+                        saved.access_policy.clone(),
+                        saved.device_name.clone(),
+                        false,
+                    )?;
                 rt.prefs.apply_auto_start(saved.launch_on_startup)?;
                 if let Some(ref svc) = rt.service_host {
                     let _ = svc

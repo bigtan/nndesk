@@ -46,6 +46,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     cloud_sync::HostCloudSyncManager,
+    host_prefs::{HostRuntimePrefs, map_dto_auth_mode},
     session_pumps::{
         CapturerFactoryFn, InjectorFactoryFn, RunningHostSession, SessionPumpDeps,
         spawn_session_pumps,
@@ -71,6 +72,7 @@ pub struct HeadlessHostRuntime {
     pub(crate) identity_store: NodeIdentityStore,
     pub(crate) password_store: UnattendedPasswordStore,
     pub(crate) virtual_display: Arc<dyn VirtualDisplayPort>,
+    pub(crate) system_virtual_display: Option<Arc<SystemVirtualDisplayPort>>,
     audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
     pub(super) sleep_inhibitor: Option<Arc<dyn SleepInhibitPort>>,
     system_control: Arc<dyn HostPowerControlPort>,
@@ -80,6 +82,7 @@ pub struct HeadlessHostRuntime {
     pub(crate) cloud_sync: Option<Arc<HostCloudSyncManager>>,
     pub(crate) loopback_only: bool,
     pub(crate) allow_file_transfer: Arc<AtomicBool>,
+    pub(crate) runtime_prefs: std::sync::Mutex<HostRuntimePrefs>,
     pump_deps: SessionPumpDeps,
     pub(crate) initial_pin: String,
     pub(crate) unattended_secret_loaded: bool,
@@ -128,13 +131,22 @@ impl HeadlessHostRuntime {
         let password_store = UnattendedPasswordStore::new(Arc::clone(&vault_port));
         let seed = identity_store.load_or_create_seed().await?;
 
+        let persisted_prefs = HostRuntimePrefs::load_from_root(config.layout.root());
         let has_virtual_display = config.virtual_display.is_some() || cfg!(target_os = "windows");
-        let virtual_display: Arc<dyn VirtualDisplayPort> =
-            config.virtual_display.unwrap_or_else(|| {
-                Arc::new(SystemVirtualDisplayPort::with_state_file(
+        let (virtual_display, system_virtual_display): (
+            Arc<dyn VirtualDisplayPort>,
+            Option<Arc<SystemVirtualDisplayPort>>,
+        ) = match config.virtual_display {
+            Some(vdisp) => (vdisp, None),
+            None => {
+                let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_state_file(
                     nndesk_infrastructure::virtual_display_state_path(config.layout.root()),
-                ))
-            });
+                ));
+                sys_vdisp.set_preferred_driver(persisted_prefs.preferred_virtual_display.clone());
+                let trait_vdisp: Arc<dyn VirtualDisplayPort> = sys_vdisp.clone();
+                (trait_vdisp, Some(sys_vdisp))
+            }
+        };
         let clipboard: Option<Arc<SystemClipboardPort>> = Some(
             config
                 .clipboard
@@ -218,7 +230,9 @@ impl HeadlessHostRuntime {
         };
 
         let effective_auth_mode = resolve_assist_auth_mode(
-            config.assist_auth_mode,
+            config
+                .assist_auth_mode
+                .or_else(|| persisted_prefs.assist_auth_mode.map(map_dto_auth_mode)),
             settings.access_policy.allow_unattended,
             unattended_secret_loaded,
         );
@@ -261,6 +275,8 @@ impl HeadlessHostRuntime {
             .injector_factory
             .unwrap_or_else(|| Arc::new(InputInjectorFactory::create));
 
+        let effective_allow_file_transfer =
+            config.allow_file_transfer && persisted_prefs.allow_file_transfer;
         let pump_deps = SessionPumpDeps {
             orchestrator: Arc::clone(&orchestrator),
             file_transfer,
@@ -272,7 +288,7 @@ impl HeadlessHostRuntime {
             displays: displays.clone(),
             displays_override,
             download_dir: config.layout.root().join("downloads"),
-            allow_file_transfer: config.allow_file_transfer,
+            allow_file_transfer: effective_allow_file_transfer,
             prefer_hardware_encoder: config.prefer_hardware_encoder,
             prefer_vram_zero_copy: config.prefer_vram_zero_copy,
             enable_audio_capture: config.enable_audio_capture,
@@ -287,7 +303,7 @@ impl HeadlessHostRuntime {
                 Arc::clone(&endpoint),
                 Arc::clone(&orchestrator),
                 settings.access_policy.clone(),
-                true,
+                persisted_prefs.allow_same_account,
                 settings.device_name.clone(),
             ) {
                 Ok(mgr) => Some(mgr),
@@ -300,7 +316,7 @@ impl HeadlessHostRuntime {
             None
         };
 
-        let allow_file_transfer = Arc::new(AtomicBool::new(config.allow_file_transfer));
+        let allow_file_transfer = Arc::new(AtomicBool::new(effective_allow_file_transfer));
         let host = Arc::new(Self {
             layout: config.layout,
             device_repo,
@@ -309,6 +325,7 @@ impl HeadlessHostRuntime {
             identity_store,
             password_store,
             virtual_display,
+            system_virtual_display,
             audio_endpoint: config.audio_endpoint,
             sleep_inhibitor: config.sleep_inhibitor,
             system_control,
@@ -318,6 +335,7 @@ impl HeadlessHostRuntime {
             cloud_sync: cloud_sync.clone(),
             loopback_only: config.loopback_only,
             allow_file_transfer,
+            runtime_prefs: std::sync::Mutex::new(persisted_prefs),
             pump_deps,
             initial_pin,
             unattended_secret_loaded,

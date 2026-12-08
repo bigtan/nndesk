@@ -29,8 +29,8 @@ async fn ed25519_seed_derivation_matches_iroh_endpoint_identity_exactly() {
 
 #[tokio::test]
 async fn service_host_client_optimistic_disconnect_and_snapshot_accessors() {
-    let host_ep = EndpointIdentity::parse(&"c".repeat(64)).expect("host ep");
-    let peer_ep = EndpointIdentity::parse(&"d".repeat(64)).expect("peer ep");
+    let host_ep = EndpointIdentity::parse("c".repeat(64)).expect("host ep");
+    let peer_ep = EndpointIdentity::parse("d".repeat(64)).expect("peer ep");
     let sid = SessionId::new();
     let snap = HostServiceSnapshot {
         endpoint_id: host_ep.clone(),
@@ -86,7 +86,7 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
     };
 
     let pipe_name = format!(r"\\.\pipe\nndesk-test-desktop-svc-{}", uuid::Uuid::new_v4());
-    let host_ep = EndpointIdentity::parse(&"e".repeat(64)).expect("host ep");
+    let host_ep = EndpointIdentity::parse("e".repeat(64)).expect("host ep");
     let initial_snap = HostServiceSnapshot {
         endpoint_id: host_ep,
         direct_addrs: Vec::new(),
@@ -106,7 +106,8 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
     let srv = tokio::spawn(async move {
         let mut received = Vec::new();
         for expected_idx in 0..3 {
-            let mut server = create_host_control_pipe_server(&pipe_for_srv).expect("create pipe");
+            let mut server = create_host_control_pipe_server(&pipe_for_srv, expected_idx == 0)
+                .expect("create pipe");
             server.connect().await.expect("connect");
             verify_host_control_pipe_client(&server, true).expect("verify client");
             let req: HostServiceRequest = read_host_ipc_frame(&mut server)

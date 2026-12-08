@@ -110,8 +110,8 @@ fn startup_retry_budget_scales_with_system_privilege() {
     let total_sys_ms = u128::from(sys_budget.max_attempts) * sys_budget.retry_interval.as_millis();
     let total_user_ms =
         u128::from(user_budget.max_attempts) * user_budget.retry_interval.as_millis();
-    assert!(total_sys_ms >= 2_000 && total_sys_ms <= 5_000);
-    assert!(total_user_ms >= 400 && total_user_ms <= 1_000);
+    assert!((2_000..=5_000).contains(&total_sys_ms));
+    assert!((400..=1_000).contains(&total_user_ms));
 }
 
 /// 验证唤醒脉冲冷却判定在首次立即触发、冷却期内抑制、冷却期后重新放行。

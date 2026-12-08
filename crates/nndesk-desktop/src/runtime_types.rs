@@ -179,6 +179,14 @@ impl DesktopRuntime {
                 .is_some_and(|svc| svc.endpoint_id() == *ep)
     }
 
+    /// 0ms 读取当前全部正在远控/观看本机的活跃入站主控会话（委派模式读取系统服务快照，否则读取内置宿主）。
+    pub fn incoming_controller_snapshots(&self) -> Vec<nndesk_ui::IncomingControllerSession> {
+        if let Some(ref svc) = self.service_host {
+            return svc.incoming_controllers();
+        }
+        self.host_service.incoming_controller_snapshots()
+    }
+
     /// 构造注入 `MainConsoleView` 的真实 `UiAppBridge` 句柄。
     pub fn ui_bridge(self: &Arc<Self>) -> Arc<dyn UiAppBridge> {
         DesktopUiBridge::new(Arc::clone(self))

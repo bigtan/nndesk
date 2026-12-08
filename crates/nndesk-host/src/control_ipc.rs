@@ -18,8 +18,7 @@ use std::{
 
 use chrono::Utc;
 use nndesk_application::{
-    AppError, AssistAuthMode, AuthMethod, ControlMessage, ShutdownDeadline,
-    clean_peer_display_name_for_os,
+    AppError, AuthMethod, ControlMessage, ShutdownDeadline, clean_peer_display_name_for_os,
     ports::{
         storage::{SecretVault, SettingsStore},
         transport::{LanDiscovery, PeerTransport, TransportEndpoint},
@@ -27,10 +26,10 @@ use nndesk_application::{
 };
 use nndesk_domain::SessionId;
 use nndesk_infrastructure::{
-    HOST_CONTROL_PIPE_NAME, HostAssistAuthModeDto, HostIncomingControllerDto,
-    HostServiceAdoptPayload, HostServiceConfigPatch, HostServiceRequest, HostServiceResponse,
-    HostServiceSnapshot, NODE_IDENTITY_SEED_KEY, VirtualAudioDriverHealth,
-    VirtualDisplayDriverHealth, decode_host_secret_b64, probe_driver_health, seed_fingerprint,
+    HOST_CONTROL_PIPE_NAME, HostIncomingControllerDto, HostServiceAdoptPayload,
+    HostServiceConfigPatch, HostServiceRequest, HostServiceResponse, HostServiceSnapshot,
+    NODE_IDENTITY_SEED_KEY, VirtualAudioDriverHealth, VirtualDisplayDriverHealth,
+    decode_host_secret_b64, probe_driver_health, seed_fingerprint,
 };
 use nndesk_media::{
     has_audio_capture_endpoint, has_audio_playback_endpoint, has_paired_virtual_mic_endpoint,
@@ -42,6 +41,7 @@ use tracing::{debug, info, warn};
 use crate::{
     cloud_sync::{HOST_ACCOUNT_SESSION_VAULT_KEY, StoredHostAccountSession},
     headless_host::{HeadlessHostRuntime, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY},
+    host_prefs::map_dto_auth_mode,
     shared_peer::{current_device_os, generate_pin_entropy, resolve_effective_device_name},
 };
 
@@ -68,7 +68,7 @@ pub async fn run_host_control_pipe_server(
             write_host_ipc_frame,
         };
 
-        let mut next_server = create_host_control_pipe_server(pipe_name)?;
+        let mut next_server = create_host_control_pipe_server(pipe_name, true)?;
         info!(%pipe_name, "系统服务控制面命名管道已就绪");
         loop {
             tokio::select! {
@@ -78,11 +78,11 @@ pub async fn run_host_control_pipe_server(
                     if let Err(err) = res {
                         warn!("控制面命名管道等待客户端连接异常：{err}");
                         tokio::time::sleep(Duration::from_millis(80)).await;
-                        next_server = create_host_control_pipe_server(pipe_name)?;
+                        next_server = create_host_control_pipe_server(pipe_name, false)?;
                         continue;
                     }
                     let mut connected = next_server;
-                    next_server = create_host_control_pipe_server(pipe_name)?;
+                    next_server = create_host_control_pipe_server(pipe_name, false)?;
                     let host_conn = Arc::clone(&host);
                     let restart_conn = restart_trigger.clone();
                     tokio::spawn(async move {
@@ -312,6 +312,9 @@ async fn apply_config_patch(
         .map_err(|err| format!("加载服务配置失败：{err}"))?;
     let expected_rev = settings.revision;
     let mut settings_dirty = false;
+    let relay_patch_present = patch.relay_policy.is_some();
+    let session_patch_present = patch.account_session_json.is_some();
+    let lan_patch_present = patch.enable_lan_discovery.is_some() || patch.device_name.is_some();
 
     if let Some(name) = patch.device_name {
         let effective = resolve_effective_device_name(&name);
@@ -350,14 +353,53 @@ async fn apply_config_patch(
             .map_err(|err| format!("持久化服务设置失败：{err}"))?;
     }
 
+    // 持久化不在 `settings.toml` 中的安全开关与驱动偏好，确保重启或未登录开机态策略不回退。
+    let mut prefs_dirty = false;
+    let prefs_snapshot = {
+        let mut prefs = host.runtime_prefs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(allow_ft) = patch.allow_file_transfer {
+            host.allow_file_transfer.store(allow_ft, Ordering::Relaxed);
+            if prefs.allow_file_transfer != allow_ft {
+                prefs.allow_file_transfer = allow_ft;
+                prefs_dirty = true;
+            }
+        }
+        if let Some(mode) = patch.assist_auth_mode {
+            host.orchestrator
+                .set_assist_auth_mode(map_dto_auth_mode(mode));
+            if prefs.assist_auth_mode != Some(mode) {
+                prefs.assist_auth_mode = Some(mode);
+                prefs_dirty = true;
+            }
+        }
+        if let Some(allow_same) = patch.allow_same_account
+            && prefs.allow_same_account != allow_same
+        {
+            prefs.allow_same_account = allow_same;
+            prefs_dirty = true;
+        }
+        if let Some(pref_disp) = patch.preferred_virtual_display {
+            if let Some(ref sys_vdisp) = host.system_virtual_display {
+                sys_vdisp.set_preferred_driver(pref_disp.clone());
+            }
+            if prefs.preferred_virtual_display != pref_disp {
+                prefs.preferred_virtual_display = pref_disp;
+                prefs_dirty = true;
+            }
+        }
+        if let Some(pref_audio) = patch.preferred_virtual_audio
+            && prefs.preferred_virtual_audio != pref_audio
+        {
+            prefs.preferred_virtual_audio = pref_audio;
+            prefs_dirty = true;
+        }
+        prefs.clone()
+    };
+    if prefs_dirty {
+        prefs_snapshot.save_atomic(host.layout.root())?;
+    }
+
     host.orchestrator.update_host_name(&settings.device_name);
-    if let Some(allow_ft) = patch.allow_file_transfer {
-        host.allow_file_transfer.store(allow_ft, Ordering::Relaxed);
-    }
-    if let Some(mode) = patch.assist_auth_mode {
-        host.orchestrator
-            .set_assist_auth_mode(map_dto_auth_mode(mode));
-    }
 
     if let Some(secret_update) = patch.unattended_secret_b64 {
         match secret_update {
@@ -380,10 +422,9 @@ async fn apply_config_patch(
     }
 
     if let Some(ref mgr) = host.cloud_sync {
-        let allow_same = patch.allow_same_account.unwrap_or(true);
         mgr.update_policy_and_name(
             settings.access_policy.clone(),
-            allow_same,
+            patch.allow_same_account,
             settings.device_name.clone(),
         )?;
     } else {
@@ -420,14 +461,20 @@ async fn apply_config_patch(
     }
 
     if !host.loopback_only {
-        if let Err(err) = host
-            .endpoint
-            .apply_relay_policy(settings.relay_policy.clone())
-            .await
-        {
-            warn!("同步更新服务中继策略失败：{err}");
+        // 仅当中继策略或云端会话发生变更时同步中继，并始终按云端会话匹配挂载自建中继 QAD 端口与固定证书提示。
+        if relay_patch_present || session_patch_present {
+            if let Some(ref mgr) = host.cloud_sync {
+                mgr.apply_relay_policy_with_matching_hint(&settings.relay_policy)
+                    .await;
+            } else if let Err(err) = host
+                .endpoint
+                .apply_relay_policy(settings.relay_policy.clone())
+                .await
+            {
+                warn!("同步更新服务中继策略失败：{err}");
+            }
         }
-        if let Some(ref mdns) = host.lan_discovery {
+        if lan_patch_present && let Some(ref mdns) = host.lan_discovery {
             let _ = if settings.enable_lan_discovery {
                 mdns.start_advertising(&settings.device_name, current_device_os())
                     .await
@@ -539,12 +586,4 @@ async fn refresh_drivers_and_broadcast(host: &HeadlessHostRuntime) {
 
 fn identity_adopted_marker_path(host: &HeadlessHostRuntime) -> PathBuf {
     host.layout.root().join(IDENTITY_ADOPTED_MARKER_FILENAME)
-}
-
-fn map_dto_auth_mode(mode: HostAssistAuthModeDto) -> AssistAuthMode {
-    match mode {
-        HostAssistAuthModeDto::PinOnly => AssistAuthMode::TempPinOnly,
-        HostAssistAuthModeDto::UnattendedOnly => AssistAuthMode::UnattendedOnly,
-        HostAssistAuthModeDto::Both => AssistAuthMode::Both,
-    }
 }

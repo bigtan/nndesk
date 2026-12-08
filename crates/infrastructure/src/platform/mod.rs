@@ -216,7 +216,10 @@ pub use win_host_ipc::{
     write_host_ipc_frame,
 };
 #[cfg(all(feature = "desktop", windows))]
-pub use win_host_ipc::{create_host_control_pipe_server, verify_host_control_pipe_client};
+pub use win_host_ipc::{
+    create_host_control_pipe_server, verify_host_control_pipe_client,
+    verify_host_control_pipe_server,
+};
 #[cfg(feature = "desktop")]
 pub use win_idd_driver::{
     AMYUNI_IOCTL_PLUG, AMYUNI_USBMMIDD_GUID_U128, IddDriverController, IddDriverProtocol,

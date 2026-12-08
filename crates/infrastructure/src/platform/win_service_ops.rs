@@ -125,14 +125,22 @@ pub fn ensure_service_data_dir_acl(dir: &Path) -> Result<(), InfraError> {
     std::fs::create_dir_all(dir)
         .map_err(|err| InfraError::storage_io("创建系统服务数据目录", err))?;
 
-    let output = Command::new("icacls")
+    let system_root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let icacls_path = system_root.join("System32").join("icacls.exe");
+    let output = Command::new(&icacls_path)
         .arg(dir)
         .args(["/inheritance:r", "/grant:r", SYSTEM_SID_ACL, ADMINS_SID_ACL])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|err| InfraError::SystemControl {
             action: "service_dir_acl",
-            reason: format!("调用 icacls 锁定服务数据目录权限失败：{err}"),
+            reason: format!(
+                "调用 {} 锁定服务数据目录权限失败：{err}",
+                icacls_path.display()
+            ),
         })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -169,8 +177,8 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
             OpenServiceW, QueryServiceStatus, SC_ACTION, SC_ACTION_RESTART,
             SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
             SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
-            SERVICE_NO_CHANGE, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOP_PENDING,
-            SERVICE_WIN32_OWN_PROCESS, StartServiceW,
+            SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP_PENDING,
+            SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
         },
     };
     use windows::core::{PCWSTR, PWSTR};
@@ -282,7 +290,6 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
         cActions: actions.len() as u32,
         lpsaActions: actions.as_mut_ptr(),
     };
-    let _ = SERVICE_NO_CHANGE;
     // SAFETY: `failure_actions` 与 `actions` 栈上存活，长度与指针精确匹配。
     let _ = unsafe {
         ChangeServiceConfig2W(
@@ -319,18 +326,38 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
         });
     }
 
-    // 有界等待至多 8s 确认服务进入 `SERVICE_RUNNING`。
+    // 有界等待至多 8s 确认服务进入 `SERVICE_RUNNING`；若服务启动后立即退回 `SERVICE_STOPPED` 或超时未就绪则返回错误。
     let start_deadline = Instant::now() + Duration::from_secs(8);
+    let mut saw_start_pending = false;
+    let mut last_state = SERVICE_STOPPED;
     while Instant::now() < start_deadline {
         let mut status = SERVICE_STATUS::default();
-        if unsafe { QueryServiceStatus(service, &mut status) }.is_ok()
-            && status.dwCurrentState == SERVICE_RUNNING
-        {
-            return Ok(());
+        if unsafe { QueryServiceStatus(service, &mut status) }.is_ok() {
+            last_state = status.dwCurrentState;
+            if status.dwCurrentState == SERVICE_RUNNING {
+                return Ok(());
+            }
+            if status.dwCurrentState == SERVICE_START_PENDING {
+                saw_start_pending = true;
+            } else if status.dwCurrentState == SERVICE_STOPPED && saw_start_pending {
+                return Err(InfraError::InvalidInput {
+                    field: "service_start",
+                    reason: format!(
+                        "Windows 服务 {} 启动后意外停止（win32_exit={}）",
+                        config.service_name, status.dwWin32ExitCode
+                    ),
+                });
+            }
         }
         std::thread::sleep(Duration::from_millis(150));
     }
-    Ok(())
+    Err(InfraError::InvalidInput {
+        field: "service_start",
+        reason: format!(
+            "等待 Windows 服务 {} 进入运行态超时（最后状态码：{:?}）",
+            config.service_name, last_state
+        ),
+    })
 }
 
 /// 非 Windows 平台对 SCM 安装/更新返回明确未支持提示。

@@ -114,6 +114,89 @@ async fn control_ipc_handles_snapshot_rotate_pin_update_config_and_adopt_restart
         .expect("shutdown host");
 }
 
+#[tokio::test]
+async fn control_ipc_preserves_security_prefs_across_partial_patches_and_cold_restart() {
+    use nndesk_host::host_prefs::HostRuntimePrefs;
+
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
+    cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+        layout.local_vault_key_path(),
+    )));
+    cfg.displays_override = Some(Vec::new());
+
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host #1");
+
+    // 显式收紧策略：关闭同账号免密、关闭文件传输、仅允许无人值守密码，并设置首选虚拟屏
+    let (resp, _) = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            assist_auth_mode: Some(HostAssistAuthModeDto::UnattendedOnly),
+            allow_file_transfer: Some(false),
+            allow_same_account: Some(false),
+            unattended_secret_b64: Some(Some(encode_host_secret_b64(b"strict-pass-42"))),
+            preferred_virtual_display: Some(Some("mtt_vdd".to_owned())),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(resp, HostServiceResponse::Ok);
+
+    // 随后发送不含 allow_same_account 的增量更新（如仅改名）绝不能将 allow_same_account 覆写回 true！
+    let (resp2, _) = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            device_name: Some("Renamed-Host".to_owned()),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(resp2, HostServiceResponse::Ok);
+
+    let saved_prefs = HostRuntimePrefs::load_from_root(dir.path());
+    assert!(!saved_prefs.allow_same_account);
+    assert!(!saved_prefs.allow_file_transfer);
+    assert_eq!(
+        saved_prefs.assist_auth_mode,
+        Some(HostAssistAuthModeDto::UnattendedOnly)
+    );
+    assert_eq!(
+        saved_prefs.preferred_virtual_display.as_deref(),
+        Some("mtt_vdd")
+    );
+
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host #1");
+
+    // 模拟 AdoptAndSync 重启或远端电脑重启未登录：冷启动新实例应 100% 恢复全部收紧的安全策略！
+    let mut cfg2 = HeadlessHostConfig::production(layout.clone(), true);
+    cfg2.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+        layout.local_vault_key_path(),
+    )));
+    cfg2.displays_override = Some(Vec::new());
+    let host2 = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg2)
+        .await
+        .expect("start host #2");
+
+    assert_eq!(host2.assist_auth_mode(), AssistAuthMode::UnattendedOnly);
+    let (snap_resp, _) = execute_control_request(&host2, HostServiceRequest::GetSnapshot).await;
+    let snap = match snap_resp {
+        HostServiceResponse::Snapshot(s) => s,
+        other => panic!("expected Snapshot, got {other:?}"),
+    };
+    assert!(!snap.allow_file_transfer);
+    assert_eq!(snap.host_name, "Renamed-Host");
+
+    host2
+        .shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host #2");
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn control_ipc_named_pipe_end_to_end_triggers_restart_cancel() {

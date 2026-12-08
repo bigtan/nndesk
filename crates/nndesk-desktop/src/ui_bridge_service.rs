@@ -1,8 +1,9 @@
 //! 主控制台「后台系统服务」桥接实现（`ui_bridge` 子模块）：
 //! - 0ms 读内存缓存的 `HostServiceStatusSnapshot`（不阻塞 GPUI 渲染线程）；
 //! - 点击「启用系统服务」或「停用服务」经受控 UAC 白名单动作（`DriverSetupAction::InstallHostService` /
-//!   `UninstallHostService`）调用 `nndesk-host.exe` 完成 SCM 注册或卸载；
-//! - 生产环境下切换完成后自动拉起延迟重启新实例并优雅退出当前实例，确保模式切换只走唯一清晰初始化路径。
+//!   `UninstallHostService`）调用 `nndesk-host.exe` 完成 SCM 注册或卸载，并回读 SCM 真实状态据实反馈；
+//! - 生产环境下切换完成后通过绝对路径 PowerShell + 环境变量传参延迟重启当前 `nnDesk.exe`
+//!   （完美兼容含空格路径且零命令注入风险），随后优雅退出当前实例以走唯一干净初始化路径。
 //!
 //! @author kongweiguang
 
@@ -64,7 +65,7 @@ pub fn probe_host_service_snapshot(delegated_active: bool) -> HostServiceStatusS
 }
 
 impl DesktopUiBridge {
-    /// 0ms 读取内存缓存的 Windows 后台系统服务状态快照（并在后台静默刷新一次缓存）。
+    /// 0ms 读取内存缓存的 Windows 后台系统服务状态快照（供 GPUI 主线程高频渲染使用）。
     pub(super) fn host_service_status_impl(&self) -> HostServiceStatusSnapshot {
         self.runtime
             .cached_host_service_status
@@ -73,7 +74,7 @@ impl DesktopUiBridge {
             .clone()
     }
 
-    /// 受控 UAC 提权安装并启动 Windows 后台系统服务，成功后自动重启桌面端切入服务委派模式。
+    /// 受控 UAC 提权安装并启动 Windows 后台系统服务，回读 SCM 确认运行后自动重启桌面端切入服务委派模式。
     pub(super) fn enable_host_service_impl(&self) -> Result<String, String> {
         launch_elevated_host_driver_setup(DriverSetupAction::InstallHostService)
             .map_err(|err| format!("启用后台系统服务失败：{err}"))?;
@@ -84,15 +85,21 @@ impl DesktopUiBridge {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = fresh.clone();
 
-        if fresh.running && !self.runtime.is_service_delegated() && !is_isolated_runtime() {
-            if schedule_self_relaunch_and_quit(&self.runtime.window_cmd_tx) {
-                return Ok("后台系统服务已启用，正在重启应用切换至服务托管模式…".to_owned());
-            }
+        if !fresh.running {
+            return Err(
+                "后台系统服务未能进入运行态，请检查系统事件日志或以管理员身份重试".to_owned(),
+            );
+        }
+        if !self.runtime.is_service_delegated()
+            && !is_isolated_runtime()
+            && schedule_self_relaunch_and_quit(&self.runtime.window_cmd_tx)
+        {
+            return Ok("后台系统服务已启用，正在重启应用切换至服务托管模式…".to_owned());
         }
         Ok("后台系统服务已启用并运行".to_owned())
     }
 
-    /// 受控 UAC 提权停用并卸载 Windows 后台系统服务，成功后自动重启桌面端切回普通单进程模式。
+    /// 受控 UAC 提权停用并卸载 Windows 后台系统服务，回读 SCM 确认已停止后自动重启桌面端切回普通单进程模式。
     pub(super) fn disable_host_service_impl(&self) -> Result<String, String> {
         launch_elevated_host_driver_setup(DriverSetupAction::UninstallHostService)
             .map_err(|err| format!("停用后台系统服务失败：{err}"))?;
@@ -103,10 +110,14 @@ impl DesktopUiBridge {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = fresh.clone();
 
-        if !fresh.running && self.runtime.is_service_delegated() && !is_isolated_runtime() {
-            if schedule_self_relaunch_and_quit(&self.runtime.window_cmd_tx) {
-                return Ok("后台系统服务已停用，正在重启应用切换回普通模式…".to_owned());
-            }
+        if fresh.running {
+            return Err("后台系统服务仍在运行中，请稍后重试或检查权限状态".to_owned());
+        }
+        if self.runtime.is_service_delegated()
+            && !is_isolated_runtime()
+            && schedule_self_relaunch_and_quit(&self.runtime.window_cmd_tx)
+        {
+            return Ok("后台系统服务已停用，正在重启应用切换回普通模式…".to_owned());
         }
         Ok("后台系统服务已停用".to_owned())
     }
@@ -116,13 +127,15 @@ fn is_isolated_runtime() -> bool {
     std::env::var_os(CONFIG_ROOT_ENV_VAR).is_some_and(|v| !v.is_empty())
 }
 
-/// 在 Windows 生产环境派生隐藏的延迟自启动子进程（等待原进程释放单实例锁后重新拉起 `nnDesk.exe`）并请求优雅退出。
+/// 在 Windows 生产环境通过绝对路径 PowerShell 与环境变量传递目标可执行路径，延迟拉起新实例并请求当前实例优雅退出：
+/// 彻底规避 `cmd.exe /C` 对含空格路径（如 `C:\Program Files\nnDesk\nnDesk.exe`）的引号转义失效及元字符注入风险。
 fn schedule_self_relaunch_and_quit(
     window_cmd_tx: &crossbeam_channel::Sender<WindowCommand>,
 ) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        use std::path::PathBuf;
         use std::process::{Command, Stdio};
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -131,10 +144,26 @@ fn schedule_self_relaunch_and_quit(
         let Ok(exe_path) = std::env::current_exe() else {
             return false;
         };
-        let exe_str = exe_path.to_string_lossy().replace('"', "");
-        let cmd_script = format!("ping 127.0.0.1 -n 2 >NUL && start \"\" \"{exe_str}\"");
-        match Command::new("cmd.exe")
-            .args(["/C", &cmd_script])
+        let system_root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let ps_exe = system_root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+
+        match Command::new(&ps_exe)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Start-Sleep -Milliseconds 1200; Start-Process -FilePath $env:NNDESK_RELAUNCH_EXE",
+            ])
+            .env("NNDESK_RELAUNCH_EXE", &exe_path)
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
