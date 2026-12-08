@@ -347,6 +347,7 @@ impl SystemControlAckTracker {
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
+            SystemControlKind::InputElevationRequired => AckOutcome::simple(BannerTone::Info, ""),
             SystemControlKind::PowerAction(power) => {
                 let action_label = match power {
                     RemotePowerAction::LockScreen => "远端锁屏",

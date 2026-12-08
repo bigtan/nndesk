@@ -162,6 +162,7 @@ pub struct RemoteSessionView {
     owner_window: AnyWindowHandle,
     _focus_sub: Subscription,
     _blur_sub: Subscription,
+    _activation_sub: Subscription,
     _appearance_sub: Subscription,
     _release_sub: Subscription,
     _slider_subs: Vec<Subscription>,
@@ -273,6 +274,19 @@ impl RemoteSessionView {
             view.reset_os_input_hooks();
             view.release_input_guard(cx);
         });
+        // 监听 OS 级窗口失活/激活（如本机截图冻结覆盖层弹出、切窗、系统弹窗）：
+        // 即使 GPUI 内部 focus_handle 尚未触发 on_blur，失活瞬间也必须立刻恢复本机系统光标、
+        // 解除低级键盘钩子与指针锁，并释放远端已按下键与修饰键，彻底杜绝截屏冻结后本地/远端卡死。
+        let activation_sub = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.local_pointer_canvas = None;
+                view.sync_local_cursor_visibility();
+                view.reset_os_input_hooks();
+                view.release_input_guard(cx);
+            } else if view.focus_handle.is_focused(window) {
+                view.restore_canvas_capture_state(window, cx);
+            }
+        });
         let appearance_sub = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
         let release_sub = cx.on_release(move |view: &mut Self, app| {
             view.reset_os_input_hooks();
@@ -373,6 +387,7 @@ impl RemoteSessionView {
             owner_window,
             _focus_sub: focus_sub,
             _blur_sub: blur_sub,
+            _activation_sub: activation_sub,
             _appearance_sub: appearance_sub,
             _release_sub: release_sub,
             _slider_subs: subs,

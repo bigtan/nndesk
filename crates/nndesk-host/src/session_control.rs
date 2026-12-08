@@ -85,6 +85,7 @@ pub(crate) struct ControlRxArgs {
     pub(crate) video_free: bool,
     pub(crate) cancel: CancellationToken,
     pub(crate) voice_op_lock: Arc<AsyncMutex<()>>,
+    pub(crate) input_uipi_blocked: Arc<AtomicBool>,
 }
 
 /// 供非阻塞 Plane 0 循环与独立有界后台任务共享的控制上下文。
@@ -120,6 +121,7 @@ pub(crate) struct ControlContext {
     pub(crate) display_op_lock: AsyncMutex<()>,
     pub(crate) runner_op_lock: AsyncMutex<()>,
     pub(crate) voice_op_lock: Arc<AsyncMutex<()>>,
+    pub(crate) input_uipi_blocked: Arc<AtomicBool>,
 }
 
 impl From<ControlRxArgs> for ControlContext {
@@ -165,6 +167,7 @@ impl From<ControlRxArgs> for ControlContext {
             display_op_lock: new_async_op_lock(),
             runner_op_lock: new_async_op_lock(),
             voice_op_lock: args.voice_op_lock,
+            input_uipi_blocked: args.input_uipi_blocked,
         }
     }
 }
@@ -200,6 +203,7 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             }
 
             let closing = matches!(msg, ControlMessage::SessionClosing { .. });
+            let is_input_msg = matches!(msg, ControlMessage::InputReliable(_));
             let handle_res = {
                 let mut inj = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
                 ctx.orchestrator
@@ -207,7 +211,18 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             };
             if let Err(err) = handle_res {
                 debug!(session_id = %ctx.session_id, "控制消息处理被拒绝或失败：{err}");
-                if let Some(kind) = system_control_kind_for(&msg) {
+                if is_input_msg
+                    && matches!(err, nndesk_application::AppError::PermissionDenied(_))
+                    && !ctx.input_uipi_blocked.swap(true, Ordering::AcqRel)
+                {
+                    send_system_control_ack(
+                        &ctx.peer,
+                        SystemControlKind::InputElevationRequired,
+                        false,
+                        Some(err.to_string()),
+                    )
+                    .await;
+                } else if let Some(kind) = system_control_kind_for(&msg) {
                     send_system_control_ack(&ctx.peer, kind, false, Some(err.to_string())).await;
                 }
                 if closing {
@@ -215,6 +230,15 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
                     break;
                 }
                 continue;
+            }
+            if is_input_msg && ctx.input_uipi_blocked.swap(false, Ordering::AcqRel) {
+                send_system_control_ack(
+                    &ctx.peer,
+                    SystemControlKind::InputElevationRequired,
+                    true,
+                    None,
+                )
+                .await;
             }
 
             dispatch_authorized_control_side_effects(&ctx, msg);

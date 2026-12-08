@@ -474,6 +474,16 @@ fn voice_intercom_wire_roundtrip_and_capabilities_missing_field_compat() {
             accepted: false,
             detail: Some("未检测到可用扬声器播放端点".to_owned()),
         },
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::InputElevationRequired,
+            accepted: false,
+            detail: Some("SendInput 被系统 UIPI 拦截".to_owned()),
+        },
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::InputElevationRequired,
+            accepted: true,
+            detail: None,
+        },
     ];
     for msg in voice_messages {
         let encoded = encode_control_frame(&msg).expect("encode voice control frame");

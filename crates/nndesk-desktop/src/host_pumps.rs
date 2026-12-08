@@ -359,6 +359,7 @@ pub async fn spawn_session_pumps(
         }));
     }
 
+    let input_uipi_blocked = Arc::new(AtomicBool::new(false));
     // 3. Plane 0 非阻塞控制消息接收与热重配执行泵。
     tasks.push(spawn_control_rx_task(ControlRxArgs {
         deps: deps.clone(),
@@ -385,6 +386,7 @@ pub async fn spawn_session_pumps(
         voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
         mic_player: Arc::clone(&mic_player),
         voice_op_lock: Arc::clone(&voice_op_lock),
+        input_uipi_blocked: Arc::clone(&input_uipi_blocked),
         peer_capabilities: record.peer_capabilities,
         session_id: record.session_id,
         granted_mode: record.granted_mode,
@@ -400,6 +402,7 @@ pub async fn spawn_session_pumps(
         Arc::clone(&mic_passthrough_enabled),
         Arc::clone(&voice_intercom_enabled),
         Arc::clone(&mic_player),
+        Arc::clone(&input_uipi_blocked),
         record.granted_mode,
         session_cancel.clone(),
     ));

@@ -372,8 +372,11 @@ pub fn should_use_system_token_for_desktop(desktop: &str) -> bool {
         .eq_ignore_ascii_case(WINDOWS_WINLOGON_DESKTOP)
 }
 
-/// 在 Windows Session 0 服务上下文中使用 `WTSQueryUserToken`（普通桌面）或 SYSTEM 服务令牌（`winsta0\\winlogon` 安全桌面/锁屏回退）
-/// 配合 `DuplicateTokenEx` + `CreateProcessAsUserW` 拉起目标会话与桌面的交互式 Worker 进程。
+/// 在 Windows Session 0 服务上下文中统一使用 `LocalSystem` 服务令牌（绑定目标 `TokenSessionId` 并开启 `TokenUIAccess = 1`），
+/// 配合 `DuplicateTokenEx` + `CreateProcessAsUserW` 拉起目标会话与桌面的交互式 Worker 进程：
+/// - 彻底避免普通 `WTSQueryUserToken`（Medium IL）被管理员窗口、UAC 弹窗及 Windows 系统截屏覆盖层
+///   （`ScreenClippingHost.exe` 等 `uiAccess=true` 高 Z-Band 窗口）通过 UIPI 拦截 `SendInput`；
+/// - 远程持久化终端仍由独立 `--terminal-helper`（严格走 `WTSQueryUserToken` 非 `SYSTEM` 令牌）隔离，安全边界不变。
 #[cfg(windows)]
 pub fn spawn_worker_in_session(
     session_id: u32,
@@ -385,14 +388,11 @@ pub fn spawn_worker_in_session(
         Foundation::HANDLE,
         Security::{
             DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TOKEN_ALL_ACCESS,
-            TokenPrimary, TokenSessionId,
+            TokenPrimary, TokenSessionId, TokenUIAccess,
         },
-        System::{
-            RemoteDesktop::WTSQueryUserToken,
-            Threading::{
-                CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken,
-                PROCESS_INFORMATION, STARTUPINFOW,
-            },
+        System::Threading::{
+            CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken,
+            PROCESS_INFORMATION, STARTUPINFOW,
         },
     };
     use windows::core::{PCWSTR, PWSTR};
@@ -403,36 +403,18 @@ pub fn spawn_worker_in_session(
     } else {
         desktop.trim()
     };
-    let force_system_token = should_use_system_token_for_desktop(target_desktop);
 
-    // 1. 当目标为 `winsta0\winlogon`（UAC/锁屏安全桌面）时必须跳过普通用户令牌直接使用 SYSTEM 服务令牌；
-    //    普通桌面则优先取目标会话用户令牌，锁屏无登录用户时再安全回退至 SYSTEM 令牌。
-    let (base_token, used_system_token) = if force_system_token {
-        let mut proc_token = HANDLE::default();
-        // SAFETY: 获取当前 SYSTEM 服务进程令牌并交由 RAII 守卫释放。
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut proc_token) }
-            .map_err(|err| InfraError::InvalidInput {
-                field: "session_token",
-                reason: format!("获取安全桌面所需服务令牌失败：{err}"),
-            })?;
-        (OwnedWinHandle(proc_token), true)
-    } else {
-        let mut raw_token = HANDLE::default();
-        // SAFETY: 传出句柄由 `OwnedWinHandle` 接管释放。
-        let got_user_token = unsafe { WTSQueryUserToken(session_id, &mut raw_token) };
-        if got_user_token.is_ok() && !raw_token.is_invalid() {
-            (OwnedWinHandle(raw_token), false)
-        } else {
-            let mut proc_token = HANDLE::default();
-            // SAFETY: 获取当前服务进程令牌并交由 RAII 守卫释放。
-            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut proc_token) }
-                .map_err(|err| InfraError::InvalidInput {
-                    field: "session_token",
-                    reason: format!("获取会话 {session_id} 令牌失败：{err}"),
-                })?;
-            (OwnedWinHandle(proc_token), true)
-        }
-    };
+    // 1. 统一打开当前 LocalSystem 服务进程令牌：无论目标为 `winsta0\default` 还是 `winsta0\winlogon`，
+    //    Worker 均需具备跨 UIPI 与系统截屏/提权窗口的输入注入及采集权限。
+    let mut proc_token = HANDLE::default();
+    // SAFETY: 获取当前 SYSTEM 服务进程令牌并交由 RAII 守卫释放。
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut proc_token) }.map_err(
+        |err| InfraError::InvalidInput {
+            field: "session_token",
+            reason: format!("获取会话 {session_id} 所需服务令牌失败：{err}"),
+        },
+    )?;
+    let base_token = OwnedWinHandle(proc_token);
 
     let mut primary_raw = HANDLE::default();
     // SAFETY: 复制为主令牌以便传入 `CreateProcessAsUserW`，交由 RAII 守卫管理。
@@ -452,22 +434,40 @@ pub fn spawn_worker_in_session(
     })?;
     let primary_token = OwnedWinHandle(primary_raw);
 
-    // 使用 SYSTEM 令牌时必须强制绑定目标会话 ID；若失败绝不静默退回 Session 0 派生。
-    if used_system_token {
-        let sid = session_id;
-        // SAFETY: `sid` 为 4 字节 `u32`，与 `TokenSessionId` 要求的 `DWORD` 布局一致。
-        unsafe {
-            SetTokenInformation(
-                primary_token.0,
-                TokenSessionId,
-                (&sid as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            )
-        }
-        .map_err(|err| InfraError::InvalidInput {
-            field: "token_session_id",
-            reason: format!("将服务令牌绑定至目标会话 {session_id} 失败：{err}"),
-        })?;
+    // 2. 必须将 SYSTEM 主令牌强制绑定到目标控制台会话 ID；若失败绝不静默退回 Session 0 派生。
+    let sid = session_id;
+    // SAFETY: `sid` 为 4 字节 `u32`，与 `TokenSessionId` 要求的 `DWORD` 布局一致。
+    unsafe {
+        SetTokenInformation(
+            primary_token.0,
+            TokenSessionId,
+            (&sid as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .map_err(|err| InfraError::InvalidInput {
+        field: "token_session_id",
+        reason: format!("将服务令牌绑定至目标会话 {session_id} 失败：{err}"),
+    })?;
+
+    // 3. 启用 `TokenUIAccess = 1`（需要 LocalSystem 的 `SE_TCB_NAME` 特权），确保对 Windows 10/11
+    //    `ScreenClippingHost.exe` 等 `uiAccess=true` 系统截图/辅助覆盖层也能无障碍注入键鼠；
+    //    非 SYSTEM 测试环境下若返回错误仅记录 debug 日志并放行，不阻断启动。
+    let ui_access = 1u32;
+    // SAFETY: `ui_access` 为 4 字节 `DWORD`，与 `TokenUIAccess` 布局一致。
+    if let Err(err) = unsafe {
+        SetTokenInformation(
+            primary_token.0,
+            TokenUIAccess,
+            (&ui_access as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    } {
+        tracing::debug!(
+            session_id,
+            desktop = target_desktop,
+            "为 Worker 主令牌启用 TokenUIAccess 失败（非 SYSTEM 环境下可忽略）：{err}"
+        );
     }
 
     let mut desktop_wide = to_wide_null(target_desktop);

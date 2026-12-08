@@ -120,6 +120,11 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     accepted,
                     detail,
                 } => {
+                    if action == nndesk_application::SystemControlKind::InputElevationRequired {
+                        args.session.uac_warning.store(!accepted, Ordering::Relaxed);
+                        args.session.notify_all_session_windows();
+                        continue;
+                    }
                     if action == nndesk_application::SystemControlKind::MuteHostAudio {
                         args.session.apply_host_mute_ack(accepted);
                     }

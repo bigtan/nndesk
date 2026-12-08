@@ -89,7 +89,7 @@ fn render_waiting_first_frame_card(view: &RemoteSessionView, theme: ThemeTokens)
         .into_any_element()
 }
 
-/// 渲染被控端进入 UAC 安全桌面且未以系统服务运行时的顶缘轻量引导提示胶囊（由父级堆栈统一定位避免重叠）。
+/// 渲染被控端进入 UAC 安全桌面、系统截屏或管理员提权窗口且未以系统服务/管理员运行时的顶缘轻量引导提示胶囊。
 pub fn render_uac_warning_bar(theme: ThemeTokens) -> AnyElement {
     div()
         .id("session-uac-warning-bar")
@@ -111,7 +111,9 @@ pub fn render_uac_warning_bar(theme: ThemeTokens) -> AnyElement {
                 .size(px(14.0))
                 .text_color(theme.warning),
         )
-        .child("远端处于安全桌面 (UAC)，需安装并启用系统服务以继续控制")
+        .child(
+            "远端窗口权限高于被控端（UAC / 系统截屏 / 管理员程序），请以管理员或系统服务运行被控端",
+        )
         .into_any_element()
 }
 

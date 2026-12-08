@@ -44,10 +44,11 @@ pub const fn resolve_escape_disconnect_reason(
 }
 
 impl RemoteSessionView {
-    /// 判断画布当前是否处于可激活系统键盘钩子与游戏相对锁鼠的活跃聚焦控制态。
+    /// 判断画布当前是否处于可激活系统键盘钩子与游戏相对锁鼠的活跃聚焦控制态（要求 OS 窗口处于激活前台）。
     pub(crate) fn is_canvas_input_active(&self, window: &Window) -> bool {
         self.can_control_remote()
             && !self.has_blocking_overlay()
+            && window.is_window_active()
             && self.focus_handle.is_focused(window)
     }
 
@@ -153,7 +154,7 @@ impl Render for RemoteSessionView {
         }
         self.drain_and_apply_system_control_acks(cx);
         self.sync_window_fullscreen(window.is_fullscreen(), cx);
-        if window.focused(cx).is_none() {
+        if window.is_window_active() && window.focused(cx).is_none() {
             window.focus(&self.focus_handle, cx);
         }
         self.sync_local_cursor_visibility();

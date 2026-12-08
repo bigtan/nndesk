@@ -289,6 +289,8 @@ pub enum SystemControlKind {
     HardwareCodec,
     /// 切换被控端物理/默认扬声器语音对讲（与虚拟麦克风直通互斥）。
     VoiceIntercom,
+    /// 被控端键鼠注入遭遇系统 UIPI 提权拦截（`accepted == false`）或已恢复正常（`accepted == true`）。
+    InputElevationRequired,
 }
 
 /// Plane 0 可靠控制消息枚举，使用 4 字节大端长度前缀 + `postcard` 编码。

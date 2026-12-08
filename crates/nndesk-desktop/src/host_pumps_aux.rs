@@ -11,7 +11,7 @@ use std::{
 };
 
 use nndesk_application::{
-    ControlMessage,
+    AppError, ControlMessage, SystemControlKind,
     ports::{
         media::{AudioFrame, AudioPlayer, EncoderConfig, InputInjector},
         system::ClipboardPort,
@@ -30,7 +30,7 @@ use tracing::debug;
 
 use crate::shared_peer::now_unix_us;
 
-/// 生成单会话 Plane 1 Datagram 接收泵（回传真实 `host_encode_us`）。
+/// 生成单会话 Plane 1 Datagram 接收泵（回传真实 `host_encode_us`，并在鼠标注入遇 UIPI 拦截/恢复时边缘上报）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_datagram_rx_task(
     peer_dgram: Arc<IrohPeerTransport>,
@@ -39,6 +39,7 @@ pub(crate) fn spawn_datagram_rx_task(
     mic_enabled_dgram: Arc<AtomicBool>,
     intercom_enabled_dgram: Arc<AtomicBool>,
     mic_player_dgram: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
+    input_uipi_blocked: Arc<AtomicBool>,
     granted_mode: AccessMode,
     cancel_dgram: CancellationToken,
 ) -> JoinHandle<()> {
@@ -58,14 +59,20 @@ pub(crate) fn spawn_datagram_rx_task(
                     y_norm,
                     ..
                 } if granted_mode == AccessMode::FullControl => {
-                    let mut inj = injector_dgram.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = inj.inject_mouse_move(display_id, x_norm, y_norm);
+                    let res = {
+                        let mut inj = injector_dgram.lock().unwrap_or_else(|p| p.into_inner());
+                        inj.inject_mouse_move(display_id, x_norm, y_norm)
+                    };
+                    sync_uipi_blocked_edge(&peer_dgram, &input_uipi_blocked, res).await;
                 }
                 DatagramPacket::MouseRelative { dx, dy, .. }
                     if granted_mode == AccessMode::FullControl =>
                 {
-                    let mut inj = injector_dgram.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = inj.inject_mouse_relative(dx, dy);
+                    let res = {
+                        let mut inj = injector_dgram.lock().unwrap_or_else(|p| p.into_inner());
+                        inj.inject_mouse_relative(dx, dy)
+                    };
+                    sync_uipi_blocked_edge(&peer_dgram, &input_uipi_blocked, res).await;
                 }
                 DatagramPacket::MicAudio {
                     seq,
@@ -109,6 +116,39 @@ pub(crate) fn spawn_datagram_rx_task(
             }
         }
     })
+}
+
+/// 边缘同步被控端输入注入的 UIPI 提权拦截态：仅在 `正常 <-> 被拦截` 状态切换瞬间向主控端推送一次通知，零刷屏。
+async fn sync_uipi_blocked_edge(
+    peer: &IrohPeerTransport,
+    uipi_blocked: &AtomicBool,
+    result: Result<(), AppError>,
+) {
+    match result {
+        Ok(()) => {
+            if uipi_blocked.swap(false, Ordering::AcqRel) {
+                let _ = peer
+                    .send_control(&ControlMessage::SystemControlAck {
+                        action: SystemControlKind::InputElevationRequired,
+                        accepted: true,
+                        detail: None,
+                    })
+                    .await;
+            }
+        }
+        Err(AppError::PermissionDenied(reason)) => {
+            if !uipi_blocked.swap(true, Ordering::AcqRel) {
+                let _ = peer
+                    .send_control(&ControlMessage::SystemControlAck {
+                        action: SystemControlKind::InputElevationRequired,
+                        accepted: false,
+                        detail: Some(reason),
+                    })
+                    .await;
+            }
+        }
+        Err(_) => {}
+    }
 }
 
 /// 生成 250ms 被控端剪贴板变化轮询发送泵。

@@ -382,6 +382,7 @@ pub async fn spawn_session_pumps(
     }
 
     let voice_op_lock = Arc::new(AsyncMutex::new(()));
+    let input_uipi_blocked = Arc::new(AtomicBool::new(false));
     tasks.push(spawn_control_rx_task(ControlRxArgs {
         deps: deps.clone(),
         peer: Arc::clone(&peer),
@@ -396,6 +397,7 @@ pub async fn spawn_session_pumps(
         voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
         mic_player: Arc::clone(&mic_player),
         voice_op_lock: Arc::clone(&voice_op_lock),
+        input_uipi_blocked: Arc::clone(&input_uipi_blocked),
         control_state: Arc::clone(&control_state),
         system_control: deps.system_control.clone(),
         media_runner: Arc::clone(&media_runner),
@@ -433,6 +435,7 @@ pub async fn spawn_session_pumps(
         Arc::clone(&mic_passthrough_enabled),
         Arc::clone(&voice_intercom_enabled),
         Arc::clone(&mic_player),
+        Arc::clone(&input_uipi_blocked),
         record.granted_mode,
         session_cancel.clone(),
     ));

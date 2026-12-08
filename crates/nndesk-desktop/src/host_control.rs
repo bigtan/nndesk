@@ -93,6 +93,7 @@ pub(crate) struct ControlRxArgs {
     pub video_free: bool,
     pub cancel_ctrl: CancellationToken,
     pub voice_op_lock: Arc<AsyncMutex<()>>,
+    pub input_uipi_blocked: Arc<AtomicBool>,
 }
 
 /// 供非阻塞 Plane 0 循环与独立有界 OS/媒体后台任务共享的控制上下文。
@@ -130,6 +131,7 @@ pub(crate) struct ControlRxContext {
     pub display_op_lock: AsyncMutex<()>,
     pub runner_op_lock: AsyncMutex<()>,
     pub voice_op_lock: Arc<AsyncMutex<()>>,
+    pub input_uipi_blocked: Arc<AtomicBool>,
 }
 
 impl From<ControlRxArgs> for ControlRxContext {
@@ -174,6 +176,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             display_op_lock: AsyncMutex::new(()),
             runner_op_lock: AsyncMutex::new(()),
             voice_op_lock: args.voice_op_lock,
+            input_uipi_blocked: args.input_uipi_blocked,
         }
     }
 }
@@ -209,6 +212,7 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             }
 
             let closing = matches!(msg, ControlMessage::SessionClosing { .. });
+            let is_input_msg = matches!(msg, ControlMessage::InputReliable(_));
             let handle_res = {
                 let mut inj = ctx
                     .injector_for_ctrl
@@ -218,10 +222,32 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
                     .handle_control_message(ctx.session_id, &msg, &mut **inj)
             };
             match handle_res {
-                Ok(()) => dispatch_authorized_side_effects(&ctx, msg),
+                Ok(()) => {
+                    if is_input_msg && ctx.input_uipi_blocked.swap(false, Ordering::AcqRel) {
+                        send_system_control_ack(
+                            &ctx.peer_ctrl,
+                            SystemControlKind::InputElevationRequired,
+                            true,
+                            None,
+                        )
+                        .await;
+                    }
+                    dispatch_authorized_side_effects(&ctx, msg);
+                }
                 Err(err) => {
                     debug!(session_id = %ctx.session_id, "处理控制消息被拒绝或失败：{err}");
-                    if let Some(action) = system_control_kind_for(&msg) {
+                    if is_input_msg
+                        && matches!(err, nndesk_application::AppError::PermissionDenied(_))
+                        && !ctx.input_uipi_blocked.swap(true, Ordering::AcqRel)
+                    {
+                        send_system_control_ack(
+                            &ctx.peer_ctrl,
+                            SystemControlKind::InputElevationRequired,
+                            false,
+                            Some(err.to_string()),
+                        )
+                        .await;
+                    } else if let Some(action) = system_control_kind_for(&msg) {
                         send_system_control_ack(
                             &ctx.peer_ctrl,
                             action,

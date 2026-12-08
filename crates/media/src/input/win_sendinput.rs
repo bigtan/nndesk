@@ -517,17 +517,51 @@ fn build_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS
     }
 }
 
-/// 批量提交 `SendInput` 事件数组，若被 UIPI（安全桌面/提权窗口）拦截则返回显式权限错误。
+/// 尝试将当前执行 `SendInput` 的 OS 线程动态绑定到当前活动输入桌面（`OpenInputDesktop` + `SetThreadDesktop`）：
+/// 解决 Tokio 多线程运行时工作线程未附着到最新输入桌面（如切过 UAC / 锁屏 / 特殊桌面）时 `SendInput` 返回 0 的问题；
+/// 仅在 `SendInput` 首次失败路径按需触发，正常注入路径零额外系统调用开销。
+fn sync_current_thread_to_input_desktop() -> bool {
+    const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
+        fn SetThreadDesktop(h_desktop: isize) -> i32;
+        fn CloseDesktop(h_desktop: isize) -> i32;
+    }
+
+    // SAFETY: 打开当前活动输入桌面句柄并在同步后立即配对关闭，不泄漏内核对象。
+    unsafe {
+        let hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
+        if hdesk == 0 {
+            return false;
+        }
+        let attached = SetThreadDesktop(hdesk) != 0;
+        let _ = CloseDesktop(hdesk);
+        attached
+    }
+}
+
+/// 批量提交 `SendInput` 事件数组：若首次返回 `0`，先同步当前线程至活动输入桌面并重试一次；
+/// 重试仍被拦截则明确返回 UIPI 权限不足错误，供上层向主控端展示提权引导而非静默吞错。
 fn dispatch_inputs(inputs: &[INPUT]) -> Result<(), AppError> {
     if inputs.is_empty() {
         return Ok(());
     }
     // SAFETY: `inputs` 为有效连续切片，结构体大小精确匹配 `size_of::<INPUT>()`。
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-    if sent == 0 {
-        return Err(AppError::PermissionDenied(
-            "SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面或管理员提权窗口）".to_owned(),
-        ));
+    if sent > 0 {
+        return Ok(());
     }
-    Ok(())
+    if sync_current_thread_to_input_desktop() {
+        // SAFETY: 线程桌面同步完成后重试同一批输入事件。
+        let retry_sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+        if retry_sent > 0 {
+            return Ok(());
+        }
+    }
+    Err(AppError::PermissionDenied(
+        "SendInput 被系统 UIPI 拦截（可能处于 UAC 安全桌面、系统截屏覆盖层或管理员提权窗口）"
+            .to_owned(),
+    ))
 }
