@@ -40,6 +40,8 @@ pub use storage::{
     CURRENT_DEVICE_DB_SCHEMA_VERSION, SettingsRecoveryState, SqliteDeviceRepository,
     TomlSettingsStore, supported_settings_schema_version,
 };
+#[cfg(feature = "desktop")]
+pub use updater::take_last_update_failure_notice;
 
 /// 返回默认应用设置模板，供基础设施层存储首次初始化使用。
 pub fn default_app_settings() -> AppSettings {

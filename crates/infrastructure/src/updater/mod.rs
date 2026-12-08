@@ -13,6 +13,9 @@ pub mod manifest;
 pub mod staging;
 
 #[cfg(windows)]
+pub use apply::platform::spawn_windows_powershell_apply_script;
+pub use apply::platform::{LAST_UPDATE_ERROR_FILE_NAME, take_last_update_failure_notice};
+#[cfg(windows)]
 pub use apply::spawn_windows_installer_helper_for_pid;
 pub use apply::{
     apply_extracted_update_and_relaunch, apply_prepared_update_and_relaunch,

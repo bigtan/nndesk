@@ -1,6 +1,13 @@
-//! NNDesk 桌面端构建脚本：在 Windows 下将多分辨率 `resources/icons/nndesk.ico` 编译为资源 ID 1
-//! 并链接至 `nndesk-desktop.exe`（同步赋能 Explorer 文件图标、任务栏图标与 GPUI 原生窗口运行期图标），
-//! 同时为 MSVC 主程序配置 8 MiB 主线程栈预算以支撑复杂 GPUI 渲染树。
+//! NNDesk 桌面端构建脚本：在 Windows 下将多分辨率 `resources/icons/nndesk.ico` 与 `VS_VERSION_INFO`
+//! 编译链接至 `nndesk-desktop.exe`，协同 `gpui-pre` 内嵌的 `PerMonitorV2` 应用清单与 8 MiB 主线程栈预算。
+//!
+//! 设计原因与 MSVC 链接器约束（`CVT1100` 根因防护）：
+//! - `nndesk-desktop` 锁定的 `gpui-pre = "=0.3.14"` 默认启用 `windows-manifest` 特性，其 `build.rs` 已通过
+//!   `embed-resource` 将包含 `asInvoker`、`<dpiAware>true/pm</dpiAware>` 与 `<dpiAwareness>PerMonitorV2</dpiAwareness>`
+//!   的 `RT_MANIFEST`（Type 24, ID 1, Lang 0x0409）编译进 `gpui.lib` 并链接至本二进制；
+//! - 因此本脚本在 `OUT_DIR` 产出规范 `app.manifest` 备查，同时在 MSVC 下显式传入 `/MANIFEST:NO` 抑制外部旁路清单，
+//!   **绝不**二次传入 `/MANIFEST:EMBED` 或在 `.rc` 内重复声明 `1 24` 资源，否则必与 `gpui.lib` 冲突触发
+//!   `CVTRES : fatal error CVT1100: duplicate resource. type:MANIFEST, name:1`（`LNK1123`）。
 //!
 //! @author kongweiguang
 
@@ -14,10 +21,36 @@ const ICON_RELATIVE_PATH: &str = "../../resources/icons/nndesk.ico";
 const RC_SCRIPT_NAME: &str = "nndesk.rc";
 const BIN_NAME: &str = "nndesk-desktop";
 
+/// 与 `nndesk-host` 对齐的标准 UTF-8 `PerMonitorV2` + `asInvoker` 清单模板（写出至 `OUT_DIR/app.manifest` 供构建期审计）。
+const WINDOWS_APP_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <asmv3:application>
+    <asmv3:windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </asmv3:windowsSettings>
+  </asmv3:application>
+</assembly>
+"#;
+
+/// 构建入口：仅在目标平台为 Windows 时嵌入图标、版本信息并配置 MSVC 栈与清单链接策略。
 fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={RC_SCRIPT_NAME}");
     println!("cargo:rerun-if-changed={ICON_RELATIVE_PATH}");
 
@@ -25,19 +58,19 @@ fn main() {
         return;
     }
 
-    if let Err(err) = embed_windows_icon_resource(&target_env) {
-        panic!("编译并嵌入 Windows 应用图标资源失败：{err}");
+    if let Err(err) = embed_windows_icon_and_version_resource(&target_env) {
+        panic!("编译并嵌入 Windows 应用图标与版本资源失败：{err}");
     }
 
     if target_env == "msvc" {
-        // Windows 默认主线程栈仅 1 MiB；参考 Zed / Kerminal 将主程序栈预算提升至 8 MiB。
+        // Windows 默认主线程栈仅 1 MiB；将主程序栈预算提升至 8 MiB，并禁用多余旁路清单（保留 gpui.lib 内嵌的 PerMonitorV2 RT_MANIFEST）。
         println!("cargo:rustc-link-arg-bin={BIN_NAME}=/STACK:8388608");
+        println!("cargo:rustc-link-arg-bin={BIN_NAME}=/MANIFEST:NO");
     }
 }
 
-/// 在 `OUT_DIR` 动态生成同时包含应用图标（ID 1）与 `VS_VERSION_INFO` 的 Windows 资源脚本，
-/// 并调用 `rc.exe`（或 GNU `windres`）编译链接到 `nndesk-desktop`。
-fn embed_windows_icon_resource(target_env: &str) -> Result<(), String> {
+/// 在 `OUT_DIR` 写出 `app.manifest` 审计副本与包含应用图标（ID 1）、`VS_VERSION_INFO` 的 `.rc` 脚本，编译链接至 `nndesk-desktop`。
+fn embed_windows_icon_and_version_resource(target_env: &str) -> Result<(), String> {
     let manifest_dir = PathBuf::from(
         env::var("CARGO_MANIFEST_DIR").map_err(|err| format!("缺少 CARGO_MANIFEST_DIR：{err}"))?,
     );
@@ -50,6 +83,10 @@ fn embed_windows_icon_resource(target_env: &str) -> Result<(), String> {
     if !rc_path.is_file() {
         return Err(format!("找不到资源脚本：{}", rc_path.display()));
     }
+
+    let app_manifest_path = out_dir.join("app.manifest");
+    fs::write(&app_manifest_path, WINDOWS_APP_MANIFEST_XML.as_bytes())
+        .map_err(|err| format!("写出 app.manifest 失败：{err}"))?;
 
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
     let (major, minor, patch) = parse_numeric_semver_triplet(&pkg_version);
@@ -93,24 +130,38 @@ END
         .map_err(|err| format!("写出生成资源脚本失败：{err}"))?;
 
     let res_path = out_dir.join("nndesk.res");
+    compile_rc_to_res(target_env, &out_dir, &generated_rc_path, &res_path)?;
+
+    // 仅链接至主二进制，避免污染库目标与测试可执行文件。
+    println!("cargo:rustc-link-arg-bin={BIN_NAME}={}", res_path.display());
+    Ok(())
+}
+
+/// 调用 `rc.exe`（MSVC）或 `windres`（GNU）将 `.rc` 编译为非空二进制资源对象。
+fn compile_rc_to_res(
+    target_env: &str,
+    out_dir: &Path,
+    generated_rc_path: &Path,
+    res_path: &Path,
+) -> Result<(), String> {
     let status = if target_env == "gnu" {
         let windres = find_in_path("windres.exe")
             .or_else(|| find_in_path("windres"))
             .ok_or_else(|| "Windows GNU 工具链未找到 windres".to_owned())?;
         Command::new(windres)
-            .current_dir(&out_dir)
-            .arg(&generated_rc_path)
+            .current_dir(out_dir)
+            .arg(generated_rc_path)
             .args(["-O", "coff", "-o"])
-            .arg(&res_path)
+            .arg(res_path)
             .status()
             .map_err(|err| format!("启动 windres 失败：{err}"))?
     } else {
         let rc_exe = find_windows_rc_compiler()?;
         Command::new(&rc_exe)
-            .current_dir(&out_dir)
+            .current_dir(out_dir)
             .args(["/nologo", "/c65001", "/fo"])
-            .arg(&res_path)
-            .arg(&generated_rc_path)
+            .arg(res_path)
+            .arg(generated_rc_path)
             .status()
             .map_err(|err| format!("启动资源编译器 `{}` 失败：{err}", rc_exe.display()))?
     };
@@ -118,14 +169,11 @@ END
     if !status.success() {
         return Err(format!("资源编译器返回非零退出码：{status}"));
     }
-    let meta = fs::metadata(&res_path)
+    let meta = fs::metadata(res_path)
         .map_err(|err| format!("无法读取生成的资源文件 `{}`：{err}", res_path.display()))?;
     if meta.len() == 0 {
         return Err(format!("生成的资源文件为空：{}", res_path.display()));
     }
-
-    // 仅链接至主二进制，避免污染库目标与测试可执行文件。
-    println!("cargo:rustc-link-arg-bin={BIN_NAME}={}", res_path.display());
     Ok(())
 }
 
@@ -159,20 +207,10 @@ fn find_windows_rc_compiler() -> Result<PathBuf, String> {
 
     let mut kit_roots = Vec::new();
     if let Ok(pf86) = env::var("ProgramFiles(x86)") {
-        kit_roots.push(
-            PathBuf::from(pf86)
-                .join("Windows Kits")
-                .join("10")
-                .join("bin"),
-        );
+        kit_roots.push(PathBuf::from(pf86).join(r"Windows Kits\10\bin"));
     }
     if let Ok(pf) = env::var("ProgramFiles") {
-        kit_roots.push(
-            PathBuf::from(pf)
-                .join("Windows Kits")
-                .join("10")
-                .join("bin"),
-        );
+        kit_roots.push(PathBuf::from(pf).join(r"Windows Kits\10\bin"));
     }
 
     let mut candidates = Vec::new();

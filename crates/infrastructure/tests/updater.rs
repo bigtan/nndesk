@@ -346,9 +346,9 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         PreparedUpdatePayload::LinuxAppImage { .. }
     ));
 
-    // Windows 管理员安装态：严禁传递 -Verb RunAs（由带 PrivilegesRequired=admin 的 Inno 非提权壳自动触发 UAC
-    // 以保留原普通用户令牌供 runasoriginaluser 生效），配合 /RELAUNCH 重启新版，
-    // 含空格与尾部反斜杠安装目录必须剥离尾斜杠并用双引号包裹 /DIR，且仅在失败回退时重启 fallbackExe。
+    // Windows 管理员安装态：显式传递 -Verb RunAs（兼容 Win11 DetectorsAdminProtection 强制由 appinfo 唤起真实 UAC）
+    // 并移除 /RELAUNCH，成功后由非提权协调脚本自身按优先级定位并以原普通用户令牌重启 nnDesk.exe；
+    // 含空格与尾部反斜杠安装目录必须剥离尾斜杠并用双引号包裹 /DIR，失败时写出 last-update-error.txt 并重启 fallbackExe。
     let machine_script = render_windows_installer_script(
         4242,
         Path::new(r"C:\tmp\setup.exe"),
@@ -357,29 +357,28 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         Some(Path::new(r"C:\Program Files\nnDesk\")),
         Some(Path::new(r"C:\tmp\updates\last-install.log")),
     );
-    assert!(!machine_script.contains("-Verb RunAs"));
-    assert!(machine_script.contains("Start-Process -FilePath $setupExe -ArgumentList @("));
+    assert!(
+        machine_script.contains("Start-Process -FilePath $setupExe -Verb RunAs -ArgumentList @(")
+    );
     assert!(machine_script.contains("'/SILENT'"));
     assert!(!machine_script.contains("'/VERYSILENT'"));
     assert!(machine_script.contains("'/SUPPRESSMSGBOXES'"));
     assert!(machine_script.contains("'/NORESTART'"));
     assert!(machine_script.contains("'/SP-'"));
     assert!(machine_script.contains("'/CLOSEAPPLICATIONS'"));
-    assert!(machine_script.contains("'/RELAUNCH'"));
+    assert!(!machine_script.contains("'/RELAUNCH'"));
     assert!(machine_script.contains("\"/DIR=\"\"$installDir\"\"\""));
     assert!(machine_script.contains("\"/LOG=\"\"$installLog\"\"\""));
+    assert!(machine_script.contains("last-update-error.txt"));
     assert!(machine_script.contains("Remove-Item -LiteralPath $installLog"));
     assert!(machine_script.contains("-Wait -PassThru"));
     assert!(machine_script.contains("$exitCode = $proc.ExitCode"));
     assert!(machine_script.contains(r"$installDir = 'C:\Program Files\nnDesk'"));
     assert!(!machine_script.contains(r"nnDesk\'"));
-    // 严禁在成功分支由脚本重启新版（防提权 GUI / 双实例），仅在非 0 退出码时回退重启 fallbackExe。
-    assert!(!machine_script.contains("$launchedExe"));
-    assert!(
-        machine_script.contains("if ($exitCode -ne 0 -and (Test-Path -LiteralPath $fallbackExe))")
-    );
+    assert!(machine_script.contains("Start-Process -FilePath $relaunchExe"));
+    assert!(machine_script.contains("Start-Process -FilePath $fallbackExe"));
 
-    // 历史每用户安装迁移态：同样不传 -Verb RunAs（交由 Inno 壳自动提权）并带 /RELAUNCH，不传 /DIR 以便迁入默认 Program Files\nnDesk。
+    // 历史每用户安装迁移态：同样使用 -Verb RunAs 且不带 /RELAUNCH、不传 /DIR 以便迁入默认 Program Files\nnDesk。
     let legacy_migrate_script = render_windows_installer_script(
         4242,
         Path::new(r"C:\tmp\setup.exe"),
@@ -388,18 +387,18 @@ fn prepare_payload_validates_pe_and_elf_magic_headers_and_renders_installer_scri
         None,
         None,
     );
-    assert!(!legacy_migrate_script.contains("-Verb RunAs"));
-    assert!(legacy_migrate_script.contains("Start-Process -FilePath $setupExe -ArgumentList @("));
+    assert!(
+        legacy_migrate_script
+            .contains("Start-Process -FilePath $setupExe -Verb RunAs -ArgumentList @(")
+    );
     assert!(legacy_migrate_script.contains("'/SILENT'"));
-    assert!(legacy_migrate_script.contains("'/RELAUNCH'"));
+    assert!(!legacy_migrate_script.contains("'/RELAUNCH'"));
     assert!(legacy_migrate_script.contains("-Wait -PassThru"));
     assert!(legacy_migrate_script.contains("$exitCode = $proc.ExitCode"));
     assert!(!legacy_migrate_script.contains("/DIR="));
     assert!(!legacy_migrate_script.contains("/LOG="));
-    assert!(
-        legacy_migrate_script
-            .contains("if ($exitCode -ne 0 -and (Test-Path -LiteralPath $fallbackExe))")
-    );
+    assert!(legacy_migrate_script.contains("Start-Process -FilePath $relaunchExe"));
+    assert!(legacy_migrate_script.contains("Start-Process -FilePath $fallbackExe"));
 
     // Unix 脱离等待重启脚本必须先等待旧 PID 退出再以位置参数 $2 启动新版，杜绝新旧并发竞态与路径注入。
     let mac_relaunch = unix_relaunch_wait_script(true);
@@ -531,12 +530,38 @@ fn wait_until_condition(timeout: std::time::Duration, predicate: impl Fn() -> bo
     predicate()
 }
 
+/// 为生成的生产 PowerShell 协调脚本前置无弹窗 `Start-Process` 拦截桩，在真实 PowerShell 5.1 中验证
+/// `-Verb RunAs` 调用与普通用户重启路径，同时杜绝自动化 CI 弹出系统安全桌面 UAC 阻塞测试。
+#[cfg(windows)]
+fn instrument_script_without_uac_modal(
+    production_script: &str,
+    runas_record_path: &Path,
+    relaunch_record_path: &Path,
+) -> String {
+    let runas_rec = runas_record_path.to_string_lossy().replace('\'', "''");
+    let relaunch_rec = relaunch_record_path.to_string_lossy().replace('\'', "''");
+    format!(
+        r#"function Start-Process {{
+    param([string]$FilePath, [string]$Verb, [string[]]$ArgumentList, [switch]$Wait, [switch]$PassThru)
+    if ($Verb -eq 'RunAs') {{
+        Set-Content -LiteralPath '{runas_rec}' -Value "$Verb|$FilePath" -Encoding UTF8
+        return (Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -Wait:$Wait -PassThru:$PassThru)
+    }}
+    Set-Content -LiteralPath '{relaunch_rec}' -Value "$Verb|$FilePath" -Encoding UTF8
+    if ($FilePath.EndsWith('.cmd')) {{
+        Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -WindowStyle Hidden -Wait | Out-Null
+    }}
+}}
+{production_script}"#
+    )
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_installer_helper_executes_script_with_unicode_paths_and_cleans_up() {
     use std::time::Duration;
 
-    use nndesk_infrastructure::updater::spawn_windows_installer_helper_for_pid;
+    use nndesk_infrastructure::updater::spawn_windows_powershell_apply_script;
 
     let temp = tempfile::tempdir().expect("tempdir");
     let unicode_root = temp.path().join("更新 测试");
@@ -547,9 +572,13 @@ fn windows_installer_helper_executes_script_with_unicode_paths_and_cleans_up() {
     fs::create_dir_all(&install_dir).unwrap();
 
     let args_marker = temp.path().join("installer-args.txt");
+    let runas_marker = temp.path().join("runas-call.txt");
+    let relaunch_marker = temp.path().join("relaunch-call.txt");
     let fallback_marker = temp.path().join("fallback-ran.txt");
     let fake_setup = staging_dir.join("fake-setup.cmd");
     let fake_fallback = install_dir.join("fallback.cmd");
+    let installed_exe = install_dir.join("nnDesk.exe");
+    fs::write(&installed_exe, b"MZ-new").unwrap();
 
     fs::write(
         &fake_setup,
@@ -570,16 +599,20 @@ fn windows_installer_helper_executes_script_with_unicode_paths_and_cleans_up() {
 
     let install_log = updates_root.join("last-install.log");
     fs::write(&install_log, "stale log from previous failed run").unwrap();
-
-    let mut child = spawn_windows_installer_helper_for_pid(
-        exited_windows_child_pid(),
+    let target_pid = exited_windows_child_pid();
+    let prod_script = render_windows_installer_script(
+        target_pid,
         &fake_setup,
         &staging_dir,
         &fake_fallback,
         Some(&install_dir),
-        &updates_root,
-    )
-    .expect("spawn installer helper");
+        Some(&install_log),
+    );
+    let instrumented =
+        instrument_script_without_uac_modal(&prod_script, &runas_marker, &relaunch_marker);
+
+    let mut child = spawn_windows_powershell_apply_script(&updates_root, target_pid, &instrumented)
+        .expect("spawn installer helper");
     let status = child.wait().expect("wait helper powershell");
     assert!(status.success(), "helper powershell should exit 0");
 
@@ -587,9 +620,16 @@ fn windows_installer_helper_executes_script_with_unicode_paths_and_cleans_up() {
         wait_until_condition(Duration::from_secs(5), || args_marker.is_file()),
         "协调脚本必须真实执行并拉起安装程序（不能因 DETACHED_PROCESS 静默跳过）"
     );
+    let runas_call = fs::read_to_string(&runas_marker).expect("read runas call");
+    assert!(
+        runas_call
+            .trim_start_matches('\u{feff}')
+            .starts_with("RunAs|"),
+        "必须通过 -Verb RunAs 启动安装器，实际={runas_call}"
+    );
     let captured_args = fs::read_to_string(&args_marker).expect("read installer args");
     assert!(captured_args.contains("/SILENT"), "args={captured_args}");
-    assert!(captured_args.contains("/RELAUNCH"), "args={captured_args}");
+    assert!(!captured_args.contains("/RELAUNCH"), "args={captured_args}");
     assert!(
         captured_args.contains(&format!("/DIR=\"{}\"", install_dir.display())),
         "含空格与中文的安装目录必须完整传入 /DIR，实际={captured_args}"
@@ -598,9 +638,15 @@ fn windows_installer_helper_executes_script_with_unicode_paths_and_cleans_up() {
         captured_args.contains(&format!("/LOG=\"{}\"", install_log.display())),
         "必须向安装器传入 /LOG 诊断日志路径，实际={captured_args}"
     );
+    let relaunch_call = fs::read_to_string(&relaunch_marker).expect("read relaunch call");
+    assert_eq!(
+        relaunch_call.trim_start_matches('\u{feff}').trim(),
+        format!("|{}", installed_exe.display()),
+        "成功后必须以非提权普通用户态重启 $installDir\\nnDesk.exe"
+    );
     assert!(
         !fallback_marker.exists(),
-        "安装程序返回 0 时绝不能误触发 fallback 回退启动"
+        "安装程序返回 0 且已定位到新版 nnDesk.exe 时绝不能误触发 fallback"
     );
     assert!(
         wait_until_condition(Duration::from_secs(3), || !install_log.exists()),
@@ -625,7 +671,9 @@ fn windows_installer_helper_executes_script_with_unicode_paths_and_cleans_up() {
 fn windows_installer_helper_relaunches_fallback_when_installer_fails() {
     use std::time::Duration;
 
-    use nndesk_infrastructure::updater::spawn_windows_installer_helper_for_pid;
+    use nndesk_infrastructure::updater::{
+        spawn_windows_powershell_apply_script, take_last_update_failure_notice,
+    };
 
     let temp = tempfile::tempdir().expect("tempdir");
     let unicode_root = temp.path().join("回退 测试");
@@ -635,6 +683,8 @@ fn windows_installer_helper_relaunches_fallback_when_installer_fails() {
     fs::create_dir_all(&staging_dir).unwrap();
     fs::create_dir_all(&install_dir).unwrap();
 
+    let runas_marker = temp.path().join("runas-fail.txt");
+    let relaunch_marker = temp.path().join("relaunch-fail.txt");
     let fallback_marker = temp.path().join("fallback-after-fail.txt");
     let fake_setup = staging_dir.join("fake-fail-setup.cmd");
     let fake_fallback = install_dir.join("fallback.cmd");
@@ -651,15 +701,20 @@ fn windows_installer_helper_relaunches_fallback_when_installer_fails() {
     )
     .unwrap();
 
-    let mut child = spawn_windows_installer_helper_for_pid(
-        exited_windows_child_pid(),
+    let target_pid = exited_windows_child_pid();
+    let prod_script = render_windows_installer_script(
+        target_pid,
         &fake_setup,
         &staging_dir,
         &fake_fallback,
         Some(&install_dir),
-        &updates_root,
-    )
-    .expect("spawn installer helper");
+        Some(&install_log),
+    );
+    let instrumented =
+        instrument_script_without_uac_modal(&prod_script, &runas_marker, &relaunch_marker);
+
+    let mut child = spawn_windows_powershell_apply_script(&updates_root, target_pid, &instrumented)
+        .expect("spawn installer helper");
     let status = child.wait().expect("wait helper powershell");
     assert!(status.success());
 
@@ -673,6 +728,10 @@ fn windows_installer_helper_relaunches_fallback_when_installer_fails() {
         !log_content.contains("stale previous log") && log_content.contains("code 5"),
         "启动前必须清理旧日志并在失败时记录本次退出码，实际={log_content}"
     );
+    let failure_notice = take_last_update_failure_notice(&updates_root)
+        .expect("失败后必须写出可一次性读取的 last-update-error.txt");
+    assert!(failure_notice.contains('5'), "notice={failure_notice}");
+    assert!(take_last_update_failure_notice(&updates_root).is_none());
     assert!(
         wait_until_condition(Duration::from_secs(3), || !staging_dir.exists()),
         "失败回退后同样必须清理 staging 目录"
