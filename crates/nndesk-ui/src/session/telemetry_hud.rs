@@ -12,21 +12,25 @@ use nndesk_domain::{ChromaSubsampling, TelemetrySnapshot, TransportPathKind, Vid
 use crate::theme::ThemeTokens;
 
 /// 单帧编码+解码处理总耗时（`ms frm.`）告警等级，用于驱动 HUD 文字语义色。
+///
+/// 设计依据：编码在被控端 GPU 执行、解码在主控端 GPU 执行，两端流水线并行而非串行阻塞单帧周期；
+/// 只要双端之和 `<= 25ms`（1080p/2K/4K 硬编硬解正常区间）即可稳定跑满 60fps+ 丝滑体验，
+/// `25~50ms` 标明亮琥珀黄提醒关注负载，`> 50ms` 才标亮红告警（真实编解码瓶颈或积压）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameDelaySeverity {
-    /// `<= 16.0 ms`（满足 60Hz+ 流畅帧预算）：正常高对比白字。
+    /// `<= 25.0 ms`（正常流畅区间）：高对比白字。
     Normal,
-    /// `> 16.0 ms && <= 33.0 ms`（超出 60Hz 帧预算）：琥珀色预警。
+    /// `> 25.0 ms && <= 50.0 ms`（编解码耗时偏高预警）：明亮琥珀黄（绝不偏暗偏红）。
     Warning,
-    /// `> 33.0 ms`（超出 30Hz 帧预算，存在明显编码/解码积压）：语义红色告警。
+    /// `> 50.0 ms`（明显编解码瓶颈或积压）：清晰亮红告警。
     Critical,
 }
 
 /// 根据端到端单帧编解码总耗时（毫秒）判定 HUD 告警等级。
 pub fn classify_frame_delay_severity(frame_ms: f32) -> FrameDelaySeverity {
-    if !frame_ms.is_finite() || frame_ms <= 16.0 {
+    if !frame_ms.is_finite() || frame_ms <= 25.0 {
         FrameDelaySeverity::Normal
-    } else if frame_ms <= 33.0 {
+    } else if frame_ms <= 50.0 {
         FrameDelaySeverity::Warning
     } else {
         FrameDelaySeverity::Critical
@@ -110,7 +114,7 @@ pub fn render(
     let (path_text, path_color) = match telemetry.path_kind {
         TransportPathKind::DirectLan => ("UDP P2P (LAN)", theme.hud_accent),
         TransportPathKind::DirectWan => ("UDP P2P", theme.hud_accent),
-        TransportPathKind::Relay => ("RELAY", theme.warning),
+        TransportPathKind::Relay => ("RELAY", theme.hud_warning),
         TransportPathKind::Connecting => ("CONNECTING…", theme.subtle),
     };
 
@@ -123,16 +127,16 @@ pub fn render(
     let frm_text = format!("{frame_ms:.1} ms frm.");
     let frm_color = match classify_frame_delay_severity(frame_ms) {
         FrameDelaySeverity::Normal => theme.hud_foreground,
-        FrameDelaySeverity::Warning => theme.warning,
-        FrameDelaySeverity::Critical => theme.danger,
+        FrameDelaySeverity::Warning => theme.hud_warning,
+        FrameDelaySeverity::Critical => theme.hud_danger,
     };
 
     let loss_pct = telemetry.packet_loss_pct.max(0.0);
     let loss_text = format!("{loss_pct:.1}% loss");
     let loss_color = if loss_pct >= 5.0 {
-        theme.danger
+        theme.hud_danger
     } else if loss_pct >= 2.0 {
-        theme.warning
+        theme.hud_warning
     } else {
         theme.hud_foreground
     };

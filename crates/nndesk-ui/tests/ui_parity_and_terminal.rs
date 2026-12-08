@@ -288,11 +288,15 @@ fn telemetry_hud_frame_delay_severity_and_resolution_summary_are_accurate() {
         FrameDelaySeverity::Normal
     );
     assert_eq!(
-        classify_frame_delay_severity(21.0),
+        classify_frame_delay_severity(24.5),
+        FrameDelaySeverity::Normal
+    );
+    assert_eq!(
+        classify_frame_delay_severity(32.0),
         FrameDelaySeverity::Warning
     );
     assert_eq!(
-        classify_frame_delay_severity(38.5),
+        classify_frame_delay_severity(55.5),
         FrameDelaySeverity::Critical
     );
 

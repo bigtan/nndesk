@@ -303,6 +303,130 @@ pub enum DecodedSurfaceLayout {
     Ayuv { stride_bytes: u32 },
 }
 
+/// 按源纹理描述按需懒创建/重建单层 CPU 可读 `D3D11_USAGE_STAGING` 纹理，供回读路径复用。
+fn ensure_staging_texture<'a>(
+    d3d: &MfD3d11Context,
+    cache: &'a mut StagingTextureCache,
+    src_desc: &D3D11_TEXTURE2D_DESC,
+) -> Result<&'a ID3D11Texture2D, AppError> {
+    if cache.texture.is_none()
+        || cache.width != src_desc.Width
+        || cache.height != src_desc.Height
+        || cache.format != src_desc.Format
+    {
+        let mut stg_desc = *src_desc;
+        stg_desc.ArraySize = 1;
+        stg_desc.MipLevels = 1;
+        stg_desc.Usage = D3D11_USAGE_STAGING;
+        stg_desc.BindFlags = 0;
+        stg_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        stg_desc.MiscFlags = 0;
+        let mut created = None;
+        unsafe {
+            d3d.device
+                .CreateTexture2D(&stg_desc, None, Some(&mut created))
+                .map_err(|err| AppError::Media(format!("创建解码 staging 纹理失败：{err}")))?;
+        }
+        cache.texture = created;
+        cache.width = src_desc.Width;
+        cache.height = src_desc.Height;
+        cache.format = src_desc.Format;
+    }
+    cache
+        .texture
+        .as_ref()
+        .ok_or_else(|| AppError::Media("解码 staging 纹理为空".to_owned()))
+}
+
+/// 零中转快路径：当 D3D11VA 解码输出为 `DXGI_FORMAT_NV12` 时，直接在 `Map` 窗口内将 Y/UV 一步 SIMD 转为 BGRA8，
+/// 彻底省掉整帧 5.5~12.4 MiB `surface_scratch` 读写中转拷贝；同时支持 `RowPitch == width` 与带行对齐填充的步长，
+/// 仅在非 NV12（如 P010 / AYUV）或非常规奇数尺寸时在拷贝前即返回 `Ok(false)`，绝不触发二次 `CopySubresourceRegion`。
+pub fn try_convert_dxgi_nv12_direct_to_bgra(
+    d3d: &MfD3d11Context,
+    cache: &mut StagingTextureCache,
+    dxgi_buf: &IMFDXGIBuffer,
+    width: u32,
+    height: u32,
+    bgra_stride: u32,
+    dst_bgra: &mut Vec<u8>,
+) -> Result<bool, AppError> {
+    let mut raw_tex: *mut c_void = ptr::null_mut();
+    // SAFETY: 按 `ID3D11Texture2D::IID` 查询底层纹理并构造所有权句柄。
+    let (src_tex, subresource) = unsafe {
+        dxgi_buf
+            .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
+            .map_err(|err| AppError::Media(format!("IMFDXGIBuffer::GetResource 失败：{err}")))?;
+        let tex = ID3D11Texture2D::from_raw(raw_tex);
+        let sub = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+        (tex, sub)
+    };
+
+    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `src_tex` 为有效 COM 纹理。
+    unsafe { src_tex.GetDesc(&mut src_desc) };
+    if src_desc.Format != DXGI_FORMAT_NV12
+        || width == 0
+        || height == 0
+        || !width.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+        || src_desc.Width < width
+        || src_desc.Height < height
+    {
+        return Ok(false);
+    }
+
+    let staging = ensure_staging_texture(d3d, cache, &src_desc)?;
+
+    // SAFETY: 映射单层 staging 纹理，校验指针与 `RowPitch >= width` 后按对齐步长直接读取 Y/UV 切片并立即 Unmap。
+    unsafe {
+        let dst_res: ID3D11Resource = staging
+            .cast()
+            .map_err(|err| AppError::Media(format!("staging 转 ID3D11Resource 失败：{err}")))?;
+        let src_res: ID3D11Resource = src_tex
+            .cast()
+            .map_err(|err| AppError::Media(format!("src_tex 转 ID3D11Resource 失败：{err}")))?;
+        d3d.context
+            .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, subresource, None);
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        d3d.context
+            .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|err| AppError::Media(format!("映射解码 staging 纹理失败：{err}")))?;
+        let row_pitch = mapped.RowPitch as usize;
+        let width_usize = width as usize;
+        if mapped.pData.is_null() || row_pitch < width_usize {
+            d3d.context.Unmap(&dst_res, 0);
+            return Err(AppError::Media(format!(
+                "D3D11VA 解码 staging 映射无效：null={}, row_pitch={row_pitch}, min={width_usize}",
+                mapped.pData.is_null()
+            )));
+        }
+
+        let nv12_layout =
+            crate::color::Nv12Layout::with_strides(width, height, mapped.RowPitch, mapped.RowPitch);
+        let convert_res = match nv12_layout {
+            Ok(layout) => {
+                let base = mapped.pData.cast::<u8>();
+                let y_plane = std::slice::from_raw_parts(base, layout.y_len);
+                let uv_base = base.add((src_desc.Height as usize) * row_pitch);
+                let uv_plane = std::slice::from_raw_parts(uv_base, layout.uv_len);
+                crate::color::nv12_planes_to_bgra_into(
+                    y_plane,
+                    uv_plane,
+                    layout,
+                    crate::color::ColorSpace::Bt709Limited,
+                    bgra_stride,
+                    dst_bgra,
+                )
+            }
+            Err(err) => Err(err),
+        };
+        d3d.context.Unmap(&dst_res, 0);
+        convert_res?;
+    }
+    Ok(true)
+}
+
 /// 将 D3D11VA 解码输出的 `NV12` / `P010` / `AYUV` `ID3D11Texture2D` 子资源拷贝至缓存 staging 纹理并回读至 `dst_bytes`，
 /// 严格校验像素格式、表面尺寸、映射指针与行步长。
 pub fn copy_dxgi_surface_to_scratch(
@@ -372,33 +496,7 @@ pub fn copy_dxgi_surface_to_scratch(
         }
     };
 
-    if cache.texture.is_none()
-        || cache.width != src_desc.Width
-        || cache.height != src_desc.Height
-        || cache.format != src_desc.Format
-    {
-        let mut stg_desc = src_desc;
-        stg_desc.ArraySize = 1;
-        stg_desc.MipLevels = 1;
-        stg_desc.Usage = D3D11_USAGE_STAGING;
-        stg_desc.BindFlags = 0;
-        stg_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        stg_desc.MiscFlags = 0;
-        let mut created = None;
-        unsafe {
-            d3d.device
-                .CreateTexture2D(&stg_desc, None, Some(&mut created))
-                .map_err(|err| AppError::Media(format!("创建解码 staging 纹理失败：{err}")))?;
-        }
-        cache.texture = created;
-        cache.width = src_desc.Width;
-        cache.height = src_desc.Height;
-        cache.format = src_desc.Format;
-    }
-    let staging = cache
-        .texture
-        .as_ref()
-        .ok_or_else(|| AppError::Media("解码 staging 纹理为空".to_owned()))?;
+    let staging = ensure_staging_texture(d3d, cache, &src_desc)?;
 
     // SAFETY: 将指定子资源复制到单层 staging 纹理并映射回读，严格校验指针与行步长后立即解除映射。
     unsafe {

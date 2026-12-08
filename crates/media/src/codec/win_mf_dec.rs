@@ -43,7 +43,7 @@ use crate::{
         win_mf_d3d::{
             DecodedSurfaceLayout, MfD3d11Context, StagingTextureCache, codec_api_set_bool,
             copy_dxgi_surface_to_scratch, copy_packed_rows_strided, copy_semiplanar_strided,
-            try_attach_d3d11_manager,
+            try_attach_d3d11_manager, try_convert_dxgi_nv12_direct_to_bgra,
         },
     },
     color::{
@@ -348,45 +348,69 @@ impl MfHardwareDecoder {
                 .map_err(|err| AppError::Media(format!("获取解码输出缓冲失败：{err}")))?
         };
 
-        let surface_layout = self.extract_surface_from_buffer(&buffer, width, height, coded_h)?;
         let bgra_stride = width * 4;
-        let mut bgra = Vec::with_capacity((bgra_stride as usize) * (height as usize));
-        match surface_layout {
-            DecodedSurfaceLayout::Nv12 { stride_bytes } => {
-                let nv12_layout =
-                    Nv12Layout::with_strides(width, height, stride_bytes, stride_bytes)?;
-                let y_plane = &self.surface_scratch[..nv12_layout.y_len];
-                let uv_plane = &self.surface_scratch[nv12_layout.y_len..nv12_layout.total_len];
-                nv12_planes_to_bgra_into(
-                    y_plane,
-                    uv_plane,
-                    nv12_layout,
-                    ColorSpace::Bt709Limited,
-                    bgra_stride,
-                    &mut bgra,
-                )?;
-            }
-            DecodedSurfaceLayout::P010 { stride_bytes } => {
-                let p010_layout =
-                    P010Layout::with_byte_strides(width, height, stride_bytes, stride_bytes)?;
-                p010_to_bgra_into(
-                    &self.surface_scratch,
-                    p010_layout,
-                    ColorSpace::Bt709Limited,
-                    bgra_stride,
-                    &mut self.p010_u16_scratch,
-                    &mut bgra,
-                )?;
-            }
-            DecodedSurfaceLayout::Ayuv { stride_bytes } => {
-                let ayuv_layout = AyuvLayout::with_stride(width, height, stride_bytes)?;
-                ayuv_to_bgra_into(
-                    &self.surface_scratch,
-                    ayuv_layout,
-                    ColorSpace::Bt709Limited,
-                    bgra_stride,
-                    &mut bgra,
-                )?;
+        // 直接通过 `vec![0u8; len]` 走 `alloc_zeroed`（大页在 Windows 下由 `VirtualAlloc` 原生零页返回），
+        // 避免 `Vec::with_capacity` 后 `resize(len, 0)` 触发整帧 8~33 MiB 冗余 `memset` 写穿。
+        let mut bgra = vec![0u8; (bgra_stride as usize) * (height as usize)];
+
+        // 零中转快路径：1080p/2K/4K 对齐 NV12 纹理直接一步 SIMD 转为 BGRA，免除整帧 surface_scratch 读写。
+        let direct_converted = if let Ok(dxgi_buf) = buffer.cast::<IMFDXGIBuffer>()
+            && let Some(d3d) = self.d3d11.as_ref()
+        {
+            try_convert_dxgi_nv12_direct_to_bgra(
+                d3d,
+                &mut self.staging,
+                &dxgi_buf,
+                width,
+                height,
+                bgra_stride,
+                &mut bgra,
+            )
+            .unwrap_or(false)
+        } else {
+            false
+        };
+
+        if !direct_converted {
+            let surface_layout =
+                self.extract_surface_from_buffer(&buffer, width, height, coded_h)?;
+            match surface_layout {
+                DecodedSurfaceLayout::Nv12 { stride_bytes } => {
+                    let nv12_layout =
+                        Nv12Layout::with_strides(width, height, stride_bytes, stride_bytes)?;
+                    let y_plane = &self.surface_scratch[..nv12_layout.y_len];
+                    let uv_plane = &self.surface_scratch[nv12_layout.y_len..nv12_layout.total_len];
+                    nv12_planes_to_bgra_into(
+                        y_plane,
+                        uv_plane,
+                        nv12_layout,
+                        ColorSpace::Bt709Limited,
+                        bgra_stride,
+                        &mut bgra,
+                    )?;
+                }
+                DecodedSurfaceLayout::P010 { stride_bytes } => {
+                    let p010_layout =
+                        P010Layout::with_byte_strides(width, height, stride_bytes, stride_bytes)?;
+                    p010_to_bgra_into(
+                        &self.surface_scratch,
+                        p010_layout,
+                        ColorSpace::Bt709Limited,
+                        bgra_stride,
+                        &mut self.p010_u16_scratch,
+                        &mut bgra,
+                    )?;
+                }
+                DecodedSurfaceLayout::Ayuv { stride_bytes } => {
+                    let ayuv_layout = AyuvLayout::with_stride(width, height, stride_bytes)?;
+                    ayuv_to_bgra_into(
+                        &self.surface_scratch,
+                        ayuv_layout,
+                        ColorSpace::Bt709Limited,
+                        bgra_stride,
+                        &mut bgra,
+                    )?;
+                }
             }
         }
 
