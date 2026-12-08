@@ -257,14 +257,17 @@ impl InputBridge {
             && let Some(text) = keystroke.key_char.as_deref()
             && !text.is_empty()
         {
-            return KeyDispatchOutcome::RemoteEvents(vec![ReliableInputEvent::UnicodeText {
+            let mut events = self.drain_synthetic_pinch_modifier();
+            events.push(ReliableInputEvent::UnicodeText {
                 text: text.to_owned(),
-            }]);
+            });
+            return KeyDispatchOutcome::RemoteEvents(events);
         }
 
         let Some(raw_hid) = resolve_key_name_to_hid(&keystroke.key) else {
             return KeyDispatchOutcome::Ignored;
         };
+        let mut events = self.drain_synthetic_pinch_modifier();
         let policy = self.modifier_policy();
         let mapped_hid = policy.remap_hid_usage(raw_hid);
         let scancode = hid_to_wire_scancode(mapped_hid);
@@ -288,12 +291,13 @@ impl InputBridge {
             self.cmd_held_keys.push(normalized_key);
         }
 
-        KeyDispatchOutcome::RemoteEvents(vec![ReliableInputEvent::Key {
+        events.push(ReliableInputEvent::Key {
             scancode,
             hid_usage: Some(mapped_hid),
             state: KeyState::Pressed,
             modifiers: mapped_flags,
-        }])
+        });
+        KeyDispatchOutcome::RemoteEvents(events)
     }
 
     /// 处理按键抬起事件；严格按按下时记录的 `(scancode, hid_usage)` 成对释放，观看模式直接忽略。

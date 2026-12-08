@@ -212,6 +212,7 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
             if let Err(err) = handle_res {
                 debug!(session_id = %ctx.session_id, "控制消息处理被拒绝或失败：{err}");
                 if is_input_msg
+                    && ctx.granted_mode == AccessMode::FullControl
                     && matches!(err, nndesk_application::AppError::PermissionDenied(_))
                     && !ctx.input_uipi_blocked.swap(true, Ordering::AcqRel)
                 {

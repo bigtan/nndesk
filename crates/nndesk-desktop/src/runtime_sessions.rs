@@ -233,6 +233,12 @@ impl DesktopRuntime {
         launch_app: Option<QuickLaunchApp>,
     ) -> Result<Arc<LiveViewerSession>, AppError> {
         let mut ticket = self.directory.parse_connect_target(&req.target_input)?;
+        if let Some(saved_dev) = self.cached_devices().into_iter().find(|d| {
+            req.device_id.is_some_and(|id| d.id == id)
+                || d.endpoint_id == ticket.address.endpoint_id
+        }) {
+            ticket.address.direct_addrs.extend(saved_dev.lan_addresses);
+        }
         let cloud_hint = self
             .account_sync
             .peer_address_hint(ticket.address.endpoint_id.as_str());

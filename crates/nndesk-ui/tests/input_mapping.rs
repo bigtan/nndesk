@@ -513,6 +513,47 @@ fn touchpad_pinch_coexists_with_physical_ctrl_and_clears_on_focus_loss() {
             ..
         }
     ));
+
+    // 4. Windows DirectManipulation 惯性期尚未收到 Ended 时直接敲键（如 w）：
+    //    必须先自动前置释放合成 LCtrl，绝不误触发 Ctrl+W 关闭标签页！
+    let mut bridge4 = InputBridge::new();
+    let _ = bridge4.on_pinch(0.10, TouchPhase::Moved, AccessMode::FullControl, true);
+    assert!(bridge4.is_pinch_zoom_modifier_active());
+    let key_w = Keystroke {
+        modifiers: Modifiers::none(),
+        key: "w".to_owned(),
+        key_char: Some("w".to_owned()),
+    };
+    match bridge4.on_key_down(&key_w, AccessMode::FullControl, true, false) {
+        KeyDispatchOutcome::RemoteEvents(events) => {
+            assert_eq!(events.len(), 2);
+            assert!(matches!(
+                events[0],
+                ReliableInputEvent::Key {
+                    hid_usage: Some(hid::usage::CONTROL_LEFT),
+                    state: KeyState::Released,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                events[1],
+                ReliableInputEvent::Key {
+                    hid_usage: Some(0x1A), // HID 'W'
+                    state: KeyState::Pressed,
+                    ..
+                }
+            ));
+        }
+        other => panic!("期望先释放合成 Ctrl 再发按键 W，实际得到 {other:?}"),
+    }
+    assert!(!bridge4.is_pinch_zoom_modifier_active());
+
+    // 5. TouchPhase::Cancelled 同样必须清理合成 Ctrl
+    let mut bridge5 = InputBridge::new();
+    let _ = bridge5.on_pinch(0.10, TouchPhase::Moved, AccessMode::FullControl, true);
+    let cancelled = bridge5.on_pinch(0.0, TouchPhase::Cancelled, AccessMode::FullControl, true);
+    assert_eq!(cancelled.len(), 1);
+    assert!(!bridge5.is_pinch_zoom_modifier_active());
 }
 
 #[test]

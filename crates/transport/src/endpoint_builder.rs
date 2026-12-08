@@ -10,7 +10,7 @@ use std::{
 
 use iroh::{
     Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher as _,
-    endpoint::{BindOpts, QuicTransportConfig, VarInt, presets},
+    endpoint::{AckFrequencyConfig, BindOpts, QuicTransportConfig, VarInt, presets},
     tls::CaTlsConfig,
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
@@ -397,12 +397,22 @@ pub(crate) fn spawn_bounded_endpoint_close(endpoint: Endpoint) {
     });
 }
 
-/// 构造适配远程桌面四平面并发与高频 Datagram 的 BBRv3 QUIC 传输参数。
+/// 构造适配远程桌面四平面并发与高频 Datagram 的低延迟 BBRv3 QUIC 传输参数：
+/// - `initial_rtt(30ms)` 替代 RFC 默认 `333ms`，加速局域网与常规链路首帧/BBR 探测收敛；
+/// - `AckFrequencyConfig(max_ack_delay = 2ms)` 将对端延迟 ACK 上限从默认 `25ms` 收紧至 `2ms`，
+///   消除局域网低包率与控制交互路径上多余的 25ms QUIC Delayed ACK 惩罚。
 fn build_quic_transport_config() -> QuicTransportConfig {
+    let mut ack_freq = AckFrequencyConfig::default();
+    ack_freq
+        .ack_eliciting_threshold(VarInt::from_u32(1))
+        .max_ack_delay(Some(Duration::from_millis(2)));
+
     let mut builder = QuicTransportConfig::builder()
         .congestion_controller_factory(std::sync::Arc::new(
             noq_proto::congestion::Bbr3Config::default(),
         ))
+        .initial_rtt(Duration::from_millis(30))
+        .ack_frequency_config(Some(ack_freq))
         .receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW_BYTES))
         .send_window(CONNECTION_SEND_WINDOW_BYTES)
         .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW_BYTES))

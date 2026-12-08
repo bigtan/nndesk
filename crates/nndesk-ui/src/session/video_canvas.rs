@@ -935,7 +935,10 @@ fn handle_pinch(
     if !view.can_control_remote() || view.has_blocking_overlay() {
         return;
     }
-    if let Some(coord) = map_window_point(view, event.position)
+    if matches!(
+        event.phase,
+        gpui_kit::TouchPhase::Started | gpui_kit::TouchPhase::Moved
+    ) && let Some(coord) = map_window_point(view, event.position)
         && let Some(allowed) = view
             .input_bridge
             .on_mouse_move(coord, view.snapshot.access_mode)

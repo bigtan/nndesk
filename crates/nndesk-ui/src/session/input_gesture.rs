@@ -136,6 +136,13 @@ impl InputBridge {
         ]
     }
 
+    /// 在用户按下键盘键或鼠标点击前主动结束尚未收到 `Ended` 的合成缩放修饰键（如 Windows DirectManipulation 惯性尾部），
+    /// 彻底杜绝缩放后立刻敲键或点击误触发 `Ctrl+W` / `Ctrl+左键`。
+    pub fn drain_synthetic_pinch_modifier(&mut self) -> Vec<ReliableInputEvent> {
+        self.pinch_accumulator = 0.0;
+        self.release_synthetic_pinch_modifier()
+    }
+
     /// 释放当前活跃的合成缩放修饰键（若存在且未被物理 `Ctrl` 接管），确保手势结束或中途切修饰键时零卡键。
     pub(super) fn release_synthetic_pinch_modifier(&mut self) -> Vec<ReliableInputEvent> {
         let Some(tracked) = self.synthetic_pinch_modifier.take() else {

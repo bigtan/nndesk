@@ -106,6 +106,13 @@ impl RemoteSessionView {
         }
         let coord = map_window_point(self, position);
         let display_id = self.snapshot.active_display_id.unwrap_or(0);
+        if state == KeyState::Pressed
+            && self.snapshot.access_mode == nndesk_domain::AccessMode::FullControl
+        {
+            for pre in self.input_bridge.drain_synthetic_pinch_modifier() {
+                let _ = self.bridge.send_reliable_input(pre);
+            }
+        }
         if let Some(event) = self.input_bridge.on_mouse_button(
             button,
             state,

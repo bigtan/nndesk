@@ -56,6 +56,30 @@ fn enrich_peer_address_always_prioritizes_fresh_mdns_lan_addrs_over_cloud_and_st
         target.relay_url.as_deref(),
         Some("https://relay.example.com/")
     );
+
+    // 场景 2：即使路由器屏蔽 mDNS（mdns_lan 为空），云端/历史地址中混排的私网 LAN 地址也必须排在公网 IP 之前！
+    let mut no_mdns_target = PeerAddress {
+        endpoint_id: sample_endpoint(),
+        direct_addrs: vec!["203.0.113.10:51820".to_owned()],
+        relay_url: None,
+    };
+    let mixed_cloud = PeerAddress {
+        endpoint_id: sample_endpoint(),
+        direct_addrs: vec![
+            "198.51.100.8:51821".to_owned(),
+            "192.168.50.18:51821".to_owned(),
+        ],
+        relay_url: Some("https://relay.example.com/".to_owned()),
+    };
+    enrich_peer_address_with_hints(&mut no_mdns_target, Some(&mixed_cloud), &[]);
+    assert_eq!(
+        no_mdns_target.direct_addrs,
+        vec![
+            "192.168.50.18:51821".to_owned(),
+            "203.0.113.10:51820".to_owned(),
+            "198.51.100.8:51821".to_owned(),
+        ]
+    );
 }
 
 #[test]
