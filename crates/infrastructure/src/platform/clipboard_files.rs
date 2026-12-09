@@ -60,6 +60,12 @@ pub trait ClipboardBackend: Send + Sync {
     fn is_privacy_marked(&self) -> bool {
         false
     }
+
+    /// 探测系统剪贴板是否包含非文本/非图像的自定义格式（如 OLE 虚拟文件 `IDataObject`、`CF_HDROP` 等），
+    /// 用于在 `read_raw()` 返回 `None` 时保留 32 条防回环历史指纹池。
+    fn has_non_empty_non_payload_format(&self) -> bool {
+        false
+    }
 }
 
 /// 专用剪贴板后台单线程内持有的单实例驱动抽象。
@@ -83,6 +89,7 @@ pub struct MemoryClipboardBackend {
     files_slot: Mutex<Vec<PathBuf>>,
     reencode_png_on_write: bool,
     privacy_marked: AtomicBool,
+    non_payload_format: AtomicBool,
 }
 
 impl MemoryClipboardBackend {
@@ -102,6 +109,11 @@ impl MemoryClipboardBackend {
     /// 模拟密码管理器写入带隐私豁免标记（`true`）或普通（`false`）的剪贴板内容。
     pub fn simulate_privacy_marker(&self, marked: bool) {
         self.privacy_marked.store(marked, Ordering::SeqCst);
+    }
+
+    /// 模拟系统剪贴板被非文本/非图像格式占位（如 `OleSetClipboard` 虚拟文件对象），用于测试不误清防回环池。
+    pub fn simulate_non_payload_format(&self, active: bool) {
+        self.non_payload_format.store(active, Ordering::SeqCst);
     }
 
     /// 模拟本地用户在宿主机复制文本或图像。
@@ -171,6 +183,10 @@ impl ClipboardBackend for MemoryClipboardBackend {
 
     fn is_privacy_marked(&self) -> bool {
         self.privacy_marked.load(Ordering::SeqCst)
+    }
+
+    fn has_non_empty_non_payload_format(&self) -> bool {
+        self.non_payload_format.load(Ordering::SeqCst)
     }
 }
 

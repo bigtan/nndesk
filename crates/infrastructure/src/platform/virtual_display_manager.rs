@@ -27,19 +27,13 @@ use crate::{
         virtual_display_state::{
             load_persisted_state, remove_persisted_state, save_persisted_state,
         },
+        virtual_display_topology::validate_virtual_display_spec,
         win_idd_driver::{
             MAX_EXTENDED_VIRTUAL_DISPLAYS, PluggedIddSlot, VirtualDisplayDiagnostic,
             VirtualDisplayMountMode, validate_virtual_slot_quota,
         },
     },
 };
-
-const MIN_VIRTUAL_WIDTH: u32 = 640;
-const MAX_VIRTUAL_WIDTH: u32 = 7680;
-const MIN_VIRTUAL_HEIGHT: u32 = 480;
-const MAX_VIRTUAL_HEIGHT: u32 = 4320;
-const MIN_VIRTUAL_REFRESH_HZ: u16 = 30;
-const MAX_VIRTUAL_REFRESH_HZ: u16 = 240;
 
 #[derive(Default)]
 struct VirtualDisplayState {
@@ -121,31 +115,25 @@ impl SystemVirtualDisplayPort {
         Ok(self.lock_state()?.baseline_snapshot.clone())
     }
 
-    /// 进程冷启动自检入口：自动清理并还原崩溃遗留的虚拟屏槽位，以及同级落盘的物理屏系统 DPI 缩放。
+    /// 进程冷启动自检入口：自动清理并还原崩溃遗留的虚拟屏槽位、物理屏系统 DPI 缩放及活动窗口自适应账本。
     pub fn startup_self_heal(&self) -> Result<(), AppError> {
         let vdd_result = self.restore_all();
-        let dpi_result = self
-            .state_path
-            .as_deref()
-            .and_then(|path| path.parent())
-            .map(|config_root| {
-                crate::platform::win_display_mode::recover_physical_display_dpi_on_startup(
-                    config_root,
-                )
-            })
-            .transpose()
-            .map_err(AppError::from)
-            .and_then(|opt| match opt {
-                Some(report) if !report.is_clean() => {
-                    Err(AppError::from(InfraError::SystemControl {
-                        action: "recover_physical_display_dpi",
-                        reason: report.failures.join("；"),
-                    }))
-                }
-                _ => Ok(()),
-            });
-        vdd_result?;
-        dpi_result
+        if let Some(root) = self.state_path.as_deref().and_then(std::path::Path::parent) {
+            let (dpi, _) =
+                crate::platform::viewport_ledger::recover_host_display_and_viewport_on_startup(
+                    root,
+                    crate::platform::viewport_ledger::OwnerKind::UserWorker,
+                )?;
+            vdd_result?;
+            if !dpi.is_clean() {
+                return Err(AppError::from(InfraError::SystemControl {
+                    action: "recover_physical_display_dpi",
+                    reason: dpi.failures.join("；"),
+                }));
+            }
+            return Ok(());
+        }
+        vdd_result
     }
 
     /// 无物理显示器（无头主机）自动创建 1 块虚拟主屏。
@@ -491,25 +479,4 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
             }))
         }
     }
-}
-
-fn validate_virtual_display_spec(spec: VirtualDisplaySpec) -> Result<(), InfraError> {
-    if !(MIN_VIRTUAL_WIDTH..=MAX_VIRTUAL_WIDTH).contains(&spec.width)
-        || !(MIN_VIRTUAL_HEIGHT..=MAX_VIRTUAL_HEIGHT).contains(&spec.height)
-    {
-        return Err(InfraError::invalid_input(
-            "virtual_display.resolution",
-            format!(
-                "虚拟显示器分辨率 {}x{} 超出支持范围",
-                spec.width, spec.height
-            ),
-        ));
-    }
-    if !(MIN_VIRTUAL_REFRESH_HZ..=MAX_VIRTUAL_REFRESH_HZ).contains(&spec.refresh_hz) {
-        return Err(InfraError::invalid_input(
-            "virtual_display.refresh_hz",
-            format!("虚拟显示器刷新率 {}Hz 超出支持范围", spec.refresh_hz),
-        ));
-    }
-    Ok(())
 }

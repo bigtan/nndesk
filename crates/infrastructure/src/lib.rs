@@ -31,10 +31,13 @@ pub use platform::*;
 #[cfg(feature = "desktop")]
 pub use security::SystemKeyringMasterKeyProvider;
 pub use security::{
-    Argon2Params, EncryptedSecretVault, HybridMasterKeyProvider, LocalSealedKeyFileProvider,
-    MasterKeyProvider, MemoryMasterKeyProvider, NODE_IDENTITY_SEED_KEY, NodeIdentityStore,
-    PassphraseKeyFileProvider, UNATTENDED_PASSWORD_HASH_KEY, UnattendedPasswordStore,
-    VAULT_SCHEMA_VERSION, hash_password_argon2id, seed_fingerprint, verify_password_argon2id,
+    Argon2Params, EncryptedSecretVault, FileAccessOperation, FileSessionTrust, HostFileAccessGuard,
+    HostFileAccessPolicy, HybridMasterKeyProvider, LocalSealedKeyFileProvider,
+    MAX_OFFERED_CLIPBOARD_FILES, MasterKeyProvider, MemoryMasterKeyProvider,
+    NODE_IDENTITY_SEED_KEY, NodeIdentityStore, PassphraseKeyFileProvider,
+    UNATTENDED_PASSWORD_HASH_KEY, UnattendedPasswordStore, VAULT_SCHEMA_VERSION,
+    collect_default_forbidden_roots, hash_password_argon2id, is_path_within_root, seed_fingerprint,
+    verify_password_argon2id,
 };
 pub use storage::{
     CURRENT_DEVICE_DB_SCHEMA_VERSION, SettingsRecoveryState, SqliteDeviceRepository,

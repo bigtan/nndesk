@@ -40,7 +40,7 @@ pub use crate::platform::{
     clipboard_privacy::{
         CLIPBOARD_PRIVACY_MARKER_FORMATS, PRE_PASTE_SYNC_BUDGET, clipboard_changed_since,
         contains_privacy_marker, is_privacy_marker_format, system_clipboard_change_sequence,
-        system_clipboard_privacy_marked,
+        system_clipboard_has_any_format, system_clipboard_privacy_marked,
     },
     clipboard_suppressor::{
         CLIPBOARD_FINGERPRINT_HISTORY_TTL, CLIPBOARD_FINGERPRINT_POOL_CAPACITY,
@@ -240,6 +240,10 @@ impl ClipboardBackend for ArboardClipboardBackend {
     fn is_privacy_marked(&self) -> bool {
         self.worker.probe_privacy_marked()
     }
+
+    fn has_non_empty_non_payload_format(&self) -> bool {
+        system_clipboard_has_any_format()
+    }
 }
 
 /// 带多指纹环形池、隐私豁免、OS 序列号快路径、大图压缩与文件列表同步支持的 `ClipboardPort` 实现。
@@ -268,6 +272,24 @@ impl SystemClipboardPort {
     /// 返回底层操作系统剪贴板单调变更序列号（非阻塞、零分配），供各会话独立维护游标。
     pub fn change_sequence(&self) -> Option<u64> {
         self.backend.change_sequence()
+    }
+
+    /// 只读、无副作用地窥探底层系统剪贴板当前变更序列号（不修改 `last_polled_seq` 也不触碰防回环锁），
+    /// 供 UI 线程在不与后台剪贴板轮询泵竞争游标的前提下判断剪贴板是否变化。
+    pub fn peek_change_sequence(&self) -> Option<u64> {
+        self.backend.change_sequence()
+    }
+
+    /// 只读查询后台轮询泵最近一次记录的系统剪贴板变更序列号（无写副作用）。
+    pub fn peek_last_polled_sequence(&self) -> Option<u64> {
+        self.last_polled_seq.lock().ok().and_then(|last| *last)
+    }
+
+    /// 登记外部非文本剪贴板写入（如 `OleSetClipboard` 挂载虚拟文件对象）：
+    /// 仅推进 `last_polled_seq` 吸收本次序号递增，**绝不清空容量 32 的防回环历史指纹池**。
+    pub fn note_external_clipboard_write(&self, seq: Option<u64>) {
+        let effective = seq.or_else(|| self.backend.change_sequence());
+        self.mark_polled(effective);
     }
 
     /// 非阻塞快检：自 `last_seen` 以来系统剪贴板是否变化；平台不支持序列号时返回 `None`。
@@ -385,7 +407,11 @@ impl SystemClipboardPort {
         }
         let now = Instant::now();
         let Some(raw_payload) = self.backend.read_raw()? else {
-            state.on_empty_read(now);
+            if self.backend.has_non_empty_non_payload_format() {
+                state.on_non_payload_format();
+            } else {
+                state.on_empty_read(now);
+            }
             self.mark_polled(seq_before);
             return Ok(None);
         };

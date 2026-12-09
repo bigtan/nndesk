@@ -421,3 +421,34 @@ pub fn plan_primary_detach_promotion(
 
     Some((promote.device_name.clone(), other_shifts))
 }
+
+const MIN_VIRTUAL_WIDTH: u32 = 640;
+const MAX_VIRTUAL_WIDTH: u32 = 7680;
+const MIN_VIRTUAL_HEIGHT: u32 = 480;
+const MAX_VIRTUAL_HEIGHT: u32 = 4320;
+const MIN_VIRTUAL_REFRESH_HZ: u16 = 30;
+const MAX_VIRTUAL_REFRESH_HZ: u16 = 240;
+
+/// 校验虚拟显示器请求规格的分辨率与刷新率范围，防非法参数透传至驱动层。
+pub(crate) fn validate_virtual_display_spec(
+    spec: nndesk_application::ports::media::VirtualDisplaySpec,
+) -> Result<(), crate::error::InfraError> {
+    if !(MIN_VIRTUAL_WIDTH..=MAX_VIRTUAL_WIDTH).contains(&spec.width)
+        || !(MIN_VIRTUAL_HEIGHT..=MAX_VIRTUAL_HEIGHT).contains(&spec.height)
+    {
+        return Err(crate::error::InfraError::invalid_input(
+            "virtual_display.resolution",
+            format!(
+                "虚拟显示器分辨率 {}x{} 超出支持范围",
+                spec.width, spec.height
+            ),
+        ));
+    }
+    if !(MIN_VIRTUAL_REFRESH_HZ..=MAX_VIRTUAL_REFRESH_HZ).contains(&spec.refresh_hz) {
+        return Err(crate::error::InfraError::invalid_input(
+            "virtual_display.refresh_hz",
+            format!("虚拟显示器刷新率 {}Hz 超出支持范围", spec.refresh_hz),
+        ));
+    }
+    Ok(())
+}

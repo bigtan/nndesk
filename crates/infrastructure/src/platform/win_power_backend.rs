@@ -3,10 +3,46 @@
 //! @author kongweiguang
 
 use nndesk_application::ports::system::HostPlatformCapabilities;
-#[cfg(windows)]
 use nndesk_domain::PrivacyScreenMode;
 
-use crate::{error::InfraError, platform::win_power::SystemControlBackend};
+use crate::error::InfraError;
+
+/// 操作系统电源与安全控制底层后端抽象，生产使用 `WindowsSystemControlBackend`，测试注入零副作用桩。
+pub trait SystemControlBackend: Send + Sync {
+    /// 锁定当前交互式用户桌面（Win32 `LockWorkStation`）。
+    fn lock_screen(&self) -> Result<(), InfraError>;
+
+    /// 注销当前用户会话（Win32 `ExitWindowsEx(EWX_LOGOFF)`）。
+    fn sign_out(&self) -> Result<(), InfraError>;
+
+    /// 模拟安全注意序列 Ctrl+Alt+Del。
+    fn send_ctrl_alt_del(&self) -> Result<(), InfraError>;
+
+    /// 重启宿主机。
+    fn restart(&self) -> Result<(), InfraError>;
+
+    /// 关闭宿主机。
+    fn shutdown(&self) -> Result<(), InfraError>;
+
+    /// 锁定或解除锁定本机物理键鼠输入（Win32 `BlockInput`）。
+    fn set_remote_input_locked(&self, locked: bool) -> Result<(), InfraError>;
+
+    /// 开启或关闭隐私防窥黑屏。
+    fn set_privacy_screen(&self, enabled: bool) -> Result<(), InfraError>;
+
+    /// 精细切换被控端防窥模式（`Off` / `BlackoutCurtain` / `MonitorPowerOff`）。
+    fn set_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), InfraError> {
+        self.set_privacy_screen(mode != PrivacyScreenMode::Off)
+    }
+
+    /// 开启或关闭宿主机默认音频输出设备的系统级静音，并返回变更前的原始静音状态。
+    fn set_host_audio_muted(&self, _muted: bool) -> Result<bool, InfraError> {
+        Err(InfraError::Unsupported {
+            feature: "host_audio_mute",
+            reason: "当前系统控制后端未实现宿主机扬声器静音控制".to_owned(),
+        })
+    }
+}
 
 /// 构造 Windows 宿主机真实平台能力声明。
 pub fn windows_host_capabilities(

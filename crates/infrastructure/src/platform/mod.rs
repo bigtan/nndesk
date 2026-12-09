@@ -136,8 +136,8 @@ pub use clipboard::{
     encode_file_uri_list, encode_rgba_to_png, encode_rgba_to_png_fitting_budget,
     is_privacy_marker_format, normalize_clipboard_line_endings, normalize_clipboard_payload,
     perceptual_image_hash, read_system_clipboard_files, split_clipboard_image_chunks,
-    system_clipboard_change_sequence, system_clipboard_privacy_marked,
-    write_system_clipboard_files,
+    system_clipboard_change_sequence, system_clipboard_has_any_format,
+    system_clipboard_privacy_marked, write_system_clipboard_files,
 };
 #[cfg(feature = "desktop")]
 pub use linux_power::{
@@ -196,9 +196,12 @@ pub use viewport_ledger::{
     LedgerConfig, LedgerFile, LedgerOwner, MACOS_DRIFT_THRESHOLD, MAX_DISCONNECT_GRACE_MS,
     OwnerKind, PlacedWindowRecord, RecoveryReport, RestoreOutcome, RestoreReport,
     SWITCH_RESTORE_DEBOUNCE_MS, StartOutcome, UnsupportedWindowFitBackend,
-    VIEWPORT_LEDGER_FILENAME, ViewportLedger, WINDOWS_DRIFT_THRESHOLD, WindowFitBackend,
-    WindowRect, WindowState, ZOOM_STEP_MAX, ZOOM_STEP_MIN, compute_mobile_target_rect,
-    create_window_fit_backend, exceeds_drift, viewport_ledger_path,
+    VIEWPORT_LEDGER_FILENAME, VIEWPORT_POLL_INTERVAL, ViewportLedger, WINDOWS_DRIFT_THRESHOLD,
+    WindowFitBackend, WindowRect, WindowState, ZOOM_STEP_MAX, ZOOM_STEP_MIN,
+    compute_mobile_target_rect, create_window_fit_backend, exceeds_drift,
+    recover_host_display_and_viewport_on_startup, recover_viewport_ledger_on_startup,
+    resolve_shared_viewport_ledger_path, resolve_shared_viewport_ledger_path_with_inputs,
+    viewport_ledger_path,
 };
 #[cfg(feature = "desktop")]
 pub use virtual_display::{
@@ -341,9 +344,11 @@ pub use win_session::{
 };
 #[cfg(feature = "desktop")]
 pub use win_virtual_file_drop::{
-    VirtualFileClipboardSession, VirtualFileDragOutcome, begin_virtual_file_drag_out,
+    DragOutCompleteCallback, VirtualFileClipboardSession, VirtualFileDragHandle,
+    VirtualFileDragOutcome, begin_virtual_file_drag_out, current_os_thread_id,
     encode_file_descriptor_utf16, map_virtual_file_error_to_hresult_code,
-    place_virtual_files_on_clipboard, unix_secs_to_win32_filetime,
+    place_virtual_files_on_clipboard, spawn_virtual_file_drag_out,
+    spawn_virtual_file_drag_with_runner, unix_secs_to_win32_filetime,
 };
 #[cfg(all(feature = "desktop", windows))]
 pub use win_virtual_file_drop::{create_virtual_file_data_object, create_virtual_file_stream};

@@ -98,6 +98,23 @@ pub fn system_clipboard_privacy_marked() -> bool {
     }
 }
 
+/// 探测当前系统剪贴板是否包含任意格式数据（用于区分「真正空剪贴板」与「虚拟文件/自定义格式占位」，
+/// 避免 `OleSetClipboard` 等非文本写入在读取文本/图片返回 `None` 时误清空 32 条防回环历史指纹池）。
+pub fn system_clipboard_has_any_format() -> bool {
+    #[cfg(windows)]
+    {
+        win_probe::has_any_format()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac_probe::has_any_format()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
 #[cfg(windows)]
 mod win_probe {
     use std::sync::OnceLock;
@@ -106,6 +123,7 @@ mod win_probe {
     unsafe extern "system" {
         fn RegisterClipboardFormatW(name: *const u16) -> u32;
         fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn CountClipboardFormats() -> i32;
     }
 
     /// 惰性注册两枚 Windows 隐私标记格式并缓存其格式 ID（注册是幂等的系统全局原子表操作）。
@@ -133,6 +151,12 @@ mod win_probe {
             // SAFETY: 纯查询 API，参数为已注册格式 ID，不持有任何剪贴板锁。
             unsafe { IsClipboardFormatAvailable(id) != 0 }
         })
+    }
+
+    /// 非阻塞查询当前系统剪贴板包含的格式总数是否大于 0（无需 `OpenClipboard`）。
+    pub(super) fn has_any_format() -> bool {
+        // SAFETY: `CountClipboardFormats` 无参数、只读查询系统剪贴板格式数量。
+        unsafe { CountClipboardFormats() > 0 }
     }
 }
 
@@ -234,6 +258,24 @@ mod mac_probe {
                     }
                 }
                 false
+            }
+        })
+    }
+
+    /// 检查 `[NSPasteboard generalPasteboard].types.count > 0`，区分空剪贴板与非图文自定义格式占位。
+    pub(super) fn has_any_format() -> bool {
+        with_pool(|| {
+            let Some(pb) = general_pasteboard() else {
+                return false;
+            };
+            // SAFETY: `types` 返回 NSArray<NSString*>，仅查询其 `count`，指针生命周期受 autorelease pool 约束。
+            unsafe {
+                let send_obj =
+                    std::mem::transmute::<*const (), MsgObjFn>(objc_msgSend as *const ());
+                let send_count =
+                    std::mem::transmute::<*const (), MsgUsizeFn>(objc_msgSend as *const ());
+                let types = send_obj(pb, sel_registerName(c"types".as_ptr()));
+                !types.is_null() && send_count(types, sel_registerName(c"count".as_ptr())) > 0
             }
         })
     }

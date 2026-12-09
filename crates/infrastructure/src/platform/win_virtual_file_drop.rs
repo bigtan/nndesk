@@ -17,6 +17,7 @@ mod com_box;
 mod ole_data_object;
 #[cfg(windows)]
 mod ole_stream;
+mod sta_drag;
 
 use std::{
     marker::PhantomData,
@@ -27,6 +28,10 @@ use std::{
 pub use ole_data_object::create_virtual_file_data_object;
 #[cfg(windows)]
 pub use ole_stream::create_virtual_file_stream;
+pub use sta_drag::{
+    DragOutCompleteCallback, VirtualFileDragHandle, current_os_thread_id,
+    spawn_virtual_file_drag_out, spawn_virtual_file_drag_with_runner,
+};
 
 use crate::{
     error::InfraError,
@@ -153,11 +158,26 @@ pub struct VirtualFileClipboardSession {
     #[cfg(windows)]
     cleared: bool,
     #[cfg(windows)]
+    sequence_after_place: Option<u64>,
+    #[cfg(windows)]
     _sta_guard: win_sta::OleStaGuard,
     _not_send: PhantomData<*const ()>,
 }
 
 impl VirtualFileClipboardSession {
+    /// 返回 `OleSetClipboard` 成功后立即观测到的系统剪贴板变更序号，
+    /// 供调用方传给 `SystemClipboardPort::note_external_clipboard_write` 避免轮询泵误清空防回环池。
+    pub fn clipboard_sequence_after_place(&self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            self.sequence_after_place
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// 判断当前虚拟文件对象是否仍为系统 OLE 剪贴板的活动所有者。
     pub fn is_current(&self) -> bool {
         #[cfg(windows)]
@@ -239,9 +259,12 @@ pub fn place_virtual_files_on_clipboard(
             }
         })?;
 
+        let sequence_after_place =
+            crate::platform::clipboard_privacy::system_clipboard_change_sequence();
         Ok(VirtualFileClipboardSession {
             data_object,
             cleared: false,
+            sequence_after_place,
             _sta_guard: sta_guard,
             _not_send: PhantomData,
         })

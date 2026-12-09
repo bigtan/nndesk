@@ -12,6 +12,7 @@
 //! @author kongweiguang
 
 mod backend;
+mod controller_loop;
 mod fit;
 mod lifecycle;
 mod model;
@@ -35,8 +36,10 @@ pub use model::{
     WINDOWS_DRIFT_THRESHOLD, WindowRect, WindowState, ZOOM_STEP_MAX, ZOOM_STEP_MIN, exceeds_drift,
 };
 pub use port_bridge::{
-    HostViewportFitController, VIEWPORT_LEDGER_FILENAME, compute_mobile_target_rect,
-    viewport_ledger_path,
+    HostViewportFitController, VIEWPORT_LEDGER_FILENAME, VIEWPORT_POLL_INTERVAL,
+    compute_mobile_target_rect, recover_host_display_and_viewport_on_startup,
+    recover_viewport_ledger_on_startup, resolve_shared_viewport_ledger_path,
+    resolve_shared_viewport_ledger_path_with_inputs, viewport_ledger_path,
 };
 pub use restore::RestoreOutcome;
 pub use schedule::{DisconnectOutcome, RestoreReport};
@@ -111,6 +114,11 @@ impl ViewportLedger {
     /// 账本中是否没有任何待还原记录。
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
+    }
+
+    /// 是否正处于断网 15s 宽限期等待重连状态。
+    pub fn is_in_disconnect_grace(&self) -> bool {
+        self.grace_deadline_ms.is_some()
     }
 
     /// 最近一个到期时间（防抖或宽限），供上层决定下一次 `poll` 的唤醒时刻。

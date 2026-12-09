@@ -288,6 +288,12 @@ impl ClipboardLoopSuppressor {
         self.last_observed_local = None;
     }
 
+    /// 处理非文本/非图像自定义格式（如 `OleSetClipboard` 挂载虚拟文件或 Excel/图形应用私有格式）：
+    /// 仅清除本地上次观测值，**严格保留容量 32 的远端防回环历史指纹池与当前抑制态**，防止虚拟文件粘贴破坏防回环。
+    pub fn on_non_payload_format(&mut self) {
+        self.last_observed_local = None;
+    }
+
     /// 评估一次读取到的单枚规范指纹（兼容旧接口）。
     pub fn evaluate_read(
         &mut self,

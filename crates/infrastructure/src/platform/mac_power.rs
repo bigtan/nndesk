@@ -17,6 +17,8 @@ mod mute;
 mod native;
 mod sleep;
 
+use std::sync::Arc;
+
 use nndesk_application::{
     AppCatalogEntryV2, AppError, MobileViewportFitOutcome, MobileViewportFitParams,
     ports::system::{
@@ -64,13 +66,27 @@ pub fn mac_host_capabilities(missing_permissions: Vec<String>) -> HostPlatformCa
 pub struct MacPowerControl {
     permission_checker: MacPermissionChecker,
     mute: mute::MacHostMute,
-    viewport_fit: HostViewportFitController,
+    viewport_fit: Arc<HostViewportFitController>,
 }
 
 impl MacPowerControl {
     /// 构造默认 macOS 电源与系统控制适配器。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 绑定显式构造的活动窗口自适应控制器（对齐 `SystemControlAdapter::with_viewport_fit_controller`）。
+    pub fn with_viewport_fit_controller(
+        mut self,
+        controller: Arc<HostViewportFitController>,
+    ) -> Self {
+        self.viewport_fit = controller;
+        self
+    }
+
+    /// 返回内部活动窗口自适应控制器引用，供上层连接断网宽限、重连恢复与冷启动自愈。
+    pub fn viewport_fit_controller(&self) -> &Arc<HostViewportFitController> {
+        &self.viewport_fit
     }
 }
 
