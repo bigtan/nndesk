@@ -5,6 +5,7 @@
 pub mod device;
 pub mod diagnostics;
 pub mod diagnostics_eval;
+pub mod diagnostics_local;
 pub mod diagnostics_rules;
 pub mod error;
 pub mod pinyin;
@@ -27,6 +28,9 @@ pub use diagnostics::{
 pub use diagnostics_eval::{
     DiagHealthLevel, LinkDiagnosis, LinkQualityVerdict, LinkRootCause, diagnose_link,
     evaluate_link_quality, ipv6_status_note,
+};
+pub use diagnostics_local::{
+    LocalEnvDiagnosis, LocalEnvStatus, build_local_ai_troubleshoot_prompt, diagnose_local_env,
 };
 pub use diagnostics_rules::{
     AiPromptRole, DOMESTIC_STUN_HOSTS, NNDESK_DIRECT_PROCESS_NAMES, ProxyDirectTargets,

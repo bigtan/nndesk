@@ -7,6 +7,21 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::{
+    diagnostics_eval::{
+        DiagHealthLevel, LinkDiagnosis, LinkQualityVerdict, LinkRootCause, diagnose_link,
+        evaluate_link_quality, ipv6_status_note,
+    },
+    diagnostics_local::{
+        LocalEnvDiagnosis, LocalEnvStatus, build_local_ai_troubleshoot_prompt, diagnose_local_env,
+    },
+    diagnostics_rules::{
+        AiPromptRole, DOMESTIC_STUN_HOSTS, NNDESK_DIRECT_PROCESS_NAMES, ProxyDirectTargets,
+        ProxyRuleFlavor, build_ai_troubleshoot_prompt, build_fake_ip_filter,
+        build_proxy_direct_rules, collect_direct_targets,
+    },
+};
+
 /// 单端 NAT 拓扑类型（由传输层多 STUN 异源映射对比判定）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum NatTopologyKind {
@@ -29,6 +44,15 @@ impl NatTopologyKind {
             Self::Symmetric => "对称 NAT4（难直连）",
             Self::UdpBlocked => "UDP 被封禁",
             Self::Unknown => "未知",
+        }
+    }
+
+    /// 面向单机预检的精细中文标签：按 `probed` 诚实区分「待检测」与「未检出（离线或 DNS 受限）」。
+    pub fn local_label_zh(self, probed: bool) -> &'static str {
+        match (self, probed) {
+            (Self::Unknown, false) => "待检测",
+            (Self::Unknown, true) => "未检出（离线或 DNS 受限）",
+            _ => self.label_zh(),
         }
     }
 }

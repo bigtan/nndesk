@@ -344,6 +344,6 @@ fn json_string_array(items: &[String]) -> String {
 }
 
 /// 布尔值转中文“有/无”。
-fn yes_no(value: bool) -> &'static str {
+pub(crate) fn yes_no(value: bool) -> &'static str {
     if value { "有" } else { "无" }
 }

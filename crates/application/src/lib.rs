@@ -23,13 +23,15 @@ pub use host::{
 };
 pub use nndesk_domain::{
     AiPromptRole, AudioDeviceBrief, DOMESTIC_STUN_HOSTS, DiagHealthLevel, LinkDiagReport,
-    LinkDiagnosis, LinkPathMode, LinkQualityVerdict, LinkRootCause, MAX_EXTEND_VIRTUAL_DISPLAYS,
-    MAX_PERSISTENT_TERMINAL_SESSIONS, MAX_STREAM_BITRATE_KBPS, MAX_TOTAL_DISPLAYS,
-    NNDESK_DIRECT_PROCESS_NAMES, NatTopologyKind, PeerNetEnvSnapshot, ProxyDirectTargets,
-    ProxyRuleFlavor, RttStats, TerminalSessionInfo, VirtualDisplayMode,
-    build_ai_troubleshoot_prompt, build_fake_ip_filter, build_proxy_direct_rules, char_pinyin,
-    collect_direct_targets, compute_rtt_stats, diagnose_link, evaluate_link_quality,
-    ipv6_status_note, matches_app_query, throughput_mbps, to_pinyin_full, to_pinyin_initials,
+    LinkDiagnosis, LinkPathMode, LinkQualityVerdict, LinkRootCause, LocalEnvDiagnosis,
+    LocalEnvStatus, MAX_EXTEND_VIRTUAL_DISPLAYS, MAX_PERSISTENT_TERMINAL_SESSIONS,
+    MAX_STREAM_BITRATE_KBPS, MAX_TOTAL_DISPLAYS, NNDESK_DIRECT_PROCESS_NAMES, NatTopologyKind,
+    PeerNetEnvSnapshot, ProxyDirectTargets, ProxyRuleFlavor, RttStats, TerminalSessionInfo,
+    VirtualDisplayMode, build_ai_troubleshoot_prompt, build_fake_ip_filter,
+    build_local_ai_troubleshoot_prompt, build_proxy_direct_rules, char_pinyin,
+    collect_direct_targets, compute_rtt_stats, diagnose_link, diagnose_local_env,
+    evaluate_link_quality, ipv6_status_note, matches_app_query, throughput_mbps, to_pinyin_full,
+    to_pinyin_initials,
 };
 pub use nndesk_protocol::{
     AppCatalogEntryV2, AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload,

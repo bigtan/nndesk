@@ -4,10 +4,11 @@
 
 use nndesk_domain::{
     AiPromptRole, DOMESTIC_STUN_HOSTS, DiagHealthLevel, LinkDiagReport, LinkPathMode,
-    LinkQualityVerdict, LinkRootCause, NNDESK_DIRECT_PROCESS_NAMES, NatTopologyKind,
-    PeerNetEnvSnapshot, ProxyRuleFlavor, TelemetrySnapshot, build_ai_troubleshoot_prompt,
-    build_fake_ip_filter, build_proxy_direct_rules, collect_direct_targets, compute_rtt_stats,
-    diagnose_link, evaluate_link_quality, throughput_mbps,
+    LinkQualityVerdict, LinkRootCause, LocalEnvStatus, NNDESK_DIRECT_PROCESS_NAMES,
+    NatTopologyKind, PeerNetEnvSnapshot, ProxyRuleFlavor, TelemetrySnapshot,
+    build_ai_troubleshoot_prompt, build_fake_ip_filter, build_local_ai_troubleshoot_prompt,
+    build_proxy_direct_rules, collect_direct_targets, compute_rtt_stats, diagnose_link,
+    diagnose_local_env, evaluate_link_quality, throughput_mbps,
 };
 
 fn base_relay_report() -> LinkDiagReport {
@@ -231,4 +232,97 @@ fn telemetry_snapshot_new_fields_default_cleanly() {
     assert_eq!(snap.jitter_ms, 0);
     assert_eq!(snap.host_hw_encode, None);
     assert_eq!(snap.capture_backend, None);
+}
+
+#[test]
+fn single_host_local_env_diagnosis_and_ai_prompt_eliminate_fake_remote_alarms() {
+    // 1. 冷启动尚未执行公网 STUN 探测（probed = false）：必须为中性 `Unprobed`（「待检测」），严禁伪造绿点成功或红点 UDP 封禁
+    let cold_env = PeerNetEnvSnapshot::default();
+    assert_eq!(cold_env.nat_kind.local_label_zh(false), "待检测");
+    assert_eq!(
+        cold_env.nat_kind.local_label_zh(true),
+        "未检出（离线或 DNS 受限）"
+    );
+    let cold_diag = diagnose_local_env(&cold_env, false);
+    assert_eq!(cold_diag.status, LocalEnvStatus::Unprobed);
+    assert!(cold_diag.is_unprobed());
+    assert_eq!(cold_diag.badge, "待检测");
+    assert!(!cold_diag.headline.contains("网络环境良好"));
+    assert!(!cold_diag.headline.contains("封禁"));
+
+    // 2. 尚未跑 STUN 但静态网卡已检出本机 TUN：立即可靠提示 `LocalTunHijack` + `Agent` 角色
+    let tun_env = PeerNetEnvSnapshot {
+        tun_interface: Some("Mihomo".to_owned()),
+        ..PeerNetEnvSnapshot::default()
+    };
+    let tun_diag = diagnose_local_env(&tun_env, false);
+    assert_eq!(tun_diag.status, LocalEnvStatus::Advisory);
+    assert_eq!(tun_diag.cause, LinkRootCause::LocalTunHijack);
+    assert_eq!(tun_diag.level, DiagHealthLevel::Warning);
+    assert_eq!(tun_diag.preferred_ai_role, AiPromptRole::Agent);
+
+    // 3. 已探测但离线/DNS 超时/Fake-IP（probed = true, Unknown）：返回 `ProbeUnavailable`（Warning），绝不误报 UDP 封禁
+    let offline_diag = diagnose_local_env(&cold_env, true);
+    assert_eq!(offline_diag.status, LocalEnvStatus::ProbeUnavailable);
+    assert_eq!(offline_diag.level, DiagHealthLevel::Warning);
+    assert!(!offline_diag.headline.contains("封禁"));
+
+    // 4. 真实确认 `UdpBlocked`：等级为 `Warning`（仍可走加密中继），不升刺眼红点 `Critical`
+    let udp_blocked_env = PeerNetEnvSnapshot {
+        nat_kind: NatTopologyKind::UdpBlocked,
+        ..PeerNetEnvSnapshot::default()
+    };
+    let udp_diag = diagnose_local_env(&udp_blocked_env, true);
+    assert_eq!(udp_diag.status, LocalEnvStatus::Advisory);
+    assert_eq!(udp_diag.cause, LinkRootCause::UdpBlocked);
+    assert_eq!(udp_diag.level, DiagHealthLevel::Warning);
+
+    // 5. 对称 NAT4：无 IPv6 时 `Warning`，有公网 IPv6 时 `Ready` (`Good`)
+    let sym_v4_only = PeerNetEnvSnapshot {
+        nat_kind: NatTopologyKind::Symmetric,
+        has_global_ipv6: false,
+        ..PeerNetEnvSnapshot::default()
+    };
+    assert_eq!(
+        diagnose_local_env(&sym_v4_only, true).level,
+        DiagHealthLevel::Warning
+    );
+    let sym_with_v6 = PeerNetEnvSnapshot {
+        has_global_ipv6: true,
+        ..sym_v4_only
+    };
+    let sym_v6_diag = diagnose_local_env(&sym_with_v6, true);
+    assert_eq!(sym_v6_diag.status, LocalEnvStatus::Ready);
+    assert_eq!(sym_v6_diag.level, DiagHealthLevel::Good);
+
+    // 6. 健康 Cone NAT（无论有/无 IPv6）+ 单机 AI 提示词：严禁出现“运营商大内网 / 被控端缺少公网 IPv6 / 防火墙拦截”假结论
+    for has_v6 in [false, true] {
+        let cone_env = PeerNetEnvSnapshot {
+            nat_kind: NatTopologyKind::Cone,
+            has_global_ipv6: has_v6,
+            proxy_detected: true,
+            ..PeerNetEnvSnapshot::default()
+        };
+        let cone_diag = diagnose_local_env(&cone_env, true);
+        assert_eq!(cone_diag.status, LocalEnvStatus::Ready);
+        assert_eq!(cone_diag.level, DiagHealthLevel::Good);
+        assert_eq!(cone_diag.preferred_ai_role, AiPromptRole::Agent);
+
+        let endpoints = vec!["https://desk.nndesk.example:8443".to_owned()];
+        for role in [AiPromptRole::Agent, AiPromptRole::Chat] {
+            let prompt = build_local_ai_troubleshoot_prompt(
+                role,
+                &cone_env,
+                &cone_diag,
+                &endpoints,
+                "Windows 11",
+            );
+            assert!(prompt.contains(&cone_diag.headline));
+            assert!(prompt.contains("尚未连接远端被控设备"));
+            assert!(!prompt.contains("【对端网络】"));
+            assert!(!prompt.contains("被控端缺少公网 IPv6"));
+            assert!(!prompt.contains("双方都有公网 IPv6"));
+            assert!(!prompt.contains("运营商大内网"));
+        }
+    }
 }
