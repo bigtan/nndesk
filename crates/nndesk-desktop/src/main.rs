@@ -12,9 +12,19 @@
 fn main() {
     nndesk_infrastructure::enable_per_monitor_dpi_awareness();
 
-    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
-        println!("nnDesk {}", env!("CARGO_PKG_VERSION"));
-        return;
+    match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => {
+            println!("nnDesk {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "nnDesk {} - 跨平台低延迟点对点远程桌面客户端与被控端\n\n用法:\n  nnDesk [选项]\n\n选项:\n  -V, --version    输出版本号并退出\n  -h, --help       输出帮助说明并退出",
+                env!("CARGO_PKG_VERSION")
+            );
+            return;
+        }
+        _ => {}
     }
     nndesk_desktop::run();
 }

@@ -268,48 +268,61 @@ impl MacVtEncoder {
         Ok(())
     }
 
-    /// 以强制硬件加速规格创建 `VTCompressionSession`。
+    /// 优先以强制硬件加速（`RequireHW`）创建 `VTCompressionSession`，不支持强制模式时回落至 `EnableHW` 与探测 Path B 契约对齐。
     fn create_raw_session(
         &mut self,
         codec_type: u32,
         low_latency: bool,
     ) -> Result<VtCompressionSessionGuard, AppError> {
-        let mut spec = CfDictBuilder::new(3)?;
-        // SAFETY: 只读系统静态字符串常量。
-        unsafe {
-            spec.set_bool(K_VT_ENC_SPEC_ENABLE_HW, true);
-            spec.set_bool(K_VT_ENC_SPEC_REQUIRE_HW, true);
-            if low_latency {
-                spec.set_bool(K_VT_ENC_SPEC_ENABLE_LOW_LATENCY, true);
+        let mut last_status: OsStatus = 0;
+        for require_hw in [true, false] {
+            let mut spec = CfDictBuilder::new(3)?;
+            // SAFETY: 只读系统静态字符串常量。
+            unsafe {
+                spec.set_bool(K_VT_ENC_SPEC_ENABLE_HW, true);
+                if require_hw {
+                    spec.set_bool(K_VT_ENC_SPEC_REQUIRE_HW, true);
+                }
+                if low_latency {
+                    spec.set_bool(K_VT_ENC_SPEC_ENABLE_LOW_LATENCY, true);
+                }
             }
-        }
 
-        let refcon = (&raw mut *self.callback_state).cast::<c_void>();
-        let mut raw_session: VtCompressionSessionRef = ptr::null_mut();
-        // SAFETY: `refcon` 指向 `self.callback_state` 堆稳定地址，且会在 `session` 失效后才释放。
-        let status = unsafe {
-            vt_compression_session_create(
-                K_CF_ALLOCATOR_DEFAULT,
-                self.config.width as i32,
-                self.config.height as i32,
-                codec_type,
-                spec.as_dict(),
-                ptr::null(),
-                ptr::null(),
-                Some(vt_encode_output_callback),
-                refcon,
-                &mut raw_session,
-            )
-        };
-        if status != 0 || raw_session.is_null() {
-            return Err(AppError::Media(format!(
-                "VTCompressionSessionCreate 失败（low_latency={low_latency}）：OSStatus={status}"
-            )));
+            let refcon = (&raw mut *self.callback_state).cast::<c_void>();
+            let mut raw_session: VtCompressionSessionRef = ptr::null_mut();
+            // SAFETY: `refcon` 指向 `self.callback_state` 堆稳定地址，且会在 `session` 失效后才释放。
+            let status = unsafe {
+                vt_compression_session_create(
+                    K_CF_ALLOCATOR_DEFAULT,
+                    self.config.width as i32,
+                    self.config.height as i32,
+                    codec_type,
+                    spec.as_dict(),
+                    ptr::null(),
+                    ptr::null(),
+                    Some(vt_encode_output_callback),
+                    refcon,
+                    &mut raw_session,
+                )
+            };
+            if status == 0 && !raw_session.is_null() {
+                if !require_hw {
+                    warn!(
+                        codec = ?self.codec,
+                        low_latency,
+                        "VideoToolbox 强制硬件规格不可用，已按 EnableHW 策略降级创建编码会话"
+                    );
+                }
+                return Ok(VtCompressionSessionGuard {
+                    raw: raw_session,
+                    skip_complete_on_drop: false,
+                });
+            }
+            last_status = status;
         }
-        Ok(VtCompressionSessionGuard {
-            raw: raw_session,
-            skip_complete_on_drop: false,
-        })
+        Err(AppError::Media(format!(
+            "VTCompressionSessionCreate 失败（low_latency={low_latency}）：OSStatus={last_status}"
+        )))
     }
 
     /// 配置实时、零 B 帧、H.264 禁 LTR、ProfileLevel、码率与 VUI 色彩属性。
@@ -615,6 +628,22 @@ impl VideoEncoder for MacVtEncoder {
                 .error_detail
                 .clone()
                 .unwrap_or_else(|| "未知 VideoToolbox 编码回调错误".to_owned());
+            let should_recreate = detail.contains("-12903");
+            if should_recreate {
+                guard.seq_gate.on_timeout();
+                guard.need_idr = true;
+            }
+            drop(guard);
+            if should_recreate {
+                if let Some(session) = self.session.as_mut() {
+                    session.skip_complete_on_drop = true;
+                }
+                self.session = None;
+                self.force_next_keyframe = true;
+                warn!(
+                    "VideoToolbox 异步编码回调命中 kVTInvalidSessionErr (-12903)，已销毁失效会话待下一帧重建"
+                );
+            }
             return Err(AppError::Media(detail));
         }
 

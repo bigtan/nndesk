@@ -329,7 +329,7 @@ impl TerminalSessionBridge for DesktopTerminalBridge {
         let info = TerminalSessionInfo {
             session_id: session_id.clone(),
             name: name.clone(),
-            shell: shell.clone().unwrap_or_else(|| "pwsh".to_owned()),
+            shell: shell.clone().unwrap_or_else(|| "default".to_owned()),
             rows,
             cols,
             created_at_unix_secs: now_secs,

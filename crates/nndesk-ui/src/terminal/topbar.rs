@@ -197,7 +197,7 @@ pub(super) fn render_topbar(
                     })
                     .tooltip(move |window, cx| {
                         Tooltip::new(if can_open_more {
-                            "新建 PowerShell 持久化终端会话"
+                            "新建系统默认持久化终端会话"
                         } else {
                             "已达 5 个持久化终端上限"
                         })
@@ -205,7 +205,7 @@ pub(super) fn render_topbar(
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|view, _, window, cx| {
-                        view.open_new_session(Some("pwsh".to_owned()), Some(window), cx);
+                        view.open_new_session(None, Some(window), cx);
                         cx.stop_propagation();
                     }))
                     .child(Icon::new(IconName::Plus).size(px(14.0))),
@@ -332,9 +332,15 @@ fn render_shell_and_attach_popover(
 ) -> AnyElement {
     let mut panel = popup_surface(theme, px(236.0)).p(px(8.0));
     let shells = [
-        ("term-open-pwsh", "新建 PowerShell", Some("pwsh")),
-        ("term-open-cmd", "新建 CMD 命令提示符", Some("cmd")),
-        ("term-open-default", "新建系统默认 Shell", None),
+        ("term-open-default", "新建系统默认 Shell（推荐）", None),
+        ("term-open-zsh", "新建 zsh（macOS / Linux）", Some("zsh")),
+        ("term-open-bash", "新建 bash（macOS / Linux）", Some("bash")),
+        ("term-open-pwsh", "新建 PowerShell（Windows）", Some("pwsh")),
+        (
+            "term-open-cmd",
+            "新建 CMD 命令提示符（Windows）",
+            Some("cmd"),
+        ),
     ];
 
     panel = panel.child(submenu_group_title(theme, "新建持久化会话"));

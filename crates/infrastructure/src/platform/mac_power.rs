@@ -212,11 +212,54 @@ impl MacPowerControl {
     }
 }
 
+/// 检测当前运行 macOS 系统版本是否支持 CoreAudio Process Tap（macOS 14.2+）。
+#[cfg(target_os = "macos")]
+fn macos_supports_process_tap_runtime() -> bool {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: `sysctlbyname("kern.osproductversion")` 为只读系统版本查询。
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return false;
+    }
+    let end = buf[..len.min(buf.len())]
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(len.min(buf.len()));
+    let Ok(text) = std::str::from_utf8(&buf[..end]) else {
+        return false;
+    };
+    let mut parts = text.trim().split('.');
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    matches!(major, Some(m) if m > 14 || (m == 14 && minor >= 2))
+}
+
 impl HostPowerControlPort for MacPowerControl {
-    /// 诚实上报 macOS 宿主机支持能力与实时缺失的 TCC 权限列表。
+    /// 诚实上报 macOS 宿主机支持能力与实时缺失的 TCC 权限列表（macOS 13.0–14.1 诚实回报不支持 Process Tap 系统音频）。
     fn capabilities(&self) -> HostPlatformCapabilities {
         let permissions = self.permission_checker.check_permissions();
-        mac_host_capabilities(permissions.missing_permissions)
+        #[cfg(target_os = "macos")]
+        {
+            let mut caps = mac_host_capabilities(permissions.missing_permissions);
+            caps.supports_system_audio = macos_supports_process_tap_runtime();
+            caps
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            mac_host_capabilities(permissions.missing_permissions)
+        }
     }
 
     /// 执行锁屏、注销、重启或关机；对 macOS 不存在的 `SendCtrlAltDel` 明确返回不支持错误。

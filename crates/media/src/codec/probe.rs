@@ -127,11 +127,15 @@ impl CodecProbeReport {
         }
         #[cfg(target_os = "macos")]
         {
-            if self.encoders.iter().any(|entry| {
-                entry.backend == CodecBackendKind::VideoToolbox
-                    && entry.codec == VideoCodecKind::Hevc
-            }) {
-                caps.supports_hdr10 = true;
+            // macOS ScreenCaptureKit 当前为 8-bit SDR 采集路径，在端到端 10-bit P010 + BT.2020-PQ 色调映射闭环前
+            // 诚实保持 `supports_hdr10 = false`，避免将 8-bit BT.709 帧错误标为 BT.2020-PQ 导致严重发灰偏色。
+            if self
+                .encoders
+                .iter()
+                .any(|entry| entry.backend == CodecBackendKind::VideoToolbox)
+            {
+                caps.max_width = caps.max_width.max(5120);
+                caps.max_height = caps.max_height.max(2880);
             }
         }
         // D3D11 / VideoToolbox 硬件管线在 8-bit AYUV (4:4:4) 与 10-bit P010 (HDR10) 表面格式间严格互斥。
@@ -177,11 +181,14 @@ impl CodecProbeReport {
         }
         #[cfg(target_os = "macos")]
         {
-            if self.decoders.iter().any(|entry| {
-                entry.backend == CodecBackendKind::VideoToolbox
-                    && entry.codec == VideoCodecKind::Hevc
-            }) {
-                caps.supports_hdr10 = true;
+            // 与编码侧保持一致：解码侧当前未做 PQ -> SDR 色调映射，不提前宣告 HDR10；同时放开至 5K 覆盖 16" MBP 与 Studio Display。
+            if self
+                .decoders
+                .iter()
+                .any(|entry| entry.backend == CodecBackendKind::VideoToolbox)
+            {
+                caps.max_width = caps.max_width.max(5120);
+                caps.max_height = caps.max_height.max(2880);
             }
         }
         caps.yuv444_hdr_mutually_exclusive = true;

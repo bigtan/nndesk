@@ -229,7 +229,8 @@ impl TerminalView {
             }
         }
         if self.tabs.is_empty() {
-            self.open_new_session(Some("pwsh".to_owned()), None, cx);
+            // 传入 `None` 交由被控端按宿主操作系统自动探测默认 Shell（Windows -> PowerShell，macOS/Linux -> $SHELL/zsh/bash）。
+            self.open_new_session(None, None, cx);
         }
         self.drain_polled_events(cx);
     }

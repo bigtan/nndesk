@@ -59,22 +59,33 @@ pub(crate) fn render_peripherals_submenu(
         CursorMode::DesktopLocal | CursorMode::GameRelativeLocked => "主控端鼠标",
     };
 
+    let syskeys_supported = cfg!(windows);
     panel = panel
         .child(submenu_group_title(theme, "键盘"))
         .child(popup_switch_row(
             PopupSwitchRowSpec {
                 id: "sub-periph-syskeys",
                 label: SharedString::from("发送系统快捷键到被控端"),
-                subtitle: Some(SharedString::from(
-                    "开启时，Win / Alt+Tab 等系统快捷键将直接发往被控端",
-                )),
-                checked: view.capture_system_combos,
-                disabled: false,
+                subtitle: Some(SharedString::from(if syskeys_supported {
+                    "开启时，Win / Alt+Tab 等系统快捷键将直接发往被控端"
+                } else {
+                    "当前主控端系统暂不支持低级截获系统全局组合键（如 Cmd+Tab）"
+                })),
+                checked: syskeys_supported && view.capture_system_combos,
+                disabled: !syskeys_supported,
                 border_bottom: false,
             },
             theme,
             cx.listener(|view, _, window, cx| {
-                view.toggle_capture_system_combos(Some(window), cx);
+                if cfg!(windows) {
+                    view.toggle_capture_system_combos(Some(window), cx);
+                } else {
+                    view.show_banner_with_tone(
+                        BannerTone::Info,
+                        "当前主控端操作系统暂不支持截获全局系统组合键",
+                        cx,
+                    );
+                }
             }),
             None,
         ))

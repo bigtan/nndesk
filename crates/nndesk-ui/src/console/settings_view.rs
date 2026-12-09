@@ -43,7 +43,32 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    /// 按顺序返回全部分页定义及其展示名称。
+    /// 按顺序返回当前平台可见的分页定义及其展示名称（非 Windows 平台隐藏仅支持 Windows 虚拟驱动的「驱动」分页）。
+    pub fn visible_tabs() -> &'static [(Self, &'static str, &'static str)] {
+        #[cfg(windows)]
+        {
+            &[
+                (Self::General, "settings-tab-general", "常规"),
+                (Self::Security, "settings-tab-security", "安全"),
+                (Self::Keyboard, "settings-tab-keyboard", "键盘"),
+                (Self::Network, "settings-tab-network", "网络"),
+                (Self::Drivers, "settings-tab-drivers", "驱动"),
+                (Self::About, "settings-tab-about", "关于"),
+            ]
+        }
+        #[cfg(not(windows))]
+        {
+            &[
+                (Self::General, "settings-tab-general", "常规"),
+                (Self::Security, "settings-tab-security", "安全"),
+                (Self::Keyboard, "settings-tab-keyboard", "键盘"),
+                (Self::Network, "settings-tab-network", "网络"),
+                (Self::About, "settings-tab-about", "关于"),
+            ]
+        }
+    }
+
+    /// 按顺序返回全部分页定义及其展示名称（供跨平台单元测试枚举全部分页）。
     pub const fn all() -> [(Self, &'static str, &'static str); 6] {
         [
             (Self::General, "settings-tab-general", "常规"),
@@ -62,7 +87,12 @@ pub fn render(
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let tab_body = match view.settings_tab {
+    let effective_tab = if !cfg!(windows) && view.settings_tab == SettingsTab::Drivers {
+        SettingsTab::General
+    } else {
+        view.settings_tab
+    };
+    let tab_body = match effective_tab {
         SettingsTab::General => render_general_tab(view, theme, cx),
         SettingsTab::Security => render_security_tab(view, theme, cx),
         SettingsTab::Keyboard => render_keyboard_tab(view, theme, cx),
@@ -104,7 +134,7 @@ pub fn render(
                         .child(render_save_status_banner(view, theme)),
                 )
                 .child(render_tabs_bar(
-                    view.settings_tab,
+                    effective_tab,
                     has_actionable_update,
                     theme,
                     cx,
@@ -129,7 +159,7 @@ fn render_tabs_bar(
         .border_b_1()
         .border_color(theme.border);
 
-    for (tab, id, label) in SettingsTab::all() {
+    for &(tab, id, label) in SettingsTab::visible_tabs() {
         let is_active = tab == active;
         let show_dot = tab == SettingsTab::About && has_actionable_update;
         bar = bar.child(

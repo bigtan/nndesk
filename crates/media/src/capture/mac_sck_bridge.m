@@ -144,19 +144,26 @@ API_AVAILABLE(macos(12.3))
   self.streamFailed = NO;
 
   CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
+  CGRect bounds = CGDisplayBounds(displayID);
+  uint32_t logicalW = (uint32_t)MAX(1.0, llround(bounds.size.width));
+  uint32_t logicalH = (uint32_t)MAX(1.0, llround(bounds.size.height));
+  uint32_t pixelW = 0;
+  uint32_t pixelH = 0;
   if (mode) {
-    self.pixelWidth = (uint32_t)CGDisplayModeGetPixelWidth(mode);
-    self.pixelHeight = (uint32_t)CGDisplayModeGetPixelHeight(mode);
+    pixelW = (uint32_t)CGDisplayModeGetPixelWidth(mode);
+    pixelH = (uint32_t)CGDisplayModeGetPixelHeight(mode);
     CFRelease(mode);
   } else {
-    self.pixelWidth = (uint32_t)CGDisplayPixelsWide(displayID);
-    self.pixelHeight = (uint32_t)CGDisplayPixelsHigh(displayID);
+    pixelW = (uint32_t)CGDisplayPixelsWide(displayID);
+    pixelH = (uint32_t)CGDisplayPixelsHigh(displayID);
   }
-  if (self.pixelWidth == 0 || self.pixelHeight == 0) {
-    CGRect bounds = CGDisplayBounds(displayID);
-    self.pixelWidth = (uint32_t)MAX(1.0, bounds.size.width);
-    self.pixelHeight = (uint32_t)MAX(1.0, bounds.size.height);
+  if (pixelW == 0 || pixelH == 0) {
+    pixelW = logicalW;
+    pixelH = logicalH;
   }
+  nndesk_align_pixel_dimensions(logicalW, logicalH, &pixelW, &pixelH);
+  self.pixelWidth = pixelW;
+  self.pixelHeight = pixelH;
 
   _frameSignal = dispatch_semaphore_create(0);
   dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
@@ -247,8 +254,32 @@ API_AVAILABLE(macos(12.3))
   }
 }
 
+/// 按逻辑点方向对齐物理像素宽高：处理 90°/270° 竖屏旋转时部分 macOS 版本 `CGDisplayMode` 返回未旋转面板尺寸的问题。
+static void nndesk_align_pixel_dimensions(uint32_t logical_w,
+                                          uint32_t logical_h,
+                                          uint32_t *pixel_w,
+                                          uint32_t *pixel_h) {
+  if (!pixel_w || !pixel_h || logical_w == 0 || logical_h == 0 || *pixel_w == 0 || *pixel_h == 0) {
+    return;
+  }
+  if (logical_w == logical_h || *pixel_w == *pixel_h) {
+    return;
+  }
+  BOOL logical_portrait = logical_h > logical_w;
+  BOOL pixel_portrait = (*pixel_h) > (*pixel_w);
+  if (logical_portrait != pixel_portrait) {
+    uint32_t tmp = *pixel_w;
+    *pixel_w = *pixel_h;
+    *pixel_h = tmp;
+  }
+}
+
 /// 依据当前过滤器和配置启动 `SCStream`，同步等待启动回调完成。
-- (SCStream *)startConfiguredStream {
+/// 返回值：0=成功，-2=权限拒绝，-3=启动超时，-4=其他启动失败。
+- (SCStream *)startConfiguredStreamWithStatus:(int32_t *)outStatus {
+  if (outStatus) {
+    *outStatus = -4;
+  }
   SCStream *stream = [[SCStream alloc] initWithFilter:self.contentFilter
                                         configuration:self.streamConfiguration
                                              delegate:self];
@@ -273,15 +304,36 @@ API_AVAILABLE(macos(12.3))
     }
     dispatch_semaphore_signal(started);
   }];
-  dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+  long waitResult =
+      dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
 #if !__has_feature(objc_arc)
   dispatch_release(started);
 #endif
 
+  if (waitResult != 0) {
+    // 5 秒内未完成回调（如系统弹出权限框阻塞或 WindowServer 忙）：禁止误判成功，尝试异步停止并回报超时。
+    [stream stopCaptureWithCompletionHandler:^(NSError *stopErr) {
+      (void)stopErr;
+    }];
+    NNDESK_RELEASE(stream);
+    if (outStatus) {
+      *outStatus = -3;
+    }
+    return nil;
+  }
+
   if (startError) {
+    // SCStreamErrorUserDeclined (-3801) 明确映射为权限拒绝，其余错误归类为常规采集启动失败。
+    NSInteger errCode = startError.code;
+    if (outStatus) {
+      *outStatus = (errCode == -3801) ? -2 : -4;
+    }
     NNDESK_RELEASE(startError);
     NNDESK_RELEASE(stream);
     return nil;
+  }
+  if (outStatus) {
+    *outStatus = 0;
   }
   return stream;
 }
@@ -321,16 +373,17 @@ API_AVAILABLE(macos(12.3))
   NNDESK_RELEASE(filter);
   NNDESK_RELEASE(config);
 
-  SCStream *stream = [self startConfiguredStream];
+  int32_t startStatus = -4;
+  SCStream *stream = [self startConfiguredStreamWithStatus:&startStatus];
   if (!stream && self.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
     @synchronized(self) {
       self.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
       self.streamConfiguration.pixelFormat = self.pixelFormat;
     }
-    stream = [self startConfiguredStream];
+    stream = [self startConfiguredStreamWithStatus:&startStatus];
   }
   if (!stream) {
-    return -2;
+    return startStatus != 0 ? startStatus : -4;
   }
 
   @synchronized(self) {
@@ -377,7 +430,8 @@ API_AVAILABLE(macos(12.3))
     outResult->width = (uint32_t)CVPixelBufferGetWidth(image);
     outResult->height = (uint32_t)CVPixelBufferGetHeight(image);
     outResult->pixel_format = CVPixelBufferGetPixelFormatType(image);
-    outResult->capture_timestamp_us = (uint64_t)(CFAbsoluteTimeGetCurrent() * 1000000.0);
+    outResult->capture_timestamp_us =
+        (uint64_t)((CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970) * 1000000.0);
     return 1;
   }
 
@@ -460,90 +514,92 @@ uint32_t nndesk_sck_enumerate_displays(NNDeskMacDisplayInfo *out_displays, uint3
   if (!out_displays || max_count == 0) {
     return 0;
   }
+  uint32_t result_count = 0;
   NNDESK_AUTORELEASE_POOL_BEGIN
   CGDirectDisplayID ids[NNDESK_MAX_DISPLAYS];
   uint32_t count = 0;
   uint32_t limit = max_count < NNDESK_MAX_DISPLAYS ? max_count : NNDESK_MAX_DISPLAYS;
-  if (CGGetActiveDisplayList(limit, ids, &count) != kCGErrorSuccess) {
-    return 0;
+  if (CGGetActiveDisplayList(limit, ids, &count) == kCGErrorSuccess) {
+    for (uint32_t i = 0; i < count; i++) {
+      CGDirectDisplayID did = ids[i];
+      NNDeskMacDisplayInfo *info = &out_displays[i];
+      memset(info, 0, sizeof(*info));
+
+      CGRect bounds = CGDisplayBounds(did);
+      info->cg_display_id = did;
+      info->logical_x = (int32_t)llround(bounds.origin.x);
+      info->logical_y = (int32_t)llround(bounds.origin.y);
+      info->logical_width = (uint32_t)MAX(1.0, llround(bounds.size.width));
+      info->logical_height = (uint32_t)MAX(1.0, llround(bounds.size.height));
+      info->is_primary = CGDisplayIsMain(did) ? 1 : 0;
+      info->is_virtual = 0;
+
+      CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+      if (mode) {
+        info->pixel_width = (uint32_t)CGDisplayModeGetPixelWidth(mode);
+        info->pixel_height = (uint32_t)CGDisplayModeGetPixelHeight(mode);
+        double hz = CGDisplayModeGetRefreshRate(mode);
+        info->refresh_hz = hz > 1.0 ? (uint16_t)llround(hz) : 60;
+        CFRelease(mode);
+      } else {
+        info->pixel_width = (uint32_t)CGDisplayPixelsWide(did);
+        info->pixel_height = (uint32_t)CGDisplayPixelsHigh(did);
+        info->refresh_hz = 60;
+      }
+      if (info->pixel_width == 0) {
+        info->pixel_width = info->logical_width;
+      }
+      if (info->pixel_height == 0) {
+        info->pixel_height = info->logical_height;
+      }
+      nndesk_align_pixel_dimensions(
+          info->logical_width, info->logical_height, &info->pixel_width, &info->pixel_height);
+
+      double scale = (double)info->pixel_width * 100.0 / (double)MAX(info->logical_width, 1u);
+      uint16_t scale_pct = (uint16_t)MAX(100.0, llround(scale));
+      info->scale_percent = scale_pct;
+
+      NSString *localized = nndesk_display_friendly_name(did, i);
+      const char *utf8 = localized.UTF8String;
+      if (utf8) {
+        strncpy(info->name, utf8, NNDESK_DISPLAY_NAME_CAP - 1);
+        info->name[NNDESK_DISPLAY_NAME_CAP - 1] = '\0';
+      }
+    }
+    result_count = count;
   }
-
-  for (uint32_t i = 0; i < count; i++) {
-    CGDirectDisplayID did = ids[i];
-    NNDeskMacDisplayInfo *info = &out_displays[i];
-    memset(info, 0, sizeof(*info));
-
-    CGRect bounds = CGDisplayBounds(did);
-    info->cg_display_id = did;
-    info->logical_x = (int32_t)llround(bounds.origin.x);
-    info->logical_y = (int32_t)llround(bounds.origin.y);
-    info->logical_width = (uint32_t)MAX(1.0, llround(bounds.size.width));
-    info->logical_height = (uint32_t)MAX(1.0, llround(bounds.size.height));
-    info->is_primary = CGDisplayIsMain(did) ? 1 : 0;
-    info->is_virtual = 0;
-
-    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
-    if (mode) {
-      info->pixel_width = (uint32_t)CGDisplayModeGetPixelWidth(mode);
-      info->pixel_height = (uint32_t)CGDisplayModeGetPixelHeight(mode);
-      double hz = CGDisplayModeGetRefreshRate(mode);
-      info->refresh_hz = hz > 1.0 ? (uint16_t)llround(hz) : 60;
-      CFRelease(mode);
-    } else {
-      info->pixel_width = (uint32_t)CGDisplayPixelsWide(did);
-      info->pixel_height = (uint32_t)CGDisplayPixelsHigh(did);
-      info->refresh_hz = 60;
-    }
-    if (info->pixel_width == 0) {
-      info->pixel_width = info->logical_width;
-    }
-    if (info->pixel_height == 0) {
-      info->pixel_height = info->logical_height;
-    }
-
-    double scale = (double)info->pixel_width * 100.0 / (double)MAX(info->logical_width, 1u);
-    uint16_t scale_pct = (uint16_t)MAX(100.0, llround(scale));
-    info->scale_percent = scale_pct;
-
-    NSString *localized = nndesk_display_friendly_name(did, i);
-    const char *utf8 = localized.UTF8String;
-    if (utf8) {
-      strncpy(info->name, utf8, NNDESK_DISPLAY_NAME_CAP - 1);
-      info->name[NNDESK_DISPLAY_NAME_CAP - 1] = '\0';
-    }
-  }
-  return count;
   NNDESK_AUTORELEASE_POOL_END
+  return result_count;
 }
 
 void *nndesk_sck_create(uint32_t cg_display_id, int32_t fps, uint32_t pixel_format_fourcc) {
+  void *handle = NULL;
   if (@available(macOS 12.3, *)) {
     NNDESK_AUTORELEASE_POOL_BEGIN
     NNDeskSckCapturer *capturer = [[NNDeskSckCapturer alloc] initWithDisplay:cg_display_id
                                                                    frameRate:fps
                                                                  pixelFormat:pixel_format_fourcc];
-    if (!capturer) {
-      return NULL;
+    if (capturer) {
+      handle = NNDESK_BRIDGE_RETAINED(capturer);
+      NNDESK_RELEASE(capturer);
     }
-    void *handle = NNDESK_BRIDGE_RETAINED(capturer);
-    NNDESK_RELEASE(capturer);
-    return handle;
     NNDESK_AUTORELEASE_POOL_END
   }
-  return NULL;
+  return handle;
 }
 
 int32_t nndesk_sck_start(void *handle) {
   if (!handle) {
     return -1;
   }
+  int32_t rc = -1;
   if (@available(macOS 12.3, *)) {
     NNDESK_AUTORELEASE_POOL_BEGIN
     NNDeskSckCapturer *capturer = NNDESK_BRIDGE(NNDeskSckCapturer *, handle);
-    return [capturer startCapture];
+    rc = [capturer startCapture];
     NNDESK_AUTORELEASE_POOL_END
   }
-  return -1;
+  return rc;
 }
 
 int32_t nndesk_sck_copy_latest_frame(void *handle,
@@ -552,13 +608,14 @@ int32_t nndesk_sck_copy_latest_frame(void *handle,
   if (!handle || !out_result) {
     return -2;
   }
+  int32_t rc = -2;
   if (@available(macOS 12.3, *)) {
     NNDESK_AUTORELEASE_POOL_BEGIN
     NNDeskSckCapturer *capturer = NNDESK_BRIDGE(NNDeskSckCapturer *, handle);
-    return [capturer copyLatestFrameWithTimeoutMs:timeout_ms outResult:out_result];
+    rc = [capturer copyLatestFrameWithTimeoutMs:timeout_ms outResult:out_result];
     NNDESK_AUTORELEASE_POOL_END
   }
-  return -2;
+  return rc;
 }
 
 void nndesk_sck_release_sample_buffer(void *sample_buffer) {

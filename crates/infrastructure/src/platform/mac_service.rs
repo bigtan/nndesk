@@ -39,7 +39,11 @@ pub const MAC_SETTINGS_SCREEN_CAPTURE_URL: &str =
 pub const MAC_SETTINGS_ACCESSIBILITY_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
-/// macOS 系统设置 - 麦克风/音频权限面板深链接。
+/// macOS 系统设置 - 系统音频录制（macOS 14.2+ CoreAudio Process Tap）权限面板深链接。
+pub const MAC_SETTINGS_AUDIO_CAPTURE_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture";
+
+/// macOS 系统设置 - 麦克风权限面板深链接。
 pub const MAC_SETTINGS_AUDIO_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
 
@@ -136,7 +140,8 @@ pub fn mac_permission_settings_url(permission: &str) -> &'static str {
             MAC_SETTINGS_SCREEN_CAPTURE_URL
         }
         "input_injection" | "accessibility" | "input" | "ax" => MAC_SETTINGS_ACCESSIBILITY_URL,
-        "audio_capture" | "microphone" | "audio" => MAC_SETTINGS_AUDIO_URL,
+        "audio_capture" | "system_audio" | "audio" => MAC_SETTINGS_AUDIO_CAPTURE_URL,
+        "microphone" | "mic" => MAC_SETTINGS_AUDIO_URL,
         _ => MAC_SETTINGS_PRIVACY_ROOT_URL,
     }
 }
@@ -353,6 +358,15 @@ impl AutoStartPort for MacAutoStart {
                         err,
                     )));
                 }
+            }
+            // 仅在操作真实用户 LaunchAgents 目录时同步通知 launchd 卸载，避免临时目录集成测试触碰系统服务。
+            #[cfg(target_os = "macos")]
+            if self.plist_path_override.is_none() {
+                let uid = unsafe { libc::geteuid() };
+                let domain_target = format!("gui/{uid}/{MAC_LAUNCH_AGENT_LABEL}");
+                let _ = std::process::Command::new("launchctl")
+                    .args(["bootout", &domain_target])
+                    .status();
             }
         }
         Ok(())

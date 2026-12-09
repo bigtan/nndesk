@@ -66,20 +66,48 @@ impl Drop for VtDecompressionSessionGuard {
     }
 }
 
-/// 单帧同步解码回调结果槽（通过 `source_frame_ref_con` 在调用栈上传递，零锁零堆分配）。
-struct SyncDecodeSlot<'a> {
+/// 单帧同步解码回调结果槽（堆稳定分配并归 `MacVtDecoder` 独占持有，生命周期严格长于 `VTDecompressionSession`，
+/// 杜绝异常或含 B 帧重排码流延迟回调访问已释放栈帧的 UB 风险）。
+struct DecodeCallbackSlot {
     status: OsStatus,
     width: u32,
     height: u32,
     bgra_out: Vec<u8>,
     convert_error: Option<AppError>,
-    p010_scratch: &'a mut Vec<u8>,
-    p010_u16_scratch: &'a mut Vec<u16>,
+    p010_scratch: Vec<u8>,
+    p010_u16_scratch: Vec<u16>,
     delivered: bool,
+}
+
+impl DecodeCallbackSlot {
+    /// 构造可复用的堆稳定解码槽，避免每帧堆分配。
+    fn new() -> Self {
+        Self {
+            status: 0,
+            width: 0,
+            height: 0,
+            bgra_out: Vec::new(),
+            convert_error: None,
+            p010_scratch: Vec::new(),
+            p010_u16_scratch: Vec::new(),
+            delivered: false,
+        }
+    }
+
+    /// 每帧解码前清零当帧输出状态并保留底层 scratch 容量。
+    fn prepare_for_frame(&mut self) {
+        self.status = 0;
+        self.width = 0;
+        self.height = 0;
+        self.bgra_out.clear();
+        self.convert_error = None;
+        self.delivered = false;
+    }
 }
 
 /// macOS VideoToolbox 硬件视频解码器（H.264 / HEVC，支持 8-bit NV12 与 10-bit P010 → BGRA8）。
 pub struct MacVtDecoder {
+    /// 注意字段声明顺序：`session` 必须在 `decode_slot` 之前销毁，保证回调完全停止后才释放堆上结果槽。
     session: Option<VtDecompressionSessionGuard>,
     format_desc: Option<CfRef>,
     codec: VideoCodecKind,
@@ -88,8 +116,7 @@ pub struct MacVtDecoder {
     recovery: VtDecodeRecoveryState,
     pending_idr_request: bool,
     avcc_scratch: Vec<u8>,
-    p010_scratch: Vec<u8>,
-    p010_u16_scratch: Vec<u16>,
+    decode_slot: Box<DecodeCallbackSlot>,
 }
 
 // SAFETY: `MacVtDecoder` 由单一专用解码线程独占，回调以同步模式在调用线程直接返回。
@@ -119,8 +146,7 @@ impl MacVtDecoder {
             recovery: VtDecodeRecoveryState::new(),
             pending_idr_request: false,
             avcc_scratch: Vec::with_capacity(256 * 1024),
-            p010_scratch: Vec::new(),
-            p010_u16_scratch: Vec::new(),
+            decode_slot: Box::new(DecodeCallbackSlot::new()),
         })
     }
 
@@ -358,40 +384,33 @@ impl VideoDecoder for MacVtDecoder {
             .ok_or_else(|| AppError::Media("缺少 VTDecompressionSession".to_owned()))?
             .raw;
 
-        let mut slot = SyncDecodeSlot {
-            status: 0,
-            width: 0,
-            height: 0,
-            bgra_out: Vec::new(),
-            convert_error: None,
-            p010_scratch: &mut self.p010_scratch,
-            p010_u16_scratch: &mut self.p010_u16_scratch,
-            delivered: false,
-        };
+        self.decode_slot.prepare_for_frame();
+        let slot_ptr = (&raw mut *self.decode_slot).cast::<c_void>();
 
         let mut info_flags: u32 = 0;
-        // SAFETY: `decode_flags = 0` 采用同步回调模式，`slot` 栈引用在调用返回前始终有效。
+        // SAFETY: `self.decode_slot` 堆地址稳定且生命周期严格长于 `self.session`；
+        // 若异常流未同步交付，立即调用 `WaitForAsynchronousFrames` 排空回调，杜绝任何在途回调访问冲突。
         let decode_status = unsafe {
-            vt_decompression_session_decode_frame(
+            let st = vt_decompression_session_decode_frame(
                 session_raw,
                 sample_buffer.as_mut_ptr(),
                 0,
-                (&raw mut slot).cast::<c_void>(),
+                slot_ptr,
                 &mut info_flags,
-            )
+            );
+            if st == 0 && !self.decode_slot.delivered {
+                let _ = vt_decompression_session_wait_for_asynchronous_frames(session_raw);
+            }
+            st
         };
         drop(sample_buffer);
-        // 同步回调已结束，先拆出槽位结果释放对 `self.p010_scratch` / `self.p010_u16_scratch` 的可变借用，
-        // 避免后续调用 `self.handle_decode_failure` 触发重复可变借用冲突。
-        let SyncDecodeSlot {
-            status: slot_status,
-            width: slot_width,
-            height: slot_height,
-            bgra_out: slot_bgra_out,
-            convert_error: slot_convert_error,
-            delivered: slot_delivered,
-            ..
-        } = slot;
+
+        let slot_status = self.decode_slot.status;
+        let slot_width = self.decode_slot.width;
+        let slot_height = self.decode_slot.height;
+        let slot_bgra_out = std::mem::take(&mut self.decode_slot.bgra_out);
+        let slot_convert_error = self.decode_slot.convert_error.take();
+        let slot_delivered = self.decode_slot.delivered;
 
         if decode_status != 0 {
             self.handle_decode_failure(decode_status, Instant::now());
@@ -515,8 +534,8 @@ unsafe extern "C" fn vt_decode_output_callback(
     if source_frame_ref_con.is_null() {
         return;
     }
-    // SAFETY: 同步解码模式下 `source_frame_ref_con` 指向调用方栈上的 `SyncDecodeSlot`。
-    let slot = unsafe { &mut *source_frame_ref_con.cast::<SyncDecodeSlot<'_>>() };
+    // SAFETY: `source_frame_ref_con` 指向 `MacVtDecoder::decode_slot` 堆稳定地址，且在会话失效前始终有效。
+    let slot = unsafe { &mut *source_frame_ref_con.cast::<DecodeCallbackSlot>() };
     slot.status = status;
     if status != 0 || image_buffer.is_null() {
         return;
@@ -535,8 +554,8 @@ unsafe extern "C" fn vt_decode_output_callback(
 
     let conv = convert_decoded_pixel_buffer_to_bgra(
         image_buffer,
-        slot.p010_scratch,
-        slot.p010_u16_scratch,
+        &mut slot.p010_scratch,
+        &mut slot.p010_u16_scratch,
         &mut slot.bgra_out,
     );
 

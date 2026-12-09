@@ -7,6 +7,8 @@
 mod acceptance;
 #[path = "windowing_controlled.rs"]
 mod controlled;
+#[path = "windowing_macos_menu.rs"]
+mod macos_menu;
 #[path = "windowing_sessions.rs"]
 mod sessions;
 #[path = "windowing_terminals.rs"]
@@ -115,6 +117,13 @@ pub fn run_native_windows(
             None
         };
         let tray_active = tray.is_some();
+        macos_menu::install_platform_app_menus(
+            Rc::clone(&registry),
+            Rc::clone(&quitting),
+            tray_active,
+            single_instance_shutdown.clone(),
+            cx,
+        );
 
         if !open_console_window(
             Arc::clone(&desktop_runtime),

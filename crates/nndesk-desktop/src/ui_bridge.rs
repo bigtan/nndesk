@@ -323,6 +323,12 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn open_permission_settings(&self, permission: &str) -> Result<(), String> {
+        // 首次点击授权引导时通过三态防重弹状态机触发一次系统 TCC 注册（如 macOS 录屏/辅助功能），
+        // 确保 nnDesk 自动出现在系统设置权限列表中，随后打开对应隐私子面板。
+        let _ = self
+            .runtime
+            .permission_checker
+            .request_missing_permissions();
         self.runtime
             .permission_checker
             .open_permission_settings(permission)

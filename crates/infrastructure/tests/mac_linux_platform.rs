@@ -26,15 +26,15 @@ use nndesk_infrastructure::{
     LINUX_SYSTEMD_IMPORT_ENV_COMMAND, LINUX_SYSTEMD_UNIT_FILENAME, LinuxAutoStart,
     LinuxDisplayEnvSnapshot, LinuxDisplaySessionKind, LinuxPermissionProbeSnapshot,
     LinuxPowerControl, LinuxSleepInhibitBackend, LinuxSleepInhibitor, MAC_LAUNCH_AGENT_FILENAME,
-    MAC_LAUNCH_AGENT_LABEL, MAC_SETTINGS_ACCESSIBILITY_URL, MAC_SETTINGS_AUDIO_URL,
-    MAC_SETTINGS_PRIVACY_ROOT_URL, MAC_SETTINGS_SCREEN_CAPTURE_URL, MacAutoStart, MacPowerControl,
-    SessionInhibitProvider, TccPromptState, TccPromptTracker, diagnose_linux_systemd_user_env,
-    escape_desktop_exec_arg, escape_plist_xml, escape_systemd_exec_arg, evaluate_linux_permissions,
-    launch_agent_plist_path, linux_host_capabilities, mac_host_capabilities,
-    mac_permission_settings_url, parse_pactl_muted_output, parse_wpctl_muted_output,
-    render_launch_agent_plist, render_systemd_user_unit, render_xdg_autostart_desktop,
-    sanitize_linux_inhibit_reason, sanitize_mac_assertion_reason, systemd_user_unit_path,
-    xdg_autostart_desktop_path,
+    MAC_LAUNCH_AGENT_LABEL, MAC_SETTINGS_ACCESSIBILITY_URL, MAC_SETTINGS_AUDIO_CAPTURE_URL,
+    MAC_SETTINGS_AUDIO_URL, MAC_SETTINGS_PRIVACY_ROOT_URL, MAC_SETTINGS_SCREEN_CAPTURE_URL,
+    MacAutoStart, MacPowerControl, SessionInhibitProvider, TccPromptState, TccPromptTracker,
+    diagnose_linux_systemd_user_env, escape_desktop_exec_arg, escape_plist_xml,
+    escape_systemd_exec_arg, evaluate_linux_permissions, launch_agent_plist_path,
+    linux_host_capabilities, mac_host_capabilities, mac_permission_settings_url,
+    parse_pactl_muted_output, parse_wpctl_muted_output, render_launch_agent_plist,
+    render_systemd_user_unit, render_xdg_autostart_desktop, sanitize_linux_inhibit_reason,
+    sanitize_mac_assertion_reason, systemd_user_unit_path, xdg_autostart_desktop_path,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -163,6 +163,10 @@ fn mac_tcc_three_state_machine_prevents_reprompt_spam_and_maps_settings_urls() {
     assert_eq!(
         mac_permission_settings_url("input_injection"),
         MAC_SETTINGS_ACCESSIBILITY_URL
+    );
+    assert_eq!(
+        mac_permission_settings_url("audio_capture"),
+        MAC_SETTINGS_AUDIO_CAPTURE_URL
     );
     assert_eq!(
         mac_permission_settings_url("microphone"),

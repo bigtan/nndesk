@@ -15,6 +15,8 @@ pub mod host_file_transfer_io;
 pub mod host_fs_browser;
 pub mod host_pumps;
 pub mod host_service;
+#[cfg(target_os = "macos")]
+mod mac_window_ops;
 pub mod port_forward_runtime;
 pub mod runtime;
 pub mod server_client;

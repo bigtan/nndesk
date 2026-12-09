@@ -5,7 +5,8 @@
 
 use crate::{
     session::{
-        DEFERRED_PRIORITY_TOPBAR_POPOVER, RemoteSessionView, capabilities::BannerTone,
+        DEFERRED_PRIORITY_TOPBAR_POPOVER, RemoteSessionView,
+        capabilities::{BannerTone, SessionFeature},
         topbar_popovers::render_display_picker_popover,
     },
     theme::{
@@ -282,7 +283,11 @@ pub fn render_display_tabs_cluster(
                 .child(Icon::new(IconName::Columns2).size(px(12.0)))
                 .child("合并回主窗口"),
         );
-    } else {
+    } else if view
+        .feature_capability(SessionFeature::VirtualDisplay)
+        .enabled
+        || displays.iter().any(|d| d.is_virtual)
+    {
         tabs_row = tabs_row.child(
             div()
                 .relative()

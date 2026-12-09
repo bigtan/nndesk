@@ -6,9 +6,11 @@
 use image::{ImageFormat, imageops::FilterType};
 use tracing::warn;
 use tray_icon::{
-    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
 };
+#[cfg(not(target_os = "macos"))]
+use tray_icon::{MouseButton, MouseButtonState};
 
 const TRAY_MENU_SHOW_ID: &str = "nndesk.tray.show";
 const TRAY_MENU_QUIT_ID: &str = "nndesk.tray.quit";
@@ -89,6 +91,8 @@ impl DesktopTray {
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
             match event {
                 TrayIconEvent::DoubleClick { .. } => return Some(TrayAction::ShowConsole),
+                // macOS 状态栏图标左键由系统原生弹出下拉菜单，避免同时抢焦点与弹菜单冲突；Windows/Linux 保留单击直达主控台。
+                #[cfg(not(target_os = "macos"))]
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,

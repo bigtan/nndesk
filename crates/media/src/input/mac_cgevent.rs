@@ -11,7 +11,7 @@
 use std::time::{Duration, Instant};
 
 use nndesk_application::ports::media::DisplayInfo;
-use nndesk_protocol::{ModifierFlags, MouseButton};
+use nndesk_protocol::{ModifierFlags, MouseButton, hid::usage};
 
 /// `CGEventKeyboardSetUnicodeString` 单次事件安全上限（Apple 官方截断边界为 20 个 `UniChar`）。
 pub const MAX_CGEVENT_UTF16_UNITS: usize = 20;
@@ -33,6 +33,79 @@ pub const CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
 pub const CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
 pub const CG_EVENT_FLAG_NUMERIC_PAD: u64 = 0x0020_0000;
 pub const CG_EVENT_FLAG_SECONDARY_FN: u64 = 0x0080_0000;
+
+/// 左右独立修饰键位追踪器：
+/// - 分别追踪 Left/Right Shift/Control/Option/Command，放开左侧 Shift 时若右侧 Shift 仍按下则保持 `SHIFT` 有效；
+/// - 收到普通非修饰键时不盲目覆盖物理按下记录，仅在无物理按键记录时以事件 `ModifierFlags` 作为兜底。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MacModifierTracker {
+    left_shift: bool,
+    right_shift: bool,
+    left_ctrl: bool,
+    right_ctrl: bool,
+    left_alt: bool,
+    right_alt: bool,
+    left_meta: bool,
+    right_meta: bool,
+    fallback_flags: ModifierFlags,
+}
+
+impl MacModifierTracker {
+    /// 更新一次键盘事件的修饰键状态并返回当前有效权威 `ModifierFlags`。
+    pub fn on_key_event(
+        &mut self,
+        hid: u16,
+        pressed: bool,
+        event_modifiers: ModifierFlags,
+    ) -> ModifierFlags {
+        let mut is_modifier = true;
+        match hid {
+            usage::SHIFT_LEFT => self.left_shift = pressed,
+            usage::SHIFT_RIGHT => self.right_shift = pressed,
+            usage::CONTROL_LEFT => self.left_ctrl = pressed,
+            usage::CONTROL_RIGHT => self.right_ctrl = pressed,
+            usage::ALT_LEFT => self.left_alt = pressed,
+            usage::ALT_RIGHT => self.right_alt = pressed,
+            usage::META_LEFT => self.left_meta = pressed,
+            usage::META_RIGHT => self.right_meta = pressed,
+            _ => is_modifier = false,
+        }
+        if is_modifier {
+            self.fallback_flags = self.physical_flags();
+        } else {
+            self.fallback_flags = event_modifiers;
+        }
+        self.effective_flags()
+    }
+
+    /// 返回当前实际物理按住的修饰键聚合掩码。
+    pub fn physical_flags(&self) -> ModifierFlags {
+        let mut mask = 0u8;
+        if self.left_shift || self.right_shift {
+            mask |= ModifierFlags::SHIFT;
+        }
+        if self.left_ctrl || self.right_ctrl {
+            mask |= ModifierFlags::CTRL;
+        }
+        if self.left_alt || self.right_alt {
+            mask |= ModifierFlags::ALT;
+        }
+        if self.left_meta || self.right_meta {
+            mask |= ModifierFlags::META;
+        }
+        ModifierFlags(mask)
+    }
+
+    /// 返回权威有效修饰键位图：物理追踪位与事件兜底位取并集（优先保持真实物理按住状态不断裂）。
+    pub fn effective_flags(&self) -> ModifierFlags {
+        ModifierFlags(self.physical_flags().0 | self.fallback_flags.0)
+    }
+
+    /// 清空全部修饰键状态（用于 `release_all_modifiers` 与断连防卡键）。
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
 
 /// 单个显示器在 macOS 全局逻辑点（Quartz Points）坐标系中的矩形边界。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -409,7 +482,7 @@ mod platform {
         collections::{HashMap, HashSet},
         ffi::c_void,
         ptr,
-        time::Instant,
+        time::{Duration, Instant},
     };
 
     use nndesk_application::{
@@ -422,7 +495,7 @@ mod platform {
     };
 
     use super::{
-        CG_EVENT_FLAG_SHIFT, MacClickStateTracker, MacLogicalDisplayRect,
+        CG_EVENT_FLAG_SHIFT, MacClickStateTracker, MacLogicalDisplayRect, MacModifierTracker,
         build_authoritative_cg_flags, chunk_unicode_for_cgevent, compute_mac_scroll_action,
         map_normalized_to_mac_logical_point,
     };
@@ -506,8 +579,20 @@ mod platform {
         fn cf_release(cf: CfTypeRef);
     }
 
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        #[link_name = "AXIsProcessTrusted"]
+        fn ax_is_process_trusted() -> bool;
+    }
+
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
+        #[link_name = "CGGetActiveDisplayList"]
+        fn cg_get_active_display_list(
+            max_displays: u32,
+            active_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> i32;
         #[link_name = "CGMainDisplayID"]
         fn cg_main_display_id() -> u32;
         #[link_name = "CGDisplayBounds"]
@@ -552,7 +637,10 @@ mod platform {
         fn cg_event_post(tap: u32, event: CgEventRef);
     }
 
-    /// macOS `CGEvent` 键鼠注入器：基于统一 USB HID 0x07 键码枢纽与 Retina 逻辑点坐标。
+    /// 辅助功能权限缓存刷新周期（500ms），兼顾高频 500Hz 鼠标注入零开销与授权后秒级生效。
+    const AX_TRUST_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+    /// macOS `CGEvent` 键鼠注入器：基于统一 USB HID 0x07 键码枢纽、实时 `CGDisplayBounds` 浮点逻辑坐标与 `AXIsProcessTrusted` 权限守卫。
     pub struct MacCgEventInjector {
         event_source: CgEventSourceRef,
         displays: HashMap<u16, MacLogicalDisplayRect>,
@@ -562,8 +650,10 @@ mod platform {
         pressed_buttons: u8,
         click_tracker: MacClickStateTracker,
         pressed_keycodes: HashSet<u16>,
+        modifier_tracker: MacModifierTracker,
         held_modifiers: ModifierFlags,
         caps_lock_on: bool,
+        ax_trusted_cache: Option<(Instant, bool)>,
     }
 
     // SAFETY: `MacCgEventInjector` 由单一输入注入线程独占持有，`CGEventSourceRef` 为线程安全 CoreGraphics 句柄。
@@ -593,8 +683,10 @@ mod platform {
                 pressed_buttons: 0,
                 click_tracker: MacClickStateTracker::default(),
                 pressed_keycodes: HashSet::new(),
+                modifier_tracker: MacModifierTracker::default(),
                 held_modifiers: ModifierFlags::default(),
                 caps_lock_on,
+                ax_trusted_cache: None,
             };
             injector.apply_displays(displays);
             injector
@@ -605,16 +697,25 @@ mod platform {
             self.keyboard_layout = layout;
         }
 
-        /// 更新内部显示器逻辑点拓扑缓存。
+        /// 更新内部显示器逻辑点拓扑缓存：优先匹配 CoreGraphics 实时浮点 `CGDisplayBounds`，
+        /// 消除 4K / MacBook 非整数缩放档位由整数 `scale_percent` 反推导致的 4~8pt 右下角偏移。
         fn apply_displays(&mut self, displays: Vec<DisplayInfo>) {
             self.displays.clear();
             self.primary_display_id = None;
+            let live_bounds = query_all_display_logical_rects();
             for info in displays {
                 if info.is_primary {
                     self.primary_display_id = Some(info.id);
                 }
-                self.displays
-                    .insert(info.id, MacLogicalDisplayRect::from_display_info(&info));
+                let exact_rect = live_bounds
+                    .iter()
+                    .find(|rect| {
+                        (rect.origin_x - f64::from(info.x)).abs() <= 1.5
+                            && (rect.origin_y - f64::from(info.y)).abs() <= 1.5
+                    })
+                    .copied()
+                    .unwrap_or_else(|| MacLogicalDisplayRect::from_display_info(&info));
+                self.displays.insert(info.id, exact_rect);
             }
             if self.primary_display_id.is_none() {
                 self.primary_display_id = self.displays.keys().copied().min();
@@ -635,12 +736,41 @@ mod platform {
             query_main_display_logical_rect()
         }
 
+        /// 检查当前进程是否已获 macOS 辅助功能（Accessibility）授权（带 500ms 缓存，避免高频事件开销）。
+        fn ensure_accessibility_trusted(&mut self) -> Result<(), AppError> {
+            let now = Instant::now();
+            let trusted = match self.ax_trusted_cache {
+                Some((checked_at, cached))
+                    if now.saturating_duration_since(checked_at) < AX_TRUST_RECHECK_INTERVAL =>
+                {
+                    cached
+                }
+                _ => {
+                    // SAFETY: `AXIsProcessTrusted` 为只读非阻塞系统权限查询。
+                    let current = unsafe { ax_is_process_trusted() };
+                    self.ax_trusted_cache = Some((now, current));
+                    current
+                }
+            };
+            if !trusted {
+                return Err(AppError::PermissionDenied(
+                    "macOS 缺少辅助功能（Accessibility）权限，键鼠事件被系统静默丢弃；请在「系统设置 -> 隐私与安全性 -> 辅助功能」勾选 nnDesk".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+
         /// 将事件附带权威 `CGEventFlags` 与 NNDesk 来源标记投递至 `kCGHIDEventTap` 后释放。
-        fn post_event(&self, event: CgEventRef, flags: u64) -> Result<(), AppError> {
+        fn post_event(&mut self, event: CgEventRef, flags: u64) -> Result<(), AppError> {
             if event.is_null() {
                 return Err(AppError::PermissionDenied(
                     "创建 CGEvent 失败，请检查 macOS 辅助功能（Accessibility）权限".to_owned(),
                 ));
+            }
+            if let Err(err) = self.ensure_accessibility_trusted() {
+                // SAFETY: 权限不足提前返回前必须释放已创建的 `CGEventRef`，防止内核句柄泄漏。
+                unsafe { cf_release(event as CfTypeRef) };
+                return Err(err);
             }
             // SAFETY: `event` 非空且由本函数负责最终 `CFRelease`。
             unsafe {
@@ -658,7 +788,7 @@ mod platform {
 
         /// 发送鼠标移动或拖拽事件（按当前按下键自动选择 `*MouseDragged`），可选写入 `kCGMouseEventDeltaX/Y`。
         fn send_mouse_motion(
-            &self,
+            &mut self,
             pos: (f64, f64),
             delta: Option<(i32, i32)>,
         ) -> Result<(), AppError> {
@@ -805,7 +935,7 @@ mod platform {
         }
 
         /// 发送单次键盘按下/抬起事件并附带权威 `CGEventFlags`。
-        fn send_keycode(&self, keycode: u16, pressed: bool) -> Result<(), AppError> {
+        fn send_keycode(&mut self, keycode: u16, pressed: bool) -> Result<(), AppError> {
             // SAFETY: 构造键盘事件并交由 `post_event` 释放。
             let event =
                 unsafe { cg_event_create_keyboard_event(self.event_source, keycode, pressed) };
@@ -815,7 +945,7 @@ mod platform {
         }
 
         /// 将 UTF-8 文本按 Grapheme 簇且每块 <= 20 UTF-16 码元注入 macOS 键盘流。
-        fn send_unicode_text(&self, text: &str) -> Result<(), AppError> {
+        fn send_unicode_text(&mut self, text: &str) -> Result<(), AppError> {
             for chunk in chunk_unicode_for_cgevent(text) {
                 let flags =
                     build_authoritative_cg_flags(ModifierFlags::default(), self.caps_lock_on, None);
@@ -845,24 +975,11 @@ mod platform {
             Ok(())
         }
 
-        /// 根据按下的 USB HID 修饰键实时更新权威修饰键位图与 CapsLock 同步状态。
+        /// 根据按下的 USB HID 修饰键实时更新左右独立权威修饰键位图与 CapsLock 同步状态。
         fn sync_modifier_state(&mut self, hid: u16, pressed: bool, event_modifiers: ModifierFlags) {
-            let mod_bit = match hid {
-                usage::SHIFT_LEFT | usage::SHIFT_RIGHT => Some(ModifierFlags::SHIFT),
-                usage::CONTROL_LEFT | usage::CONTROL_RIGHT => Some(ModifierFlags::CTRL),
-                usage::ALT_LEFT | usage::ALT_RIGHT => Some(ModifierFlags::ALT),
-                usage::META_LEFT | usage::META_RIGHT => Some(ModifierFlags::META),
-                _ => None,
-            };
-            if let Some(bit) = mod_bit {
-                if pressed {
-                    self.held_modifiers = ModifierFlags(self.held_modifiers.0 | bit);
-                } else {
-                    self.held_modifiers = ModifierFlags(self.held_modifiers.0 & !bit);
-                }
-            } else {
-                self.held_modifiers = event_modifiers;
-            }
+            self.held_modifiers = self
+                .modifier_tracker
+                .on_key_event(hid, pressed, event_modifiers);
 
             if hid == usage::CAPS_LOCK && pressed {
                 // SAFETY: 同步系统真实 CapsLock 硬件态后翻转本地镜像，避免远端与本机状态反转。
@@ -1010,6 +1127,7 @@ mod platform {
         fn release_all_modifiers(&mut self) -> Result<(), AppError> {
             // 1. 先释放所有尚未抬起的非修饰普通键
             let held: Vec<u16> = self.pressed_keycodes.drain().collect();
+            self.modifier_tracker.reset();
             self.held_modifiers = ModifierFlags::default();
             for kc in held {
                 if !ALL_MAC_MODIFIER_KEYCODES.contains(&kc) {
@@ -1048,6 +1166,29 @@ mod platform {
             MouseButton::Back => BTN_BIT_BACK,
             MouseButton::Forward => BTN_BIT_FORWARD,
         }
+    }
+
+    /// 实时查询全部活跃显示器的 Quartz 浮点逻辑点边界，避免非整数缩放反推精度误差。
+    fn query_all_display_logical_rects() -> Vec<MacLogicalDisplayRect> {
+        let mut ids = [0u32; 32];
+        let mut count = 0u32;
+        // SAFETY: `ids` 容量与 `32` 精确匹配，`CGGetActiveDisplayList` 与 `CGDisplayBounds` 均为只读线程安全 API。
+        let rc = unsafe { cg_get_active_display_list(32, ids.as_mut_ptr(), &mut count) };
+        if rc != 0 {
+            return Vec::new();
+        }
+        ids.iter()
+            .take((count as usize).min(32))
+            .map(|&did| {
+                let bounds = unsafe { cg_display_bounds(did) };
+                MacLogicalDisplayRect {
+                    origin_x: bounds.origin.x,
+                    origin_y: bounds.origin.y,
+                    logical_width: bounds.size.width.max(1.0),
+                    logical_height: bounds.size.height.max(1.0),
+                }
+            })
+            .collect()
     }
 
     /// 实时查询主显示器的 Quartz 逻辑点边界作为兜底拓扑。

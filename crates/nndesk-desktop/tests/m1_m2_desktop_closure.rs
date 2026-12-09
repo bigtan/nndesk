@@ -172,12 +172,14 @@ fn raw_input_large_delta_splitting_and_session_window_target_isolation() {
         secondary_display_id: None,
         win32_hwnd: None,
         x11_window: None,
+        appkit_ns_view: None,
     };
     let target_b = SessionWindowTarget {
         session_id: target_a.session_id,
         secondary_display_id: Some(1),
         win32_hwnd: None,
         x11_window: None,
+        appkit_ns_view: None,
     };
     assert_ne!(target_a.secondary_display_id, target_b.secondary_display_id);
     clear_saved_mini_window_rect(&target_a);

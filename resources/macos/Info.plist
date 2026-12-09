@@ -32,9 +32,19 @@
   <string>Copyright © 2026 kongweiguang (GPL-3.0-or-later)</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>nnDesk 需要屏幕录制权限以在您授权的远程协助会话中共享画面。</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>nnDesk 需要系统音频录制权限以在远程桌面会话中将本机声音实时传回主控端。</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>nnDesk 需要麦克风权限以在您开启语音透传时传输音频。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>nnDesk 需要系统自动化权限以响应您授权的远程锁屏、注销或重启控制操作。</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>nnDesk 需要局域网访问权限以发现附近设备并建立低延迟直连。</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_nndesk._udp</string>
+    <string>_nndesk._tcp</string>
+    <string>_iroh._udp</string>
+  </array>
 </dict>
 </plist>

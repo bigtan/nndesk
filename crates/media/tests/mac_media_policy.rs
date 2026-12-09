@@ -12,7 +12,8 @@ use nndesk_application::ports::media::DisplayInfo;
 use nndesk_domain::{ColorDepth, VideoCodecKind};
 use nndesk_media::{
     audio::mac_coreaudio_tap::{
-        LockFreeAudioRingBuffer, parse_macos_product_version, supports_coreaudio_process_tap,
+        LockFreeAudioRingBuffer, parse_macos_product_version, push_planar_audio_to_ring,
+        supports_coreaudio_process_tap,
     },
     codec::{
         annex_b::{
@@ -32,12 +33,12 @@ use nndesk_media::{
         CG_EVENT_FLAG_ALPHA_SHIFT, CG_EVENT_FLAG_ALTERNATE, CG_EVENT_FLAG_COMMAND,
         CG_EVENT_FLAG_CONTROL, CG_EVENT_FLAG_NUMERIC_PAD, CG_EVENT_FLAG_SECONDARY_FN,
         CG_EVENT_FLAG_SHIFT, MAC_SCROLL_LINES_PER_NOTCH, MAX_CGEVENT_UTF16_UNITS,
-        MacClickStateTracker, MacLogicalDisplayRect, MacScrollAction, MacScrollUnit,
-        build_authoritative_cg_flags, chunk_unicode_for_cgevent, compute_mac_scroll_action,
-        map_normalized_to_mac_logical_point, split_grapheme_clusters,
+        MacClickStateTracker, MacLogicalDisplayRect, MacModifierTracker, MacScrollAction,
+        MacScrollUnit, build_authoritative_cg_flags, chunk_unicode_for_cgevent,
+        compute_mac_scroll_action, map_normalized_to_mac_logical_point, split_grapheme_clusters,
     },
 };
-use nndesk_protocol::{ModifierFlags, MouseButton};
+use nndesk_protocol::{ModifierFlags, MouseButton, hid::usage};
 
 /// 验证 Annex-B（3 字节与 4 字节起始码混合）↔ AVCC/HVCC 双向无损互转，覆盖 1/2/4 字节长度字段。
 #[test]
@@ -658,4 +659,51 @@ fn vt_encode_seq_gate_rejects_late_callbacks_after_timeout_and_rebuild() {
     assert_eq!(seq3, 3);
     assert!(!gate.accept_callback(seq2));
     assert!(gate.accept_callback(seq3));
+}
+
+/// 验证 CoreAudio Process Tap 非交错（Planar）双声道缓冲零堆分配交织写入环形缓冲，绝不丢失右声道。
+#[test]
+fn coreaudio_tap_planar_audio_interleaves_left_and_right_channels_losslessly() {
+    let ring = LockFreeAudioRingBuffer::with_min_capacity(2048);
+    let left: Vec<f32> = (0..400).map(|i| (i as f32) + 0.1).collect();
+    let right: Vec<f32> = (0..400).map(|i| -((i as f32) + 0.2)).collect();
+
+    let written = push_planar_audio_to_ring(&ring, &[&left, &right]);
+    assert_eq!(written, 800);
+
+    let mut interleaved = Vec::new();
+    let popped = ring.pop_into(&mut interleaved, 1024);
+    assert_eq!(popped, 800);
+    for idx in 0..400 {
+        assert_eq!(interleaved[idx * 2], left[idx]);
+        assert_eq!(interleaved[idx * 2 + 1], right[idx]);
+    }
+}
+
+/// 验证左右独立修饰键追踪：同时按左右 Shift 放开一侧后仍保持 SHIFT，且普通键不会抹除物理按住状态。
+#[test]
+fn mac_modifier_tracker_preserves_independent_left_right_keys() {
+    let mut tracker = MacModifierTracker::default();
+    let f1 = tracker.on_key_event(usage::SHIFT_LEFT, true, ModifierFlags::default());
+    assert!(f1.contains(ModifierFlags::SHIFT));
+
+    let f2 = tracker.on_key_event(usage::SHIFT_RIGHT, true, f1);
+    assert!(f2.contains(ModifierFlags::SHIFT));
+
+    // 松开左 Shift，右 Shift 仍在按住：SHIFT 必须维持有效
+    let f3 = tracker.on_key_event(usage::SHIFT_LEFT, false, ModifierFlags::default());
+    assert!(f3.contains(ModifierFlags::SHIFT));
+
+    // 普通按键（HID Usage 0x04 = 'A'）携带空 modifiers 时不得抹除仍物理按住的右 Shift
+    let f4 = tracker.on_key_event(0x04, true, ModifierFlags::default());
+    assert!(f4.contains(ModifierFlags::SHIFT));
+
+    // 松开右 Shift 后 SHIFT 归零
+    let f5 = tracker.on_key_event(usage::SHIFT_RIGHT, false, ModifierFlags::default());
+    assert!(!f5.contains(ModifierFlags::SHIFT));
+
+    // reset 清空全部状态
+    let _ = tracker.on_key_event(usage::META_LEFT, true, ModifierFlags::default());
+    tracker.reset();
+    assert_eq!(tracker.effective_flags(), ModifierFlags::default());
 }

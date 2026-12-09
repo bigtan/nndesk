@@ -10,7 +10,7 @@
 use std::{
     ffi::{CStr, c_char, c_void},
     ptr,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use nndesk_application::{
@@ -34,6 +34,8 @@ use crate::{
 const MAX_MAC_DISPLAYS: usize = 32;
 const DISPLAY_NAME_CAP: usize = 128;
 const DEFAULT_CAPTURE_FPS: i32 = 60;
+const SCK_REBUILD_INITIAL_BACKOFF_MS: u64 = 250;
+const SCK_REBUILD_MAX_BACKOFF_MS: u64 = 2_000;
 
 /// 与 `mac_sck_bridge.m` 中 `NNDeskMacDisplayInfo` 精确对齐的 C ABI 显示器结构体。
 #[repr(C)]
@@ -197,12 +199,15 @@ fn collect_mac_display_bindings() -> Vec<MacDisplayBinding> {
     bindings
 }
 
-/// macOS ScreenCaptureKit 屏幕采集器实现。
+/// macOS ScreenCaptureKit 屏幕采集器实现：内置 `AccessLost` 自动指数退避重建，根除休眠唤醒/锁屏永久黑屏。
 pub struct MacSckScreenCapturer {
     pool: FrameBufferPool,
     selected_display_id: u16,
+    selected_cg_display_id: u32,
     target_fps: i32,
     handle: *mut c_void,
+    last_rebuild_attempt: Option<Instant>,
+    rebuild_backoff_ms: u64,
 }
 
 // SAFETY: `MacSckScreenCapturer` 仅由单一采集线程持有，桥接层内部通过 `@synchronized` 与 GCD 信号量线程安全交付帧。
@@ -238,8 +243,11 @@ impl MacSckScreenCapturer {
         let mut capturer = Self {
             pool,
             selected_display_id: selected.info.id,
+            selected_cg_display_id: selected.cg_display_id,
             target_fps: i32::from(selected.info.refresh_hz.clamp(30, 144)).max(DEFAULT_CAPTURE_FPS),
             handle: ptr::null_mut(),
+            last_rebuild_attempt: None,
+            rebuild_backoff_ms: SCK_REBUILD_INITIAL_BACKOFF_MS,
         };
         capturer.start_stream_for_cg_display(selected.cg_display_id)?;
         info!(
@@ -273,12 +281,84 @@ impl MacSckScreenCapturer {
         let start_rc = unsafe { nndesk_sck_start(handle) };
         if start_rc != 0 {
             unsafe { nndesk_sck_destroy(handle) };
-            return Err(AppError::PermissionDenied(format!(
-                "启动 ScreenCaptureKit 采集流失败（rc={start_rc}），请检查 macOS 屏幕录制权限"
-            )));
+            return Err(match start_rc {
+                -2 => AppError::PermissionDenied(
+                    "macOS 屏幕录制权限被拒绝（SCStreamErrorUserDeclined），请在「系统设置 -> 隐私与安全性 -> 屏幕录制」授权 nnDesk".to_owned(),
+                ),
+                -3 => AppError::Media(format!(
+                    "启动 ScreenCaptureKit 采集流超时（cg_display_id={cg_display_id}），请确认系统权限弹窗或显示器唤醒状态"
+                )),
+                -1 => AppError::Media(format!(
+                    "ScreenCaptureKit 未找到目标显示器（cg_display_id={cg_display_id}）"
+                )),
+                other => AppError::Media(format!(
+                    "启动 ScreenCaptureKit 采集流失败（rc={other}, cg_display_id={cg_display_id}）"
+                )),
+            });
         }
         self.handle = handle;
+        self.selected_cg_display_id = cg_display_id;
+        self.last_rebuild_attempt = None;
+        self.rebuild_backoff_ms = SCK_REBUILD_INITIAL_BACKOFF_MS;
         Ok(())
+    }
+
+    /// 收到 `SCStream` 错误停止或句柄失效时按指数退避重新枚举显示器并重建采集流，
+    /// 彻底修复休眠唤醒、锁屏切会话或显示器热插拔后的永久 `AccessLost` 黑屏死循环。
+    fn try_recover_stream(&mut self) {
+        let now = Instant::now();
+        if let Some(prev) = self.last_rebuild_attempt
+            && now.saturating_duration_since(prev) < Duration::from_millis(self.rebuild_backoff_ms)
+        {
+            return;
+        }
+        self.last_rebuild_attempt = Some(now);
+        self.stop_stream();
+
+        let bindings = collect_mac_display_bindings();
+        let target = bindings
+            .iter()
+            .find(|entry| entry.cg_display_id == self.selected_cg_display_id)
+            .or_else(|| {
+                bindings
+                    .iter()
+                    .find(|entry| entry.info.id == self.selected_display_id)
+            })
+            .or_else(|| bindings.iter().find(|entry| entry.info.is_primary))
+            .or_else(|| bindings.first());
+
+        let Some(target) = target else {
+            self.rebuild_backoff_ms = (self.rebuild_backoff_ms * 2).min(SCK_REBUILD_MAX_BACKOFF_MS);
+            warn!(
+                backoff_ms = self.rebuild_backoff_ms,
+                "SCK 自动重建暂未发现活跃显示器，稍后退避重试"
+            );
+            return;
+        };
+
+        let next_display_id = target.info.id;
+        let next_cg_id = target.cg_display_id;
+        self.selected_display_id = next_display_id;
+        self.target_fps = i32::from(target.info.refresh_hz.clamp(30, 144)).max(DEFAULT_CAPTURE_FPS);
+        match self.start_stream_for_cg_display(next_cg_id) {
+            Ok(()) => {
+                info!(
+                    display_id = next_display_id,
+                    cg_display_id = next_cg_id,
+                    "ScreenCaptureKit 采集流已从 AccessLost 自动重建恢复"
+                );
+            }
+            Err(err) => {
+                self.rebuild_backoff_ms =
+                    (self.rebuild_backoff_ms * 2).min(SCK_REBUILD_MAX_BACKOFF_MS);
+                warn!(
+                    display_id = next_display_id,
+                    cg_display_id = next_cg_id,
+                    backoff_ms = self.rebuild_backoff_ms,
+                    "ScreenCaptureKit 自动重建失败，将按退避重试：{err}"
+                );
+            }
+        }
     }
 
     /// 停止并销毁当前底层 `SCStream` 桥接句柄。
@@ -466,6 +546,7 @@ impl ScreenCapturer for MacSckScreenCapturer {
 
     fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         if self.handle.is_null() {
+            self.try_recover_stream();
             return Ok(CaptureOutcome::AccessLost);
         }
         let mut res = NativeSckFrameResult::default();
@@ -489,10 +570,16 @@ impl ScreenCapturer for MacSckScreenCapturer {
             }
             0 => Ok(CaptureOutcome::Unchanged),
             -1 => {
-                warn!("ScreenCaptureKit 采集流异常停止，通知管线触发重建（AccessLost）");
+                warn!(
+                    "ScreenCaptureKit 采集流异常停止，立即触发自动重建并通知管线补发 IDR（AccessLost）"
+                );
+                self.try_recover_stream();
                 Ok(CaptureOutcome::AccessLost)
             }
-            _ => Ok(CaptureOutcome::AccessLost),
+            _ => {
+                self.try_recover_stream();
+                Ok(CaptureOutcome::AccessLost)
+            }
         }
     }
 }

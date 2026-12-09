@@ -148,12 +148,18 @@ pub fn evaluate_feature_capability(
             ControlCapabilityDecision::disabled(format!("{os_name} 被控端未启用双向剪贴板同步"))
         }
         SessionFeature::MicPassthrough if !caps.supports_mic_passthrough => {
-            ControlCapabilityDecision::disabled_with_badge(
-                "需虚拟声卡",
-                format!(
-                    "{os_name} 被控端未配置虚拟麦克风声卡，请在被控端「设置 → 驱动」配置后启用{missing_hint}"
-                ),
-            )
+            if remote_os == Some(DeviceOs::Windows) {
+                ControlCapabilityDecision::disabled_with_badge(
+                    "需虚拟声卡",
+                    format!(
+                        "{os_name} 被控端未配置虚拟麦克风声卡，请在被控端「设置 → 驱动」配置后启用{missing_hint}"
+                    ),
+                )
+            } else {
+                ControlCapabilityDecision::disabled(format!(
+                    "{os_name} 被控端暂不支持虚拟麦克风透传{missing_hint}"
+                ))
+            }
         }
         SessionFeature::VoiceIntercom if !caps.supports_voice_intercom => {
             ControlCapabilityDecision::disabled(format!(

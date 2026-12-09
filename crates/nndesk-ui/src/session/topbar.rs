@@ -80,7 +80,18 @@ pub fn render(
     );
     let cc_open = view.control_center.open;
     let security_open = view.security_popover_open;
+    let privacy_supported = view
+        .feature_capability(SessionFeature::PrivacyScreen)
+        .enabled;
     let security_protected = view.control_ack.privacy_screen_enabled || view.lock_on_disconnect;
+    let security_icon_color = if security_protected {
+        theme.success
+    } else if privacy_supported {
+        theme.warning
+    } else {
+        // 被控端（如 macOS/Linux）原生不支持硬件防窥模式时保持克制中性灰，避免无故常亮橙色告警。
+        theme.muted
+    };
     let view_only = view.snapshot.access_mode == AccessMode::ViewOnly;
     let compact_bar = f32::from(window.viewport_size().width) < 720.0;
 
@@ -132,11 +143,7 @@ pub fn render(
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .text_color(if security_protected {
-                                    theme.success
-                                } else {
-                                    theme.warning
-                                })
+                                .text_color(security_icon_color)
                                 .when(security_open, |btn| btn.bg(theme.selected))
                                 .hover(move |style| style.bg(theme.hover))
                                 .when(!security_open, |btn| {

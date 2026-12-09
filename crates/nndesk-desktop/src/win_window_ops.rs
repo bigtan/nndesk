@@ -27,6 +27,7 @@ pub struct SessionWindowTarget {
     pub secondary_display_id: Option<u16>,
     pub win32_hwnd: Option<isize>,
     pub x11_window: Option<u64>,
+    pub appkit_ns_view: Option<usize>,
 }
 
 impl SessionWindowTarget {
@@ -37,10 +38,11 @@ impl SessionWindowTarget {
             secondary_display_id: None,
             win32_hwnd: None,
             x11_window: None,
+            appkit_ns_view: None,
         }
     }
 
-    /// 从 GPUI `Window` 提取真实平台窗口句柄（Win32 `HWND` / X11 `Window`）并绑定会话与副屏标识。
+    /// 从 GPUI `Window` 提取真实平台窗口句柄（Win32 `HWND` / AppKit `NSView` / X11 `Window`）并绑定会话与副屏标识。
     pub fn from_gpui_window(
         session_id: SessionId,
         secondary_display_id: Option<u16>,
@@ -48,10 +50,14 @@ impl SessionWindowTarget {
     ) -> Self {
         let mut win32_hwnd = None;
         let mut x11_window = None;
+        let mut appkit_ns_view = None;
         if let Ok(handle) = HasWindowHandle::window_handle(window) {
             match handle.as_raw() {
                 RawWindowHandle::Win32(h) => {
                     win32_hwnd = Some(h.hwnd.get());
+                }
+                RawWindowHandle::AppKit(h) => {
+                    appkit_ns_view = Some(h.ns_view.as_ptr() as usize);
                 }
                 RawWindowHandle::Xlib(h) => {
                     #[cfg(all(target_pointer_width = "64", not(windows)))]
@@ -71,6 +77,7 @@ impl SessionWindowTarget {
             secondary_display_id,
             win32_hwnd,
             x11_window,
+            appkit_ns_view,
         }
     }
 }
@@ -349,8 +356,40 @@ pub fn set_foreground_window_mini_mode(enabled: bool, session_id: SessionId) -> 
     set_session_window_mini_mode(&SessionWindowTarget::headless(session_id), enabled)
 }
 
-/// 非 Windows 平台：明确返回不支持说明，绝不静默伪造成功态。
-#[cfg(not(windows))]
+/// macOS 原生窗口置顶操作：直接委托 `mac_window_ops` 调整 `NSWindow.level`。
+#[cfg(target_os = "macos")]
+pub fn set_session_window_always_on_top(
+    target: &SessionWindowTarget,
+    enabled: bool,
+) -> Result<(), String> {
+    crate::mac_window_ops::set_always_on_top(target.appkit_ns_view, enabled)
+}
+
+/// macOS 原生窗口不透明度调节：直接委托 `mac_window_ops` 调整 `NSWindow.alphaValue`。
+#[cfg(target_os = "macos")]
+pub fn set_session_window_opacity(
+    target: &SessionWindowTarget,
+    opacity: f32,
+) -> Result<(), String> {
+    crate::mac_window_ops::set_opacity(target.appkit_ns_view, opacity)
+}
+
+/// macOS 原生紧凑小窗模式：保存/恢复 `NSWindow.frame` 并自动切换浮动层级。
+#[cfg(target_os = "macos")]
+pub fn set_session_window_mini_mode(
+    target: &SessionWindowTarget,
+    enabled: bool,
+) -> Result<(), String> {
+    crate::mac_window_ops::set_mini_mode(
+        target.session_id,
+        target.secondary_display_id,
+        target.appkit_ns_view,
+        enabled,
+    )
+}
+
+/// 非 Windows/macOS 平台：明确返回不支持说明，绝不静默伪造成功态。
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn set_session_window_always_on_top(
     _target: &SessionWindowTarget,
     _enabled: bool,
@@ -358,8 +397,8 @@ pub fn set_session_window_always_on_top(
     Err("当前平台暂不支持原生窗口置顶操作".to_owned())
 }
 
-/// 非 Windows 平台：明确返回不支持说明，绝不静默伪造成功态。
-#[cfg(not(windows))]
+/// 非 Windows/macOS 平台：明确返回不支持说明，绝不静默伪造成功态。
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn set_session_window_opacity(
     _target: &SessionWindowTarget,
     _opacity: f32,
@@ -367,8 +406,8 @@ pub fn set_session_window_opacity(
     Err("当前平台暂不支持原生窗口不透明度调节".to_owned())
 }
 
-/// 非 Windows 平台：明确返回不支持说明，绝不静默伪造成功态。
-#[cfg(not(windows))]
+/// 非 Windows/macOS 平台：明确返回不支持说明，绝不静默伪造成功态。
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn set_session_window_mini_mode(
     _target: &SessionWindowTarget,
     _enabled: bool,
@@ -423,7 +462,11 @@ pub fn hide_console_window_to_tray(window: &gpui_kit::Window) -> bool {
         }
         true
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_window_ops::hide_console_window(window)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = window;
         false
@@ -455,15 +498,20 @@ pub fn restore_console_window_from_tray(window: &gpui_kit::Window) -> bool {
         }
         false
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_window_ops::restore_console_window(window)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = window;
         false
     }
 }
 
-/// 将桌面「本机被控中」悬浮胶囊窗配置为全局无激活置顶（`HWND_TOPMOST`）并启用 `WDA_EXCLUDEFROMCAPTURE`（`0x00000011`），
-/// 确保被控端 DXGI / WGC 屏幕采集绝不会把本地安全提示条录制回传给远控端造成镜中镜干扰。
+/// 将桌面「本机被控中」悬浮胶囊窗配置为全局无激活置顶并启用防录屏采集隔离
+/// （Windows: `HWND_TOPMOST` + `WDA_EXCLUDEFROMCAPTURE`；macOS: `NSFloatingWindowLevel` + `NSWindowSharingNone`），
+/// 确保被控端屏幕采集绝不会把本地安全提示条录制回传给远控端造成镜中镜干扰。
 pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) {
     #[cfg(windows)]
     {
@@ -492,7 +540,11 @@ pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) {
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac_window_ops::configure_controlled_banner(window);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = window;
     }

@@ -21,6 +21,10 @@ use crate::{
 
 const BANNER_WIDTH: f32 = 388.0;
 const BANNER_HEIGHT: f32 = 44.0;
+// macOS 顶部菜单栏 + 刘海安全高度约 37pt，设 48pt 彻底避免悬浮被控胶囊条与系统顶栏重叠遮挡。
+#[cfg(target_os = "macos")]
+const BANNER_TOP_MARGIN: f32 = 48.0;
+#[cfg(not(target_os = "macos"))]
 const BANNER_TOP_MARGIN: f32 = 18.0;
 const BANNER_RIGHT_BIAS: f32 = 120.0;
 const BANNER_EDGE_MARGIN: f32 = 16.0;

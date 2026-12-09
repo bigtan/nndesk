@@ -135,9 +135,10 @@ pub use mac_power::{
 #[cfg(feature = "desktop")]
 pub use mac_service::{
     MAC_LAUNCH_AGENT_FILENAME, MAC_LAUNCH_AGENT_LABEL, MAC_SETTINGS_ACCESSIBILITY_URL,
-    MAC_SETTINGS_AUDIO_URL, MAC_SETTINGS_PRIVACY_ROOT_URL, MAC_SETTINGS_SCREEN_CAPTURE_URL,
-    MacAutoStart, MacPermissionChecker, TccPromptState, TccPromptTracker, escape_plist_xml,
-    launch_agent_plist_path, mac_permission_settings_url, render_launch_agent_plist,
+    MAC_SETTINGS_AUDIO_CAPTURE_URL, MAC_SETTINGS_AUDIO_URL, MAC_SETTINGS_PRIVACY_ROOT_URL,
+    MAC_SETTINGS_SCREEN_CAPTURE_URL, MacAutoStart, MacPermissionChecker, TccPromptState,
+    TccPromptTracker, escape_plist_xml, launch_agent_plist_path, mac_permission_settings_url,
+    render_launch_agent_plist,
 };
 #[cfg(feature = "desktop")]
 pub use pty_buffer::{

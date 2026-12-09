@@ -31,12 +31,48 @@ pub const fn supports_coreaudio_process_tap(major: u32, minor: u32) -> bool {
         || (major == COREAUDIO_TAP_MIN_VERSION.0 && minor >= COREAUDIO_TAP_MIN_VERSION.1)
 }
 
+/// 将多路非交错（Planar）浮点声道切片零堆分配地交织写入无锁 SPSC 环形缓冲：
+/// 用于 CoreAudio Process Tap 聚合设备返回 `number_buffers >= 2` 平面缓冲时避免丢右声道或变调。
+pub fn push_planar_audio_to_ring(ring: &LockFreeAudioRingBuffer, planes: &[&[f32]]) -> usize {
+    let channel_count = planes.len();
+    if channel_count == 0 {
+        return 0;
+    }
+    if channel_count == 1 {
+        return ring.push_slice(planes[0]);
+    }
+    let frames = planes.iter().map(|p| p.len()).min().unwrap_or(0);
+    if frames == 0 {
+        return 0;
+    }
+
+    const STACK_SAMPLES: usize = 512;
+    let frames_per_chunk = (STACK_SAMPLES / channel_count).max(1);
+    let mut stack_buf = [0.0f32; STACK_SAMPLES];
+    let mut written_total = 0usize;
+    let mut frame_offset = 0usize;
+
+    while frame_offset < frames {
+        let batch_frames = (frames - frame_offset).min(frames_per_chunk);
+        let mut cursor = 0usize;
+        for f in 0..batch_frames {
+            for plane in planes {
+                stack_buf[cursor] = plane[frame_offset + f];
+                cursor += 1;
+            }
+        }
+        written_total += ring.push_slice(&stack_buf[..cursor]);
+        frame_offset += batch_frames;
+    }
+    written_total
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use std::{
         ffi::{CString, c_char, c_void},
         mem, ptr,
-        sync::atomic::{AtomicU32, AtomicU64, Ordering},
+        sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -47,7 +83,8 @@ mod platform {
     use tracing::{info, warn};
 
     use super::{
-        LockFreeAudioRingBuffer, parse_macos_product_version, supports_coreaudio_process_tap,
+        LockFreeAudioRingBuffer, parse_macos_product_version, push_planar_audio_to_ring,
+        supports_coreaudio_process_tap,
     };
     use crate::audio::{
         OPUS_AUDIO_FRAME_MS, OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
@@ -65,9 +102,12 @@ mod platform {
     type CfArrayRef = *const c_void;
 
     const K_AUDIO_OBJECT_UNKNOWN: AudioObjectId = 0;
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: AudioObjectId = 1;
     const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
     const K_AUDIO_DEVICE_PROPERTY_SCOPE_INPUT: u32 = u32::from_be_bytes(*b"inpt");
     const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+    const K_AUDIO_HARDWARE_PROPERTY_TRANSLATE_PID_TO_PROCESS_OBJECT: u32 =
+        u32::from_be_bytes(*b"id2p");
     const K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE: u32 = u32::from_be_bytes(*b"nsrt");
     const K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE: u32 = u32::from_be_bytes(*b"fsiz");
     const K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION: u32 = u32::from_be_bytes(*b"slay");
@@ -118,8 +158,6 @@ mod platform {
         static K_CF_ALLOCATOR_DEFAULT: *const c_void;
         #[link_name = "kCFBooleanTrue"]
         static K_CF_BOOLEAN_TRUE: CfTypeRef;
-        #[link_name = "kCFBooleanFalse"]
-        static K_CF_BOOLEAN_FALSE: CfTypeRef;
         #[link_name = "kCFTypeDictionaryKeyCallBacks"]
         static K_CF_TYPE_DICTIONARY_KEY_CALL_BACKS: u8;
         #[link_name = "kCFTypeDictionaryValueCallBacks"]
@@ -218,6 +256,10 @@ mod platform {
         fn sel_register_name(name: *const c_char) -> *mut c_void;
         #[link_name = "objc_msgSend"]
         fn objc_msg_send();
+        #[link_name = "objc_autoreleasePoolPush"]
+        fn objc_autorelease_pool_push() -> *mut c_void;
+        #[link_name = "objc_autoreleasePoolPop"]
+        fn objc_autorelease_pool_pop(pool: *mut c_void);
     }
 
     unsafe extern "C" {
@@ -242,10 +284,12 @@ mod platform {
         destroy: FnDestroyProcessTap,
     }
 
-    /// 实时 IOProc 回调共享上下文：仅包含无锁环形缓冲与 C 信号量，严禁互斥锁与堆分配。
+    /// 实时 IOProc 回调共享上下文：仅包含无锁环形缓冲、合并唤醒标志与 C 信号量，严禁互斥锁与堆分配。
     struct TapCallbackContext {
         ring: LockFreeAudioRingBuffer,
         semaphore: DispatchSemaphore,
+        /// 信号量合并门控：确保每次挂起仅最多累积 1 次 `dispatch_semaphore_signal`，杜绝信号量漂移导致忙等自旋。
+        wakeup_signaled: AtomicBool,
     }
 
     /// 检测当前 macOS 版本（>= 14.2）与 CoreAudio Process Tap 运行时符号是否齐备。
@@ -339,6 +383,7 @@ mod platform {
             let mut callback_ctx = Box::new(TapCallbackContext {
                 ring: LockFreeAudioRingBuffer::with_min_capacity(16_384),
                 semaphore,
+                wakeup_signaled: AtomicBool::new(false),
             });
             let ctx_ptr = (&raw mut *callback_ctx).cast::<c_void>();
 
@@ -473,15 +518,25 @@ mod platform {
 
             self.drain_ring_into_pending();
             if self.pending.len() < frame_samples && timeout_ms > 0 {
-                // SAFETY: 信号量在 `MacCoreAudioTapCapturer` 存活期间有效。
-                unsafe {
-                    let deadline = dispatch_time(
-                        DISPATCH_TIME_NOW,
-                        i64::from(timeout_ms).saturating_mul(NSEC_PER_MSEC),
-                    );
-                    dispatch_semaphore_wait(self.callback_ctx.semaphore, deadline);
-                }
+                // 先复位唤醒合并标志再复查环形缓冲，消除“检查空 -> 生产者写入并忽略发信号 -> 消费者挂起”的丢唤醒竞态。
+                self.callback_ctx
+                    .wakeup_signaled
+                    .store(false, Ordering::Release);
                 self.drain_ring_into_pending();
+                if self.pending.len() < frame_samples {
+                    // SAFETY: 信号量在 `MacCoreAudioTapCapturer` 存活期间有效。
+                    unsafe {
+                        let deadline = dispatch_time(
+                            DISPATCH_TIME_NOW,
+                            i64::from(timeout_ms).saturating_mul(NSEC_PER_MSEC),
+                        );
+                        dispatch_semaphore_wait(self.callback_ctx.semaphore, deadline);
+                    }
+                    self.callback_ctx
+                        .wakeup_signaled
+                        .store(false, Ordering::Release);
+                    self.drain_ring_into_pending();
+                }
             }
 
             if self.pending.len() < frame_samples {
@@ -502,7 +557,8 @@ mod platform {
         }
     }
 
-    /// CoreAudio 实时 IOProc 回调：零锁、零堆分配、零 ObjC 调用，将采集到的浮点交错 PCM 写入 SPSC 环形缓冲。
+    /// CoreAudio 实时 IOProc 回调：零锁、零堆分配、零 ObjC 调用；
+    /// 同时兼容交错单缓冲（`number_buffers == 1`）与非交错多缓冲（`number_buffers >= 2`）平面浮点 PCM。
     unsafe extern "C" fn coreaudio_tap_io_proc(
         _device: AudioObjectId,
         _now: *const c_void,
@@ -519,7 +575,8 @@ mod platform {
         let ctx = unsafe { &*client_data.cast::<TapCallbackContext>() };
         if !input_data.is_null() {
             let list = unsafe { &*input_data };
-            if list.number_buffers > 0 {
+            let num_buffers = list.number_buffers as usize;
+            if num_buffers == 1 {
                 let buf = &list.buffers[0];
                 if !buf.data.is_null() && buf.data_byte_size >= mem::size_of::<f32>() as u32 {
                     let count = (buf.data_byte_size as usize) / mem::size_of::<f32>();
@@ -527,9 +584,33 @@ mod platform {
                         unsafe { std::slice::from_raw_parts(buf.data.cast::<f32>(), count) };
                     ctx.ring.push_slice(slice);
                 }
+            } else if num_buffers > 1 {
+                // `AudioBufferList` 柔性数组尾部按连续 `AudioBuffer` 排布，最多支持 8 声道零分配交织。
+                const MAX_PLANAR_BUFFERS: usize = 8;
+                let buf_ptr = list.buffers.as_ptr();
+                let usable = num_buffers.min(MAX_PLANAR_BUFFERS);
+                let mut planes: [&[f32]; MAX_PLANAR_BUFFERS] = [&[]; MAX_PLANAR_BUFFERS];
+                let mut valid_planes = 0usize;
+                for idx in 0..usable {
+                    let buf = unsafe { &*buf_ptr.add(idx) };
+                    if !buf.data.is_null() && buf.data_byte_size >= mem::size_of::<f32>() as u32 {
+                        let count = (buf.data_byte_size as usize) / mem::size_of::<f32>();
+                        planes[valid_planes] =
+                            unsafe { std::slice::from_raw_parts(buf.data.cast::<f32>(), count) };
+                        valid_planes += 1;
+                    }
+                }
+                if valid_planes > 0 {
+                    push_planar_audio_to_ring(&ctx.ring, &planes[..valid_planes]);
+                }
             }
         }
-        if !ctx.semaphore.is_null() {
+        if !ctx.semaphore.is_null()
+            && ctx
+                .wakeup_signaled
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
             unsafe {
                 dispatch_semaphore_signal(ctx.semaphore);
             }
@@ -578,9 +659,50 @@ mod platform {
         }
     }
 
-    /// 通过 ObjC 运行时 FFI 创建全局立体声 `CATapDescription` 并调用 `AudioHardwareCreateProcessTap`，
-    /// 返回 `(tap_object_id, owned_tap_uid_cfstring)`。
+    /// 查询当前进程在 CoreAudio HAL 中的 `AudioObjectID`，用于从全局系统声音 Tap 排除自身进程防双向语音回声。
+    fn lookup_current_process_audio_object() -> Option<AudioObjectId> {
+        let pid = std::process::id() as i32;
+        let addr = AudioObjectPropertyAddress {
+            selector: K_AUDIO_HARDWARE_PROPERTY_TRANSLATE_PID_TO_PROCESS_OBJECT,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut proc_obj: AudioObjectId = K_AUDIO_OBJECT_UNKNOWN;
+        let mut size = mem::size_of::<AudioObjectId>() as u32;
+        // SAFETY: `pid` 与 `proc_obj` 均为栈上有效标量，符合 CoreAudio `id2p` 属性查询契约。
+        let status = unsafe {
+            audio_object_get_property_data(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                mem::size_of::<i32>() as u32,
+                (&raw const pid).cast::<c_void>(),
+                &mut size,
+                (&raw mut proc_obj).cast::<c_void>(),
+            )
+        };
+        if status == 0 && proc_obj != K_AUDIO_OBJECT_UNKNOWN {
+            Some(proc_obj)
+        } else {
+            None
+        }
+    }
+
+    /// 通过 ObjC 运行时 FFI 创建全局立体声 `CATapDescription`（自动排除自身进程防回声）并调用 `AudioHardwareCreateProcessTap`，
+    /// 返回 `(tap_object_id, owned_tap_uid_cfstring)`；外层包裹显式 autorelease pool 防止后台线程对象泄漏。
     fn create_global_stereo_process_tap(
+        api: &ProcessTapApi,
+    ) -> Result<(AudioObjectId, CfStringRef), AppError> {
+        // SAFETY: 所有 selector 签名均仅涉及指针与标量整数参数/返回值，在 arm64 与 x86_64 上均统一走 `objc_msgSend`。
+        unsafe {
+            let pool = objc_autorelease_pool_push();
+            let result = create_global_stereo_process_tap_inner(api);
+            objc_autorelease_pool_pop(pool);
+            result
+        }
+    }
+
+    /// 在已建立的 autorelease pool 内装配 `CATapDescription` 并创建 Process Tap。
+    unsafe fn create_global_stereo_process_tap_inner(
         api: &ProcessTapApi,
     ) -> Result<(AudioObjectId, CfStringRef), AppError> {
         // SAFETY: 所有 selector 签名均仅涉及指针与标量整数参数/返回值，在 arm64 与 x86_64 上均统一走 `objc_msgSend`。
@@ -588,6 +710,7 @@ mod platform {
             type Msg0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
             type Msg1Ptr =
                 unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+            type Msg1U32 = unsafe extern "C" fn(*mut c_void, *mut c_void, u32) -> *mut c_void;
             type Msg1VoidPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
             type Msg1Bool = unsafe extern "C" fn(*mut c_void, *mut c_void, u8);
             type Msg1Isize = unsafe extern "C" fn(*mut c_void, *mut c_void, isize);
@@ -596,12 +719,14 @@ mod platform {
             let send_ptr = objc_msg_send as *const ();
             let msg_0 = mem::transmute::<*const (), Msg0>(send_ptr);
             let msg_1_ptr = mem::transmute::<*const (), Msg1Ptr>(send_ptr);
+            let msg_1_u32 = mem::transmute::<*const (), Msg1U32>(send_ptr);
             let msg_1_void_ptr = mem::transmute::<*const (), Msg1VoidPtr>(send_ptr);
             let msg_1_bool = mem::transmute::<*const (), Msg1Bool>(send_ptr);
             let msg_1_isize = mem::transmute::<*const (), Msg1Isize>(send_ptr);
             let msg_release = mem::transmute::<*const (), MsgRelease>(send_ptr);
 
             let cls_ns_array = objc_get_class(c"NSArray".as_ptr());
+            let cls_ns_number = objc_get_class(c"NSNumber".as_ptr());
             let cls_ns_uuid = objc_get_class(c"NSUUID".as_ptr());
             let cls_tap_desc = objc_get_class(c"CATapDescription".as_ptr());
             if cls_ns_array.is_null() || cls_ns_uuid.is_null() || cls_tap_desc.is_null() {
@@ -615,6 +740,8 @@ mod platform {
             let sel_release = sel_register_name(c"release".as_ptr());
             let sel_retain = sel_register_name(c"retain".as_ptr());
             let sel_array = sel_register_name(c"array".as_ptr());
+            let sel_array_with_object = sel_register_name(c"arrayWithObject:".as_ptr());
+            let sel_number_with_u32 = sel_register_name(c"numberWithUnsignedInt:".as_ptr());
             let sel_init_global =
                 sel_register_name(c"initStereoGlobalTapButExcludeProcesses:".as_ptr());
             let sel_set_uuid = sel_register_name(c"setUUID:".as_ptr());
@@ -622,9 +749,20 @@ mod platform {
             let sel_set_mute = sel_register_name(c"setMuteBehavior:".as_ptr());
             let sel_uuid_string = sel_register_name(c"UUIDString".as_ptr());
 
-            let empty_array = msg_0(cls_ns_array, sel_array);
+            let exclude_array = if !cls_ns_number.is_null()
+                && let Some(self_obj) = lookup_current_process_audio_object()
+            {
+                let num = msg_1_u32(cls_ns_number, sel_number_with_u32, self_obj);
+                if !num.is_null() {
+                    msg_1_ptr(cls_ns_array, sel_array_with_object, num)
+                } else {
+                    msg_0(cls_ns_array, sel_array)
+                }
+            } else {
+                msg_0(cls_ns_array, sel_array)
+            };
             let tap_alloc = msg_0(cls_tap_desc, sel_alloc);
-            let tap_desc = msg_1_ptr(tap_alloc, sel_init_global, empty_array);
+            let tap_desc = msg_1_ptr(tap_alloc, sel_init_global, exclude_array);
             if tap_desc.is_null() {
                 return Err(AppError::Media("初始化 CATapDescription 失败".to_owned()));
             }
@@ -743,7 +881,8 @@ mod platform {
             cf_dictionary_set_value(agg_props, k_name, agg_name);
             cf_dictionary_set_value(agg_props, k_uid, agg_uid);
             cf_dictionary_set_value(agg_props, k_taps, tap_list);
-            cf_dictionary_set_value(agg_props, k_tap_autostart, K_CF_BOOLEAN_FALSE);
+            // `kAudioAggregateDeviceTapAutoStartKey = true`：确保 `AudioDeviceStart` 自动拉起关联 Process Tap，避免静默全零帧。
+            cf_dictionary_set_value(agg_props, k_tap_autostart, K_CF_BOOLEAN_TRUE);
             cf_dictionary_set_value(agg_props, k_private, K_CF_BOOLEAN_TRUE);
 
             let mut device_id: AudioObjectId = K_AUDIO_OBJECT_UNKNOWN;
@@ -877,8 +1016,18 @@ mod platform {
                 ) == 0
                 {
                     let list = &*(raw_buf.as_ptr().cast::<AudioBufferList>());
-                    if list.number_buffers > 0 && list.buffers[0].number_channels > 0 {
-                        channels = list.buffers[0].number_channels as usize;
+                    let num_buffers = list.number_buffers as usize;
+                    let header_bytes = mem::offset_of!(AudioBufferList, buffers);
+                    let max_buffers = (cfg_size as usize).saturating_sub(header_bytes)
+                        / mem::size_of::<AudioBuffer>();
+                    let usable = num_buffers.min(max_buffers);
+                    let mut total_channels = 0usize;
+                    let buf_ptr = list.buffers.as_ptr();
+                    for idx in 0..usable {
+                        total_channels += (*buf_ptr.add(idx)).number_channels as usize;
+                    }
+                    if total_channels > 0 {
+                        channels = total_channels;
                     }
                 }
             }
