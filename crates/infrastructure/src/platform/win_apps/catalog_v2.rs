@@ -58,8 +58,12 @@ pub fn infer_windows_english_name(name: &str, target_exe: Option<&str>) -> Optio
             file_name
                 .len()
                 .checked_sub(4)
-                .filter(|&idx| file_name[idx..].eq_ignore_ascii_case(".exe"))
-                .map(|idx| &file_name[..idx])
+                .filter(|&idx| {
+                    file_name
+                        .get(idx..)
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe"))
+                })
+                .and_then(|idx| file_name.get(..idx))
         })?;
     let trimmed = stem.trim();
     if trimmed.is_empty()

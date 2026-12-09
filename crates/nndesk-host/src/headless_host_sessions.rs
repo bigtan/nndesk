@@ -126,7 +126,7 @@ impl HeadlessHostRuntime {
         {
             Ok(running) => {
                 let sid = running.session_id();
-                let session_cancel = running.cancel_token();
+                let reclaim_notify = running.reclaim_token();
                 let (previous, count) = {
                     let mut guard = self.active_sessions.lock().await;
                     let prev = guard.insert(sid, running);
@@ -139,7 +139,7 @@ impl HeadlessHostRuntime {
                 }
                 let host_reap = Arc::clone(&self);
                 tokio::spawn(async move {
-                    session_cancel.cancelled().await;
+                    reclaim_notify.cancelled().await;
                     host_reap.reclaim_session(sid).await;
                 });
             }
@@ -204,7 +204,7 @@ impl HeadlessHostRuntime {
         self.sync_sleep_inhibition(count);
         for session in stale {
             session
-                .shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
+                .shutdown_for_reconnect(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
                 .await;
         }
     }

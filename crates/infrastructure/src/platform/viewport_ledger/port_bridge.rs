@@ -336,7 +336,8 @@ impl HostViewportFitController {
         Ok(Some(primary_path))
     }
 
-    /// 若提权交接失败或被取消，解除冻结恢复当前持有者控制权，清理尚未被接手的镜像文件并重启后台轮询。
+    /// 若提权交接失败或被取消，解除冻结恢复当前持有者控制权，清理尚未被接手的镜像文件并重启后台轮询；
+    /// 若发现镜像文件已被目标服务接手（`epoch` 递增或 `owner` 已变更），严禁解冻双写，直接安全退出。
     pub fn cancel_service_handoff(&self) -> Result<(), InfraError> {
         let now_ms = current_unix_ms();
         let mut guard = self.lock_ledger("viewport_cancel_handoff")?;
@@ -344,14 +345,20 @@ impl HostViewportFitController {
             return Ok(());
         };
         let local_epoch = ledger.epoch();
+        let local_owner = ledger.owner();
+        let mirror_path = self.mirrored_handoff.lock().ok().and_then(|mut g| g.take());
+        if let Some(ref mp) = mirror_path {
+            if let Some(disk) = store::peek(mp)
+                && (disk.epoch > local_epoch || disk.owner != *local_owner)
+            {
+                // 系统服务已正式接手镜像账本，用户进程保持退让绝不再启动轮询或覆盖窗口状态。
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(mp);
+        }
         ledger.cancel_handoff(now_ms)?;
         let need_poller = !ledger.is_empty();
         drop(guard);
-        if let Some(mirror_path) = self.mirrored_handoff.lock().ok().and_then(|mut g| g.take())
-            && store::peek(&mirror_path).is_none_or(|disk| disk.epoch <= local_epoch)
-        {
-            let _ = std::fs::remove_file(&mirror_path);
-        }
         if need_poller {
             self.poller.ensure_running(&self.shared);
         }

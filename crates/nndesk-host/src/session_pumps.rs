@@ -100,6 +100,7 @@ pub struct RunningHostSession {
     webrtc_slot: WebRtcSessionSlot,
     granted_mode: AccessMode,
     cancel: CancellationToken,
+    reclaim_notify: CancellationToken,
     media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     subordinate_runners: SubordinateDisplayMap,
     injector: Arc<Mutex<Box<dyn InputInjector>>>,
@@ -123,12 +124,29 @@ impl RunningHostSession {
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
+    /// 返回控制泵完成有序清理（释放超级屏并按 `handled_closing` 恢复账本/显示）后才触发的回收通知令牌。
+    pub fn reclaim_token(&self) -> CancellationToken {
+        self.reclaim_notify.clone()
+    }
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
 
     pub async fn shutdown(self, deadline: ShutdownDeadline) {
+        self.shutdown_inner(deadline, true).await;
+    }
+
+    /// 同对端重连顶替旧会话时回收旧管线：保留视口账本交由新会话继承，避免闪退还原窗口。
+    pub async fn shutdown_for_reconnect(self, deadline: ShutdownDeadline) {
+        self.control_state
+            .viewport_fit_touched
+            .store(false, Ordering::SeqCst);
+        self.shutdown_inner(deadline, false).await;
+    }
+
+    async fn shutdown_inner(self, deadline: ShutdownDeadline, active_client_exit: bool) {
         self.cancel.cancel();
+        self.reclaim_notify.cancel();
         self.webrtc_slot.shutdown();
         let voice_wait = deadline.remaining().min(Duration::from_secs(2));
         let _voice_guard = if voice_wait.is_zero() {
@@ -154,7 +172,7 @@ impl RunningHostSession {
             restore_system_control_bounded(
                 self.system_control.clone(),
                 Arc::clone(&self.control_state),
-                true,
+                active_client_exit,
             )
             .await;
         }
@@ -366,6 +384,7 @@ pub async fn spawn_session_pumps(
 
     let voice_op_lock = Arc::new(AsyncMutex::new(()));
     let input_uipi_blocked = Arc::new(AtomicBool::new(false));
+    let reclaim_notify = CancellationToken::new();
     tasks.push(spawn_control_rx_task(ControlRxArgs {
         deps: deps.clone(),
         peer: Arc::clone(&peer),
@@ -402,6 +421,7 @@ pub async fn spawn_session_pumps(
         granted_mode: record.granted_mode,
         video_free,
         cancel: session_cancel.clone(),
+        reclaim_notify: reclaim_notify.clone(),
     }));
 
     if !video_free
@@ -474,6 +494,7 @@ pub async fn spawn_session_pumps(
         webrtc_slot,
         granted_mode: record.granted_mode,
         cancel: session_cancel,
+        reclaim_notify,
         media_runner,
         subordinate_runners,
         injector,

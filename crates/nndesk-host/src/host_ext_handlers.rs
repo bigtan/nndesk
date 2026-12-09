@@ -141,6 +141,7 @@ impl BulkStream for WebRtcSubstreamBulkAdapter {
 #[derive(Clone)]
 pub(crate) struct WebRtcSessionSlot {
     bridge: Arc<Mutex<Option<WebRtcHostBridge>>>,
+    pending_signals: Arc<Mutex<Vec<(WebRtcSignalKind, String)>>>,
     ctrl_inject_tx: mpsc::Sender<ControlMessage>,
     dgram_inject_tx: mpsc::Sender<DatagramPacket>,
 }
@@ -156,6 +157,7 @@ impl WebRtcSessionSlot {
         (
             Self {
                 bridge: Arc::new(Mutex::new(None)),
+                pending_signals: Arc::new(Mutex::new(Vec::new())),
                 ctrl_inject_tx: ctrl_tx,
                 dgram_inject_tx: dgram_tx,
             },
@@ -238,6 +240,10 @@ impl WebRtcSessionSlot {
     }
 
     pub(crate) fn shutdown(&self) {
+        self.pending_signals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         if let Some(bridge) = self.bridge.lock().unwrap_or_else(|p| p.into_inner()).take() {
             bridge.shutdown();
         }
@@ -259,6 +265,14 @@ impl WebRtcSessionSlot {
             WebRtcSignalKind::IceCandidate | WebRtcSignalKind::FallbackRelay => {
                 if let Some(bridge) = self.current_bridge() {
                     bridge.handle_signal(kind, &payload);
+                } else {
+                    let mut pending = self
+                        .pending_signals
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if pending.len() < 64 {
+                        pending.push((kind, payload));
+                    }
                 }
             }
             _ => {}
@@ -327,7 +341,25 @@ impl WebRtcSessionSlot {
             }
         };
 
-        *self.bridge.lock().unwrap_or_else(|p| p.into_inner()) = Some(bridge.clone());
+        if deps.cancel.is_cancelled() {
+            bridge.shutdown();
+            return;
+        }
+        let queued: Vec<(WebRtcSignalKind, String)> = {
+            let mut bridge_guard = self.bridge.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = bridge_guard.replace(bridge.clone()) {
+                prev.shutdown();
+            }
+            std::mem::take(
+                &mut *self
+                    .pending_signals
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+            )
+        };
+        for (sig_kind, sig_payload) in queued {
+            bridge.handle_signal(sig_kind, &sig_payload);
+        }
         let ctrl_tx = self.ctrl_inject_tx.clone();
         let dgram_tx = self.dgram_inject_tx.clone();
         let substreams: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<BulkFrame>>>> =

@@ -361,11 +361,17 @@ pub(crate) async fn run_webrtc_host_loop(
 
         tokio::select! {
             biased;
-            Ok(permit) = signal_outbox.reserve_owned(), if signal_outbox.has_pending() => {
-                signal_outbox.commit_permit(permit);
+            res = signal_outbox.reserve_owned(), if signal_outbox.has_pending() => {
+                match res {
+                    Ok(permit) => signal_outbox.commit_permit(permit),
+                    Err(_) => signal_outbox.clear(),
+                }
             }
-            Ok(permit) = inbound_outbox.reserve_owned(), if inbound_outbox.has_pending() => {
-                inbound_outbox.commit_permit(permit);
+            res = inbound_outbox.reserve_owned(), if inbound_outbox.has_pending() => {
+                match res {
+                    Ok(permit) => inbound_outbox.commit_permit(permit),
+                    Err(_) => inbound_outbox.clear(),
+                }
             }
             pkt = udp_rx.recv() => {
                 let Some(pkt) = pkt else { break 'outer; };

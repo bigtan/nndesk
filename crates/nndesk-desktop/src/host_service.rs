@@ -300,7 +300,7 @@ impl HostRuntimeService {
             Ok(running) => {
                 let sid = running.session_id();
                 let is_video_free = running.is_video_free();
-                let session_cancel = running.cancel_token();
+                let reclaim_notify = running.reclaim_token();
                 let (previous, desktop_count) = {
                     let mut guard = self.active_sessions.lock().await;
                     let prev = guard.insert(sid, running);
@@ -321,7 +321,7 @@ impl HostRuntimeService {
                 }
                 let svc_reap = Arc::clone(&self);
                 tokio::spawn(async move {
-                    session_cancel.cancelled().await;
+                    reclaim_notify.cancelled().await;
                     svc_reap.reclaim_session(sid).await;
                 });
             }
@@ -434,7 +434,7 @@ impl HostRuntimeService {
         let had_stale = !stale.is_empty();
         for session in stale {
             session
-                .shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
+                .shutdown_for_reconnect(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
                 .await;
         }
         if had_stale {

@@ -200,7 +200,7 @@ pub(crate) async fn receive_file_from_offer(
             return Err(err);
         }
     };
-    let (dest_dir, dest_path) =
+    let (mut dest_dir, mut dest_path) =
         match resolve_upload_target_path(&offer.remote_path, &safe_name, download_dir) {
             Ok(resolved) => resolved,
             Err(err) => {
@@ -208,12 +208,20 @@ pub(crate) async fn receive_file_from_offer(
                 return Err(err);
             }
         };
-    if let Some(guard) = file_guard
-        && let Err(err) = guard.authorize(&dest_path, FileAccessOperation::WriteUpload)
-    {
-        let app_err = AppError::from(err);
-        send_file_reject(stream, transfer_id, app_err.to_string()).await;
-        return Err(app_err);
+    if let Some(guard) = file_guard {
+        match guard.authorize(&dest_path, FileAccessOperation::WriteUpload) {
+            Ok(canonical) => {
+                if let Some(parent) = canonical.parent() {
+                    dest_dir = parent.to_path_buf();
+                }
+                dest_path = canonical;
+            }
+            Err(err) => {
+                let app_err = AppError::from(err);
+                send_file_reject(stream, transfer_id, app_err.to_string()).await;
+                return Err(app_err);
+            }
+        }
     }
     if let Err(err) = tokio::fs::create_dir_all(&dest_dir).await {
         let reason = format!("创建目标接收目录失败：{err}");
@@ -222,6 +230,20 @@ pub(crate) async fn receive_file_from_offer(
     }
 
     let part_path = dest_dir.join(format!(".{}.nndesk.part", transfer_id.0));
+    if let Ok(meta) = tokio::fs::symlink_metadata(&part_path).await
+        && meta.file_type().is_symlink()
+    {
+        let reason = "临时传输文件为符号链接，已拒绝覆盖写入".to_owned();
+        send_file_reject(stream, transfer_id, reason.clone()).await;
+        return Err(AppError::PermissionDenied(reason));
+    }
+    if let Some(guard) = file_guard
+        && let Err(err) = guard.authorize(&part_path, FileAccessOperation::WriteUpload)
+    {
+        let app_err = AppError::from(err);
+        send_file_reject(stream, transfer_id, app_err.to_string()).await;
+        return Err(app_err);
+    }
     let (file, resume_offset, mut hasher) =
         match prepare_part_file_for_resume(&part_path, total_bytes, &cancel).await {
             Ok(prepared) => prepared,

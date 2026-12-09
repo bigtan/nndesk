@@ -22,7 +22,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::{
-    net_env::{is_unusable_direct_ip, local_global_ipv6s, local_private_ipv4s},
+    net_env::{is_unusable_direct_ip, local_global_ipv6s, local_routable_ipv4s},
     stats::classify_ip_path_kind,
     stun::{
         DEFAULT_DOMESTIC_STUN_SERVERS, build_stun_binding_request, parse_stun_binding_response,
@@ -101,7 +101,7 @@ pub async fn bind_host_ice_sockets(
     let mut bound = Vec::new();
     let mut primary_v4_idx: Option<usize> = None;
 
-    for ip in local_private_ipv4s() {
+    for ip in local_routable_ipv4s() {
         if let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(ip), 0)).await
             && let Ok(local_addr) = sock.local_addr()
             && let Ok(cand) = Candidate::host(local_addr, Protocol::Udp)

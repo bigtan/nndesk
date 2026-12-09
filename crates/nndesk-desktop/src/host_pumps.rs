@@ -63,6 +63,7 @@ pub struct RunningHostSession {
     peer: Arc<IrohPeerTransport>,
     webrtc_slot: WebRtcSessionSlot,
     cancel: CancellationToken,
+    reclaim_notify: CancellationToken,
     media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     subordinate_runners: SubordinateDisplayMap,
     injector: Arc<Mutex<Box<dyn InputInjector>>>,
@@ -88,13 +89,28 @@ impl RunningHostSession {
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
+    /// 返回控制泵完成有序清理（释放超级屏并按 `handled_closing` 恢复账本/显示）后才触发的回收通知令牌。
+    pub fn reclaim_token(&self) -> CancellationToken {
+        self.reclaim_notify.clone()
+    }
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
 
     /// 在给定截止时间内停止该会话的主/从属媒体线程、还原默认麦克风、释放修饰键并有界回收全部任务。
     pub async fn shutdown(self, deadline: ShutdownDeadline) {
+        self.shutdown_inner(deadline, true).await;
+    }
+
+    /// 同对端重连顶替旧会话时回收旧管线：保留视口账本交由新会话继承并调用 `on_session_reconnected`，避免闪退还原窗口。
+    pub async fn shutdown_for_reconnect(self, deadline: ShutdownDeadline) {
+        self.power_guard.suppress_viewport_restore_for_reconnect();
+        self.shutdown_inner(deadline, false).await;
+    }
+
+    async fn shutdown_inner(self, deadline: ShutdownDeadline, active_client_exit: bool) {
         self.cancel.cancel();
+        self.reclaim_notify.cancel();
         self.webrtc_slot.shutdown();
         let voice_wait = deadline.remaining().min(Duration::from_secs(2));
         let _voice_guard = if voice_wait.is_zero() {
@@ -117,7 +133,7 @@ impl RunningHostSession {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .release_all_modifiers();
-            restore_power_guard_bounded(self.power_guard.clone(), true).await;
+            restore_power_guard_bounded(self.power_guard.clone(), active_client_exit).await;
         }
         self.subordinate_runners.shutdown_all(deadline).await;
         let runner = self
@@ -330,11 +346,15 @@ pub async fn spawn_session_pumps(
     if inherit_viewport_fit {
         power_guard.mark_viewport_fit_touched();
     }
-    let file_guard = crate::host_file_security::build_desktop_file_access_guard(
-        config_root.as_deref(),
-        &(deps.download_dir_resolver)(),
-        record.auth_method,
-        deps.allow_file_transfer.load(Ordering::Relaxed),
+    let file_guard = Arc::new(
+        (*crate::host_file_security::build_desktop_file_access_guard(
+            config_root.as_deref(),
+            &(deps.download_dir_resolver)(),
+            record.auth_method,
+            deps.allow_file_transfer.load(Ordering::Relaxed),
+        ))
+        .clone()
+        .with_dynamic_assist_toggle(Arc::clone(&deps.allow_file_transfer)),
     );
     let mic_passthrough_enabled = Arc::new(AtomicBool::new(false));
     let voice_intercom_enabled = Arc::new(AtomicBool::new(false));
@@ -356,6 +376,7 @@ pub async fn spawn_session_pumps(
     }
 
     let input_uipi_blocked = Arc::new(AtomicBool::new(false));
+    let reclaim_notify = CancellationToken::new();
     tasks.push(spawn_control_rx_task(ControlRxArgs {
         deps: deps.clone(),
         peer_ctrl: Arc::clone(&peer),
@@ -397,6 +418,7 @@ pub async fn spawn_session_pumps(
         granted_mode: record.granted_mode,
         video_free,
         cancel_ctrl: session_cancel.clone(),
+        reclaim_notify: reclaim_notify.clone(),
     }));
 
     // 4. Plane 1 Datagram 接收泵（高频鼠标移动 + 相对游戏位移 + 反向虚拟麦克风/语音对讲 + 携带编码耗时的 RTT Pong）。
@@ -473,6 +495,7 @@ pub async fn spawn_session_pumps(
         peer,
         webrtc_slot,
         cancel: session_cancel,
+        reclaim_notify,
         media_runner,
         subordinate_runners,
         injector,

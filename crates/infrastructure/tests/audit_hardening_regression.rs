@@ -455,3 +455,70 @@ fn p0_7_8_9_viewport_controller_grace_poller_handoff_and_startup_self_heal() -> 
     assert!(!ledger_path.exists());
     Ok(())
 }
+
+/// 回归锁死：
+/// 1. `HostFileAccessGuard` 语法前置拦截 UNC、DeviceNS、非磁盘 Verbatim、驱动器相对路径与 NTFS ADS，
+///    且支持运行期动态切换 `allow_assist_file_transfer`；
+/// 2. Windows 应用目录 V2 解析多字节 UTF-8 非 `.exe` 路径绝不因切片边界 panic。
+#[test]
+fn file_guard_blocks_unc_ads_and_win_apps_utf8_never_panics() {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ok_file = tmp.path().join("ok.txt");
+    std::fs::write(&ok_file, b"ok").expect("write ok");
+
+    let toggle = Arc::new(AtomicBool::new(false));
+    let guard = HostFileAccessGuard::with_policy(HostFileAccessPolicy {
+        forbidden_roots: vec![tmp.path().join("vault.toml")],
+        allowed_roots: None,
+        session_trust: FileSessionTrust::AssistPin,
+        allow_assist_file_transfer: true,
+    })
+    .with_dynamic_assist_toggle(Arc::clone(&toggle));
+
+    assert!(
+        guard
+            .authorize(&ok_file, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+    toggle.store(true, Ordering::Release);
+    assert!(
+        guard
+            .authorize(&ok_file, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+
+    #[cfg(windows)]
+    {
+        for blocked in [
+            r"\\192.0.2.99\share\secret.txt",
+            r"\\.\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\Windows\win.ini",
+            r"C:relative.txt",
+        ] {
+            assert!(
+                guard
+                    .authorize(Path::new(blocked), FileAccessOperation::ReadDownload)
+                    .is_err(),
+                "must reject dangerous Windows path: {blocked}"
+            );
+        }
+        let ads_path = format!("{}:evil", tmp.path().join("vault.toml").display());
+        assert!(
+            guard
+                .authorize(Path::new(&ads_path), FileAccessOperation::WriteUpload)
+                .is_err(),
+            "must reject NTFS ADS bypass"
+        );
+    }
+
+    assert_eq!(
+        nndesk_infrastructure::platform::win_apps::infer_windows_english_name(
+            "微信",
+            Some(r"C:\Apps\微信ab")
+        ),
+        None
+    );
+}

@@ -71,11 +71,11 @@ struct SubordinateEntry {
     tasks: Vec<JoinHandle<()>>,
 }
 
-/// 单会话内按 `display_id` 去重托管的从属副屏 `HostMediaRunner` 映射表与单调连接级视频序号分配器。
+/// 单会话内按 `display_id` 去重托管的从属副屏 `HostMediaRunner` 映射表与按屏隔离的视频序号分配器。
 #[derive(Clone)]
 pub(crate) struct SubordinateDisplayMap {
     inner: Arc<Mutex<HashMap<u16, SubordinateEntry>>>,
-    wire_seq: Arc<Mutex<u64>>,
+    wire_seqs: Arc<Mutex<HashMap<u16, u64>>>,
     webrtc_bridge: Arc<Mutex<Option<nndesk_transport::WebRtcHostBridge>>>,
 }
 
@@ -83,7 +83,7 @@ impl Default for SubordinateDisplayMap {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            wire_seq: Arc::new(Mutex::new(1)),
+            wire_seqs: Arc::new(Mutex::new(HashMap::new())),
             webrtc_bridge: Arc::new(Mutex::new(None)),
         }
     }
@@ -123,7 +123,8 @@ impl SubordinateDisplayMap {
         self.webrtc_bridge = slot;
     }
 
-    /// 为主屏与全部拆出副屏统一分配严格单调递增的连接级 `frame_seq` 并零拷贝同步入队：
+    /// 为主屏与各拆出副屏分别按 `display_id` 分配严格连续递增的 `frame_seq` 并零拷贝同步入队：
+    /// 每块屏幕维护独立单调序列，与主控端 `DisplayWireSeqTracker` 严格对齐，彻底根除多屏交错帧触发的虚假丢包与 IDR 风暴；
     /// 若浏览器会话正处于 WebRTC `1.8s` 首帧憋帧期则暂缓中继写入；若 `nndesk-media` 已就绪则 0 中继流量直发 P2P。
     pub(crate) fn send_sequenced_video_frame_owned(
         &self,
@@ -141,13 +142,14 @@ impl SubordinateDisplayMap {
         {
             return Ok(());
         }
-        let mut next_seq = self
-            .wire_seq
+        let mut seqs = self
+            .wire_seqs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        header.frame_seq = *next_seq;
-        *next_seq = next_seq.saturating_add(1);
-        drop(next_seq);
+        let entry = seqs.entry(header.display_id).or_insert(1);
+        header.frame_seq = *entry;
+        *entry = entry.saturating_add(1);
+        drop(seqs);
         if let Some(bridge) = maybe_bridge
             && bridge.try_send_video_frame(&header, &payload)?
         {

@@ -208,6 +208,11 @@ impl<T> LosslessMpscOutbox<T> {
         self.tx.try_send(item).is_ok()
     }
 
+    /// 在下游接收端已关闭时清空全部挂起项，避免 `select!` 反复命中 `Err` 形成忙轮询。
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+    }
+
     /// 预约独立所有权的下游通道槽位（`'static` 生命周期，专为 `tokio::select!` 无借用冲突设计）。
     pub(crate) async fn reserve_owned(
         &self,

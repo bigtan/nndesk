@@ -13,7 +13,7 @@ use crate::{
     net_env::{
         COMMON_LOCAL_PROXY_PORTS, InterfaceAddrSample, LOCAL_PROXY_PROBE_TIMEOUT, LocalNetEnvProbe,
         inspect_interface_samples, is_native_global_ipv6, is_tun_fake_ipv4, is_tun_virtual_ipv6,
-        is_virtual_adapter_name, rank_private_ipv4_from_samples,
+        is_unusable_direct_ip, is_virtual_adapter_name, rank_private_ipv4_from_samples,
     },
     proxy::resolve_system_http_proxy,
 };
@@ -74,6 +74,47 @@ pub fn collect_os_interface_samples() -> Vec<InterfaceAddrSample> {
 #[cfg(target_os = "android")]
 pub fn collect_os_interface_samples() -> Vec<InterfaceAddrSample> {
     Vec::new()
+}
+
+/// 返回本机可用的全部可路由非环回 IPv4 地址列表（含私网 LAN、CGNAT `100.64/10` 及直连公网/PPPoE IPv4，
+/// 物理网卡排在虚拟网卡前），确保无 RFC1918 私网网卡的公网宿主机也能绑定 WebRTC ICE 套接字并探测 STUN `srflx`。
+pub fn local_routable_ipv4s() -> Vec<Ipv4Addr> {
+    let route_probed = probe_route_ipv4s();
+    let samples = collect_os_interface_samples();
+    let mut ordered = rank_private_ipv4_from_samples(&route_probed, &samples);
+    for &probed in &route_probed {
+        if !probed.is_loopback()
+            && !is_unusable_direct_ip(IpAddr::V4(probed))
+            && !ordered.contains(&probed)
+        {
+            ordered.push(probed);
+        }
+    }
+    let mut virtual_extra = Vec::new();
+    for sample in &samples {
+        if sample.is_loopback {
+            continue;
+        }
+        let IpAddr::V4(ip) = sample.ip else {
+            continue;
+        };
+        if ip.is_loopback() || is_unusable_direct_ip(IpAddr::V4(ip)) || ordered.contains(&ip) {
+            continue;
+        }
+        if is_virtual_adapter_name(&sample.name) {
+            if !virtual_extra.contains(&ip) {
+                virtual_extra.push(ip);
+            }
+        } else {
+            ordered.push(ip);
+        }
+    }
+    for ip in virtual_extra {
+        if !ordered.contains(&ip) {
+            ordered.push(ip);
+        }
+    }
+    ordered
 }
 
 /// 返回本机可用的私网局域网 IPv4 地址列表（桌面端保证物理网卡排在虚拟网卡前，Android 安全走 UDP 路由探测）。

@@ -186,7 +186,11 @@ pub fn list_roots_with_guard_blocking(guard: Option<&HostFileAccessGuard>) -> Fi
         }
         for letter in b'A'..=b'Z' {
             let root_str = format!("{}:\\", letter as char);
-            if Path::new(&root_str).exists() {
+            let root_path = Path::new(&root_str);
+            if root_path.exists()
+                && guard
+                    .is_none_or(|g| g.authorize(root_path, FileAccessOperation::ListDir).is_ok())
+            {
                 entries.push(RemoteFsEntry {
                     name: root_str.clone(),
                     path: root_str,

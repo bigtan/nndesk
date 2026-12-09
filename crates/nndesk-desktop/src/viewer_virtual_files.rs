@@ -36,6 +36,7 @@ use nndesk_infrastructure::platform::virtual_file_source::{
     DEFAULT_VIRTUAL_FILE_CHUNK_BYTES, VirtualFileChunkSource, VirtualFileError,
 };
 use nndesk_protocol::{BulkFrame, FileTransferFrame, OfferedRemoteFile};
+use tokio_util::sync::CancellationToken;
 
 use crate::viewer_session::LiveViewerSession;
 
@@ -63,6 +64,7 @@ pub struct Plane3VirtualFileChunkSource {
     files: Vec<OfferedRemoteFile>,
     cursors: Vec<Mutex<Option<ActiveFilePullCursor>>>,
     cancelled: Vec<AtomicBool>,
+    cancel_tokens: Vec<CancellationToken>,
 }
 
 impl Plane3VirtualFileChunkSource {
@@ -75,9 +77,11 @@ impl Plane3VirtualFileChunkSource {
         let count = files.len();
         let mut cursors = Vec::with_capacity(count);
         let mut cancelled = Vec::with_capacity(count);
+        let mut cancel_tokens = Vec::with_capacity(count);
         for _ in 0..count {
             cursors.push(Mutex::new(None));
             cancelled.push(AtomicBool::new(false));
+            cancel_tokens.push(CancellationToken::new());
         }
         Self {
             runtime,
@@ -85,6 +89,7 @@ impl Plane3VirtualFileChunkSource {
             files,
             cursors,
             cancelled,
+            cancel_tokens,
         }
     }
 
@@ -96,25 +101,37 @@ impl Plane3VirtualFileChunkSource {
         Self::new(session.runtime.clone(), provider, files)
     }
 
+    /// 在有界超时内拉取分块并支持 `cancel_tokens[file_index]` 0ms 即时唤醒中止；超时时强制 `abort()` 后台任务避免子流泄漏。
     fn run_blocking_pull<T, Fut>(&self, file_index: usize, fut: Fut) -> Result<T, VirtualFileError>
     where
         T: Send + 'static,
         Fut: std::future::Future<Output = Result<T, VirtualFileError>> + Send + 'static,
     {
         let (tx, rx) = std_mpsc::sync_channel(1);
-        self.runtime.spawn(async move {
-            let _ = tx.send(fut.await);
+        let cancel_tok = self.cancel_tokens[file_index].clone();
+        let handle = self.runtime.spawn(async move {
+            let res = tokio::select! {
+                _ = cancel_tok.cancelled() => Err(VirtualFileError::Cancelled { file_index }),
+                out = fut => out,
+            };
+            let _ = tx.send(res);
         });
         match rx.recv_timeout(CHUNK_PULL_TIMEOUT) {
             Ok(res) => res,
-            Err(std_mpsc::RecvTimeoutError::Timeout) => Err(VirtualFileError::TimedOut {
-                file_index,
-                reason: "等待远端 Plane 3 文件分块超过 15 秒".to_owned(),
-            }),
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(VirtualFileError::Disconnected {
-                file_index,
-                reason: "本地异步运行时已退出".to_owned(),
-            }),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                handle.abort();
+                Err(VirtualFileError::TimedOut {
+                    file_index,
+                    reason: "等待远端 Plane 3 文件分块超过 15 秒".to_owned(),
+                })
+            }
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                handle.abort();
+                Err(VirtualFileError::Disconnected {
+                    file_index,
+                    reason: "本地异步运行时已退出".to_owned(),
+                })
+            }
         }
     }
 }
@@ -123,6 +140,7 @@ async fn open_pull_cursor_at(
     transport: Arc<dyn PeerTransport>,
     file_index: usize,
     remote_path: String,
+    expected_size_bytes: u64,
     offset: u64,
 ) -> Result<ActiveFilePullCursor, VirtualFileError> {
     let stream = transport
@@ -170,6 +188,22 @@ async fn open_pull_cursor_at(
                 });
             }
         };
+
+    if expected_size_bytes > 0 && declared_total_bytes != expected_size_bytes {
+        let _ = stream
+            .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Cancel {
+                transfer_id: offer_id,
+                reason: "远端文件大小在复制后发生变化".to_owned(),
+            }))
+            .await;
+        let _ = stream.close().await;
+        return Err(VirtualFileError::RemoteIo {
+            file_index,
+            reason: format!(
+                "远端文件大小在复制后发生变化（声明 {expected_size_bytes} 字节，当前 {declared_total_bytes} 字节），已中止以保证完整性校验"
+            ),
+        });
+    }
 
     stream
         .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Accept {
@@ -397,11 +431,13 @@ impl VirtualFileChunkSource for Plane3VirtualFileChunkSource {
             return Ok(Vec::new());
         }
         let cap_len = max_len.min(DEFAULT_VIRTUAL_FILE_CHUNK_BYTES);
-        let mut slot = self.cursors[file_index]
+        // 严禁跨 15 秒阻塞拉流持有游标互斥锁，确保 `cancel(file_index)` 0ms 立即唤醒中止。
+        let existing = self.cursors[file_index]
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let existing = slot.take();
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         let remote_path = meta.remote_path.clone();
+        let expected_size_bytes = meta.size_bytes;
         let transport_provider = Arc::clone(&self.transport_provider);
 
         let (bytes, next_cursor) = self.run_blocking_pull(file_index, async move {
@@ -414,7 +450,14 @@ impl VirtualFileChunkSource for Plane3VirtualFileChunkSource {
                             file_index,
                             reason: "远控会话已断开".to_owned(),
                         })?;
-                    open_pull_cursor_at(transport, file_index, remote_path, offset).await?
+                    open_pull_cursor_at(
+                        transport,
+                        file_index,
+                        remote_path,
+                        expected_size_bytes,
+                        offset,
+                    )
+                    .await?
                 }
                 None => {
                     let transport =
@@ -422,21 +465,34 @@ impl VirtualFileChunkSource for Plane3VirtualFileChunkSource {
                             file_index,
                             reason: "远控会话已断开".to_owned(),
                         })?;
-                    open_pull_cursor_at(transport, file_index, remote_path, offset).await?
+                    open_pull_cursor_at(
+                        transport,
+                        file_index,
+                        remote_path,
+                        expected_size_bytes,
+                        offset,
+                    )
+                    .await?
                 }
             };
             pull_from_cursor(cursor, file_index, cap_len).await
         })?;
 
         if !self.cancelled[file_index].load(Ordering::Acquire) {
-            *slot = next_cursor;
-        } else if let Some(c) = next_cursor {
+            let mut slot = self.cursors[file_index]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !self.cancelled[file_index].load(Ordering::Acquire) {
+                *slot = next_cursor;
+                return Ok(bytes);
+            }
+        }
+        if let Some(c) = next_cursor {
             self.runtime.spawn(async move {
                 let _ = c.stream.close().await;
             });
-            return Err(VirtualFileError::Cancelled { file_index });
         }
-        Ok(bytes)
+        Err(VirtualFileError::Cancelled { file_index })
     }
 
     fn cancel(&self, file_index: usize) {
@@ -444,6 +500,9 @@ impl VirtualFileChunkSource for Plane3VirtualFileChunkSource {
             return;
         };
         flag.store(true, Ordering::Release);
+        if let Some(tok) = self.cancel_tokens.get(file_index) {
+            tok.cancel();
+        }
         let taken = self
             .cursors
             .get(file_index)

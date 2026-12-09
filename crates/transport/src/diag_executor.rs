@@ -339,7 +339,8 @@ async fn measure_downlink_burst(
 
     let mut total_down_bytes = 0_u64;
     let mut last_arrived = t_down_start;
-    for (probe_id, rx) in waiters {
+    let mut waiters_iter = waiters.into_iter();
+    for (probe_id, rx) in &mut waiters_iter {
         let rem = remaining_until(deadline);
         if rem.is_zero() {
             router.cancel(probe_id);
@@ -357,6 +358,10 @@ async fn measure_downlink_burst(
                 break;
             }
         }
+    }
+    // 提前超时跳出时取消剩余尚未消费的 waiter，避免在长会话 DiagProbeRouter 中残留条目。
+    for (leftover_id, _) in waiters_iter {
+        router.cancel(leftover_id);
     }
     if total_down_bytes == 0 {
         return Ok(0.0);
@@ -415,18 +420,23 @@ async fn resolve_local_env(
     provided: Option<PeerNetEnvSnapshot>,
     probe_stun: bool,
 ) -> PeerNetEnvSnapshot {
-    let mut env = provided.unwrap_or_else(|| {
-        let local = detect_local_network_env();
-        PeerNetEnvSnapshot {
-            nat_kind: NatTopologyKind::Unknown,
-            has_global_ipv6: local.has_global_ipv6,
-            tun_interface: local.tun_interface,
-            proxy_detected: local.proxy_detected,
-            hw_encode: false,
-            capture_backend: String::new(),
-            missing_permissions: Vec::new(),
+    let mut env = match provided {
+        Some(p) => p,
+        None => {
+            let local = tokio::task::spawn_blocking(detect_local_network_env)
+                .await
+                .unwrap_or_default();
+            PeerNetEnvSnapshot {
+                nat_kind: NatTopologyKind::Unknown,
+                has_global_ipv6: local.has_global_ipv6,
+                tun_interface: local.tun_interface,
+                proxy_detected: local.proxy_detected,
+                hw_encode: false,
+                capture_backend: String::new(),
+                missing_permissions: Vec::new(),
+            }
         }
-    });
+    };
     if probe_stun && env.nat_kind == NatTopologyKind::Unknown {
         let stun = probe_stun_topology().await;
         env.nat_kind = stun.topology.into_domain();

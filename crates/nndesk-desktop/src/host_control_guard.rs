@@ -118,6 +118,11 @@ impl HostPowerSessionGuard {
         self.viewport_fit_touched.store(true, Ordering::SeqCst);
     }
 
+    /// 清除本会话的视口自适应脏标记而不触发窗口还原（用于同对端重连顶替旧会话时把账本移交给新会话继承）。
+    pub fn suppress_viewport_restore_for_reconnect(&self) {
+        self.viewport_fit_touched.store(false, Ordering::SeqCst);
+    }
+
     /// 立即恢复本会话期间修改过的物理显示器分辨率与系统 DPI 缩放。
     pub fn restore_display_settings_now(&self) -> Result<(), AppError> {
         let res = self.power.restore_display_settings();

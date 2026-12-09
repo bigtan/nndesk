@@ -116,10 +116,15 @@ pub(crate) async fn send_file_for_download_request_with_guard(
                 "下载分块发送因会话结束被取消".to_owned(),
             ));
         }
-        let read_len = file
-            .read(&mut buf)
-            .await
-            .map_err(|err| AppError::Storage(format!("流式读取待下载文件失败：{err}")))?;
+        let read_len = match file.read(&mut buf).await {
+            Ok(n) => n,
+            Err(err) => {
+                if let Some(h) = resume_full_hash_task {
+                    h.abort();
+                }
+                return Err(AppError::Storage(format!("流式读取待下载文件失败：{err}")));
+            }
+        };
         if read_len == 0 {
             if let Some(h) = resume_full_hash_task {
                 h.abort();
@@ -132,13 +137,19 @@ pub(crate) async fn send_file_for_download_request_with_guard(
         if resume_full_hash_task.is_none() {
             inline_hasher.update(&buf[..read_len]);
         }
-        stream
+        if let Err(err) = stream
             .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Chunk {
                 transfer_id,
                 offset,
                 data: buf[..read_len].to_vec(),
             }))
-            .await?;
+            .await
+        {
+            if let Some(h) = resume_full_hash_task {
+                h.abort();
+            }
+            return Err(err);
+        }
         offset = offset.saturating_add(read_len as u64);
     }
 

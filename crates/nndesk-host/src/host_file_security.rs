@@ -85,13 +85,6 @@ pub fn build_headless_file_access_guard(
     }
 
     // 隔离回环测试或默认 `config_root/downloads` 布局下，精确拉黑根内全部配置/密钥/数据库项并保留合法 `downloads` 子目录。
-    let mut base = HostFileAccessGuard::for_current_host(
-        &resolved_root,
-        is_system_service,
-        session_trust,
-        allow_assist_file_transfer,
-    );
-    let _ = &mut base;
     let mut forbidden_roots: Vec<PathBuf> = collect_default_forbidden_roots(&resolved_root)
         .into_iter()
         .filter(|root| !is_path_within_root(download_dir, root))
@@ -101,12 +94,16 @@ pub fn build_headless_file_access_guard(
     }
     let allowed_roots = if cfg!(windows) && is_system_service {
         let mut allowed = vec![download_dir.to_path_buf()];
+        let mut has_user = false;
         if let Some(dirs) = nndesk_infrastructure::resolve_active_console_user_known_dirs()
             && let Some(profile) = dirs.profile
         {
             allowed.push(profile);
+            has_user = true;
         }
-        allowed.push(PathBuf::from(r"C:\Users\Public"));
+        if has_user && let Some(public_dir) = std::env::var_os("PUBLIC").map(PathBuf::from) {
+            allowed.push(public_dir);
+        }
         Some(allowed)
     } else {
         None

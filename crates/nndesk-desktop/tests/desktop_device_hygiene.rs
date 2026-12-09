@@ -265,7 +265,7 @@ async fn ghost_old_key_self_device_zero_false_positive_and_sqlite_purge() {
     {
         let mut sqlite_ghost = Device::new("MY-DEV-RIG", ghost_ep, current_device_os(), Utc::now())
             .expect("sqlite ghost");
-        sqlite_ghost.lan_addresses = vec![format!("{host_ip}:55111")];
+        sqlite_ghost.lan_addresses = vec![std::net::SocketAddr::new(host_ip, 55111).to_string()];
         let ghost_id = sqlite_ghost.id;
         rt.device_repo
             .save_device(&sqlite_ghost)
@@ -282,7 +282,7 @@ async fn ghost_old_key_self_device_zero_false_positive_and_sqlite_purge() {
         safe_remote.lan_addresses = if is_global_unicast_ip(host_ip) {
             vec!["192.168.1.2:51066".to_owned()]
         } else {
-            vec![format!("{host_ip}:55222")]
+            vec![std::net::SocketAddr::new(host_ip, 55222).to_string()]
         };
         let safe_id = safe_remote.id;
         rt.device_repo

@@ -86,6 +86,7 @@ pub(crate) struct ControlRxArgs {
     pub(crate) granted_mode: AccessMode,
     pub(crate) video_free: bool,
     pub(crate) cancel: CancellationToken,
+    pub(crate) reclaim_notify: CancellationToken,
     pub(crate) voice_op_lock: Arc<AsyncMutex<()>>,
     pub(crate) input_uipi_blocked: Arc<AtomicBool>,
 }
@@ -124,6 +125,7 @@ pub(crate) struct ControlContext {
     pub(crate) granted_mode: AccessMode,
     pub(crate) video_free: bool,
     pub(crate) cancel: CancellationToken,
+    pub(crate) reclaim_notify: CancellationToken,
     pub(crate) display_op_lock: AsyncMutex<()>,
     pub(crate) runner_op_lock: AsyncMutex<()>,
     pub(crate) voice_op_lock: Arc<AsyncMutex<()>>,
@@ -174,6 +176,7 @@ impl From<ControlRxArgs> for ControlContext {
             granted_mode: args.granted_mode,
             video_free: args.video_free,
             cancel: args.cancel,
+            reclaim_notify: args.reclaim_notify,
             display_op_lock: new_async_op_lock(),
             runner_op_lock: new_async_op_lock(),
             voice_op_lock: args.voice_op_lock,
@@ -192,20 +195,31 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             let handle = writer.spawn_worker(clip, ctx.cancel.clone());
             (writer, handle)
         });
+        // 独立单所有权 QUIC Plane 0 读取任务：避免非取消安全的 `recv_control()` 在 `select!` 中被 WebRTC 帧打断破坏帧边界。
+        let (quic_ctrl_tx, mut quic_ctrl_rx) = mpsc::channel::<ControlMessage>(256);
+        let peer_quic_reader = Arc::clone(&ctx.peer);
+        let quic_reader_task = tokio::spawn(async move {
+            while let Ok(Some(msg)) = peer_quic_reader.recv_control().await {
+                if quic_ctrl_tx.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
         let mut handled_closing = false;
+        let mut webrtc_open = true;
         loop {
             let msg = tokio::select! {
                 _ = ctx.cancel.cancelled() => break,
-                maybe_p2p = webrtc_ctrl_rx.recv() => match maybe_p2p {
+                maybe_p2p = webrtc_ctrl_rx.recv(), if webrtc_open => match maybe_p2p {
                     Some(msg) => msg,
-                    None => match ctx.peer.recv_control().await {
-                        Ok(Some(msg)) => msg,
-                        Ok(None) | Err(_) => break,
-                    },
+                    None => {
+                        webrtc_open = false;
+                        continue;
+                    }
                 },
-                received = ctx.peer.recv_control() => match received {
-                    Ok(Some(msg)) => msg,
-                    Ok(None) | Err(_) => break,
+                received = quic_ctrl_rx.recv() => match received {
+                    Some(msg) => msg,
+                    None => break,
                 }
             };
 
@@ -316,6 +330,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 break;
             }
         }
+        quic_reader_task.abort();
         if let Some((_, handle)) = clip_writer {
             handle.abort();
         }
@@ -351,6 +366,8 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             handled_closing,
         )
         .await;
+        // 严格在释放超级屏并按 `handled_closing` 恢复状态后再唤醒回收器，杜绝 `shutdown()` 抢跑破坏恢复时序与重连宽限期。
+        ctx.reclaim_notify.cancel();
     })
 }
 

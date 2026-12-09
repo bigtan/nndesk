@@ -20,7 +20,10 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::{
@@ -71,6 +74,7 @@ pub struct HostFileAccessGuard {
     allowed_keys: Option<Vec<String>>,
     session_trust: FileSessionTrust,
     allow_assist_file_transfer: bool,
+    dynamic_assist_toggle: Option<Arc<AtomicBool>>,
     offered_files: Arc<Mutex<BTreeSet<String>>>,
 }
 
@@ -84,6 +88,7 @@ impl HostFileAccessGuard {
             allowed_keys,
             session_trust: policy.session_trust,
             allow_assist_file_transfer: policy.allow_assist_file_transfer,
+            dynamic_assist_toggle: None,
             offered_files: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
@@ -118,7 +123,7 @@ impl HostFileAccessGuard {
         let mut accepted_paths = Vec::new();
         let mut accepted_keys = BTreeSet::new();
         for raw in paths.iter().take(MAX_OFFERED_CLIPBOARD_FILES) {
-            if has_parent_dir_component(raw) {
+            if validate_raw_path_syntax(raw).is_err() {
                 continue;
             }
             let Ok(canonical) = fs::canonicalize(raw) else {
@@ -159,7 +164,27 @@ impl HostFileAccessGuard {
                 .is_some_and(|set| set.contains(&key))
     }
 
+    /// 绑定运行期动态可变的协助文件传输开关（被控端在设置中切换后对活跃 `AssistPin` 会话立即生效）。
+    pub fn with_dynamic_assist_toggle(mut self, toggle: Arc<AtomicBool>) -> Self {
+        self.dynamic_assist_toggle = Some(toggle);
+        self
+    }
+
+    /// 查询当前临时协助会话是否允许常规文件传输。
+    fn is_assist_transfer_allowed(&self) -> bool {
+        self.dynamic_assist_toggle
+            .as_ref()
+            .map(|flag| flag.load(Ordering::Acquire))
+            .unwrap_or(self.allow_assist_file_transfer)
+    }
+
     /// 校验并授权一次文件浏览、下载或上传操作；通过后返回规范化的绝对路径，拒绝则返回明确权限错误。
+    ///
+    /// 安全顺序约束：
+    /// 1. 在触碰任何文件系统调用（`fs::canonicalize` / `symlink_metadata`）之前，先执行纯语法层拦截
+    ///    （拒绝 `..`、NUL、Windows UNC/DeviceNS/非磁盘 Verbatim、驱动器相对路径及 NTFS ADS），
+    ///    并对非下载或无剪贴板白名单的未授权 `AssistPin` 会话提前拒绝，彻底杜绝 Windows SMB/NTLM 外泄；
+    /// 2. 再解析规范路径并按「绝对黑名单 → 剪贴板显式 Offer 白名单 → 协助文件开关 → SYSTEM 活动用户根目录」校验。
     pub fn authorize(
         &self,
         raw_path: &Path,
@@ -168,11 +193,24 @@ impl HostFileAccessGuard {
         if raw_path.as_os_str().is_empty() {
             return Err(InfraError::invalid_input("path", "文件路径不能为空"));
         }
-        if has_parent_dir_component(raw_path) {
-            return Err(InfraError::PermissionDenied {
-                action: "file_access",
-                reason: "路径包含上级目录穿越片段（..），已拒绝访问".to_owned(),
-            });
+        validate_raw_path_syntax(raw_path)?;
+
+        // 0. 未开启文件传输权限的临时协助会话：对 ListDir/WriteUpload 或无剪贴板 Offer 时的 ReadDownload
+        //    在触碰文件系统前直接拒绝，杜绝无权对端探测本机路径存在性或触发系统 I/O。
+        if self.session_trust == FileSessionTrust::AssistPin && !self.is_assist_transfer_allowed() {
+            let may_match_offer = operation == FileAccessOperation::ReadDownload
+                && self
+                    .offered_files
+                    .lock()
+                    .ok()
+                    .is_some_and(|set| !set.is_empty());
+            if !may_match_offer {
+                return Err(InfraError::PermissionDenied {
+                    action: "file_access",
+                    reason: "当前临时协助会话未开启文件传输权限，仅允许下载剪贴板显式分享的文件"
+                        .to_owned(),
+                });
+            }
         }
 
         let canonical = resolve_canonical_target(raw_path, operation)?;
@@ -197,8 +235,8 @@ impl HostFileAccessGuard {
             return Ok(canonical);
         }
 
-        // 3. 临时 PIN 协助会话文件传输开关门禁。
-        if self.session_trust == FileSessionTrust::AssistPin && !self.allow_assist_file_transfer {
+        // 3. 临时 PIN 协助会话文件传输开关门禁（支持运行期热切换动态生效）。
+        if self.session_trust == FileSessionTrust::AssistPin && !self.is_assist_transfer_allowed() {
             return Err(InfraError::PermissionDenied {
                 action: "file_access",
                 reason: "当前临时协助会话未开启文件传输权限，仅允许下载剪贴板显式分享的文件"
@@ -297,27 +335,42 @@ pub fn collect_default_forbidden_roots(config_root: &Path) -> Vec<PathBuf> {
 }
 
 /// 收集 Windows `SYSTEM` 服务态下当前活动控制台登录用户的允许根目录集合。
+/// 无活跃控制台登录用户时不盲目开放 `PUBLIC` 公共目录，收敛至空集合（由调用方按需叠加显式下载目录）。
 #[cfg(any(feature = "desktop", windows))]
 fn collect_system_service_allowed_roots() -> Vec<PathBuf> {
     let mut allowed = Vec::new();
     #[cfg(feature = "desktop")]
-    if let Some(user_dirs) = crate::platform::win_session::resolve_active_console_user_known_dirs()
+    let has_active_console_user = if let Some(user_dirs) =
+        crate::platform::win_session::resolve_active_console_user_known_dirs()
     {
         if let Some(profile) = user_dirs.profile {
             allowed.push(profile);
+            true
         } else {
+            let mut found = false;
             if let Some(desktop) = user_dirs.desktop {
                 allowed.push(desktop);
+                found = true;
             }
             if let Some(downloads) = user_dirs.downloads {
                 allowed.push(downloads);
+                found = true;
             }
+            found
         }
-    }
+    } else {
+        false
+    };
+    #[cfg(not(feature = "desktop"))]
+    let has_active_console_user = false;
     #[cfg(windows)]
-    if let Some(public_dir) = std::env::var_os("PUBLIC").map(PathBuf::from) {
+    if has_active_console_user
+        && let Some(public_dir) = std::env::var_os("PUBLIC").map(PathBuf::from)
+    {
         allowed.push(public_dir);
     }
+    #[cfg(not(windows))]
+    let _ = has_active_console_user;
     allowed
 }
 
@@ -327,10 +380,70 @@ fn collect_system_service_allowed_roots() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// 检查原始路径是否包含 `..` 上级目录段。
-fn has_parent_dir_component(path: &Path) -> bool {
-    path.components()
+/// 纯语法层前置路径校验：在触碰任何磁盘或网络解析前拦截 `..`、NUL、Windows UNC/DeviceNS/非磁盘 Verbatim、
+/// 驱动器相对路径（如 `C:foo`）与 NTFS 备用数据流（ADS `:`），从源头阻断 SMB/NTLM 凭据外泄与黑名单绕过。
+fn validate_raw_path_syntax(path: &Path) -> Result<(), InfraError> {
+    let raw = path.to_string_lossy();
+    if raw.contains('\0') {
+        return Err(InfraError::PermissionDenied {
+            action: "file_access",
+            reason: "路径包含非法空字节，已拒绝访问".to_owned(),
+        });
+    }
+    if path
+        .components()
         .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return Err(InfraError::PermissionDenied {
+            action: "file_access",
+            reason: "路径包含上级目录穿越片段（..），已拒绝访问".to_owned(),
+        });
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let mut comps = path.components();
+        if let Some(Component::Prefix(prefix)) = comps.next() {
+            match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
+                    if !matches!(comps.next(), Some(Component::RootDir)) {
+                        return Err(InfraError::PermissionDenied {
+                            action: "file_access",
+                            reason: "禁止使用无根目录的驱动器相对路径".to_owned(),
+                        });
+                    }
+                }
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) => {
+                    return Err(InfraError::PermissionDenied {
+                        action: "file_access",
+                        reason: "禁止访问 UNC 网络共享路径（防止 SMB/NTLM 凭据外泄）".to_owned(),
+                    });
+                }
+                Prefix::DeviceNS(_) | Prefix::Verbatim(_) => {
+                    return Err(InfraError::PermissionDenied {
+                        action: "file_access",
+                        reason: "禁止访问 Windows 设备命名空间或非磁盘 Verbatim 路径".to_owned(),
+                    });
+                }
+            }
+        } else if raw.starts_with(r"\\") || raw.starts_with("//") {
+            return Err(InfraError::PermissionDenied {
+                action: "file_access",
+                reason: "禁止访问 UNC 网络共享或设备命名空间路径".to_owned(),
+            });
+        }
+        for comp in path.components() {
+            if let Component::Normal(seg) = comp
+                && seg.to_string_lossy().contains(':')
+            {
+                return Err(InfraError::PermissionDenied {
+                    action: "file_access",
+                    reason: "禁止访问包含 NTFS 备用数据流（:）的路径".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 解析目标路径的真实规范路径：
@@ -406,7 +519,8 @@ fn normalize_root_list(roots: &[PathBuf]) -> Vec<String> {
     keys
 }
 
-/// 将路径转为跨平台一致的比较键：剥离 Windows `\\?\` 扩展前缀、统一正斜杠、去除尾斜杠并在 Windows 下转小写。
+/// 将路径转为跨平台一致的比较键：剥离 Windows `\\?\` 扩展前缀、统一正斜杠、去除尾斜杠，
+/// 并在默认大小写不敏感平台（Windows 与 macOS APFS）统一转小写，防大写变体绕过黑名单。
 fn canonical_compare_key(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let stripped = raw
@@ -420,11 +534,11 @@ fn canonical_compare_key(path: &Path) -> String {
     } else {
         unified
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         trimmed.to_ascii_lowercase()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         trimmed
     }
