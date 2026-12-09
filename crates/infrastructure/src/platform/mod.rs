@@ -20,13 +20,23 @@ pub mod clipboard_codec;
 #[cfg(feature = "desktop")]
 pub mod clipboard_files;
 #[cfg(feature = "desktop")]
+pub mod clipboard_privacy;
+#[cfg(feature = "desktop")]
+pub mod clipboard_suppressor;
+#[cfg(feature = "desktop")]
+pub mod clipboard_worker;
+#[cfg(feature = "desktop")]
 pub mod linux_power;
 #[cfg(feature = "desktop")]
 pub mod linux_service;
 #[cfg(feature = "desktop")]
+pub mod mac_file_promise_drop;
+#[cfg(feature = "desktop")]
 pub mod mac_power;
 #[cfg(feature = "desktop")]
 pub mod mac_service;
+#[cfg(feature = "desktop")]
+pub mod mac_window_fit;
 #[cfg(feature = "desktop")]
 pub mod pty_buffer;
 #[cfg(feature = "desktop")]
@@ -34,6 +44,8 @@ pub(crate) mod pty_reader;
 #[cfg(feature = "desktop")]
 pub mod pty_session;
 pub mod unsupported;
+#[cfg(feature = "desktop")]
+pub mod viewport_ledger;
 #[cfg(feature = "desktop")]
 pub mod virtual_display;
 #[cfg(feature = "desktop")]
@@ -47,6 +59,8 @@ pub(crate) mod virtual_display_topology;
 #[cfg(feature = "desktop")]
 pub(crate) mod virtual_display_win;
 #[cfg(feature = "desktop")]
+pub mod virtual_file_source;
+#[cfg(feature = "desktop")]
 pub mod win_apps;
 #[cfg(feature = "desktop")]
 pub mod win_audio_endpoint;
@@ -58,6 +72,10 @@ pub(crate) mod win_autostart_sleep;
 pub(crate) mod win_display_ccd_dpi;
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_display_ccd_scale;
+#[cfg(feature = "desktop")]
+pub mod win_display_dpi_state;
+#[cfg(all(feature = "desktop", windows))]
+pub(crate) mod win_display_dxgi_enum;
 #[cfg(feature = "desktop")]
 pub mod win_display_mode;
 #[cfg(feature = "desktop")]
@@ -96,20 +114,29 @@ pub(crate) mod win_privacy_curtain_wnd;
 pub mod win_service;
 #[cfg(feature = "desktop")]
 pub mod win_session;
+#[cfg(feature = "desktop")]
+pub mod win_virtual_file_drop;
+#[cfg(feature = "desktop")]
+pub mod win_window_fit;
 pub mod wol;
 
 #[cfg(feature = "desktop")]
 pub use clipboard::{
-    ArboardClipboardBackend, CLIPBOARD_LOOP_SUPPRESSION_WINDOW,
-    CLIPBOARD_LOOP_SUPPRESSION_WINDOW_MS, ClipboardBackend, ClipboardChunkAssembler,
-    ClipboardImageChunk, ClipboardLoopSuppressor, ClipboardReadDecision,
+    ArboardClipboardBackend, CLIPBOARD_FINGERPRINT_HISTORY_TTL,
+    CLIPBOARD_FINGERPRINT_POOL_CAPACITY, CLIPBOARD_LOOP_SUPPRESSION_WINDOW,
+    CLIPBOARD_LOOP_SUPPRESSION_WINDOW_MS, CLIPBOARD_PERCEPTUAL_MATCH_WINDOW,
+    CLIPBOARD_PRIVACY_MARKER_FORMATS, ClipboardBackend, ClipboardChunkAssembler,
+    ClipboardFingerprintSet, ClipboardImageChunk, ClipboardLoopSuppressor, ClipboardReadDecision,
     DEFAULT_CLIPBOARD_IMAGE_CHUNK_BYTES, MAX_CHUNKED_CLIPBOARD_IMAGE_BYTES,
-    MAX_CLIPBOARD_PAYLOAD_BYTES, MemoryClipboardBackend, PersistentClipboardWorkerBackend,
+    MAX_CLIPBOARD_PAYLOAD_BYTES, MemoryClipboardBackend, PERCEPTUAL_CHANNEL_MASK,
+    PERCEPTUAL_HASH_SIDE, PRE_PASTE_SYNC_BUDGET, PersistentClipboardWorkerBackend,
     SAFE_SINGLE_FRAME_PNG_BUDGET_BYTES, SingleThreadClipboardDriver, SystemClipboardPort,
-    canonical_clipboard_digest, canonical_file_list_digest, decode_file_uri_list,
-    decode_png_to_rgba, encode_file_uri_list, encode_rgba_to_png,
-    encode_rgba_to_png_fitting_budget, normalize_clipboard_line_endings,
-    normalize_clipboard_payload, read_system_clipboard_files, split_clipboard_image_chunks,
+    canonical_clipboard_digest, canonical_file_list_digest, clipboard_changed_since,
+    clipboard_fingerprints, contains_privacy_marker, decode_file_uri_list, decode_png_to_rgba,
+    encode_file_uri_list, encode_rgba_to_png, encode_rgba_to_png_fitting_budget,
+    is_privacy_marker_format, normalize_clipboard_line_endings, normalize_clipboard_payload,
+    perceptual_image_hash, read_system_clipboard_files, split_clipboard_image_chunks,
+    system_clipboard_change_sequence, system_clipboard_privacy_marked,
     write_system_clipboard_files,
 };
 #[cfg(feature = "desktop")]
@@ -127,10 +154,19 @@ pub use linux_service::{
     escape_systemd_exec_arg, evaluate_linux_permissions, render_systemd_user_unit,
     render_xdg_autostart_desktop, systemd_user_unit_path, xdg_autostart_desktop_path,
 };
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub use mac_file_promise_drop::is_ns_file_promise_provider_available;
+#[cfg(feature = "desktop")]
+pub use mac_file_promise_drop::{
+    MacFilePromiseSession, MacFilePromiseSpec, PromisedFileWriteReport,
+    build_mac_file_promise_specs, infer_macos_uti, write_promised_file,
+    write_promised_file_to_path, write_promised_file_with_cancel,
+};
 #[cfg(feature = "desktop")]
 pub use mac_power::{
     MAC_ASSERTION_TYPE_DISPLAY_SLEEP, MAC_ASSERTION_TYPE_SYSTEM_SLEEP, MacPowerControl,
-    MacSleepInhibitor, mac_host_capabilities, sanitize_mac_assertion_reason,
+    MacSleepInhibitor, list_mac_installed_apps_v2, mac_host_capabilities,
+    sanitize_mac_assertion_reason,
 };
 #[cfg(feature = "desktop")]
 pub use mac_service::{
@@ -141,6 +177,10 @@ pub use mac_service::{
     render_launch_agent_plist,
 };
 #[cfg(feature = "desktop")]
+pub use mac_window_fit::{
+    MAC_AX_MESSAGING_TIMEOUT_SECS, MacWindowFitBackend, decode_mac_window_id, encode_mac_window_id,
+};
+#[cfg(feature = "desktop")]
 pub use pty_buffer::{
     ConhostFilterOutcome, ConhostHandshakeFilter, PTY_REATTACH_REDRAW_DELAY,
     PTY_REPLAY_RING_CAPACITY_BYTES, PtyReplayRingBuffer, ResolvedShellSpec, Utf8ChunkAccumulator,
@@ -149,6 +189,17 @@ pub use pty_buffer::{
 #[cfg(feature = "desktop")]
 pub use pty_session::{PersistentPtyManager, PtyTeardownObserver, PtyTeardownPhase};
 pub use unsupported::UnsupportedHostPlatformAdapter;
+#[cfg(feature = "desktop")]
+pub use viewport_ledger::{
+    DEFAULT_DISCONNECT_GRACE_MS, DEFAULT_HANDOFF_TTL_MS, DisconnectOutcome, FitOutcome, FitRequest,
+    HandoffMark, HostViewportFitController, IMMEDIATE_RESTORE_GRACE_MS, LEDGER_SCHEMA_VERSION,
+    LedgerConfig, LedgerFile, LedgerOwner, MACOS_DRIFT_THRESHOLD, MAX_DISCONNECT_GRACE_MS,
+    OwnerKind, PlacedWindowRecord, RecoveryReport, RestoreOutcome, RestoreReport,
+    SWITCH_RESTORE_DEBOUNCE_MS, StartOutcome, UnsupportedWindowFitBackend,
+    VIEWPORT_LEDGER_FILENAME, ViewportLedger, WINDOWS_DRIFT_THRESHOLD, WindowFitBackend,
+    WindowRect, WindowState, ZOOM_STEP_MAX, ZOOM_STEP_MIN, compute_mobile_target_rect,
+    create_window_fit_backend, exceeds_drift, viewport_ledger_path,
+};
 #[cfg(feature = "desktop")]
 pub use virtual_display::{
     DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot,
@@ -164,9 +215,21 @@ pub use virtual_display::{
     should_try_preattached_preferred_first, slot_from_token, virtual_display_state_path,
 };
 #[cfg(feature = "desktop")]
+pub use virtual_file_source::{
+    DEFAULT_VIRTUAL_FILE_CHUNK_BYTES, MAX_VIRTUAL_FILE_NAME_UTF16_UNITS,
+    SequentialVirtualFileStream, VirtualFileChunkSource, VirtualFileDescriptor, VirtualFileError,
+    VirtualSeekOrigin, VirtualStreamState, sanitize_virtual_file_name,
+    validate_virtual_file_descriptors,
+};
+#[cfg(feature = "desktop")]
 pub use win_apps::{
-    MAX_DISCOVERED_APPS, discover_apps_from_dirs, infer_app_icon_key, launch_windows_remote_app,
-    list_windows_installed_apps, validate_launch_path,
+    AppCatalogEntryV2Info, AppScanDirInputs, MAX_DISCOVERED_APPS, WinProcessInfo,
+    WinRunningSnapshot, WinWindowInfo, build_windows_v2_entries, collect_windows_running_snapshot,
+    decide_app_scan_dirs, decide_user_local_appdata, discover_apps_from_dirs, infer_app_icon_key,
+    infer_windows_english_name, is_real_user_profile_sid, is_system_profile_path,
+    launch_windows_remote_app, list_installed_apps_v2, list_windows_installed_apps,
+    list_windows_installed_apps_v2, match_windows_running_app, normalize_win_path,
+    resolve_app_scan_dirs, validate_launch_path,
 };
 #[cfg(feature = "desktop")]
 pub use win_audio_endpoint::{
@@ -183,12 +246,15 @@ pub use win_audio_endpoint::{
 #[cfg(feature = "desktop")]
 pub use win_display_mode::{
     COMMON_WINDOWS_DPI_SCALES, DISPLAY_DPI_MEMORY_FILENAME, DisplayRestoreTracker,
-    PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE, ResolutionDpiMemory, WINDOWS_DPI_SCALE_TABLE,
-    ccd_relative_to_dpi_percent, compute_relative_dpi_scale, display_dpi_memory_path,
-    filter_and_sort_display_modes, get_windows_display_scale, list_windows_display_modes,
-    recommended_dpi_for_resolution, requires_virtual_display_fallback,
-    restore_windows_display_settings, select_closest_physical_mode, set_windows_display_mode,
-    set_windows_display_scale,
+    PHYSICAL_DPI_STATE_FILENAME, PHYSICAL_DPI_STATE_SCHEMA_VERSION,
+    PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE, PersistedPhysicalDpiEntry, PersistedPhysicalDpiState,
+    PhysicalDpiRecoveryStore, PhysicalDpiRestoreReport, ResolutionDpiMemory,
+    WINDOWS_DPI_SCALE_TABLE, ccd_relative_to_dpi_percent, compute_relative_dpi_scale,
+    display_dpi_memory_path, filter_and_sort_display_modes, get_windows_display_scale,
+    list_windows_display_modes, physical_display_dpi_state_path, recommended_dpi_for_resolution,
+    recover_physical_display_dpi_on_startup, requires_virtual_display_fallback,
+    resolve_default_physical_dpi_state_path, restore_windows_display_settings,
+    select_closest_physical_mode, set_windows_display_mode, set_windows_display_scale,
 };
 #[cfg(feature = "desktop")]
 pub use win_driver_setup::{
@@ -273,6 +339,16 @@ pub use win_session::{
     should_use_system_token_for_desktop, spawn_worker_in_session,
     sync_current_thread_to_active_input_desktop,
 };
+#[cfg(feature = "desktop")]
+pub use win_virtual_file_drop::{
+    VirtualFileClipboardSession, VirtualFileDragOutcome, begin_virtual_file_drag_out,
+    encode_file_descriptor_utf16, map_virtual_file_error_to_hresult_code,
+    place_virtual_files_on_clipboard, unix_secs_to_win32_filetime,
+};
+#[cfg(all(feature = "desktop", windows))]
+pub use win_virtual_file_drop::{create_virtual_file_data_object, create_virtual_file_stream};
+#[cfg(feature = "desktop")]
+pub use win_window_fit::{WindowsWindowFitBackend, rect_from_ltrb, validate_hwnd_id};
 pub use wol::{MAGIC_PACKET_LEN, UdpWakeOnLanPort, build_magic_packet};
 
 /// 按当前目标操作系统与特性门控构造统一的宿主机电源与安全控制端口适配器；非桌面环境返回 `UnsupportedHostPlatformAdapter`。

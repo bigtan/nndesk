@@ -1,4 +1,4 @@
-//! 剪贴板图文编解码、`>4MiB` 大图自适应压缩与无损分块重组、以及 BLAKE3 1000ms 防回环状态机。
+//! 剪贴板图文编解码、`>4MiB` 大图自适应压缩与无损分块重组与规范 BLAKE3 内容摘要（防回环状态机见 clipboard_suppressor）。
 //!
 //! 设计要点：
 //! - 常规控制帧受限于 `MAX_CLIPBOARD_CONTROL_BYTES (3.8 MiB < 4 MiB)`，4K 桌面截图通过
@@ -8,11 +8,7 @@
 //!
 //! @author kongweiguang
 
-use std::{
-    collections::BTreeMap,
-    io::Cursor,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, io::Cursor};
 
 use image::{
     DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits, RgbaImage,
@@ -37,96 +33,6 @@ const MAX_CLIPBOARD_IMAGE_EDGE: u32 = 8192;
 const MAX_CLIPBOARD_IMAGE_PIXELS: usize = 33_554_432;
 const TEXT_DIGEST_DOMAIN: &[u8] = b"nndesk:clipboard:text:v1:";
 const IMAGE_DIGEST_DOMAIN: &[u8] = b"nndesk:clipboard:rgba:v1:";
-
-/// 剪贴板远端写入后的默认回环抑制保护窗口（毫秒）。
-pub const CLIPBOARD_LOOP_SUPPRESSION_WINDOW_MS: u64 = 1_000;
-/// 剪贴板远端写入后的默认回环抑制保护时长（1000ms）。
-pub const CLIPBOARD_LOOP_SUPPRESSION_WINDOW: Duration =
-    Duration::from_millis(CLIPBOARD_LOOP_SUPPRESSION_WINDOW_MS);
-
-/// 剪贴板读取防回环状态机判定结果。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ClipboardReadDecision {
-    SuppressRemoteEcho,
-    SuppressUnchangedLocal,
-    Emit,
-}
-
-/// 纯逻辑剪贴板回环抑制状态机。
-#[derive(Clone, Debug)]
-pub struct ClipboardLoopSuppressor {
-    suppression_window: Duration,
-    last_remote_written_digest: Option<blake3::Hash>,
-    last_remote_write_at: Option<Instant>,
-    last_observed_local_digest: Option<blake3::Hash>,
-}
-
-impl Default for ClipboardLoopSuppressor {
-    fn default() -> Self {
-        Self::new(CLIPBOARD_LOOP_SUPPRESSION_WINDOW)
-    }
-}
-
-impl ClipboardLoopSuppressor {
-    /// 以指定抑制窗口构造防回环状态机。
-    pub fn new(suppression_window: Duration) -> Self {
-        Self {
-            suppression_window,
-            last_remote_written_digest: None,
-            last_remote_write_at: None,
-            last_observed_local_digest: None,
-        }
-    }
-
-    /// 登记一次成功的远端剪贴板写入指纹及其发生时刻。
-    pub fn record_remote_write(&mut self, digest: blake3::Hash, now: Instant) {
-        self.last_remote_written_digest = Some(digest);
-        self.last_remote_write_at = Some(now);
-        self.last_observed_local_digest = Some(digest);
-    }
-
-    /// 判断给定时刻 `now` 是否仍处于最近一次远端写入后的保护窗口内。
-    pub fn is_within_suppression_window(&self, now: Instant) -> bool {
-        self.last_remote_write_at.is_some_and(|written_at| {
-            now.saturating_duration_since(written_at) < self.suppression_window
-        })
-    }
-
-    /// 返回当前生效的远端写入抑制指纹。
-    pub fn last_suppressed_digest(&self) -> Option<blake3::Hash> {
-        self.last_remote_written_digest
-    }
-
-    /// 处理空剪贴板读取（1000ms 保护期内保留抑制指纹抗瞬时空读抖动）。
-    pub fn on_empty_read(&mut self, now: Instant) {
-        if self.is_within_suppression_window(now) {
-            return;
-        }
-        self.last_remote_written_digest = None;
-        self.last_remote_write_at = None;
-        self.last_observed_local_digest = None;
-    }
-
-    /// 评估一次读取到的规范指纹应被抑制还是放行。
-    pub fn evaluate_read(
-        &mut self,
-        digest: blake3::Hash,
-        deduplicate_local: bool,
-        now: Instant,
-    ) -> ClipboardReadDecision {
-        if self.last_remote_written_digest == Some(digest) {
-            return ClipboardReadDecision::SuppressRemoteEcho;
-        }
-        self.last_remote_written_digest = None;
-        self.last_remote_write_at = None;
-        if deduplicate_local && self.last_observed_local_digest == Some(digest) {
-            return ClipboardReadDecision::SuppressUnchangedLocal;
-        }
-        self.last_observed_local_digest = Some(digest);
-        let _ = now;
-        ClipboardReadDecision::Emit
-    }
-}
 
 /// 将任意平台的文本换行符统一规范为 Unix `LF` (`\n`)。
 pub fn normalize_clipboard_line_endings(text: &str) -> String {

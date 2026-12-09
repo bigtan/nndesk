@@ -14,21 +14,30 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use windows::Win32::{
-    Devices::Display::{
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
-        GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+use windows::{
+    Win32::{
+        Devices::Display::{
+            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+            DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+            DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+            QueryDisplayConfig,
+        },
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID},
+        Graphics::Gdi::{
+            CDS_TYPE, ChangeDisplaySettingsExW, DEVMODE_FIELD_FLAGS, DEVMODEW, DM_BITSPERPEL,
+            DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
+            ENUM_DISPLAY_SETTINGS_FLAGS, EnumDisplaySettingsExW,
+        },
     },
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID},
+    core::PCWSTR,
 };
 
 use crate::{
     error::InfraError,
     paths::DataDirLayout,
     platform::{
-        virtual_display_win::utf16_null_terminated,
+        virtual_display_win::{to_wide_null, utf16_null_terminated},
         win_display_mode::{
             ResolutionDpiMemory, WINDOWS_DPI_SCALE_TABLE, ccd_relative_to_dpi_percent,
             compute_relative_dpi_scale,
@@ -59,6 +68,78 @@ struct DisplayConfigSourceDpiScaleSet {
 #[derive(Clone, Copy)]
 pub(crate) struct SavedDpiScale {
     pub(crate) scale_percent: u16,
+}
+
+/// 会话修改分辨率前保存的原始分辨率、刷新率与色深快照。
+#[derive(Clone, Copy)]
+pub(crate) struct SavedResolution {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) refresh_hz: u32,
+    pub(crate) bits_per_pel: u32,
+}
+
+/// 读取指定 GDI 显示设备的当前分辨率、刷新率与色深快照，供会话结束时精确还原。
+pub(crate) fn read_current_saved_resolution(
+    device_name: &str,
+) -> Result<SavedResolution, InfraError> {
+    let wide_name = to_wide_null(device_name);
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: `wide_name` 以 NUL 结尾，`dm` 已填充准确 `dmSize`。
+    let ok = unsafe {
+        EnumDisplaySettingsExW(
+            PCWSTR(wide_name.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm,
+            ENUM_DISPLAY_SETTINGS_FLAGS(0),
+        )
+    };
+    if !ok.as_bool() || dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0 {
+        return Err(InfraError::SystemControl {
+            action: "set_display_mode",
+            reason: format!("无法读取显示器 {device_name} 的当前原始分辨率"),
+        });
+    }
+    Ok(SavedResolution {
+        width: dm.dmPelsWidth,
+        height: dm.dmPelsHeight,
+        refresh_hz: dm.dmDisplayFrequency.max(30),
+        bits_per_pel: if dm.dmBitsPerPel >= 16 {
+            dm.dmBitsPerPel
+        } else {
+            32
+        },
+    })
+}
+
+/// 以 `CDS_TYPE(0)`（`dwFlags = 0` 纯内存临时态）应用分辨率与刷新率变更，绝不污染系统注册表。
+pub(crate) fn apply_volatile_devmode(device_name: &str, w: u32, h: u32, hz: u32, bpp: u32) -> i32 {
+    let wide_name = to_wide_null(device_name);
+    let dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        dmPelsWidth: w,
+        dmPelsHeight: h,
+        dmDisplayFrequency: hz,
+        dmBitsPerPel: if bpp >= 16 { bpp } else { 32 },
+        dmFields: DEVMODE_FIELD_FLAGS(
+            DM_PELSWIDTH.0 | DM_PELSHEIGHT.0 | DM_DISPLAYFREQUENCY.0 | DM_BITSPERPEL.0,
+        ),
+        ..Default::default()
+    };
+    // SAFETY: 强制使用 `CDS_TYPE(0)`（`dwFlags = 0` 内存临时态），绝不触碰注册表。
+    unsafe {
+        ChangeDisplaySettingsExW(
+            PCWSTR(wide_name.as_ptr()),
+            Some(&dm),
+            None,
+            CDS_TYPE(0),
+            None,
+        )
+        .0
+    }
 }
 
 static DPI_MEMORY_CACHE: OnceLock<Mutex<Option<ResolutionDpiMemory>>> = OnceLock::new();

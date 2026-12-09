@@ -10,7 +10,8 @@
 use std::sync::{Arc, Mutex};
 
 use nndesk_application::{
-    AppError, RemotePowerAction,
+    AppCatalogEntryV2, AppError, MobileViewportFitOutcome, MobileViewportFitParams,
+    RemotePowerAction,
     ports::system::{
         DisplayModeDescriptor, HostPlatformCapabilities, HostPowerControlPort,
         InstalledAppDescriptor,
@@ -31,7 +32,10 @@ pub use crate::platform::{
 use crate::{
     error::InfraError,
     platform::{
-        win_apps::{launch_windows_remote_app, list_windows_installed_apps},
+        viewport_ledger::HostViewportFitController,
+        win_apps::{
+            launch_windows_remote_app, list_windows_installed_apps, list_windows_installed_apps_v2,
+        },
         win_display_mode::{
             list_windows_display_modes, restore_windows_display_settings, set_windows_display_mode,
             set_windows_display_scale,
@@ -89,6 +93,7 @@ struct SystemControlState {
 pub struct SystemControlAdapter {
     backend: Arc<dyn SystemControlBackend>,
     state: Arc<Mutex<SystemControlState>>,
+    viewport_fit: Arc<HostViewportFitController>,
 }
 
 impl Default for SystemControlAdapter {
@@ -103,6 +108,7 @@ impl SystemControlAdapter {
         let adapter = Self {
             backend: Arc::new(WindowsSystemControlBackend),
             state: Arc::new(Mutex::new(SystemControlState::default())),
+            viewport_fit: Arc::new(HostViewportFitController::new()),
         };
         #[cfg(windows)]
         {
@@ -122,6 +128,7 @@ impl SystemControlAdapter {
         Self {
             backend,
             state: Arc::new(Mutex::new(SystemControlState::default())),
+            viewport_fit: Arc::new(HostViewportFitController::new()),
         }
     }
 
@@ -457,5 +464,27 @@ impl HostPowerControlPort for SystemControlAdapter {
         args: &[String],
     ) -> Result<(), AppError> {
         launch_windows_remote_app(name, executable_path, args).map_err(AppError::from)
+    }
+
+    fn list_apps_catalog_v2(&self) -> Result<Vec<AppCatalogEntryV2>, AppError> {
+        let entries = list_windows_installed_apps_v2().map_err(AppError::from)?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| AppCatalogEntryV2 {
+                name: entry.name,
+                english_name: entry.english_name,
+                executable_path: entry.executable_path,
+                icon_key: entry.icon_key,
+                is_running: entry.is_running,
+                window_titles: entry.window_titles,
+            })
+            .collect())
+    }
+
+    fn apply_mobile_viewport_fit(
+        &self,
+        params: MobileViewportFitParams,
+    ) -> Result<MobileViewportFitOutcome, AppError> {
+        self.viewport_fit.apply(params)
     }
 }

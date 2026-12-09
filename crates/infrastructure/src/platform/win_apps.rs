@@ -1,13 +1,20 @@
-//! Windows 已安装常用桌面应用枚举与非阻塞远程快速启动适配模块。
+//! Windows 已安装常用桌面应用枚举（V1/V2）与非阻塞远程快速启动适配模块。
 //!
 //! 设计取舍：
-//! - 扫描标准开始菜单目录（`%ProgramData%\Microsoft\Windows\Start Menu\Programs` 与
-//!   `%APPDATA%\Microsoft\Windows\Start Menu\Programs`）中的 `.lnk` 快捷方式并合并常用系统内置应用；
-//! - 不解析 COM `IShellLink`，直接保留 `.lnk` 或 `.exe` 路径并通过 `ShellExecuteW` / `Command::spawn`
-//!   在当前交互用户桌面非阻塞拉起，规避 COM 线程套间冲突与快捷方式目标解析崩溃风险；
+//! - 通过 `profile_dirs` 统一决策登录用户开始菜单、桌面与公共目录，在 `LocalSystem` 服务 Worker
+//!   上下文中通过活动控制台用户令牌/真实用户 Profile SID 与公共目录扫描，绝不落入 `systemprofile`；
+//! - V1 保留 `.lnk` / `.exe` 路径并通过 `ShellExecuteW` / `Command::spawn` 在当前交互用户桌面非阻塞拉起，
+//!   规避 COM `IShellLink` 线程套间冲突与崩溃风险；
+//! - V2 在 `catalog_v2` / `running` / `lnk` 子模块中补齐 `.lnk` 二进制目标解析、运行进程与可见窗口标题匹配，
+//!   并提供跨平台统一入口 `list_installed_apps_v2()`；
 //! - 过滤卸载/帮助/自述等噪声快捷方式，按小写名称去重、稳定排序并限制上限为 80 项。
 //!
 //! @author kongweiguang
+
+pub mod catalog_v2;
+pub mod lnk;
+pub mod profile_dirs;
+pub mod running;
 
 use std::{
     collections::HashSet,
@@ -16,6 +23,19 @@ use std::{
 };
 
 use nndesk_application::ports::system::InstalledAppDescriptor;
+
+pub use catalog_v2::{
+    AppCatalogEntryV2Info, build_windows_v2_entries, infer_windows_english_name,
+    list_installed_apps_v2, list_windows_installed_apps_v2,
+};
+pub use profile_dirs::{
+    AppScanDirInputs, decide_app_scan_dirs, decide_user_local_appdata, is_real_user_profile_sid,
+    is_system_profile_path, resolve_app_scan_dirs,
+};
+pub use running::{
+    MAX_WINDOW_TITLES_PER_APP, WinProcessInfo, WinRunningSnapshot, WinWindowInfo,
+    collect_windows_running_snapshot, match_windows_running_app, normalize_win_path,
+};
 
 use crate::error::InfraError;
 
@@ -41,7 +61,7 @@ const NOISE_NAME_PATTERNS: [&str; 12] = [
     "官网",
 ];
 
-/// 扫描给定开始菜单目录集合中的 `.lnk` 快捷方式并与内置应用合并、去重、排序与截断（供生产与离线单测共用）。
+/// 扫描给定开始菜单/桌面目录集合中的 `.lnk` 快捷方式并与内置应用合并、去重、排序与截断（供生产与离线单测共用）。
 pub fn discover_apps_from_dirs(
     start_menu_dirs: &[PathBuf],
     builtin_apps: Vec<InstalledAppDescriptor>,
@@ -87,30 +107,14 @@ pub fn discover_apps_from_dirs(
     results
 }
 
-/// 枚举当前 Windows 主机已安装的常用桌面应用列表（开始菜单 `.lnk` + 常见内置应用）。
+/// 枚举当前 Windows 主机已安装的常用桌面应用列表（登录用户与公共开始菜单/桌面 `.lnk` + 常见内置应用）。
 pub fn list_windows_installed_apps() -> Result<Vec<InstalledAppDescriptor>, InfraError> {
     #[cfg(windows)]
     {
-        let mut dirs = Vec::new();
-        if let Ok(program_data) = std::env::var("ProgramData") {
-            dirs.push(
-                PathBuf::from(program_data)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs"),
-            );
-        }
-        if let Ok(app_data) = std::env::var("APPDATA") {
-            dirs.push(
-                PathBuf::from(app_data)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs"),
-            );
-        }
-        let builtins = collect_windows_builtin_apps();
+        let inputs = profile_dirs::collect_app_scan_dir_inputs();
+        let dirs = decide_app_scan_dirs(&inputs);
+        let local_app_data = decide_user_local_appdata(&inputs);
+        let builtins = collect_windows_builtin_apps(local_app_data.as_deref());
         Ok(discover_apps_from_dirs(&dirs, builtins))
     }
     #[cfg(not(windows))]
@@ -200,7 +204,7 @@ pub fn infer_app_icon_key(name: &str, path: &str) -> Option<String> {
     Some(key.to_owned())
 }
 
-/// 递归收集单个开始菜单目录下的 `.lnk` 快捷方式，自动跳过噪声条目与超过深度上限的子目录。
+/// 递归收集单个开始菜单/桌面目录下的 `.lnk` 快捷方式，自动跳过噪声条目与超过深度上限的子目录。
 fn collect_lnk_shortcuts(dir: &Path, depth: usize, out: &mut Vec<InstalledAppDescriptor>) {
     if depth > MAX_SCAN_DEPTH || !dir.is_dir() {
         return;
@@ -253,11 +257,10 @@ fn is_noise_shortcut_name(name: &str) -> bool {
         .any(|pattern| lower.contains(pattern))
 }
 
-/// 检测本机磁盘上存在的常见 Windows 内置应用，确保新装机器也有开箱可用的快速启动项。
+/// 检测本机磁盘上存在的常见 Windows 内置应用，确保新装机器与 `LocalSystem` 服务模式都有开箱可用的启动项。
 #[cfg(windows)]
-fn collect_windows_builtin_apps() -> Vec<InstalledAppDescriptor> {
+fn collect_windows_builtin_apps(local_app_data: Option<&Path>) -> Vec<InstalledAppDescriptor> {
     let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
 
     let mut candidates: Vec<(&str, Vec<PathBuf>, &str)> = vec![
         (
@@ -310,13 +313,15 @@ fn collect_windows_builtin_apps() -> Vec<InstalledAppDescriptor> {
         ),
     ];
 
-    if !local_app_data.is_empty() {
+    if let Some(local_root) = local_app_data
+        && !is_system_profile_path(local_root)
+    {
         candidates.insert(
             3,
             (
                 "Windows 终端",
                 vec![
-                    PathBuf::from(&local_app_data)
+                    local_root
                         .join("Microsoft")
                         .join("WindowsApps")
                         .join("wt.exe"),
@@ -352,7 +357,7 @@ mod win_launch_impl {
 
     use crate::{error::InfraError, platform::win_session::quote_windows_command_arg};
 
-    /// Win32 `DETACHED_PROCESS` 标志，确保后台启动的子进程与宿主控制台彻底解耦。
+    /// Win32 `CREATE_NEW_PROCESS_GROUP` 标志，确保后台启动的子进程与宿主控制台彻底解耦。
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     /// 非阻塞拉起 `.lnk` 或 `.exe` 应用：`.lnk` 直接走 `ShellExecuteW`，普通可执行文件优先走 `Command::spawn`

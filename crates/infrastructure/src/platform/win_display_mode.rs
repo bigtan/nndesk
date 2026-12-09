@@ -17,8 +17,13 @@ use std::{
 use nndesk_application::ports::system::DisplayModeDescriptor;
 use serde::{Deserialize, Serialize};
 
-pub use crate::platform::virtual_display_state::{
-    DeviceSettingEntry, DisplayRestoreSnapshot, DisplayRestoreTracker,
+pub use crate::platform::{
+    virtual_display_state::{DeviceSettingEntry, DisplayRestoreSnapshot, DisplayRestoreTracker},
+    win_display_dpi_state::{
+        PHYSICAL_DPI_STATE_FILENAME, PHYSICAL_DPI_STATE_SCHEMA_VERSION, PersistedPhysicalDpiEntry,
+        PersistedPhysicalDpiState, PhysicalDpiRecoveryStore, PhysicalDpiRestoreReport,
+        physical_display_dpi_state_path, resolve_default_physical_dpi_state_path,
+    },
 };
 use crate::{
     error::InfraError,
@@ -390,6 +395,22 @@ pub fn restore_windows_display_settings() -> Result<(), InfraError> {
     #[cfg(not(windows))]
     {
         Ok(())
+    }
+}
+
+/// 进程冷启动自检入口：检查并自动还原硬崩溃遗留在 `config_root/physical_display_dpi_state.json`
+/// 中的 Windows 物理屏原始系统 DPI 缩放；状态文件不存在时零副作用返回空报告。
+pub fn recover_physical_display_dpi_on_startup(
+    config_root: &Path,
+) -> Result<PhysicalDpiRestoreReport, InfraError> {
+    #[cfg(windows)]
+    {
+        crate::platform::win_display_ccd_dpi::recover_physical_dpi_entry(config_root)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config_root;
+        Ok(PhysicalDpiRestoreReport::default())
     }
 }
 

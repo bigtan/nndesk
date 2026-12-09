@@ -121,9 +121,31 @@ impl SystemVirtualDisplayPort {
         Ok(self.lock_state()?.baseline_snapshot.clone())
     }
 
-    /// 进程冷启动自检入口：自动清理并还原崩溃遗留的虚拟屏槽位。
+    /// 进程冷启动自检入口：自动清理并还原崩溃遗留的虚拟屏槽位，以及同级落盘的物理屏系统 DPI 缩放。
     pub fn startup_self_heal(&self) -> Result<(), AppError> {
-        self.restore_all()
+        let vdd_result = self.restore_all();
+        let dpi_result = self
+            .state_path
+            .as_deref()
+            .and_then(|path| path.parent())
+            .map(|config_root| {
+                crate::platform::win_display_mode::recover_physical_display_dpi_on_startup(
+                    config_root,
+                )
+            })
+            .transpose()
+            .map_err(AppError::from)
+            .and_then(|opt| match opt {
+                Some(report) if !report.is_clean() => {
+                    Err(AppError::from(InfraError::SystemControl {
+                        action: "recover_physical_display_dpi",
+                        reason: report.failures.join("；"),
+                    }))
+                }
+                _ => Ok(()),
+            });
+        vdd_result?;
+        dpi_result
     }
 
     /// 无物理显示器（无头主机）自动创建 1 块虚拟主屏。

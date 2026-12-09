@@ -1,68 +1,48 @@
-//! Windows DXGI/GDI 内存态分辨率切换（`dwFlags = 0`）、双遍枚举 `display_id` 对齐、拒止物理屏“假成功”与分辨率-DPI 记忆联动实现。
+//! Windows DXGI/GDI 内存态分辨率切换（`dwFlags = 0`）、双遍枚举 `display_id` 对齐、拒止物理屏“假成功”、
+//! 分辨率-DPI 记忆联动与物理屏 DPI Write-Ahead 崩溃恢复实现。
 //!
 //! @author kongweiguang
 
 #[cfg(windows)]
 pub(crate) use win_impl::{
-    get_scale as get_scale_entry, list_modes as list_modes_entry, restore_all as restore_all_entry,
+    get_scale as get_scale_entry, list_modes as list_modes_entry,
+    recover_physical_dpi_in_root as recover_physical_dpi_entry, restore_all as restore_all_entry,
     set_mode as set_mode_entry, set_scale as set_scale_entry,
 };
 
 #[cfg(windows)]
 mod win_impl {
     use std::{
-        collections::{HashMap, HashSet},
-        mem::size_of,
+        collections::{BTreeMap, HashSet},
+        path::Path,
         sync::{Mutex, MutexGuard, OnceLock},
     };
 
     use nndesk_application::ports::system::DisplayModeDescriptor;
-    use nndesk_domain::{
-        DISPLAY_MONITOR_ACTIVE_FLAG, DxgiRawOutputMeta, classify_virtual_driver,
-        select_two_pass_dxgi_device_names,
-    };
-    use windows::{
-        Win32::Graphics::{
-            Dxgi::{
-                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
-                IDXGIAdapter1, IDXGIFactory1, IDXGIOutput,
-            },
-            Gdi::{
-                CDS_TYPE, ChangeDisplaySettingsExW, DEVMODE_FIELD_FLAGS, DEVMODEW,
-                DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY,
-                DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
-                EnumDisplayDevicesW, EnumDisplaySettingsExW,
-            },
-        },
-        core::PCWSTR,
-    };
+    use nndesk_domain::classify_virtual_driver;
+    use windows::Win32::Graphics::Gdi::DISP_CHANGE_SUCCESSFUL;
 
     use crate::{
         error::InfraError,
         platform::{
-            virtual_display::{DisplayAdapterInfo, format_disp_change_error},
-            virtual_display_win::{
-                enumerate_host_display_adapters, enumerate_supported_modes, to_wide_null,
-                utf16_null_terminated,
-            },
+            virtual_display::format_disp_change_error,
+            virtual_display_win::{enumerate_host_display_adapters, enumerate_supported_modes},
             win_display_ccd_scale::{
-                SavedDpiScale, apply_ccd_scale_percent_for_device,
-                get_ccd_scale_percent_for_device, persist_dpi_memory_snapshot, with_dpi_memory,
+                SavedDpiScale, SavedResolution, apply_ccd_scale_percent_for_device,
+                apply_volatile_devmode, get_ccd_scale_percent_for_device,
+                persist_dpi_memory_snapshot, read_current_saved_resolution, with_dpi_memory,
             },
+            win_display_dpi_state::{
+                PhysicalDpiRecoveryStore, PhysicalDpiRestoreReport,
+                resolve_default_physical_dpi_state_path,
+            },
+            win_display_dxgi_enum::enumerate_dxgi_active_devices,
             win_display_mode::{
                 DisplayRestoreTracker, PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE,
                 filter_and_sort_display_modes, select_closest_physical_mode,
             },
         },
     };
-
-    #[derive(Clone, Copy)]
-    struct SavedResolution {
-        width: u32,
-        height: u32,
-        refresh_hz: u32,
-        bits_per_pel: u32,
-    }
 
     static RESTORE_REGISTRY: OnceLock<
         Mutex<DisplayRestoreTracker<SavedResolution, SavedDpiScale>>,
@@ -84,154 +64,11 @@ mod win_impl {
             })
     }
 
-    /// 综合对照 DXGI 适配器描述、GDI 适配器表与 `0..16` 活跃子监视器条目，精确判断输出是否属于虚拟显示器。
-    ///
-    /// 设计约束：与 `nndesk-media::capture::win_dxgi_enum` 口径 100% 一致，
-    /// 仅采纳带有 `DISPLAY_DEVICE_ACTIVE (0x0000_0001)` 的真实活跃子监视器，防止非活跃残留条目污染拓扑判定。
-    fn inspect_dxgi_output_is_virtual(
-        device_key: &str,
-        device_name_wide: &[u16],
-        adapter_desc: &str,
-        gdi_adapters: &HashMap<String, DisplayAdapterInfo>,
-    ) -> bool {
-        if classify_virtual_driver(adapter_desc, "").is_some() {
-            return true;
-        }
-        if let Some(meta) = gdi_adapters.get(device_key)
-            && (meta.detected_virtual_driver.is_some()
-                || classify_virtual_driver(&meta.device_string, &meta.device_id).is_some())
-        {
-            return true;
-        }
-
-        for mon_idx in 0..16u32 {
-            let mut monitor_dev = DISPLAY_DEVICEW {
-                cb: size_of::<DISPLAY_DEVICEW>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: `device_name_wide` 来自 `DXGI_OUTPUT_DESC::DeviceName`（以 NUL 结尾的固定宽字符数组）。
-            let ok = unsafe {
-                EnumDisplayDevicesW(
-                    PCWSTR(device_name_wide.as_ptr()),
-                    mon_idx,
-                    &mut monitor_dev,
-                    0,
-                )
-                .as_bool()
-            };
-            if !ok {
-                break;
-            }
-            if (monitor_dev.StateFlags.0 & DISPLAY_MONITOR_ACTIVE_FLAG) != 0 {
-                let mon_str = utf16_null_terminated(&monitor_dev.DeviceString);
-                let mon_id = utf16_null_terminated(&monitor_dev.DeviceID);
-                return classify_virtual_driver(&mon_str, &mon_id).is_some();
-            }
-        }
-        false
-    }
-
-    /// 按与 `win_dxgi_enum` 完全一致的双遍枚举规则返回活跃显示输出 `(DeviceName, is_virtual)` 列表。
-    ///
-    /// 根因对齐说明：
-    /// - Pass 0 枚举非软件硬件适配器活跃输出，Pass 1 枚举携带 `DXGI_ADAPTER_FLAG_SOFTWARE` 的虚拟屏适配器活跃输出；
-    /// - 排除已有其他活跃输出时的非虚拟纯 `Microsoft Basic Render Driver (0x1414:0x008C)`，并按小写 `DeviceName` 去重，
-    ///   确保 IddCx 超级屏/扩展虚拟屏激活时分辨率与 DPI 控制使用的 `display_id` 与抓屏端 1:1 精确对应。
-    fn enumerate_dxgi_active_devices() -> Result<Vec<(String, bool)>, InfraError> {
-        let gdi_adapters: HashMap<String, DisplayAdapterInfo> = enumerate_host_display_adapters()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|item| !item.device_name.is_empty())
-            .map(|item| (item.device_name.to_ascii_lowercase(), item))
-            .collect();
-        let mut raw_outputs = Vec::new();
-        let mut virtual_map: HashMap<String, bool> = HashMap::new();
-
-        // SAFETY: 只读枚举 DXGI 适配器与已附着桌面的输出设备元数据。
-        unsafe {
-            let factory: IDXGIFactory1 =
-                CreateDXGIFactory1().map_err(|err| InfraError::SystemControl {
-                    action: "display_mode_switch",
-                    reason: format!("CreateDXGIFactory1 失败：{err}"),
-                })?;
-            let mut adapter_index = 0u32;
-            loop {
-                let adapter: IDXGIAdapter1 = match factory.EnumAdapters1(adapter_index) {
-                    Ok(a) => a,
-                    Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
-                    Err(err) => {
-                        return Err(InfraError::SystemControl {
-                            action: "display_mode_switch",
-                            reason: format!("EnumAdapters1 失败：{err}"),
-                        });
-                    }
-                };
-                let adesc = adapter
-                    .GetDesc1()
-                    .map_err(|err| InfraError::SystemControl {
-                        action: "display_mode_switch",
-                        reason: format!("IDXGIAdapter1::GetDesc1 失败：{err}"),
-                    })?;
-                let is_software = (adesc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
-                let adapter_desc = utf16_null_terminated(&adesc.Description);
-
-                let mut output_index = 0u32;
-                loop {
-                    let output: IDXGIOutput = match adapter.EnumOutputs(output_index) {
-                        Ok(o) => o,
-                        Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
-                        Err(err) => {
-                            return Err(InfraError::SystemControl {
-                                action: "display_mode_switch",
-                                reason: format!("EnumOutputs 失败：{err}"),
-                            });
-                        }
-                    };
-                    if let Ok(odesc) = output.GetDesc()
-                        && odesc.AttachedToDesktop.as_bool()
-                    {
-                        let device_name = utf16_null_terminated(&odesc.DeviceName);
-                        let key = device_name.to_ascii_lowercase();
-                        let is_virtual_output = inspect_dxgi_output_is_virtual(
-                            &key,
-                            &odesc.DeviceName,
-                            &adapter_desc,
-                            &gdi_adapters,
-                        );
-                        virtual_map.entry(key).or_insert(is_virtual_output);
-                        raw_outputs.push(DxgiRawOutputMeta {
-                            device_name,
-                            vendor_id: adesc.VendorId,
-                            device_id: adesc.DeviceId,
-                            adapter_flags: adesc.Flags,
-                            adapter_desc: adapter_desc.clone(),
-                            is_software_adapter: is_software,
-                            is_virtual_output,
-                        });
-                    }
-                    output_index += 1;
-                }
-                adapter_index += 1;
-            }
-        }
-
-        let names = select_two_pass_dxgi_device_names(&raw_outputs);
-        if names.is_empty() {
-            return Err(InfraError::SystemControl {
-                action: "display_mode_switch",
-                reason: "DXGI 未枚举到任何附着桌面的显示输出".to_owned(),
-            });
-        }
-        Ok(names
-            .into_iter()
-            .map(|name| {
-                let is_virtual = virtual_map
-                    .get(&name.to_ascii_lowercase())
-                    .copied()
-                    .unwrap_or(false);
-                (name, is_virtual)
-            })
-            .collect())
+    /// 构造默认路径的物理屏 DPI 崩溃恢复存储。
+    fn default_physical_dpi_store() -> Result<PhysicalDpiRecoveryStore, InfraError> {
+        Ok(PhysicalDpiRecoveryStore::new(
+            resolve_default_physical_dpi_state_path()?,
+        ))
     }
 
     /// 将 0-based `display_id` 解析为 `(活跃 GDI 设备名, 是否虚拟显示器)`。
@@ -274,37 +111,14 @@ mod win_impl {
         resolve_active_device_info(display_id).map(|(name, _)| name)
     }
 
-    /// 读取指定 GDI 显示设备的当前分辨率、刷新率与色深快照，供会话结束时精确还原。
-    fn read_current_saved_resolution(device_name: &str) -> Result<SavedResolution, InfraError> {
-        let wide_name = to_wide_null(device_name);
-        let mut dm = DEVMODEW {
-            dmSize: size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        // SAFETY: `wide_name` 以 NUL 结尾，`dm` 已填充准确 `dmSize`。
-        let ok = unsafe {
-            EnumDisplaySettingsExW(
-                PCWSTR(wide_name.as_ptr()),
-                ENUM_CURRENT_SETTINGS,
-                &mut dm,
-                ENUM_DISPLAY_SETTINGS_FLAGS(0),
-            )
-        };
-        if !ok.as_bool() || dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0 {
-            return Err(InfraError::SystemControl {
-                action: "set_display_mode",
-                reason: format!("无法读取显示器 {device_name} 的当前原始分辨率"),
-            });
-        }
-        Ok(SavedResolution {
-            width: dm.dmPelsWidth,
-            height: dm.dmPelsHeight,
-            refresh_hz: dm.dmDisplayFrequency.max(30),
-            bits_per_pel: if dm.dmBitsPerPel >= 16 {
-                dm.dmBitsPerPel
-            } else {
-                32
-            },
+    /// 查询当前全部活跃 GDI 显示设备的小写集合，用于过滤已热拔除或卸载的设备。
+    fn query_active_device_keys() -> Option<HashSet<String>> {
+        enumerate_host_display_adapters().ok().map(|adapters| {
+            adapters
+                .into_iter()
+                .filter(|item| item.active && !item.device_name.is_empty())
+                .map(|item| item.device_name.to_ascii_lowercase())
+                .collect()
         })
     }
 
@@ -330,9 +144,7 @@ mod win_impl {
         }
         let (device_name, is_virtual) = resolve_active_device_info(display_id)?;
         let original = read_current_saved_resolution(&device_name)?;
-        let pre_switch_dpi = get_ccd_scale_percent_for_device(&device_name)
-            .ok()
-            .map(|scale_percent| SavedDpiScale { scale_percent });
+        let pre_switch_dpi = get_ccd_scale_percent_for_device(&device_name).ok();
         let supported = enumerate_supported_modes(&device_name)?;
 
         let Some(chosen) = select_closest_physical_mode(&supported, width, height, refresh_hz)
@@ -396,18 +208,29 @@ mod win_impl {
             });
         }
 
-        // 仅对持久化物理显示器记录还原基线；虚拟屏在会话退出时将被直接卸载，不写入全局恢复表防死条目滞留。
         if !is_virtual {
             let mut guard = lock_restore_registry("set_display_mode")?;
             guard.record_resolution_if_absent(device_name.clone(), original);
-            if let Some(orig_dpi) = pre_switch_dpi {
-                guard.record_dpi_scale_if_absent(device_name.clone(), orig_dpi);
+            if let Some(orig_pct) = pre_switch_dpi {
+                guard.record_dpi_scale_if_absent(
+                    device_name.clone(),
+                    SavedDpiScale {
+                        scale_percent: orig_pct,
+                    },
+                );
             }
         }
 
         let preferred_dpi =
             with_dpi_memory(|mem| mem.resolve_scale_for(chosen.width, chosen.height));
-        let _ = apply_scale_for_device(&device_name, !is_virtual, preferred_dpi, true, false);
+        let _ = apply_scale_for_device(
+            &device_name,
+            !is_virtual,
+            preferred_dpi,
+            pre_switch_dpi,
+            true,
+            false,
+        );
         Ok(())
     }
 
@@ -420,22 +243,46 @@ mod win_impl {
     /// 实时调整指定显示器系统 DPI 缩放百分比并持久化记忆到当前分辨率档位。
     pub(crate) fn set_scale(display_id: u16, scale_percent: u16) -> Result<(), InfraError> {
         let (device_name, is_virtual) = resolve_active_device_info(display_id)?;
-        apply_scale_for_device(&device_name, !is_virtual, scale_percent, false, true)
+        apply_scale_for_device(&device_name, !is_virtual, scale_percent, None, false, true)
     }
 
-    /// 为指定设备应用系统 DPI 缩放，仅对物理设备记录首次原始值并按需写入分辨率-DPI 记忆表。
+    /// 为指定设备应用系统 DPI 缩放：对物理屏先 Write-Ahead 原子落盘原始值再调用 CCD，
+    /// 修改后更新磁盘实际生效值，同时同步内存恢复表与按分辨率 DPI 记忆表。
     fn apply_scale_for_device(
         device_name: &str,
         record_for_restore: bool,
         scale_percent: u16,
+        baseline_override: Option<u16>,
         clamp_to_monitor_bounds: bool,
         persist_for_current_res: bool,
     ) -> Result<(), InfraError> {
-        let (original_dpi, effective_pct) = apply_ccd_scale_percent_for_device(
-            device_name,
-            scale_percent,
-            clamp_to_monitor_bounds,
-        )?;
+        let (original_dpi, effective_pct) = if record_for_restore {
+            let current_pct = get_ccd_scale_percent_for_device(device_name)?;
+            let baseline_pct = baseline_override.unwrap_or(current_pct);
+            let store = default_physical_dpi_store()?;
+            let effective = store.apply_dpi_scale_with_recovery(
+                device_name,
+                baseline_pct,
+                scale_percent,
+                || {
+                    let (_, applied_pct) = apply_ccd_scale_percent_for_device(
+                        device_name,
+                        scale_percent,
+                        clamp_to_monitor_bounds,
+                    )?;
+                    Ok(applied_pct)
+                },
+            )?;
+            (
+                SavedDpiScale {
+                    scale_percent: baseline_pct,
+                },
+                effective,
+            )
+        } else {
+            apply_ccd_scale_percent_for_device(device_name, scale_percent, clamp_to_monitor_bounds)?
+        };
+
         if record_for_restore && let Ok(mut guard) = lock_restore_registry("set_display_scale") {
             guard.record_dpi_scale_if_absent(device_name.to_owned(), original_dpi);
         }
@@ -449,30 +296,60 @@ mod win_impl {
         Ok(())
     }
 
-    /// 恢复本次会话期间修改过的全部显示器原始分辨率与系统 DPI 缩放比例（幂等，不持锁调 Win32 API）。
+    /// 冷启动自愈入口：从 `<config_root>/physical_display_dpi_state.json` 恢复硬崩溃遗留的物理屏 DPI 缩放。
+    /// 若状态文件不存在或为空，零 Win32 调用直接返回空报告。
+    pub(crate) fn recover_physical_dpi_in_root(
+        config_root: &Path,
+    ) -> Result<PhysicalDpiRestoreReport, InfraError> {
+        let store = PhysicalDpiRecoveryStore::in_config_root(config_root);
+        if store.load()?.is_empty() {
+            return Ok(PhysicalDpiRestoreReport::default());
+        }
+        let active_devices = query_active_device_keys();
+        store.restore_persisted_with(
+            |device_name| {
+                active_devices
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&device_name.to_ascii_lowercase()))
+            },
+            |device_name, original_pct| {
+                apply_ccd_scale_percent_for_device(device_name, original_pct, true).map(|_| ())
+            },
+        )
+    }
+
+    /// 恢复本次会话及磁盘持久化中残留的全部物理显示器原始分辨率与系统 DPI 缩放比例（幂等，不持锁调 Win32 API）。
     pub(crate) fn restore_all() -> Result<(), InfraError> {
-        if RESTORE_REGISTRY.get().is_none() {
-            return Ok(());
+        let (resolutions, mem_dpi_scales) = if RESTORE_REGISTRY.get().is_some() {
+            lock_restore_registry("restore_display_settings")?.snapshot_entries()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let dpi_store = default_physical_dpi_store().ok();
+        let persisted_dpi = dpi_store
+            .as_ref()
+            .and_then(|store| store.load().ok())
+            .unwrap_or_default();
+
+        // 合并内存表与磁盘持久化 DPI 条目；磁盘基线经 Write-Ahead 写入，冲突时优先采信磁盘原始值。
+        let mut merged_dpi: BTreeMap<String, (String, u16)> = BTreeMap::new();
+        for (device_name, saved) in mem_dpi_scales {
+            merged_dpi.insert(
+                device_name.to_ascii_lowercase(),
+                (device_name, saved.scale_percent),
+            );
         }
-        let (resolutions, dpi_scales) =
-            lock_restore_registry("restore_display_settings")?.snapshot_entries();
-        if resolutions.is_empty() && dpi_scales.is_empty() {
+        for (key, entry) in persisted_dpi.entries {
+            merged_dpi.insert(key, (entry.device_name, entry.original_scale_percent));
+        }
+        if resolutions.is_empty() && merged_dpi.is_empty() {
             return Ok(());
         }
 
-        let active_devices: Option<HashSet<String>> =
-            enumerate_host_display_adapters().ok().map(|adapters| {
-                adapters
-                    .into_iter()
-                    .filter(|item| item.active && !item.device_name.is_empty())
-                    .map(|item| item.device_name.to_ascii_lowercase())
-                    .collect()
-            });
-
+        let active_devices = query_active_device_keys();
         let mut failures = Vec::new();
         let mut succeeded_resolutions = Vec::new();
         for (device_name, saved) in resolutions {
-            // 若目标显示设备已从系统移除（例如已卸载虚拟屏或热拔除副屏），直接清理陈旧恢复条目而非永久报错。
             if active_devices
                 .as_ref()
                 .is_some_and(|set| !set.contains(&device_name.to_ascii_lowercase()))
@@ -498,7 +375,7 @@ mod win_impl {
         }
 
         let mut succeeded_dpi = Vec::new();
-        for (device_name, saved) in dpi_scales {
+        for (_, (device_name, original_pct)) in merged_dpi {
             if active_devices
                 .as_ref()
                 .is_some_and(|set| !set.contains(&device_name.to_ascii_lowercase()))
@@ -506,15 +383,23 @@ mod win_impl {
                 succeeded_dpi.push(device_name);
                 continue;
             }
-            match apply_ccd_scale_percent_for_device(&device_name, saved.scale_percent, true) {
+            match apply_ccd_scale_percent_for_device(&device_name, original_pct, true) {
                 Ok(_) => succeeded_dpi.push(device_name),
                 Err(err) => failures.push(err.to_string()),
             }
         }
 
-        if !succeeded_resolutions.is_empty() || !succeeded_dpi.is_empty() {
+        if (!succeeded_resolutions.is_empty() || !succeeded_dpi.is_empty())
+            && RESTORE_REGISTRY.get().is_some()
+        {
             lock_restore_registry("restore_display_settings")?
                 .remove_restored(&succeeded_resolutions, &succeeded_dpi);
+        }
+        if !succeeded_dpi.is_empty()
+            && let Some(store) = dpi_store
+            && let Err(err) = store.remove_devices(&succeeded_dpi)
+        {
+            failures.push(err.to_string());
         }
         if failures.is_empty() {
             Ok(())
@@ -523,33 +408,6 @@ mod win_impl {
                 action: "restore_display_settings",
                 reason: failures.join("；"),
             })
-        }
-    }
-
-    /// 以 `CDS_TYPE(0)`（`dwFlags = 0` 纯内存临时态）应用分辨率与刷新率变更，绝不污染系统注册表。
-    fn apply_volatile_devmode(device_name: &str, w: u32, h: u32, hz: u32, bpp: u32) -> i32 {
-        let wide_name = to_wide_null(device_name);
-        let dm = DEVMODEW {
-            dmSize: size_of::<DEVMODEW>() as u16,
-            dmPelsWidth: w,
-            dmPelsHeight: h,
-            dmDisplayFrequency: hz,
-            dmBitsPerPel: if bpp >= 16 { bpp } else { 32 },
-            dmFields: DEVMODE_FIELD_FLAGS(
-                DM_PELSWIDTH.0 | DM_PELSHEIGHT.0 | DM_DISPLAYFREQUENCY.0 | DM_BITSPERPEL.0,
-            ),
-            ..Default::default()
-        };
-        // SAFETY: 强制使用 `CDS_TYPE(0)`（`dwFlags = 0` 内存临时态），绝不触碰注册表。
-        unsafe {
-            ChangeDisplaySettingsExW(
-                PCWSTR(wide_name.as_ptr()),
-                Some(&dm),
-                None,
-                CDS_TYPE(0),
-                None,
-            )
-            .0
         }
     }
 }

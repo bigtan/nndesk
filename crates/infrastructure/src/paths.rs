@@ -138,4 +138,14 @@ impl DataDirLayout {
     pub fn display_dpi_memory_path(&self) -> PathBuf {
         self.root.join("display_dpi_memory.json")
     }
+
+    /// 返回物理屏系统 DPI 缩放崩溃恢复状态文件路径（与 `virtual_display_state.json` 同级）。
+    pub fn physical_display_dpi_state_path(&self) -> PathBuf {
+        self.root.join("physical_display_dpi_state.json")
+    }
+
+    /// 返回原物理屏活动窗口就地自适应 Write-Ahead 账本文件路径（`viewport_ledger.json`）。
+    pub fn viewport_ledger_path(&self) -> PathBuf {
+        self.root.join("viewport_ledger.json")
+    }
 }
