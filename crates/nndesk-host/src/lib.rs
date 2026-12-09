@@ -9,6 +9,8 @@ pub mod control_ipc;
 pub mod file_transfer_io;
 pub mod fs_browser;
 pub mod headless_host;
+pub(crate) mod host_ext_handlers;
+pub mod host_net_diag;
 pub mod host_prefs;
 pub mod service_runner;
 pub(crate) mod session_control;

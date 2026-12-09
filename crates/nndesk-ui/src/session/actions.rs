@@ -81,28 +81,6 @@ impl RemoteSessionView {
         self.restore_canvas_capture_state(window, cx);
     }
 
-    /// 统一恢复远程画布焦点、键盘系统热键捕获与底层 OS 钩子状态。
-    pub(crate) fn restore_canvas_capture_state(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let should_capture = self.capture_system_combos
-            && self.is_streaming()
-            && self.snapshot.access_mode == AccessMode::FullControl
-            && !self.has_blocking_overlay();
-        self.input_bridge.set_capturing(should_capture);
-        window.focus(&self.focus_handle, cx);
-        self.sync_local_cursor_visibility();
-        self.sync_os_input_hooks(window);
-        cx.notify();
-    }
-
-    /// 原子关闭当前展开的任意顶栏弹出层，返回本次是否确实收起了弹层。
-    pub(crate) fn close_topbar_popovers(&mut self) -> bool {
-        self.active_topbar_popover.take().is_some()
-    }
-
     /// 统一互斥切换任意顶栏弹出层（安全状态 / 网络详情 / 显示器选择器 / 页签右键菜单）：
     /// - 再次点击同一触发器时收起并完整归还画布焦点与键鼠钩子；
     /// - 切换到其他弹层时自动互斥替换旧顶栏弹层与控制中心，并安全释放远端修饰键防止卡键。

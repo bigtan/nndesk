@@ -37,8 +37,9 @@ use super::{
     send_system_control_ack,
 };
 use crate::{
+    host_net_diag::build_host_peer_capabilities_ext,
     host_pumps::subordinate::{SubscribeDisplayRequest, SyncSubordinatesRequest},
-    host_service::start_host_media_runner,
+    host_service::start_host_media_runner_with_meta,
 };
 
 /// 异步处理 `SubscribeDisplay`：若与当前主屏相同则仅补发 IDR，否则启动去重从属 `HostMediaRunner`。
@@ -101,6 +102,7 @@ pub(super) fn spawn_unsubscribe_display_op(ctx: Arc<ControlRxContext>, display_i
         ctx.subordinate_runners
             .unsubscribe_display(display_id)
             .await;
+        ctx.peer_ctrl.release_display(display_id);
     });
 }
 
@@ -436,34 +438,44 @@ async fn rebuild_desktop_media_runner(
     .with_initial_frame_seq(carry_seq);
     let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
     let h264_hint = resolve_h264_profile_hint(&ctx.peer_capabilities);
-    let mut new_runner = start_host_media_runner(
+    let mut started = start_host_media_runner_with_meta(
         &effective_deps,
         codec,
         next_cfg,
         h264_hint,
         media_config,
         pool,
+        false,
     )
     .await?;
     if ctx.cancel_ctrl.is_cancelled() {
         let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = new_runner.shutdown(stop_deadline);
+            let _ = started.runner.shutdown(stop_deadline);
         })
         .await;
         return Err(AppError::Cancelled(
             "会话已断开，回收刚创建的媒体管线".to_owned(),
         ));
     }
-    new_runner.request_idr();
+    started.runner.request_idr();
+    ctx.active_hw_encode
+        .store(started.hw_encode, Ordering::Release);
+    let _ = ctx
+        .peer_ctrl
+        .send_control(&build_host_peer_capabilities_ext(
+            started.hw_encode,
+            started.capture_backend,
+        ))
+        .await;
 
     *ctx.encoded_rx_slot
         .lock()
-        .unwrap_or_else(|p| p.into_inner()) = new_runner.encoded_receiver().clone();
+        .unwrap_or_else(|p| p.into_inner()) = started.runner.encoded_receiver().clone();
     *ctx.cursor_rx_slot.lock().unwrap_or_else(|p| p.into_inner()) =
-        new_runner.cursor_receiver().clone();
+        started.runner.cursor_receiver().clone();
     *ctx.runner_for_ctrl
         .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some(new_runner);
+        .unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
     Ok(())
 }

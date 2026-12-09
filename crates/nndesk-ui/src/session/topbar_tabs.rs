@@ -135,7 +135,7 @@ pub fn render_display_tabs_cluster(
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.close_topbar_popovers();
                             view.select_display(display_id, cx);
-                            view.restore_canvas_capture_state(window, cx);
+                            view.dismiss_menus_restoring_capture(window, cx);
                         }))
                         .child(div().flex_shrink_0().child(
                             Icon::new(tab_icon).size(px(13.0)).text_color(if is_active {
@@ -173,13 +173,14 @@ pub fn render_display_tabs_cluster(
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                    .on_click(cx.listener(move |view, _, window, cx| {
                                         view.close_topbar_popovers();
                                         if is_detached {
                                             view.merge_display_to_main_window(display_id, cx);
                                         } else {
                                             view.detach_display_to_window(display_id, cx);
                                         }
+                                        view.dismiss_menus_restoring_capture(window, cx);
                                         cx.stop_propagation();
                                     }))
                                     .child(
@@ -217,7 +218,7 @@ pub fn render_display_tabs_cluster(
                                         cx.stop_propagation()
                                     })
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.close_topbar_popovers();
+                                        view.dismiss_menus_restoring_capture(window, cx);
                                         if is_super_screen {
                                             view.restore_physical_displays(window, cx);
                                         } else {
@@ -275,8 +276,9 @@ pub fn render_display_tabs_cluster(
                 .text_color(theme.foreground)
                 .hover(move |s| s.bg(theme.hover))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |view, _, _, cx| {
+                .on_click(cx.listener(move |view, _, window, cx| {
                     view.merge_display_to_main_window(active_display_id, cx);
+                    view.dismiss_menus_restoring_capture(window, cx);
                     cx.stop_propagation();
                 }))
                 .child(Icon::new(IconName::Columns2).size(px(12.0)))
@@ -402,7 +404,7 @@ fn render_tab_context_menu(
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.close_topbar_popovers();
                     view.merge_display_to_main_window(display_id, cx);
-                    view.restore_canvas_capture_state(window, cx);
+                    view.dismiss_menus_restoring_capture(window, cx);
                 })),
             );
         } else {
@@ -420,7 +422,7 @@ fn render_tab_context_menu(
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.close_topbar_popovers();
                     view.detach_display_to_window(display_id, cx);
-                    view.restore_canvas_capture_state(window, cx);
+                    view.dismiss_menus_restoring_capture(window, cx);
                 })),
             );
         }
@@ -438,8 +440,7 @@ fn render_tab_context_menu(
             .opacity(0.6)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|view, _, window, cx| {
-                view.close_topbar_popovers();
-                view.restore_canvas_capture_state(window, cx);
+                view.dismiss_menus_restoring_capture(window, cx);
                 view.show_banner_with_tone(
                     BannerTone::Info,
                     "当前仅 1 块屏幕，点击右侧 [+] 新建扩展虚拟屏后即可拆分为独立副屏窗口",
@@ -466,7 +467,7 @@ fn render_tab_context_menu(
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |view, _, window, cx| {
-                view.close_topbar_popovers();
+                view.dismiss_menus_restoring_capture(window, cx);
                 if is_super_screen {
                     view.restore_physical_displays(window, cx);
                 } else {

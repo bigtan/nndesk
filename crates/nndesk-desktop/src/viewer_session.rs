@@ -3,19 +3,23 @@
 //!
 //! @author kongweiguang
 
+#[path = "viewer_session_accessors.rs"]
+mod accessors;
 #[path = "viewer_session_frames.rs"]
 mod frames;
 #[path = "viewer_session_lifecycle.rs"]
 mod lifecycle;
 #[path = "viewer_session_mic.rs"]
 mod mic;
+#[path = "viewer_session_pipelines.rs"]
+mod pipelines;
 
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64},
     },
     time::{Duration, Instant},
 };
@@ -23,7 +27,6 @@ use std::{
 use nndesk_application::{
     AppError, AuthMethod, CursorShapeUpdate, DisplayModeDescriptor, FileTransferService,
     InstalledAppDescriptor, StreamNegotiation, ViewerConnectRequest, ViewerSessionOrchestrator,
-    ViewerSessionSnapshot,
     ports::{
         media::{DecodedFrame, VirtualDisplaySpec},
         system::ClipboardPort,
@@ -32,10 +35,11 @@ use nndesk_application::{
 };
 use nndesk_domain::{
     DeviceId, DeviceOs, EndpointIdentity, QuickLaunchApp, SessionGeneration, SessionId,
-    SessionPhase, StreamProfile,
+    StreamProfile,
 };
 use nndesk_media::{AtomicLatestFrameSlot, audio::AudioRenderReferenceTap};
-use nndesk_transport::IrohPeerTransport;
+use nndesk_protocol::OfferedRemoteFile;
+use nndesk_transport::{DiagProbeRouter, IrohPeerTransport};
 use nndesk_ui::{MacKeyMapping, SystemControlAck};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, oneshot},
@@ -43,7 +47,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{shared_peer::now_unix_us, viewer_pumps::ViewerAudioCommand};
+use crate::{viewer_force_relay::HomeRelayProvider, viewer_pumps::ViewerAudioCommand};
 
 /// 单会话待消费 `SystemControlAck` 队列上限。
 pub(crate) const MAX_PENDING_CONTROL_ACKS: usize = 64;
@@ -70,10 +74,10 @@ pub type RemoteHostNameHook = Arc<dyn Fn(EndpointIdentity, Option<DeviceOs>, Str
 /// 重连前按最新云端心跳、mDNS 局域网发现与本地系统服务快照动态刷新目标直连地址与中继提示的回调类型。
 pub type PeerAddressRefresher = Arc<dyn Fn(&PeerAddress) -> PeerAddress + Send + Sync>;
 
-pub use lifecycle::ActiveViewerPipelines;
 pub use mic::{
     RUNTIME_MIC_DISCONNECTED_DETAIL, runtime_mic_disconnect_actions, should_keep_local_mic_capture,
 };
+pub use pipelines::ActiveViewerPipelines;
 pub(crate) type SharedIrohTransportSlot = Arc<Mutex<Option<Arc<IrohPeerTransport>>>>;
 
 /// 单个主控端远程桌面连接绑定的实时会话运行时（支持单连接多屏独立拆窗共享同一实例）。
@@ -106,7 +110,10 @@ pub struct LiveViewerSession {
     pub(crate) mic_cancel: Mutex<Option<CancellationToken>>,
     pub(crate) voice_op_lock: Arc<AsyncMutex<()>>,
     pub(crate) lock_on_disconnect: Arc<AtomicBool>,
-    pub(crate) force_relay: AtomicBool,
+    pub(crate) force_relay: Arc<AtomicBool>,
+    pub(crate) diag_router: DiagProbeRouter,
+    pub(crate) last_synced_clipboard_seq: AtomicU64,
+    pub(crate) offered_remote_files: Mutex<Option<(u64, Vec<OfferedRemoteFile>)>>,
     pub(crate) uac_warning: AtomicBool,
     pub(crate) actual_width: AtomicU32,
     pub(crate) actual_height: AtomicU32,
@@ -129,6 +136,8 @@ pub struct LiveViewerSession {
     pub(crate) on_transport_ready: Mutex<Option<TransportReadyHook>>,
     pub(crate) on_remote_host_name: Mutex<Option<RemoteHostNameHook>>,
     pub(crate) peer_address_refresher: Mutex<Option<PeerAddressRefresher>>,
+    /// 本机活跃 Home Relay 读取回调：强制中转且目标未携带 `relay_url` 时用于回退寻址。
+    pub(crate) home_relay_provider: Mutex<Option<HomeRelayProvider>>,
     pub(crate) latest_slot: Mutex<Arc<AtomicLatestFrameSlot<DecodedFrame>>>,
     pub(crate) ui_wakeup: Arc<Notify>,
     pub(crate) force_ui_refresh: AtomicBool,
@@ -165,6 +174,15 @@ pub struct ViewerSessionInit {
 impl LiveViewerSession {
     /// 创建处于 `Idle` 态的主控端实时会话实例，后续通过 `connect_and_start` 启动真实 Iroh 建链与解码。
     pub fn create(init: ViewerSessionInit) -> Result<Arc<Self>, AppError> {
+        Self::create_with_force_relay(init, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// 创建主控端会话实例并与外部 `TransportEndpoint` 包装器共享同一个 `force_relay` 原子标志，
+    /// 确保开启强制中转后 QUIC 多路径探测与打洞升级在传输层被同步硬锁。
+    pub fn create_with_force_relay(
+        init: ViewerSessionInit,
+        force_relay: Arc<AtomicBool>,
+    ) -> Result<Arc<Self>, AppError> {
         let device_id = init.request.device_id;
         let audio_enabled = init.request.profile.audio_enabled && init.enable_audio_playback;
         let clipboard_sync = init.request.profile.clipboard_sync;
@@ -204,7 +222,10 @@ impl LiveViewerSession {
             mic_cancel: Mutex::new(None),
             voice_op_lock: Arc::new(AsyncMutex::new(())),
             lock_on_disconnect: Arc::new(AtomicBool::new(false)),
-            force_relay: AtomicBool::new(false),
+            force_relay,
+            diag_router: DiagProbeRouter::new(),
+            last_synced_clipboard_seq: AtomicU64::new(0),
+            offered_remote_files: Mutex::new(None),
             uac_warning: AtomicBool::new(false),
             actual_width: AtomicU32::new(0),
             actual_height: AtomicU32::new(0),
@@ -227,6 +248,7 @@ impl LiveViewerSession {
             on_transport_ready: Mutex::new(None),
             on_remote_host_name: Mutex::new(None),
             peer_address_refresher: Mutex::new(None),
+            home_relay_provider: Mutex::new(None),
             latest_slot: Mutex::new(Arc::new(AtomicLatestFrameSlot::new())),
             ui_wakeup: Arc::new(Notify::new()),
             force_ui_refresh: AtomicBool::new(false),
@@ -262,6 +284,24 @@ impl LiveViewerSession {
             .and_then(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).clone())
     }
 
+    /// 注册本机活跃 Home Relay 读取回调，供「使用安全中转连接」在目标无中继提示时回退寻址。
+    pub fn set_home_relay_provider(&self, provider: HomeRelayProvider) {
+        *self
+            .home_relay_provider
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(provider);
+    }
+
+    /// 读取本机当前活跃 Home Relay（未注入提供者的测试替身端点返回 `None`）。
+    pub(crate) fn local_home_relay(&self) -> Option<String> {
+        let provider = self
+            .home_relay_provider
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        provider.and_then(|read| read())
+    }
+
     /// 注册重连前动态刷新目标直连地址与中继提示的回调，避免重连复用对端换绑前的过期 UDP 地址。
     pub fn set_peer_address_refresher(&self, refresher: PeerAddressRefresher) {
         *self
@@ -276,244 +316,5 @@ impl LiveViewerSession {
             .on_transport_ready
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(hook);
-    }
-
-    /// 返回会话稳定领域主键。
-    pub fn session_id(&self) -> SessionId {
-        self.orchestrator.snapshot().session_id
-    }
-
-    /// 返回关联的设备簿主键（一次性远程协助时为 `None`）。
-    pub fn device_id(&self) -> Option<DeviceId> {
-        self.device_id
-    }
-
-    /// 返回用于绑定文件传输、端口映射与终端工具窗口的唯一隔离 `DeviceId`：
-    /// 若为一次性远程协助（`device_id == None`），确定性映射为 `DeviceId(session_id.0)`，彻底根除串台到 `devices.first()` 的缺陷。
-    pub fn effective_device_id(&self) -> DeviceId {
-        self.device_id
-            .unwrap_or_else(|| DeviceId(self.session_id().0))
-    }
-
-    /// 记录一次用户键鼠输入时间戳（供 `800ms` 交互无帧看门狗自动发 `RequestIdr` 使用）。
-    pub fn record_user_interaction(&self) {
-        self.last_interaction_us
-            .store(now_unix_us(), Ordering::Release);
-    }
-
-    /// 读取最近一次用户交互的微秒时间戳。
-    pub fn last_interaction_us(&self) -> u64 {
-        self.last_interaction_us.load(Ordering::Acquire)
-    }
-
-    /// 读取当前会话的硬件解码器偏好。
-    pub fn prefer_hardware_decoder(&self) -> bool {
-        self.prefer_hardware_decoder.load(Ordering::Relaxed)
-    }
-
-    /// 更新当前会话的硬件解码器偏好。
-    pub fn set_prefer_hardware_decoder(&self, enabled: bool) {
-        self.prefer_hardware_decoder
-            .store(enabled, Ordering::Relaxed);
-    }
-
-    /// 读取当前会话是否开启强制安全中转（Relay）。
-    pub fn is_force_relay_enabled(&self) -> bool {
-        self.force_relay.load(Ordering::Acquire)
-    }
-
-    /// 配置“断开会话后自动锁屏”原子开关。
-    pub fn set_lock_on_disconnect(&self, enabled: bool) {
-        self.lock_on_disconnect.store(enabled, Ordering::Release);
-    }
-
-    /// 读取“断开会话后自动锁屏”状态。
-    pub fn lock_on_disconnect(&self) -> bool {
-        self.lock_on_disconnect.load(Ordering::Acquire)
-    }
-
-    /// 原子消费一次“断开会话后自动锁屏”标志。
-    pub fn take_lock_on_disconnect(&self) -> bool {
-        self.lock_on_disconnect.swap(false, Ordering::AcqRel)
-    }
-
-    /// 用被控端权威返回的 `StreamNegotiation` 同步本地 `profile` 并解除乐观保护锁。
-    pub fn sync_profile_from_negotiated(&self, negotiated: &StreamNegotiation) {
-        *self
-            .optimistic_profile
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
-        *self
-            .synced_negotiated_profile
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(negotiated.clone());
-        let mut req = self.request.lock().unwrap_or_else(|p| p.into_inner());
-        req.profile.preferred_codec = negotiated.selected_codec;
-        req.profile.chroma = negotiated.chroma;
-        req.profile.color_depth = negotiated.color_depth;
-        req.profile.target_fps = negotiated.target_fps;
-        req.profile.audio_enabled = negotiated.audio_enabled;
-    }
-
-    /// 配置建链成功后自动派发的快速启动应用。
-    pub fn set_launch_app_on_connect(&self, app: Option<QuickLaunchApp>) {
-        *self
-            .launch_app_on_connect
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = app;
-    }
-
-    /// 配置建链成功后自动切换的预设目标显示器 ID。
-    pub fn set_preferred_display_id(&self, display_id: Option<u16>) {
-        *self
-            .preferred_display_id
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = display_id;
-    }
-
-    /// 配置 6 位纯数字凭据的备选鉴权方式。
-    pub fn set_fallback_auth_method(&self, method: Option<AuthMethod>) {
-        *self
-            .fallback_auth_method
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = method;
-    }
-
-    /// 注入本机主屏物理分辨率与刷新率。
-    pub fn set_local_display_spec(&self, spec: Option<VirtualDisplaySpec>) {
-        *self
-            .local_display_spec
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = spec;
-    }
-
-    /// 读取本机主屏物理分辨率与刷新率快照。
-    pub fn local_display_spec(&self) -> Option<VirtualDisplaySpec> {
-        *self
-            .local_display_spec
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// 注入实时读取跨平台 macOS 修饰键映射偏好的回调。
-    pub fn set_mac_key_mapping_reader(&self, reader: MacKeyMappingReader) {
-        *self
-            .mac_key_mapping_reader
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(reader);
-    }
-
-    /// 读取当前生效的跨平台 macOS 修饰键映射偏好。
-    pub fn mac_key_mapping(&self) -> MacKeyMapping {
-        self.mac_key_mapping_reader
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|reader| reader())
-            .unwrap_or_default()
-    }
-
-    /// 返回关联的应用层文件传输服务句柄。
-    pub fn file_transfer(&self) -> &Arc<FileTransferService> {
-        &self.file_transfer
-    }
-
-    /// 返回当前是否已将远端物理扬声器静音。
-    pub fn is_host_muted(&self) -> bool {
-        self.host_muted.load(Ordering::Relaxed)
-    }
-
-    /// 返回被控端是否触发 UAC / 安全桌面访问拒绝提示。
-    pub fn uac_warning(&self) -> bool {
-        self.uac_warning.load(Ordering::Relaxed)
-    }
-
-    /// 返回当前只读会话快照：优先保护在途乐观 `UpdateProfile` 不被 240ms 轮询闪回覆盖，收到 `NegotiateStream` 后平滑对齐权威参数。
-    pub fn snapshot(&self) -> ViewerSessionSnapshot {
-        let mut snap = self.orchestrator.snapshot();
-        let optimistic = self
-            .optimistic_profile
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .filter(|(ts, _)| ts.elapsed() < OPTIMISTIC_PROFILE_GUARD_WINDOW);
-        if let Some((_, opt_profile)) = optimistic {
-            snap.profile = opt_profile;
-        } else if snap.negotiated.is_some()
-            && let Some(neg) = self
-                .synced_negotiated_profile
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-        {
-            snap.profile.preferred_codec = neg.selected_codec;
-            snap.profile.chroma = neg.chroma;
-            snap.profile.color_depth = neg.color_depth;
-            snap.profile.target_fps = neg.target_fps;
-            snap.profile.audio_enabled = neg.audio_enabled;
-        }
-        if snap.phase == SessionPhase::Closed {
-            if self.service_takeover_reconnecting.load(Ordering::Acquire) {
-                snap.phase = SessionPhase::Reconnecting { attempt: 1 };
-                snap.last_error = Some("被控端正在切换高权限系统服务，正在自动重连…".to_owned());
-            } else if let Some((failed_gen, reason)) = self
-                .remote_failure
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-                && *failed_gen == snap.generation
-            {
-                snap.phase = SessionPhase::Failed;
-                snap.last_error = Some(reason.clone());
-            }
-        }
-        snap
-    }
-
-    /// 判断当前会话是否仍持有运行中的主解码线程。
-    pub async fn is_decoder_running(&self) -> bool {
-        let guard = self.active_pipelines.lock().await;
-        guard.as_ref().is_some_and(|pipelines| {
-            pipelines
-                .decoder_runner
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_some()
-        })
-    }
-
-    /// 记录用户主动发起的乐观 `StreamProfile` 更新，防止异步发送与远端回包窗口期内被 240ms 快照轮询覆盖。
-    pub fn remember_profile(&self, profile: StreamProfile) {
-        *self
-            .synced_negotiated_profile
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
-        *self
-            .optimistic_profile
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), profile.clone()));
-        self.audio_enabled.store(
-            profile.audio_enabled && self.enable_audio_playback,
-            Ordering::Relaxed,
-        );
-        self.clipboard_sync
-            .store(profile.clipboard_sync, Ordering::Relaxed);
-        self.request
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .profile = profile;
-    }
-
-    /// 当异步 `update_profile_hot` 下发失败时立即撤销乐观保护锁。
-    pub fn clear_optimistic_profile(&self) {
-        *self
-            .optimistic_profile
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
-    }
-
-    /// 读取当前活跃传输连接引用。
-    pub fn active_transport(&self) -> Option<Arc<dyn PeerTransport>> {
-        self.orchestrator.active_transport()
     }
 }

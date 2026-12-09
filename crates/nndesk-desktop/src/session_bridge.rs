@@ -40,6 +40,9 @@ use crate::{
     viewer_session::LiveViewerSession,
     win_cursor_lock::{PointerLockHandle, new_pointer_lock_handle_with_callback},
     win_key_hook::{KeyboardHookHandle, register_session_keyboard_hook},
+    win_taskbar_identity::{
+        assign_session_window_taskbar_identity, clear_session_window_taskbar_identity,
+    },
     win_window_ops::{SessionWindowTarget, clear_saved_mini_window_rect},
 };
 
@@ -127,9 +130,14 @@ impl DesktopSessionBridge {
         )
     }
 
-    /// 在 GPUI 窗口创建线程绑定精确原生窗口句柄，供置顶/透明度/小窗模式与 Win32 `WM_INPUT` 硬件锁鼠使用。
+    /// 在 GPUI 窗口创建线程绑定精确原生窗口句柄，供置顶/透明度/小窗模式、独立任务栏分组 ID 与 Win32 `WM_INPUT` 硬件锁鼠使用。
     pub fn attach_window_on_gui_thread(&self, target: SessionWindowTarget) {
         self.pointer_lock.attach_window_on_gui_thread(&target);
+        if target.win32_hwnd.is_some()
+            && let Err(err) = assign_session_window_taskbar_identity(&target)
+        {
+            warn!("为远控会话窗口设置独立任务栏分组 AppUserModelID 失败：{err}");
+        }
         *self.window_target.lock().unwrap_or_else(|p| p.into_inner()) = Some(target);
     }
 
@@ -280,6 +288,7 @@ impl Drop for DesktopSessionBridge {
         self.mouse_coalescer.close();
         self.keyboard_hook.update_state(false, false);
         if let Some(ref target) = *self.window_target.lock().unwrap_or_else(|p| p.into_inner()) {
+            clear_session_window_taskbar_identity(target);
             clear_saved_mini_window_rect(target);
         }
         if self.local_cursor_hidden.swap(false, Ordering::AcqRel) {

@@ -12,10 +12,7 @@ use std::{
 
 use nndesk_application::{
     ControlMessage, StreamNegotiation,
-    ports::{
-        system::{ClipboardPort, HostPowerControlPort},
-        transport::PeerTransport,
-    },
+    ports::system::{ClipboardPort, HostPowerControlPort},
 };
 use nndesk_domain::{AccessMode, ChromaSubsampling, ColorDepth, PrivacyScreenMode, VideoCodecKind};
 use nndesk_infrastructure::SystemClipboardPort;
@@ -42,6 +39,7 @@ pub(crate) struct SessionControlState {
     pub(crate) restore_host_audio_on_disconnect: Arc<AtomicBool>,
     pub(crate) display_mode_modified: Arc<AtomicBool>,
     pub(crate) input_locked_active: Arc<AtomicBool>,
+    pub(crate) viewport_fit_touched: Arc<AtomicBool>,
     pub(crate) prefer_hardware_codec: Arc<AtomicBool>,
     pub(crate) saved_hw_format: Mutex<Option<(VideoCodecKind, ChromaSubsampling, ColorDepth)>>,
 }
@@ -55,6 +53,7 @@ impl SessionControlState {
             restore_host_audio_on_disconnect: Arc::new(AtomicBool::new(true)),
             display_mode_modified: Arc::new(AtomicBool::new(false)),
             input_locked_active: Arc::new(AtomicBool::new(false)),
+            viewport_fit_touched: Arc::new(AtomicBool::new(false)),
             prefer_hardware_codec: Arc::new(AtomicBool::new(prefer_hardware_encoder)),
             saved_hw_format: Mutex::new(None),
         }
@@ -181,32 +180,61 @@ pub(super) fn try_intercept_blocking_display_msg(
     }
 }
 
-/// 生成 250ms 周期的被控端本地剪贴板增量轮询发送泵（按会话独立维护 OS 序列号与摘要游标，避免并发多会话互相饿死）。
-pub(crate) fn spawn_clipboard_tx_task(
-    peer: Arc<IrohPeerTransport>,
-    clipboard: Arc<SystemClipboardPort>,
-    clipboard_sync_enabled: Arc<AtomicBool>,
-    cancel: CancellationToken,
-) -> JoinHandle<()> {
+/// 无头被控端剪贴板变化轮询发送泵参数包。
+pub(crate) struct ClipboardTxArgs {
+    pub peer: Arc<IrohPeerTransport>,
+    pub webrtc_slot: crate::host_ext_handlers::WebRtcSessionSlot,
+    pub orchestrator: Arc<nndesk_application::HostSessionOrchestrator>,
+    pub session_id: nndesk_domain::SessionId,
+    pub allow_file_transfer: bool,
+    pub clipboard: Arc<SystemClipboardPort>,
+    pub clipboard_sync_enabled: Arc<AtomicBool>,
+    pub cancel: CancellationToken,
+}
+
+/// 生成 250ms 周期的被控端本地剪贴板增量轮询发送泵（同时向声明 `FEAT_REMOTE_FILE_OFFER` 的主控端下发 `RemoteFilesOffered`）。
+pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         let mut last_polled_seq: Option<u64> = None;
         let mut last_sent_digest: Option<blake3::Hash> = None;
+        let mut next_offer_id = 1_u64;
 
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => break,
+                _ = args.cancel.cancelled() => break,
                 _ = interval.tick() => {
-                    if !clipboard_sync_enabled.load(Ordering::SeqCst) {
+                    if !args.clipboard_sync_enabled.load(Ordering::SeqCst) {
                         continue;
                     }
-                    let seq_before = clipboard.change_sequence();
+                    let seq_before = args.clipboard.change_sequence();
                     if seq_before.is_some() && seq_before == last_polled_seq {
                         continue;
                     }
-                    match clipboard.read().await {
+                    if args.allow_file_transfer
+                        && args.orchestrator.peer_capabilities_ext(args.session_id)
+                            .is_some_and(|ext| ext.supports(nndesk_protocol::FEAT_REMOTE_FILE_OFFER))
+                    {
+                        let sc = Arc::clone(&args.clipboard);
+                        if let Ok(Some(files)) = tokio::task::spawn_blocking(move || {
+                            crate::host_net_diag::collect_offered_clipboard_files(&sc)
+                        }).await {
+                            let offer_id = next_offer_id;
+                            next_offer_id = next_offer_id.saturating_add(1);
+                            if args.webrtc_slot
+                                .send_control_prefer_p2p(&args.peer, &ControlMessage::RemoteFilesOffered { offer_id, files })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            last_polled_seq = seq_before;
+                            continue;
+                        }
+                    }
+                    match args.clipboard.read().await {
                         Ok(Some(payload)) => {
                             let mut hasher = blake3::Hasher::new();
                             match &payload {
@@ -224,7 +252,11 @@ pub(crate) fn spawn_clipboard_tx_task(
                                 last_polled_seq = seq_before;
                                 continue;
                             }
-                            if peer.send_control(&ControlMessage::ClipboardUpdate(payload)).await.is_err() {
+                            if args.webrtc_slot
+                                .send_control_prefer_p2p(&args.peer, &ControlMessage::ClipboardUpdate(payload))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                             last_sent_digest = digest;
@@ -307,8 +339,10 @@ pub(crate) async fn restore_system_control_bounded(
     }
     let unlock_input = state.input_locked_active.swap(false, Ordering::SeqCst);
     let restore_display = state.display_mode_modified.swap(false, Ordering::SeqCst);
+    let restore_viewport = state.viewport_fit_touched.swap(false, Ordering::SeqCst);
 
-    if !restore_privacy && !restore_audio && !unlock_input && !restore_display {
+    if !restore_privacy && !restore_audio && !unlock_input && !restore_display && !restore_viewport
+    {
         return;
     }
 
@@ -324,6 +358,12 @@ pub(crate) async fn restore_system_control_bounded(
         }
         if restore_display {
             let _ = control.restore_display_settings();
+        }
+        if restore_viewport {
+            let _ = control.apply_mobile_viewport_fit(nndesk_protocol::MobileViewportFitParams {
+                force_restore_all: true,
+                ..Default::default()
+            });
         }
     });
     match tokio::time::timeout(CONTROL_CLEANUP_TIMEOUT, task).await {

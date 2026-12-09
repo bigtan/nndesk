@@ -12,6 +12,7 @@ pub mod bridge;
 pub mod console;
 pub mod controlled_banner;
 pub mod file_transfer;
+pub mod link_diagnostics_panel;
 pub mod session;
 pub mod terminal;
 pub mod theme;

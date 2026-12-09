@@ -10,10 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crossbeam_channel::Receiver;
 use nndesk_application::{
     AppError, ControlMessage, SystemControlKind,
     ports::{
-        media::{AudioFrame, AudioPlayer, EncoderConfig, InputInjector},
+        media::{AudioFrame, AudioPlayer, CursorInfo, EncodedFrame, EncoderConfig, InputInjector},
         system::ClipboardPort,
         transport::PeerTransport,
     },
@@ -24,30 +25,108 @@ use nndesk_media::{
 };
 use nndesk_protocol::DatagramPacket;
 use nndesk_transport::{AbrController, IrohPeerTransport};
-use tokio::{sync::Notify, task::JoinHandle};
+use tokio::{
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::shared_peer::now_unix_us;
+use crate::{host_ext_handlers::WebRtcSessionSlot, shared_peer::now_unix_us};
 
-/// 生成单会话 Plane 1 Datagram 接收泵（回传真实 `host_encode_us`，并在鼠标注入遇 UIPI 拦截/恢复时边缘上报）。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_datagram_rx_task(
-    peer_dgram: Arc<IrohPeerTransport>,
-    injector_dgram: Arc<Mutex<Box<dyn InputInjector>>>,
-    runner_dgram: Arc<Mutex<Option<HostMediaRunner>>>,
-    mic_enabled_dgram: Arc<AtomicBool>,
-    intercom_enabled_dgram: Arc<AtomicBool>,
-    mic_player_dgram: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
-    input_uipi_blocked: Arc<AtomicBool>,
-    granted_mode: AccessMode,
-    cancel_dgram: CancellationToken,
-) -> JoinHandle<()> {
+/// Plane 1（及 WebRTC `nndesk-media`）Datagram 接收泵装配参数包。
+pub(crate) struct DatagramRxArgs {
+    pub peer_dgram: Arc<IrohPeerTransport>,
+    pub webrtc_slot: WebRtcSessionSlot,
+    pub webrtc_dgram_rx: mpsc::Receiver<DatagramPacket>,
+    pub injector_dgram: Arc<Mutex<Box<dyn InputInjector>>>,
+    pub runner_dgram: Arc<Mutex<Option<HostMediaRunner>>>,
+    pub mic_enabled_dgram: Arc<AtomicBool>,
+    pub intercom_enabled_dgram: Arc<AtomicBool>,
+    pub mic_player_dgram: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
+    pub input_uipi_blocked: Arc<AtomicBool>,
+    pub granted_mode: AccessMode,
+    pub cancel_dgram: CancellationToken,
+}
+
+/// 生成桌面被控端主屏 Plane 2 零拷贝视频入队泵与 Plane 0 光标形状增量同步泵。
+pub(crate) fn spawn_primary_video_and_cursor_bridges(
+    peer: &Arc<IrohPeerTransport>,
+    subordinate_runners: &super::SubordinateDisplayMap,
+    encoded_rx_slot: &Arc<Mutex<Receiver<EncodedFrame>>>,
+    cursor_rx_slot: &Arc<Mutex<Receiver<CursorInfo>>>,
+    session_cancel: &CancellationToken,
+    tasks: &mut Vec<JoinHandle<()>>,
+) {
+    let video_bridge_cancel = session_cancel.clone();
+    let encoded_slot_bridge = Arc::clone(encoded_rx_slot);
+    let peer_video = Arc::clone(peer);
+    let seq_video = subordinate_runners.clone();
+    tasks.push(tokio::task::spawn_blocking(move || {
+        while !video_bridge_cancel.is_cancelled() {
+            let rx = encoded_slot_bridge
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(frame) => {
+                    if let Err(err) = seq_video.send_sequenced_video_frame_owned(
+                        &peer_video,
+                        frame.header,
+                        frame.payload,
+                    ) {
+                        debug!("被控端发送视频帧结束：{err}");
+                        break;
+                    }
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }));
+
+    let peer_cursor = Arc::clone(peer);
+    let cancel_cursor = session_cancel.clone();
+    let cursor_slot_tx = Arc::clone(cursor_rx_slot);
+    tasks.push(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            tokio::select! {
+                _ = cancel_cursor.cancelled() => break,
+                _ = interval.tick() => {
+                    let rx = cursor_slot_tx
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    while let Ok(cursor) = rx.try_recv() {
+                        if let Some(shape) = cursor.shape_update
+                            && peer_cursor.send_control(&ControlMessage::CursorShape(shape)).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }));
+}
+
+/// 生成单会话 Plane 1 Datagram 接收泵（回传真实 `host_encode_us`，兼容 WebRTC `nndesk-media` 升级后入站包）。
+pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let pkt = tokio::select! {
-                _ = cancel_dgram.cancelled() => break,
-                received = peer_dgram.recv_datagram() => match received {
+                _ = args.cancel_dgram.cancelled() => break,
+                maybe_p2p = args.webrtc_dgram_rx.recv() => match maybe_p2p {
+                    Some(pkt) => pkt,
+                    None => match args.peer_dgram.recv_datagram().await {
+                        Ok(Some(pkt)) => pkt,
+                        Ok(None) | Err(_) => break,
+                    },
+                },
+                received = args.peer_dgram.recv_datagram() => match received {
                     Ok(Some(pkt)) => pkt,
                     Ok(None) | Err(_) => break,
                 }
@@ -58,21 +137,27 @@ pub(crate) fn spawn_datagram_rx_task(
                     x_norm,
                     y_norm,
                     ..
-                } if granted_mode == AccessMode::FullControl => {
+                } if args.granted_mode == AccessMode::FullControl => {
                     let res = {
-                        let mut inj = injector_dgram.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut inj = args
+                            .injector_dgram
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
                         inj.inject_mouse_move(display_id, x_norm, y_norm)
                     };
-                    sync_uipi_blocked_edge(&peer_dgram, &input_uipi_blocked, res);
+                    sync_uipi_blocked_edge(&args.peer_dgram, &args.input_uipi_blocked, res);
                 }
                 DatagramPacket::MouseRelative { dx, dy, .. }
-                    if granted_mode == AccessMode::FullControl =>
+                    if args.granted_mode == AccessMode::FullControl =>
                 {
                     let res = {
-                        let mut inj = injector_dgram.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut inj = args
+                            .injector_dgram
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
                         inj.inject_mouse_relative(dx, dy)
                     };
-                    sync_uipi_blocked_edge(&peer_dgram, &input_uipi_blocked, res);
+                    sync_uipi_blocked_edge(&args.peer_dgram, &args.input_uipi_blocked, res);
                 }
                 DatagramPacket::MicAudio {
                     seq,
@@ -80,9 +165,9 @@ pub(crate) fn spawn_datagram_rx_task(
                     channels,
                     frame_ms,
                     payload,
-                } if granted_mode == AccessMode::FullControl
-                    && (mic_enabled_dgram.load(Ordering::Relaxed)
-                        || intercom_enabled_dgram.load(Ordering::Relaxed)) =>
+                } if args.granted_mode == AccessMode::FullControl
+                    && (args.mic_enabled_dgram.load(Ordering::Relaxed)
+                        || args.intercom_enabled_dgram.load(Ordering::Relaxed)) =>
                 {
                     let frame = AudioFrame {
                         seq,
@@ -92,24 +177,30 @@ pub(crate) fn spawn_datagram_rx_task(
                         frame_ms,
                         payload,
                     };
-                    let mut guard = mic_player_dgram.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut guard = args
+                        .mic_player_dgram
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
                     if let Some(player) = guard.as_mut() {
                         let _ = player.play(&frame);
                     }
                 }
                 DatagramPacket::TelemetryPing { seq, client_ts_us } => {
-                    let host_encode_us = runner_dgram
+                    let host_encode_us = args
+                        .runner_dgram
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .as_ref()
                         .map_or(0, |r| r.stats().last_encode_time_us);
-                    let _ = peer_dgram
-                        .send_datagram(&DatagramPacket::TelemetryPong {
-                            seq,
-                            client_ts_us,
-                            host_rx_us: now_unix_us(),
-                            host_encode_us,
-                        })
+                    let pong = DatagramPacket::TelemetryPong {
+                        seq,
+                        client_ts_us,
+                        host_rx_us: now_unix_us(),
+                        host_encode_us,
+                    };
+                    let _ = args
+                        .webrtc_slot
+                        .send_datagram_prefer_p2p(&args.peer_dgram, &pong)
                         .await;
                 }
                 _ => {}
@@ -148,29 +239,60 @@ fn sync_uipi_blocked_edge(
     }
 }
 
-/// 生成 250ms 被控端剪贴板变化轮询发送泵（按会话独立维护 OS 序列号与摘要游标，避免多会话并发互相饿死）。
-pub(crate) fn spawn_clipboard_tx_task(
-    clipboard: Arc<dyn ClipboardPort>,
-    peer_clip: Arc<IrohPeerTransport>,
-    clip_enabled: Arc<AtomicBool>,
-    cancel_clip: CancellationToken,
-) -> JoinHandle<()> {
+/// 被控端剪贴板变化轮询发送泵参数包。
+pub(crate) struct ClipboardTxArgs {
+    pub clipboard: Arc<dyn ClipboardPort>,
+    pub system_clipboard: Option<Arc<nndesk_infrastructure::SystemClipboardPort>>,
+    pub orchestrator: Arc<nndesk_application::HostSessionOrchestrator>,
+    pub session_id: nndesk_domain::SessionId,
+    pub allow_file_transfer: Arc<AtomicBool>,
+    pub peer_clip: Arc<IrohPeerTransport>,
+    pub webrtc_slot: WebRtcSessionSlot,
+    pub clip_enabled: Arc<AtomicBool>,
+    pub cancel_clip: CancellationToken,
+}
+
+/// 生成 250ms 被控端剪贴板变化轮询发送泵（同时检测普通文件复制并向支持 `FEAT_REMOTE_FILE_OFFER` 的主控端下发 `RemoteFilesOffered`）。
+pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut last_polled_seq: Option<u64> = None;
         let mut last_sent_digest: Option<blake3::Hash> = None;
+        let mut next_offer_id = 1_u64;
         loop {
             tokio::select! {
-                _ = cancel_clip.cancelled() => break,
+                _ = args.cancel_clip.cancelled() => break,
                 _ = interval.tick() => {
-                    if !clip_enabled.load(Ordering::Relaxed) {
+                    if !args.clip_enabled.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let seq_before = clipboard.change_sequence();
+                    let seq_before = args.clipboard.change_sequence();
                     if seq_before.is_some() && seq_before == last_polled_seq {
                         continue;
                     }
-                    match clipboard.read().await {
+                    if let Some(ref sys_clip) = args.system_clipboard
+                        && args.allow_file_transfer.load(Ordering::Relaxed)
+                        && args.orchestrator.peer_capabilities_ext(args.session_id)
+                            .is_some_and(|ext| ext.supports(nndesk_protocol::FEAT_REMOTE_FILE_OFFER))
+                    {
+                        let sc = Arc::clone(sys_clip);
+                        if let Ok(Some(files)) = tokio::task::spawn_blocking(move || {
+                            crate::host_net_diag::collect_offered_clipboard_files(&sc)
+                        }).await {
+                            let offer_id = next_offer_id;
+                            next_offer_id = next_offer_id.saturating_add(1);
+                            if args.webrtc_slot
+                                .send_control_prefer_p2p(&args.peer_clip, &ControlMessage::RemoteFilesOffered { offer_id, files })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            last_polled_seq = seq_before;
+                            continue;
+                        }
+                    }
+                    match args.clipboard.read().await {
                         Ok(Some(payload)) => {
                             let mut hasher = blake3::Hasher::new();
                             match &payload {
@@ -190,8 +312,8 @@ pub(crate) fn spawn_clipboard_tx_task(
                                 last_polled_seq = seq_before;
                                 continue;
                             }
-                            if peer_clip
-                                .send_control(&ControlMessage::ClipboardUpdate(payload))
+                            if args.webrtc_slot
+                                .send_control_prefer_p2p(&args.peer_clip, &ControlMessage::ClipboardUpdate(payload))
                                 .await
                                 .is_err()
                             {
@@ -277,6 +399,7 @@ pub(crate) fn spawn_abr_loop_task(
 /// 生成可热切换系统环回声卡的 Opus 音频采集与 Plane 1 Datagram 发送泵。
 pub(crate) fn spawn_audio_tx_task(
     peer_audio: Arc<IrohPeerTransport>,
+    webrtc_slot: WebRtcSessionSlot,
     audio_enabled: Arc<AtomicBool>,
     selected_output_device: Arc<Mutex<Option<String>>>,
     rebind_notify: Arc<Notify>,
@@ -343,7 +466,11 @@ pub(crate) fn spawn_audio_tx_task(
                                 frame_ms: frame.frame_ms,
                                 payload: frame.payload,
                             };
-                            if peer_audio.send_datagram(&pkt).await.is_err() {
+                            if webrtc_slot
+                                .send_datagram_prefer_p2p(&peer_audio, &pkt)
+                                .await
+                                .is_err()
+                            {
                                 fatal_send = true;
                                 break;
                             }

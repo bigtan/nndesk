@@ -38,6 +38,7 @@ pub struct HostPowerSessionGuard {
     restore_host_audio_on_disconnect: Arc<AtomicBool>,
     display_mode_modified: Arc<AtomicBool>,
     input_locked_active: Arc<AtomicBool>,
+    viewport_fit_touched: Arc<AtomicBool>,
 }
 
 impl HostPowerSessionGuard {
@@ -51,6 +52,7 @@ impl HostPowerSessionGuard {
             restore_host_audio_on_disconnect: Arc::new(AtomicBool::new(true)),
             display_mode_modified: Arc::new(AtomicBool::new(false)),
             input_locked_active: Arc::new(AtomicBool::new(false)),
+            viewport_fit_touched: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -86,6 +88,11 @@ impl HostPowerSessionGuard {
         self.display_mode_modified.store(modified, Ordering::SeqCst);
     }
 
+    /// 标记本会话已通过移动端视口就地自适应修改过远端活动窗口几何或字号。
+    pub fn mark_viewport_fit_touched(&self) {
+        self.viewport_fit_touched.store(true, Ordering::SeqCst);
+    }
+
     /// 立即恢复本会话期间修改过的物理显示器分辨率与系统 DPI 缩放。
     pub fn restore_display_settings_now(&self) -> Result<(), AppError> {
         let res = self.power.restore_display_settings();
@@ -102,6 +109,7 @@ impl HostPowerSessionGuard {
             || (self.host_muted_touched.load(Ordering::SeqCst)
                 && self.restore_host_audio_on_disconnect.load(Ordering::SeqCst))
             || self.display_mode_modified.load(Ordering::SeqCst)
+            || self.viewport_fit_touched.load(Ordering::SeqCst)
     }
 
     /// 按原子脏标记幂等恢复由本会话修改过的系统状态。
@@ -120,6 +128,14 @@ impl HostPowerSessionGuard {
         }
         if self.display_mode_modified.swap(false, Ordering::SeqCst) {
             let _ = self.power.restore_display_settings();
+        }
+        if self.viewport_fit_touched.swap(false, Ordering::SeqCst) {
+            let _ =
+                self.power
+                    .apply_mobile_viewport_fit(nndesk_protocol::MobileViewportFitParams {
+                        force_restore_all: true,
+                        ..Default::default()
+                    });
         }
     }
 }

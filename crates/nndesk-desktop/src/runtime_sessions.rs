@@ -3,7 +3,10 @@
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -17,10 +20,9 @@ use nndesk_application::{
     },
 };
 use nndesk_domain::{DeviceId, EndpointIdentity, QuickLaunchApp, SessionId};
-use nndesk_transport::{IrohPeerTransport, IrohTransportEndpoint};
+use nndesk_transport::{IrohPeerTransport, IrohTransportEndpoint, PeerConnectOptions};
 use nndesk_ui::SessionLaunchRequest;
 use tracing::warn;
-use uuid::Uuid;
 
 use super::{
     CachedFileTransport, DesktopRuntime, VIEWER_CONNECT_TIMEOUT, WindowCommand,
@@ -38,6 +40,7 @@ use crate::{
 struct ViewerEndpointAdapter {
     endpoint: Arc<IrohTransportEndpoint>,
     captured_peer: Arc<Mutex<Option<Arc<IrohPeerTransport>>>>,
+    force_relay: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -59,14 +62,19 @@ impl TransportEndpoint for ViewerEndpointAdapter {
         target: PeerAddress,
         deadline: Instant,
     ) -> Result<Box<dyn PeerTransport>, AppError> {
-        if target.endpoint_id == self.endpoint.local_endpoint_id() {
+        let force_relay = self.force_relay.load(Ordering::Acquire);
+        if target.endpoint_id == self.endpoint.local_endpoint_id() && !force_relay {
             let (loopback_transport, peer) =
                 SelfLoopbackPeerTransport::connect_to_local(&self.endpoint, target, deadline)
                     .await?;
             *self.captured_peer.lock().unwrap_or_else(|p| p.into_inner()) = Some(peer);
             return Ok(Box::new(loopback_transport));
         }
-        let peer = Arc::new(self.endpoint.connect_peer(target, deadline).await?);
+        let peer = Arc::new(
+            self.endpoint
+                .connect_peer_with_options(target, PeerConnectOptions::new(force_relay), deadline)
+                .await?,
+        );
         *self.captured_peer.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&peer));
         Ok(Box::new(SharedPeerTransport::new(peer)))
     }
@@ -296,22 +304,27 @@ impl DesktopRuntime {
         };
 
         let captured_peer = Arc::new(Mutex::new(None));
+        let force_relay_flag = Arc::new(AtomicBool::new(false));
         let endpoint_port: Arc<dyn TransportEndpoint> = Arc::new(ViewerEndpointAdapter {
             endpoint: Arc::clone(&self.endpoint),
             captured_peer: Arc::clone(&captured_peer),
+            force_relay: Arc::clone(&force_relay_flag),
         });
         let clip_port: Option<Arc<dyn ClipboardPort>> = Some(self.clipboard.clone());
-        let session = LiveViewerSession::create(ViewerSessionInit {
-            device_name,
-            runtime: self.runtime_handle.clone(),
-            endpoint: endpoint_port,
-            request: connect_req,
-            file_transfer: Arc::clone(&self.file_transfer),
-            clipboard: clip_port,
-            diagnostics_dir: self.layout.root().to_path_buf(),
-            prefer_hardware_decoder: true,
-            enable_audio_playback: true,
-        })?;
+        let session = LiveViewerSession::create_with_force_relay(
+            ViewerSessionInit {
+                device_name,
+                runtime: self.runtime_handle.clone(),
+                endpoint: endpoint_port,
+                request: connect_req,
+                file_transfer: Arc::clone(&self.file_transfer),
+                clipboard: clip_port,
+                diagnostics_dir: self.layout.root().to_path_buf(),
+                prefer_hardware_decoder: true,
+                enable_audio_playback: true,
+            },
+            force_relay_flag,
+        )?;
         session.set_iroh_transport_slot(captured_peer);
         session.set_preferred_display_id(req.preferred_display_id);
         session.set_fallback_auth_method(fallback_auth_method);
@@ -334,54 +347,11 @@ impl DesktopRuntime {
         session.set_on_remote_host_name(Arc::new(move |ep, os, real_name| {
             rt_for_name.heal_peer_device_name(ep, os, real_name);
         }));
-        let account_sync_for_refresh = Arc::clone(&self.account_sync);
-        let lan_discovery_for_refresh = self.lan_discovery.clone();
-        let service_host_for_refresh = self.service_host.clone();
-        session.set_peer_address_refresher(Arc::new(move |current| {
-            let mut refreshed = PeerAddress {
-                endpoint_id: current.endpoint_id.clone(),
-                relay_url: None,
-                direct_addrs: Vec::new(),
-            };
-            if let Some(ref svc) = service_host_for_refresh
-                && current.endpoint_id == svc.endpoint_id()
-            {
-                let svc_addr = svc.peer_address();
-                crate::shared_peer::enrich_peer_address_with_hints(
-                    &mut refreshed,
-                    Some(&svc_addr),
-                    &svc_addr.direct_addrs,
-                );
-            }
-            let cloud_hint =
-                account_sync_for_refresh.peer_address_hint(current.endpoint_id.as_str());
-            let mdns_lan_addrs = lan_discovery_for_refresh
-                .as_ref()
-                .and_then(|mdns| {
-                    mdns.discovered_peers_at(Instant::now())
-                        .into_iter()
-                        .find(|p| p.endpoint_id == current.endpoint_id)
-                })
-                .map(|p| p.addresses)
-                .unwrap_or_default();
-            crate::shared_peer::enrich_peer_address_with_hints(
-                &mut refreshed,
-                cloud_hint.as_ref(),
-                &mdns_lan_addrs,
-            );
-            // 仅当云端与 mDNS 均未返回新地址时（如纯离线静态票据直连），才回退保留旧直连地址。
-            if refreshed.direct_addrs.is_empty() {
-                refreshed.direct_addrs = current.direct_addrs.clone();
-            }
-            if refreshed
-                .relay_url
-                .as_deref()
-                .is_none_or(|raw| raw.trim().is_empty())
-            {
-                refreshed.relay_url = current.relay_url.clone();
-            }
-            refreshed
+        let relay_endpoint = Arc::clone(&self.endpoint);
+        session.set_home_relay_provider(Arc::new(move || {
+            relay_endpoint.relay_connection_snapshot().home_relay_url
         }));
+        session.set_peer_address_refresher(self.build_peer_address_refresher());
 
         {
             let mut guard = self
@@ -404,61 +374,6 @@ impl DesktopRuntime {
             session: Arc::clone(&session),
         });
         Ok(session)
-    }
-
-    /// 依次按内存设备簿缓存、票据名称、默认友好设备名推导会话窗口展示标题（零 `block_on`）。
-    fn resolve_display_name(
-        &self,
-        device_id: Option<DeviceId>,
-        endpoint_id: &EndpointIdentity,
-        ticket_name: Option<String>,
-    ) -> String {
-        if let Some(id) = device_id
-            && let Some(dev) = self.cached_devices().into_iter().find(|d| d.id == id)
-        {
-            return dev.name;
-        }
-        if let Some(found) = self
-            .cached_devices()
-            .into_iter()
-            .find(|d| &d.endpoint_id == endpoint_id)
-        {
-            return found.name;
-        }
-        ticket_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|n| !nndesk_application::is_placeholder_device_name(n))
-            .map(|n| n.chars().take(64).collect())
-            .unwrap_or_else(|| {
-                nndesk_application::default_device_display_name(nndesk_domain::DeviceOs::Unknown)
-                    .to_owned()
-            })
-    }
-
-    /// 记录指定端口映射规则的归属设备 ID。
-    pub fn set_port_forward_rule_owner(&self, rule_id: Uuid, device_id: DeviceId) {
-        self.port_forward_owners
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(rule_id, device_id);
-    }
-
-    /// 查询指定端口映射规则的归属设备 ID。
-    pub fn port_forward_rule_owner(&self, rule_id: Uuid) -> Option<DeviceId> {
-        self.port_forward_owners
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&rule_id)
-            .copied()
-    }
-
-    /// 移除指定端口映射规则的归属记录。
-    pub fn remove_port_forward_rule_owner(&self, rule_id: Uuid) {
-        self.port_forward_owners
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&rule_id);
     }
 
     /// 按统一绝对 `ShutdownDeadline` 有界回收所有主控会话、缓存通道、终端池、端口映射、被控宿主服务与传输层。

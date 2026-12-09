@@ -31,10 +31,11 @@ use nndesk_protocol::SystemControlKind;
 use tracing::warn;
 
 use crate::{
+    host_net_diag::build_host_peer_capabilities_ext,
     session_control::{ControlContext, enforce_software_codec_clamp, send_system_control_ack},
     session_pumps::{
         SubscribeDisplayRequest, SyncSubordinatesRequest, spawn_runner_bridges,
-        start_host_media_runner,
+        start_host_media_runner_with_meta,
     },
 };
 
@@ -100,6 +101,7 @@ pub(crate) fn spawn_unsubscribe_display_op(ctx: Arc<ControlContext>, display_id:
         ctx.subordinate_runners
             .unsubscribe_display(display_id)
             .await;
+        ctx.peer.release_display(display_id);
     });
 }
 
@@ -266,22 +268,16 @@ async fn apply_hot_profile_update(ctx: &ControlContext, profile: &StreamProfile)
         .control_state
         .prefer_hardware_codec
         .load(Ordering::SeqCst);
-    if !prefer_hw {
-        if profile.preferred_codec != VideoCodecKind::H264
+    let next_saved = (!prefer_hw
+        && (profile.preferred_codec != VideoCodecKind::H264
             || profile.chroma != ChromaSubsampling::Yuv420
-            || profile.color_depth != ColorDepth::Bit8
-        {
-            *ctx.control_state
-                .saved_hw_format
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) =
-                Some((profile.preferred_codec, profile.chroma, profile.color_depth));
-        }
-    } else {
+            || profile.color_depth != ColorDepth::Bit8))
+        .then_some((profile.preferred_codec, profile.chroma, profile.color_depth));
+    if prefer_hw || next_saved.is_some() {
         *ctx.control_state
             .saved_hw_format
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
+            .unwrap_or_else(|p| p.into_inner()) = next_saved;
     }
 
     let displays = ctx.orchestrator.displays();
@@ -457,7 +453,7 @@ async fn rebuild_media_runner(
     }
     .with_initial_frame_seq(carry_seq);
     let pool = FrameBufferPool::new(4, nndesk_media::DEFAULT_FRAME_POOL_MAX_BYTES);
-    let mut new_runner = start_host_media_runner(
+    let mut started = start_host_media_runner_with_meta(
         &effective_deps,
         codec,
         next_cfg,
@@ -469,12 +465,21 @@ async fn rebuild_media_runner(
     if ctx.cancel.is_cancelled() {
         let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = new_runner.shutdown(stop_deadline);
+            let _ = started.runner.shutdown(stop_deadline);
         })
         .await;
         return Err(AppError::Cancelled("会话已断开".to_owned()));
     }
-    new_runner.request_idr();
+    started.runner.request_idr();
+    ctx.active_hw_encode
+        .store(started.hw_encode, Ordering::Release);
+    let _ = ctx
+        .peer
+        .send_control(&build_host_peer_capabilities_ext(
+            started.hw_encode,
+            started.capture_backend,
+        ))
+        .await;
 
     let new_bridge_cancel = ctx
         .runner_bridge_cancel
@@ -482,12 +487,12 @@ async fn rebuild_media_runner(
         .unwrap_or_else(|p| p.into_inner())
         .clone();
     let _ = spawn_runner_bridges(
-        &new_runner,
+        &started.runner,
         Arc::clone(&ctx.peer),
         ctx.subordinate_runners.clone(),
         ctx.cursor_tx.clone(),
         new_bridge_cancel,
     );
-    *ctx.media_runner.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_runner);
+    *ctx.media_runner.lock().unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
     Ok(())
 }

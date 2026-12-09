@@ -9,9 +9,7 @@ mod controllers;
 #[path = "host_service_media.rs"]
 mod media_bootstrap;
 
-pub(crate) use media_bootstrap::{
-    start_host_media_runner, start_host_media_runner_with_optional_injector,
-};
+pub(crate) use media_bootstrap::{start_host_media_runner, start_host_media_runner_with_meta};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -134,6 +132,7 @@ pub struct HostRuntimeService {
     pub(super) disconnecting_ids: StdMutex<HashSet<SessionId>>,
     pub(super) pre_handshake_hook: StdMutex<Option<PreHandshakeHook>>,
     pub(super) drop_target_resolver: StdMutex<Option<DropTargetDirResolver>>,
+    pub(super) system_clipboard: StdMutex<Option<Arc<nndesk_infrastructure::SystemClipboardPort>>>,
     pub(super) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
     pub(super) elevation_in_progress: Arc<AtomicBool>,
     pub(super) window_cmd_tx:
@@ -161,6 +160,7 @@ impl HostRuntimeService {
             disconnecting_ids: StdMutex::new(HashSet::new()),
             pre_handshake_hook: StdMutex::new(None),
             drop_target_resolver: StdMutex::new(None),
+            system_clipboard: StdMutex::new(None),
             preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
             elevation_in_progress: Arc::new(AtomicBool::new(false)),
             window_cmd_tx: StdMutex::new(None),
@@ -187,38 +187,12 @@ impl HostRuntimeService {
             disconnecting_ids: StdMutex::new(HashSet::new()),
             pre_handshake_hook: StdMutex::new(None),
             drop_target_resolver: StdMutex::new(None),
+            system_clipboard: StdMutex::new(None),
             preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
             elevation_in_progress: Arc::new(AtomicBool::new(false)),
             window_cmd_tx: StdMutex::new(None),
             service_adopt_patch_builder: StdMutex::new(None),
         })
-    }
-
-    /// 绑定主窗口控制指令发送端，供生产环境远程一键提权确认后自动调度延迟自重启并优雅退出切换至服务托管态。
-    pub fn set_window_command_sender(
-        &self,
-        tx: crossbeam_channel::Sender<crate::runtime::WindowCommand>,
-    ) {
-        *self.window_cmd_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
-    }
-
-    /// 绑定远程提权切换托管前的完整 `HostServiceConfigPatch` 异步采集器（同步无人值守密钥、账号会话、同账号控制与局域网发现）。
-    pub fn set_service_adopt_patch_builder(&self, builder: ServiceAdoptPatchBuilder) {
-        *self
-            .service_adopt_patch_builder
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(builder);
-    }
-
-    /// 设置本机用户在「设置 → 驱动」选定的默认首选虚拟麦克风标识（热更新免重启，全部在途与新会话即时可见）。
-    pub fn set_preferred_virtual_mic(&self, preferred: Option<String>) {
-        let normalized = preferred
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
-        *self
-            .preferred_virtual_mic
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = normalized;
     }
 
     /// 持续接受 Iroh 入站 `nndesk/1` 连接，并在独立任务内执行鉴权与会话媒体泵。
@@ -299,6 +273,11 @@ impl HostRuntimeService {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        let system_clipboard = self
+            .system_clipboard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
 
         let is_video_session = !record.peer_capabilities.supported_codecs.is_empty();
         // 对桌面视频会话，在建立 DXGI 采集前提前启用防休眠并主动发送亮屏唤醒脉冲，
@@ -322,6 +301,7 @@ impl HostRuntimeService {
             Arc::clone(&peer),
             crate::host_pumps::SessionPumpHooks {
                 drop_target_resolver,
+                system_clipboard,
                 preferred_virtual_mic: Arc::clone(&self.preferred_virtual_mic),
                 elevation_in_progress: Arc::clone(&self.elevation_in_progress),
                 window_cmd_tx,

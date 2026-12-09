@@ -32,6 +32,7 @@ use crate::{
 
 pub mod account_view;
 mod actions;
+mod actions_diagnostics;
 mod actions_settings;
 pub use actions_settings::relay_policy_matches_url;
 pub mod controlled_view;
@@ -186,6 +187,8 @@ pub struct MainConsoleView {
     pub(crate) assist_error: Option<String>,
     pub(crate) custom_relay_input: Entity<InputState>,
     pub(crate) editing_custom_relay: bool,
+    pub(crate) link_diag: crate::link_diagnostics_panel::LinkDiagViewState,
+    pub(crate) link_diag_has_remote: bool,
     pub(crate) notice: Option<ConsoleNotice>,
     pub(crate) notice_generation: u64,
     pub(crate) focus_handle: FocusHandle,
@@ -343,15 +346,13 @@ impl MainConsoleView {
                 }
             },
         );
-        let pf_rule_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("选填，如 MySQL"));
-        let pf_local_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("15432"));
-        let pf_remote_host_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("127.0.0.1")
-                .default_value("127.0.0.1")
-        });
-        let pf_remote_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("5432"));
+        let actions_diagnostics::ConsolePortForwardInputs {
+            rule_name: pf_rule_name_input,
+            local_port: pf_local_port_input,
+            remote_host: pf_remote_host_input,
+            remote_port: pf_remote_port_input,
+            subs: pf_subs,
+        } = actions_diagnostics::init_port_forward_inputs(window, cx);
         let rename_sub = cx.subscribe_in(
             &rename_device_input,
             window,
@@ -376,28 +377,7 @@ impl MainConsoleView {
             rename_sub,
             quick_app_sub,
         ];
-        for pf_input in [
-            &pf_rule_name_input,
-            &pf_local_port_input,
-            &pf_remote_host_input,
-            &pf_remote_port_input,
-        ] {
-            input_subs.push(cx.subscribe_in(
-                pf_input,
-                window,
-                |view, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. })
-                        && let Some(modals::ConsoleModal::PortForward { device_id }) =
-                            view.active_modal
-                    {
-                        let target = device_id
-                            .or_else(|| view.selected_device().map(|d| d.id))
-                            .or_else(|| view.devices.first().map(|d| d.id));
-                        port_forward_drawer::submit_add_port_forward(view, target, window, cx);
-                    }
-                },
-            ));
-        }
+        input_subs.extend(pf_subs);
 
         let (display_driver_select, audio_driver_select, driver_select_subs) =
             settings_drivers_actions::init_driver_select_controls(
@@ -507,6 +487,8 @@ impl MainConsoleView {
             assist_error: None,
             custom_relay_input,
             editing_custom_relay,
+            link_diag: crate::link_diagnostics_panel::LinkDiagViewState::default(),
+            link_diag_has_remote: false,
             notice: None,
             notice_generation: 0,
             focus_handle,

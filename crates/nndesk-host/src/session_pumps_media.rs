@@ -11,20 +11,17 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError, CodecCapabilities,
-    ports::{
-        media::{CursorInfo, EncoderConfig},
-        transport::PeerTransport,
-    },
+    AppError, CodecCapabilities, StreamNegotiation,
+    ports::media::{CursorInfo, EncoderConfig},
     resolve_h264_profile_hint,
 };
-use nndesk_domain::VideoCodecKind;
+use nndesk_domain::{StreamProfile, VideoCodecKind};
 use nndesk_media::{
     AudioCapturerFactory, EncoderFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
     has_audio_capture_endpoint,
 };
 use nndesk_protocol::DatagramPacket;
-use nndesk_transport::{AbrController, IrohPeerTransport};
+use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport};
 use tokio::{
     sync::{Notify, mpsc},
     task::JoinHandle,
@@ -35,16 +32,59 @@ use tracing::debug;
 use tracing::{info, warn};
 
 use super::{SessionPumpDeps, subordinate::SubordinateDisplayMap};
+use crate::{
+    host_ext_handlers::WebRtcSessionSlot, host_net_diag::default_platform_capture_backend_label,
+};
 
-/// 在后台阻塞线程拉起无头被控端媒体运行器（Windows NVENC 零拷贝 -> MF 零拷贝 -> 标准编码工厂）。
-pub(crate) async fn start_host_media_runner(
+/// 根据宿主机基础 `StreamProfile` 与真实协商出的 `StreamNegotiation` 合成会话初始有效配置。
+pub fn build_negotiated_stream_profile(
+    base: &StreamProfile,
+    negotiated: &StreamNegotiation,
+) -> StreamProfile {
+    let mut profile = base.clone();
+    profile.preferred_codec = negotiated.selected_codec;
+    profile.chroma = negotiated.chroma;
+    profile.color_depth = negotiated.color_depth;
+    profile.target_fps = negotiated.target_fps.clamp(1, 240);
+    profile.audio_enabled = negotiated.audio_enabled;
+    let init_kbps = negotiated.initial_bitrate_kbps.max(256);
+    profile.min_bitrate_kbps = base.min_bitrate_kbps.min(init_kbps).max(256);
+    profile.max_bitrate_kbps = base
+        .max_bitrate_kbps
+        .max(init_kbps)
+        .max(profile.min_bitrate_kbps);
+    profile
+}
+
+/// 使用协商后的真实 `StreamProfile` 与初始码率构造 `AbrController`。
+pub fn build_negotiated_abr_controller(
+    base: &StreamProfile,
+    negotiated: &StreamNegotiation,
+) -> AbrController {
+    let negotiated_profile = build_negotiated_stream_profile(base, negotiated);
+    let mut cfg = AbrConfig::from_profile(&negotiated_profile);
+    cfg.initial_bitrate_kbps = negotiated
+        .initial_bitrate_kbps
+        .clamp(cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
+    AbrController::new(cfg)
+}
+
+/// 无头被控端媒体运行器启动结果：同时携带真实生效的硬/软编码状态与屏幕采集后端短标签。
+pub(crate) struct StartedHostMedia {
+    pub runner: HostMediaRunner,
+    pub hw_encode: bool,
+    pub capture_backend: &'static str,
+}
+
+/// 在后台阻塞线程拉起无头被控端媒体运行器并返回真实生效的软硬编码状态与采集后端名称。
+pub(crate) async fn start_host_media_runner_with_meta(
     deps: &SessionPumpDeps,
     codec: VideoCodecKind,
     enc_cfg: EncoderConfig,
     media_config: HostMediaConfig,
     pool: FrameBufferPool,
     peer_capabilities: &CodecCapabilities,
-) -> Result<HostMediaRunner, AppError> {
+) -> Result<StartedHostMedia, AppError> {
     let prefer_hw = deps.prefer_hardware_encoder;
     #[cfg(windows)]
     let prefer_vram = deps.prefer_vram_zero_copy;
@@ -74,7 +114,11 @@ pub(crate) async fn start_host_media_runner(
                                     fps = enc_cfg.target_fps,
                                     "无头被控端已启用原生 NVIDIA NVENC 显存零拷贝编码管线"
                                 );
-                                return Ok(runner);
+                                return Ok(StartedHostMedia {
+                                    runner,
+                                    hw_encode: true,
+                                    capture_backend: "DXGI",
+                                });
                             }
                             Err(err) => {
                                 warn!(
@@ -106,7 +150,11 @@ pub(crate) async fn start_host_media_runner(
                                 fps = enc_cfg.target_fps,
                                 "无头被控端已启用 Windows MF 硬件 MFT 显存零拷贝编码管线"
                             );
-                            return Ok(runner);
+                            return Ok(StartedHostMedia {
+                                runner,
+                                hw_encode: true,
+                                capture_backend: "DXGI",
+                            });
                         }
                         Err(err) => {
                             warn!("MF 硬件 MFT 零拷贝管线启动失败，回退标准采集编码路径：{err}");
@@ -117,19 +165,40 @@ pub(crate) async fn start_host_media_runner(
             }
         }
 
-        let (_, mut encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
+        let (codec_backend, mut encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
+        let hw_encode = codec_backend.is_hardware();
         encoder.set_h264_profile_hint(h264_hint);
         let display_id = media_config.initial_display_id;
         let pool_for_cap = pool.clone();
-        HostMediaRunner::spawn_with_capturer_builder(
+        let capture_backend = default_platform_capture_backend_label();
+        let runner = HostMediaRunner::spawn_with_capturer_builder(
             move || (capturer_factory)(display_id, pool_for_cap),
             encoder,
             media_config,
             Some(pool),
-        )
+        )?;
+        Ok(StartedHostMedia {
+            runner,
+            hw_encode,
+            capture_backend,
+        })
     })
     .await
     .map_err(|err| AppError::Internal(format!("后台启动无头被控端媒体管线异常：{err}")))?
+}
+
+/// 在后台阻塞线程拉起无头被控端媒体运行器（供从属副屏运行器复用）。
+pub(crate) async fn start_host_media_runner(
+    deps: &SessionPumpDeps,
+    codec: VideoCodecKind,
+    enc_cfg: EncoderConfig,
+    media_config: HostMediaConfig,
+    pool: FrameBufferPool,
+    peer_capabilities: &CodecCapabilities,
+) -> Result<HostMediaRunner, AppError> {
+    start_host_media_runner_with_meta(deps, codec, enc_cfg, media_config, pool, peer_capabilities)
+        .await
+        .map(|started| started.runner)
 }
 
 /// 为单个 `HostMediaRunner` 挂载零拷贝直连视频入队与光标增量桥接任务。
@@ -245,6 +314,7 @@ pub(super) fn spawn_abr_task(
 /// 生成支持会话中热启停与设备热切换的系统音频环回采集发送任务。
 pub(super) fn spawn_audio_tx_task(
     peer_audio: Arc<IrohPeerTransport>,
+    webrtc_slot: WebRtcSessionSlot,
     audio_enabled: Arc<AtomicBool>,
     selected_output_device: Arc<Mutex<Option<String>>>,
     audio_notify: Arc<Notify>,
@@ -322,7 +392,11 @@ pub(super) fn spawn_audio_tx_task(
                                 frame_ms: frame.frame_ms,
                                 payload: frame.payload,
                             };
-                            if peer_audio.send_datagram(&pkt).await.is_err() {
+                            if webrtc_slot
+                                .send_datagram_prefer_p2p(&peer_audio, &pkt)
+                                .await
+                                .is_err()
+                            {
                                 transport_closed = true;
                                 break;
                             }

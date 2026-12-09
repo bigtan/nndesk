@@ -110,27 +110,32 @@ pub fn format_resolution_label(effective_res: (u32, u32), telemetry: &TelemetryS
     }
 }
 
-/// 综合协商编码标准、用户软硬编开关与本地解码器真实运行态推导「编解码器」标签（如 `硬编 / 硬解`）。
+/// 综合被控端 `PeerCapabilitiesExt` 权威上报、协商编码标准与本地解码器真实运行态推导「编解码器」标签（如 `硬编 / 硬解`）。
 ///
-/// 设计依据：NNDesk 仅对 H.264 提供 OpenH264 软编兜底，HEVC 与 AV1 在启用态恒为硬件编码；
-/// 若用户主动关闭硬件编解码或在协商降级说明中明确记录软编回退，则如实显示 `软编`。
+/// 设计依据：
+/// - 新版被控端握手后通过 `PeerCapabilitiesExt` 权威上报 `telemetry.host_hw_encode: Some(bool)`，彻底消除靠中文文案猜测软硬编的盲区；
+/// - 仅当连接未发送 `PeerCapabilitiesExt` 的旧版对端（`host_hw_encode == None`）时，才回退既有兼容推导。
 pub fn format_codec_accel_label(
     telemetry: &TelemetrySnapshot,
     negotiated: Option<&StreamNegotiation>,
     hardware_codec_enabled: bool,
 ) -> &'static str {
-    let codec = telemetry
-        .codec
-        .or_else(|| negotiated.map(|n| n.selected_codec));
-    let negotiated_sw_fallback = negotiated.is_some_and(|n| {
-        n.adjustment_reasons
-            .iter()
-            .any(|r| r.contains("软编") || r.contains("软件编码") || r.contains("OpenH264"))
-    });
-    let encoder_hw = match codec {
-        Some(VideoCodecKind::Hevc | VideoCodecKind::Av1) => true,
-        Some(VideoCodecKind::H264) => hardware_codec_enabled && !negotiated_sw_fallback,
-        None => hardware_codec_enabled,
+    let encoder_hw = if let Some(authoritative_hw) = telemetry.host_hw_encode {
+        authoritative_hw
+    } else {
+        let codec = telemetry
+            .codec
+            .or_else(|| negotiated.map(|n| n.selected_codec));
+        let negotiated_sw_fallback = negotiated.is_some_and(|n| {
+            n.adjustment_reasons
+                .iter()
+                .any(|r| r.contains("软编") || r.contains("软件编码") || r.contains("OpenH264"))
+        });
+        match codec {
+            Some(VideoCodecKind::Hevc | VideoCodecKind::Av1) => true,
+            Some(VideoCodecKind::H264) => hardware_codec_enabled && !negotiated_sw_fallback,
+            None => hardware_codec_enabled,
+        }
     };
     let decoder_hw = telemetry.hw_accelerated;
     match (encoder_hw, decoder_hw) {
@@ -165,7 +170,7 @@ pub fn format_codec_mode_label(
     }
 }
 
-/// 按被控端平台返回真实采集管线简称（Windows `DXGI` / macOS `SCK` / Linux `PipeWire / X11`）。
+/// 按被控端平台返回默认采集管线简称（旧版对端未上报 `PeerCapabilitiesExt.capture_backend` 时的兼容回退）。
 pub const fn format_capture_method_label(remote_os: Option<DeviceOs>) -> &'static str {
     match remote_os {
         Some(DeviceOs::Windows) => "DXGI",
@@ -173,6 +178,21 @@ pub const fn format_capture_method_label(remote_os: Option<DeviceOs>) -> &'stati
         Some(DeviceOs::Linux) => "PipeWire / X11",
         Some(DeviceOs::Unknown) | None => "--",
     }
+}
+
+/// 优先读取被控端 `PeerCapabilitiesExt` 上报的真实采集后端（如 `DXGI` / `WGC` / `SCK` / `PipeWire` / `X11`），
+/// 未上报或为空串时回退平台默认采集标签。
+pub fn resolve_capture_method_label(
+    telemetry: &TelemetrySnapshot,
+    remote_os: Option<DeviceOs>,
+) -> String {
+    telemetry
+        .capture_backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format_capture_method_label(remote_os).to_owned())
 }
 
 /// 格式化本机（控制端）操作系统与架构标签（纯编译期常量组合，零不安全 FFI 与平台耦合）。
@@ -241,7 +261,7 @@ pub struct NetworkPopoverModel {
     pub resolution_label: String,
     pub codec_accel_label: &'static str,
     pub codec_mode_label: String,
-    pub capture_method_label: &'static str,
+    pub capture_method_label: String,
 }
 
 /// 构造 `NetworkPopoverModel` 的结构化只读输入包，避免长参数列表并保持调用点自解释。
@@ -352,7 +372,7 @@ impl NetworkPopoverModel {
                 hardware_codec_enabled,
             ),
             codec_mode_label: format_codec_mode_label(telemetry, negotiated),
-            capture_method_label: format_capture_method_label(remote_os),
+            capture_method_label: resolve_capture_method_label(telemetry, remote_os),
         }
     }
 

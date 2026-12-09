@@ -8,10 +8,15 @@ use gpui_kit::{
     Context, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton, Pixels, Point, Window,
 };
 use nndesk_application::KeyState;
-use nndesk_domain::CursorMode;
+use nndesk_domain::{AccessMode, CursorMode};
 
 use crate::session::{
-    RemoteSessionView, control_center::ControlCenterState, input_bridge::KeyDispatchOutcome,
+    RemoteSessionView,
+    control_center::ControlCenterState,
+    input_bridge::{KeyDispatchOutcome, current_local_os},
+    paste_and_drag_out::{
+        EdgeDragOutCheck, is_remote_paste_keystroke, should_trigger_edge_drag_out,
+    },
     video_canvas::map_window_point,
 };
 
@@ -70,6 +75,30 @@ impl RemoteSessionView {
         let Some(coord) = map_window_point(self, position) else {
             return;
         };
+        if self.snapshot.access_mode == AccessMode::FullControl
+            && let (Some(bounds), Some(origin), Some(current_pos)) = (
+                self.canvas_bounds,
+                self.left_drag_origin,
+                self.local_pointer_canvas,
+            )
+            && should_trigger_edge_drag_out(EdgeDragOutCheck {
+                has_offered_files: self.bridge.has_offered_remote_files(),
+                left_button_dragging: true,
+                already_triggered_this_drag: self.edge_drag_out_triggered,
+                drag_origin: origin,
+                current_pos,
+                canvas_size: (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+            })
+        {
+            // 启动模态 Drag-Out 前立即释放远端左键与修饰键，防止系统拖放循环期间远端鼠标左键卡死。
+            self.edge_drag_out_triggered = true;
+            self.left_drag_origin = None;
+            self.release_input_guard(cx);
+            if let Err(err) = self.bridge.begin_edge_file_drag_out() {
+                self.show_error_banner(err, cx);
+            }
+            return;
+        }
         if let Some(allowed) = self
             .input_bridge
             .on_mouse_move(coord, self.snapshot.access_mode)
@@ -97,11 +126,23 @@ impl RemoteSessionView {
         if !self.is_streaming() {
             return;
         }
+        if button == MouseButton::Left {
+            if state == KeyState::Pressed {
+                self.left_drag_origin = self.canvas_bounds.map(|b| {
+                    (
+                        f32::from(position.x - b.origin.x),
+                        f32::from(position.y - b.origin.y),
+                    )
+                });
+                self.edge_drag_out_triggered = false;
+            } else {
+                self.left_drag_origin = None;
+                self.edge_drag_out_triggered = false;
+            }
+        }
         let coord = map_window_point(self, position);
         let display_id = self.snapshot.active_display_id.unwrap_or(0);
-        if state == KeyState::Pressed
-            && self.snapshot.access_mode == nndesk_domain::AccessMode::FullControl
-        {
+        if state == KeyState::Pressed && self.snapshot.access_mode == AccessMode::FullControl {
             for pre in self.input_bridge.drain_synthetic_pinch_modifier() {
                 let _ = self.bridge.send_reliable_input(pre);
             }
@@ -125,6 +166,10 @@ impl RemoteSessionView {
         position: Point<Pixels>,
         _cx: &mut Context<Self>,
     ) {
+        if button == MouseButton::Left {
+            self.left_drag_origin = None;
+            self.edge_drag_out_triggered = false;
+        }
         if !self.is_streaming() {
             return;
         }
@@ -236,6 +281,18 @@ impl RemoteSessionView {
             }
             KeyDispatchOutcome::RemoteEvents(events) => {
                 if self.is_streaming() {
+                    if !event.is_held
+                        && self.snapshot.profile.clipboard_sync
+                        && self.snapshot.access_mode == AccessMode::FullControl
+                        && is_remote_paste_keystroke(
+                            &event.keystroke,
+                            self.snapshot.remote_os,
+                            current_local_os(),
+                            self.input_bridge.mac_key_mapping(),
+                        )
+                    {
+                        self.bridge.pre_paste_clipboard_sync();
+                    }
                     for item in events {
                         let _ = self.bridge.send_reliable_input(item);
                     }

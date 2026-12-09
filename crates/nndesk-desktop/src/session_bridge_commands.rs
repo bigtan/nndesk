@@ -12,7 +12,7 @@ use nndesk_application::{
     ControlMessage, DisplayModeDescriptor, IdrReason, ReliableInputEvent, RemotePowerAction,
     ShutdownDeadline, ports::media::VirtualDisplaySpec,
 };
-use nndesk_domain::{PrivacyScreenMode, StreamProfile};
+use nndesk_domain::{LinkDiagReport, PeerNetEnvSnapshot, PrivacyScreenMode, StreamProfile};
 use nndesk_ui::{
     AudioDeviceItem, MacKeyMapping, PortForwardRuleView, SessionCommandBridge, SystemControlAck,
 };
@@ -178,6 +178,8 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
 
     fn set_force_relay(&self, enabled: bool) -> Result<(), String> {
+        // 先同步预检中继可用性：不可用时直接把中文原因交给 UI 横幅，绝不静默跳过。
+        self.session.precheck_force_relay(enabled)?;
         let sess = Arc::clone(&self.session);
         self.session.runtime.spawn(async move {
             if let Err(err) = sess.apply_force_relay(enabled).await {
@@ -268,7 +270,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
         let tx = self
             .window_cmd_tx
             .as_ref()
-            .ok_or_else(|| "当前会话未挂载主控制台窗口".to_owned())?;
+            .ok_or("当前会话未挂载主控制台窗口")?;
         let _ = tx.send(WindowCommand::OpenFileTransferWindow {
             device_id: self.session.effective_device_id(),
         });
@@ -279,7 +281,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
         let tx = self
             .window_cmd_tx
             .as_ref()
-            .ok_or_else(|| "当前会话未挂载主控制台窗口".to_owned())?;
+            .ok_or("当前会话未挂载主控制台窗口")?;
         let _ = tx.send(WindowCommand::OpenConsolePortForwardDrawer {
             device_id: Some(self.session.effective_device_id()),
         });
@@ -290,7 +292,7 @@ impl SessionCommandBridge for DesktopSessionBridge {
         let tx = self
             .window_cmd_tx
             .as_ref()
-            .ok_or_else(|| "当前会话未挂载主控制台窗口".to_owned())?;
+            .ok_or("当前会话未挂载主控制台窗口")?;
         let _ = tx.send(WindowCommand::OpenTerminalWindow {
             device_id: self.session.effective_device_id(),
         });
@@ -470,8 +472,31 @@ impl SessionCommandBridge for DesktopSessionBridge {
         self.set_mini_window_mode_impl(enabled)
     }
 
-    /// 请求被控端启用或安装高权限系统服务以解除 UIPI / 安全桌面输入拦截。
     fn request_input_elevation(&self) -> Result<(), String> {
         self.request_input_elevation_impl()
+    }
+
+    fn local_net_env_snapshot(&self) -> PeerNetEnvSnapshot {
+        self.local_net_env_snapshot_impl()
+    }
+
+    fn diagnostic_direct_endpoints(&self) -> Vec<String> {
+        self.diagnostic_direct_endpoints_impl()
+    }
+
+    fn run_link_diagnostics(&self) -> Result<LinkDiagReport, String> {
+        self.run_link_diagnostics_impl()
+    }
+
+    fn pre_paste_clipboard_sync(&self) {
+        self.pre_paste_clipboard_sync_impl();
+    }
+
+    fn has_offered_remote_files(&self) -> bool {
+        self.has_offered_remote_files_impl()
+    }
+
+    fn begin_edge_file_drag_out(&self) -> Result<(), String> {
+        self.begin_edge_file_drag_out_impl()
     }
 }

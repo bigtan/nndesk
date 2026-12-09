@@ -4,27 +4,31 @@
 //!
 //! @author kongweiguang
 
+#[path = "lifecycle_snapshot_eq.rs"]
+mod snapshot_eq;
+
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use gpui_kit::{App, Bounds, Context, Pixels, Window};
+use gpui_kit::{Bounds, Context, Pixels};
 use nndesk_application::{
-    CursorShapeUpdate, MacKeyMapping, ViewerSessionSnapshot,
-    ports::media::{DecodedFrame, VirtualDisplaySpec},
+    CursorShapeUpdate, MacKeyMapping, ViewerSessionSnapshot, ports::media::DecodedFrame,
 };
 use nndesk_domain::{AccessMode, SessionPhase};
 
+pub(crate) use snapshot_eq::resolve_window_local_display_spec;
+use snapshot_eq::viewer_snapshot_visibly_equal;
+
 use crate::{
-    bridge::{SessionCommandBridge, SystemControlAck},
+    bridge::SystemControlAck,
     session::{
         RemoteSessionView, ResolutionPreset,
         capabilities::{
             BannerTone, ControlCapabilityDecision, CustomCursorGateInput,
             SYSTEM_CONTROL_ACK_TIMEOUT, SessionFeature, evaluate_custom_cursor_render,
-            evaluate_feature_capability, resolve_local_display_spec,
-            sync_input_bridge_from_snapshot,
+            evaluate_feature_capability, sync_input_bridge_from_snapshot,
         },
         display_resolution_model::{
             DisplayResolutionMode, commit_resolution_transition, rollback_resolution_transition,
@@ -219,6 +223,9 @@ impl RemoteSessionView {
             self.uac_secure_desktop_warning = false;
             self.uac_warning_dismissed = false;
             self.uipi_elevation.reset();
+            self.link_diag.reset_report();
+            self.left_drag_origin = None;
+            self.edge_drag_out_triggered = false;
             self.last_negotiation_reasons.clear();
             self.close_topbar_popovers();
             ui_changed = true;
@@ -473,68 +480,4 @@ impl RemoteSessionView {
         .detach();
         cx.notify();
     }
-}
-
-/// 综合桥接注入与当前窗口显示器属性解析真实本机屏幕规格。
-pub(crate) fn resolve_window_local_display_spec(
-    bridge: &dyn SessionCommandBridge,
-    window: &Window,
-    cx: &App,
-) -> VirtualDisplaySpec {
-    let display = window.display(cx);
-    let logical_size = display.as_ref().map(|d| {
-        let bounds = d.bounds();
-        (f32::from(bounds.size.width), f32::from(bounds.size.height))
-    });
-    let refresh_hz = display
-        .as_ref()
-        .and_then(|d| d.refresh_interval())
-        .and_then(|interval| {
-            let secs = interval.as_secs_f64();
-            (secs > 0.0).then(|| (1.0 / secs).round() as u16)
-        });
-    resolve_local_display_spec(
-        bridge.local_display_spec(),
-        logical_size,
-        window.scale_factor(),
-        refresh_hz,
-    )
-}
-
-/// 比较两份 `ViewerSessionSnapshot` 的所有 UI 展示相关字段（遥测浮点按界面展示精度量化），
-/// 避免未发生任何可见变化的轮询滴答触发无意义的 GPUI 重绘。
-fn viewer_snapshot_visibly_equal(a: &ViewerSessionSnapshot, b: &ViewerSessionSnapshot) -> bool {
-    a.session_id == b.session_id
-        && a.generation == b.generation
-        && a.phase == b.phase
-        && a.target_endpoint == b.target_endpoint
-        && a.access_mode == b.access_mode
-        && a.profile == b.profile
-        && a.negotiated == b.negotiated
-        && a.displays == b.displays
-        && a.active_display_id == b.active_display_id
-        && a.subscribed_displays == b.subscribed_displays
-        && a.force_relay == b.force_relay
-        && a.remote_os == b.remote_os
-        && a.remote_host_name == b.remote_host_name
-        && a.remote_capabilities == b.remote_capabilities
-        && a.last_error == b.last_error
-        && a.telemetry.path_kind == b.telemetry.path_kind
-        && a.telemetry.rtt_ms == b.telemetry.rtt_ms
-        && a.telemetry.e2e_est_ms == b.telemetry.e2e_est_ms
-        && a.telemetry.bitrate_kbps == b.telemetry.bitrate_kbps
-        && a.telemetry.width == b.telemetry.width
-        && a.telemetry.height == b.telemetry.height
-        && a.telemetry.codec == b.telemetry.codec
-        && a.telemetry.hw_accelerated == b.telemetry.hw_accelerated
-        && a.telemetry.chroma == b.telemetry.chroma
-        && a.telemetry.remote_addr == b.telemetry.remote_addr
-        && a.telemetry.local_addr == b.telemetry.local_addr
-        && (a.telemetry.encode_ms * 10.0).round() as i64
-            == (b.telemetry.encode_ms * 10.0).round() as i64
-        && (a.telemetry.decode_ms * 10.0).round() as i64
-            == (b.telemetry.decode_ms * 10.0).round() as i64
-        && a.telemetry.fps.round() as i64 == b.telemetry.fps.round() as i64
-        && (a.telemetry.packet_loss_pct * 10.0).round() as i64
-            == (b.telemetry.packet_loss_pct * 10.0).round() as i64
 }

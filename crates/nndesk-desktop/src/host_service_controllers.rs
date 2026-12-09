@@ -17,7 +17,7 @@ use nndesk_transport::IrohPeerTransport;
 use nndesk_ui::IncomingControllerSession;
 use tracing::warn;
 
-use super::{HostRuntimeService, PreHandshakeHook};
+use super::{HostRuntimeService, PreHandshakeHook, ServiceAdoptPatchBuilder};
 
 impl HostRuntimeService {
     /// 注册入站握手前置钩子（用于同账号手机刚登录或刚退出吊销时按需即时同步免密信任白名单）。
@@ -26,6 +26,41 @@ impl HostRuntimeService {
             .pre_handshake_hook
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    /// 绑定具象 `SystemClipboardPort`，供内嵌被控端检测文件剪贴板并下发 `RemoteFilesOffered`。
+    pub fn set_system_clipboard(&self, clip: Arc<nndesk_infrastructure::SystemClipboardPort>) {
+        *self
+            .system_clipboard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(clip);
+    }
+
+    /// 绑定主窗口控制指令发送端，供生产环境远程一键提权确认后自动调度延迟自重启并优雅退出切换至服务托管态。
+    pub fn set_window_command_sender(
+        &self,
+        tx: crossbeam_channel::Sender<crate::runtime::WindowCommand>,
+    ) {
+        *self.window_cmd_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    }
+
+    /// 绑定远程提权切换托管前的完整 `HostServiceConfigPatch` 异步采集器（同步无人值守密钥、账号会话、同账号控制与局域网发现）。
+    pub fn set_service_adopt_patch_builder(&self, builder: ServiceAdoptPatchBuilder) {
+        *self
+            .service_adopt_patch_builder
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(builder);
+    }
+
+    /// 设置本机用户在「设置 → 驱动」选定的默认首选虚拟麦克风标识（热更新免重启，全部在途与新会话即时可见）。
+    pub fn set_preferred_virtual_mic(&self, preferred: Option<String>) {
+        let normalized = preferred
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+        *self
+            .preferred_virtual_mic
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = normalized;
     }
 
     /// 返回当前仍持有活跃媒体管线与后台泵的入站会话数量。

@@ -123,7 +123,11 @@ pub fn spawn_bulk_rx_task(deps: BulkRxDeps) -> JoinHandle<()> {
     })
 }
 
-async fn handle_bulk_stream(kind: BulkChannelKind, stream: Box<dyn BulkStream>, deps: BulkRxDeps) {
+pub(crate) async fn handle_bulk_stream(
+    kind: BulkChannelKind,
+    stream: Box<dyn BulkStream>,
+    deps: BulkRxDeps,
+) {
     let _ = &deps.file_transfer;
     if deps.granted_mode != AccessMode::FullControl {
         reject_unauthorized_bulk_stream(kind, &*stream, "观看模式会话禁止执行该批量通道操作").await;

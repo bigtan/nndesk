@@ -8,6 +8,8 @@
 mod bootstrap;
 #[path = "runtime_lightweight.rs"]
 mod lightweight;
+#[path = "runtime_session_address.rs"]
+mod session_address;
 #[path = "runtime_sessions.rs"]
 mod sessions;
 #[path = "runtime_types.rs"]

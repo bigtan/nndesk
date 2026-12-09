@@ -48,6 +48,7 @@ use telemetry::{
 use crate::{
     shared_peer::now_unix_us,
     viewer_session::{ActiveViewerPipelines, LiveViewerSession},
+    viewer_wire_seq::DisplayWireSeqTracker,
 };
 
 /// 主控端解码输入队列深度：留足 8 帧突发吸收余量，避免高刷微抖动误丢中间 P 帧。
@@ -128,7 +129,7 @@ pub(crate) async fn start_viewer_pipelines(
     tasks.push(tokio::spawn(async move {
         let mut primary_gate = ViewerFrameRecoveryGate::new();
         let mut secondary_gates: HashMap<u16, ViewerFrameRecoveryGate> = HashMap::new();
-        let mut last_wire_seq: Option<u64> = None;
+        let mut wire_seq = DisplayWireSeqTracker::new();
         loop {
             let recv_event = tokio::select! {
                 _ = c_video.cancelled() => break,
@@ -148,6 +149,7 @@ pub(crate) async fn start_viewer_pipelines(
                         .active_display_id
                         .unwrap_or(0);
                     let target_id = display_id.unwrap_or(primary_id);
+                    wire_seq.reset_display(target_id);
                     let should_req =
                         if sess_video.is_display_detached(target_id) && target_id != primary_id {
                             secondary_gates
@@ -170,15 +172,28 @@ pub(crate) async fn start_viewer_pipelines(
                 for gate in secondary_gates.values_mut() {
                     gate.reset_awaiting_idr();
                 }
+                wire_seq.clear();
             }
-            if last_wire_seq.is_some_and(|prev| incoming.header.frame_seq > prev.saturating_add(1))
+            let pkt_display_id = incoming.header.display_id;
+            let primary_id = sess_video
+                .orchestrator
+                .snapshot()
+                .active_display_id
+                .unwrap_or(pkt_display_id);
+            if wire_seq
+                .observe(pkt_display_id, incoming.header.frame_seq)
+                .is_gap()
             {
-                primary_gate.mark_wire_gap();
-                for gate in secondary_gates.values_mut() {
-                    gate.mark_wire_gap();
+                // 缺口只归属发生缺口的那块屏：拆出副屏只标记自己的门禁，绝不波及主屏 GoP。
+                if sess_video.is_display_detached(pkt_display_id) && pkt_display_id != primary_id {
+                    secondary_gates
+                        .entry(pkt_display_id)
+                        .or_default()
+                        .mark_wire_gap();
+                } else {
+                    primary_gate.mark_wire_gap();
                 }
             }
-            last_wire_seq = Some(incoming.header.frame_seq);
             bytes_video.fetch_add(incoming.payload.len() as u64, Ordering::Relaxed);
             update_frame_encode_timing(
                 &incoming,
@@ -188,12 +203,6 @@ pub(crate) async fn start_viewer_pipelines(
                 &synced_video,
             );
 
-            let pkt_display_id = incoming.header.display_id;
-            let primary_id = sess_video
-                .orchestrator
-                .snapshot()
-                .active_display_id
-                .unwrap_or(pkt_display_id);
             if sess_video.is_display_detached(pkt_display_id) {
                 if pkt_display_id == primary_id {
                     let disp = SecondaryFrameDispatch {
@@ -382,7 +391,12 @@ pub(crate) async fn start_viewer_pipelines(
                         // 序列号未变时零开销跳过读取，同时避免共享单实例 `ClipboardPort` 提前消费序列号饿死其他并发会话；
                         // 远端回环抑制仍由共享 `SystemClipboardPort::read()` 统一把关。
                         let seq_before = clipboard.change_sequence();
-                        if seq_before.is_some() && seq_before == last_polled_seq {
+                        let fast_synced = sess_clip.last_synced_clipboard_seq.load(Ordering::Acquire);
+                        if seq_before.is_some()
+                            && (seq_before == last_polled_seq
+                                || (fast_synced != 0 && seq_before == Some(fast_synced)))
+                        {
+                            last_polled_seq = seq_before;
                             continue;
                         }
                         match clipboard.read().await {
@@ -390,6 +404,9 @@ pub(crate) async fn start_viewer_pipelines(
                                 let digest = fast_clipboard_payload_hash(&payload);
                                 if Some(digest) == last_sent_digest {
                                     last_polled_seq = seq_before;
+                                    if let Some(seq) = seq_before {
+                                        sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
+                                    }
                                     continue;
                                 }
                                 if t_clip.send_control(&ControlMessage::ClipboardUpdate(payload)).await.is_err() {
@@ -397,9 +414,15 @@ pub(crate) async fn start_viewer_pipelines(
                                 }
                                 last_sent_digest = Some(digest);
                                 last_polled_seq = seq_before;
+                                if let Some(seq) = seq_before {
+                                    sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
+                                }
                             }
                             Ok(None) => {
                                 last_polled_seq = seq_before;
+                                if let Some(seq) = seq_before {
+                                    sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
+                                }
                             }
                             Err(_) => {}
                         }

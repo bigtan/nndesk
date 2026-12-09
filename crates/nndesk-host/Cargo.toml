@@ -12,9 +12,10 @@ repository.workspace = true
 nndesk-domain.workspace = true
 nndesk-protocol.workspace = true
 nndesk-application.workspace = true
-nndesk-transport.workspace = true
+nndesk-transport = { workspace = true, features = ["webrtc-host"] }
 nndesk-media.workspace = true
 nndesk-infrastructure.workspace = true
+async-trait.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 chrono.workspace = true

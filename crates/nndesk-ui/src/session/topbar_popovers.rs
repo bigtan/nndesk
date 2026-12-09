@@ -214,7 +214,7 @@ pub fn render_display_picker_popover(
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.close_topbar_popovers();
                         view.select_display(display_id, cx);
-                        view.restore_canvas_capture_state(window, cx);
+                        view.dismiss_menus_restoring_capture(window, cx);
                     })),
             );
         }
@@ -231,7 +231,7 @@ pub fn render_display_picker_popover(
                 submenu_option_row("topbar-add-vd-local", theme, local_label, false, false)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|view, _, window, cx| {
-                        view.close_topbar_popovers();
+                        view.dismiss_menus_restoring_capture(window, cx);
                         view.create_next_virtual_display(window, cx);
                     })),
             )
@@ -245,7 +245,7 @@ pub fn render_display_picker_popover(
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, window, cx| {
-                    view.close_topbar_popovers();
+                    view.dismiss_menus_restoring_capture(window, cx);
                     view.request_virtual_display(
                         VirtualDisplaySpec::super_screen(3840, 2160, 120),
                         Some(ResolutionPreset::P2160),
@@ -264,7 +264,7 @@ pub fn render_display_picker_popover(
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, window, cx| {
-                    view.close_topbar_popovers();
+                    view.dismiss_menus_restoring_capture(window, cx);
                     view.restore_physical_displays(window, cx);
                 })),
             );
@@ -305,11 +305,9 @@ pub fn render_display_picker_popover(
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.close_topbar_popovers();
+                    view.dismiss_menus_restoring_capture(window, cx);
                     if has_virtual {
                         view.restore_physical_displays(window, cx);
-                    } else {
-                        view.restore_canvas_capture_state(window, cx);
                     }
                 })),
             );

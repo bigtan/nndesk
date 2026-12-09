@@ -214,6 +214,7 @@ pub(super) struct HostServiceStartParams {
 pub(super) fn build_and_start_host_service(
     params: HostServiceStartParams,
 ) -> Arc<HostRuntimeService> {
+    let sys_clip = Arc::clone(&params.clipboard);
     let clip_port: Option<Arc<dyn ClipboardPort>> = Some(params.clipboard);
     let endpoint_for_adopt = Arc::clone(&params.endpoint);
     let orchestrator_for_adopt = Arc::clone(&params.host_orchestrator);
@@ -251,6 +252,7 @@ pub(super) fn build_and_start_host_service(
         svc.set_preferred_virtual_mic(params.preferred_virtual_audio);
         svc
     };
+    host_service.set_system_clipboard(sys_clip);
     host_service.set_window_command_sender(tx_for_service);
     host_service.set_service_adopt_patch_builder(Arc::new(move || {
         let endpoint = Arc::clone(&endpoint_for_adopt);

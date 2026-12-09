@@ -30,7 +30,10 @@ use nndesk_application::{
     InstalledAppDescriptor, RemotePowerAction,
     ports::{storage::AppSettings, system::PlatformPermissionState, transport::DiscoveredLanPeer},
 };
-use nndesk_domain::{Device, DeviceId, QuickLaunchApp, QuickLaunchPreset, SessionId, TransferId};
+use nndesk_domain::{
+    Device, DeviceId, LinkDiagReport, PeerNetEnvSnapshot, QuickLaunchApp, QuickLaunchPreset,
+    SessionId, TransferId,
+};
 use nndesk_ui::{
     AccountSessionSnapshot, FsDirectoryListing, HostServiceStatusSnapshot,
     IncomingControllerSession, LocalNodeStatus, PeripheralDriverSnapshot, PortForwardRuleView,
@@ -323,8 +326,6 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn open_permission_settings(&self, permission: &str) -> Result<(), String> {
-        // 首次点击授权引导时通过三态防重弹状态机触发一次系统 TCC 注册（如 macOS 录屏/辅助功能），
-        // 确保 nnDesk 自动出现在系统设置权限列表中，随后打开对应隐私子面板。
         let _ = self
             .runtime
             .permission_checker
@@ -483,5 +484,13 @@ impl UiAppBridge for DesktopUiBridge {
 
     fn disable_host_service(&self) -> Result<String, String> {
         self.disable_host_service_impl()
+    }
+
+    fn local_net_env_snapshot(&self) -> PeerNetEnvSnapshot {
+        self.local_net_env_snapshot_impl()
+    }
+
+    fn run_link_diagnostics(&self) -> Result<(LinkDiagReport, bool), String> {
+        self.run_link_diagnostics_impl()
     }
 }

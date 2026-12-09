@@ -86,6 +86,7 @@ pub fn run_native_windows(
     single_instance_shutdown: Option<SingleInstanceShutdownHandle>,
 ) {
     record_gui_thread();
+    crate::win_taskbar_identity::apply_process_taskbar_identity();
     let acceptance_mode = resolve_isolated_acceptance_mode();
     let loopback_host = if acceptance_mode.as_deref() == Some("session-loopback") {
         AcceptanceLoopbackHost::start(&desktop_runtime)
@@ -390,20 +391,16 @@ fn handle_window_command(
             focus_or_reopen_console_window(desktop_runtime, registry, quitting, tray_active, cx);
         }
         WindowCommand::OpenConsoleShortcutSettings => {
-            cx.activate(true);
-            focus_or_reopen_console_window(
-                Arc::clone(&desktop_runtime),
+            activate_console_and_run(
+                desktop_runtime,
                 registry,
                 quitting,
                 tray_active,
                 cx,
+                |v, cx| {
+                    v.open_keyboard_settings_tab(cx);
+                },
             );
-            let entry = registry.borrow().console.clone();
-            if let Some((handle, weak_console)) = entry {
-                let _ = handle.update(cx, |_, _, cx| {
-                    let _ = weak_console.update(cx, |view, cx| view.open_keyboard_settings_tab(cx));
-                });
-            }
         }
         WindowCommand::RefreshConsoleSnapshots => {
             let entry = registry.borrow().console.clone();
@@ -431,39 +428,24 @@ fn handle_window_command(
             open_or_focus_terminal_window(desktop_runtime, device_id, registry, cx);
         }
         WindowCommand::OpenConsoleFileDrawer { device_id } => {
-            cx.activate(true);
-            focus_or_reopen_console_window(
-                Arc::clone(&desktop_runtime),
+            activate_console_and_run(
+                desktop_runtime,
                 registry,
                 quitting,
                 tray_active,
                 cx,
+                move |v, cx| v.open_file_drawer_for(device_id, cx),
             );
-            let entry = registry.borrow().console.clone();
-            if let Some((handle, weak_console)) = entry {
-                let _ = handle.update(cx, |_, _, cx| {
-                    let _ = weak_console
-                        .update(cx, |view, cx| view.open_file_drawer_for(device_id, cx));
-                });
-            }
         }
         WindowCommand::OpenConsolePortForwardDrawer { device_id } => {
-            cx.activate(true);
-            focus_or_reopen_console_window(
-                Arc::clone(&desktop_runtime),
+            activate_console_and_run(
+                desktop_runtime,
                 registry,
                 quitting,
                 tray_active,
                 cx,
+                move |v, cx| v.open_port_forward_drawer_for(device_id, cx),
             );
-            let entry = registry.borrow().console.clone();
-            if let Some((handle, weak_console)) = entry {
-                let _ = handle.update(cx, |_, _, cx| {
-                    let _ = weak_console.update(cx, |view, cx| {
-                        view.open_port_forward_drawer_for(device_id, cx);
-                    });
-                });
-            }
         }
         WindowCommand::RefreshAllThemes {
             preference,
@@ -478,20 +460,16 @@ fn handle_window_command(
             sync_incoming_host_banner(desktop_runtime, registry, cx);
         }
         WindowCommand::OpenBeingControlledConsole => {
-            cx.activate(true);
-            focus_or_reopen_console_window(
-                Arc::clone(&desktop_runtime),
+            activate_console_and_run(
+                desktop_runtime,
                 registry,
                 quitting,
                 tray_active,
                 cx,
+                |v, cx| {
+                    v.open_being_controlled_view(cx);
+                },
             );
-            let entry = registry.borrow().console.clone();
-            if let Some((handle, weak_console)) = entry {
-                let _ = handle.update(cx, |_, _, cx| {
-                    let _ = weak_console.update(cx, |view, cx| view.open_being_controlled_view(cx));
-                });
-            }
         }
         WindowCommand::QuitApplication => {
             if let Some(h) = single_instance_shutdown {
@@ -500,5 +478,24 @@ fn handle_window_command(
             quitting.set(true);
             cx.quit();
         }
+    }
+}
+
+/// 激活并前置主控制台窗口后在视图上下文中执行一次命令回调。
+fn activate_console_and_run(
+    desktop_runtime: Arc<DesktopRuntime>,
+    registry: &Rc<RefCell<WindowRegistry>>,
+    quitting: &Rc<Cell<bool>>,
+    tray_active: bool,
+    cx: &mut App,
+    action: impl FnOnce(&mut MainConsoleView, &mut gpui_kit::Context<MainConsoleView>),
+) {
+    cx.activate(true);
+    focus_or_reopen_console_window(desktop_runtime, registry, quitting, tray_active, cx);
+    let entry = registry.borrow().console.clone();
+    if let Some((handle, weak_console)) = entry {
+        let _ = handle.update(cx, |_, _, cx| {
+            let _ = weak_console.update(cx, action);
+        });
     }
 }

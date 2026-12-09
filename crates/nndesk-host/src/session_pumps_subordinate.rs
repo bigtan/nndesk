@@ -2,35 +2,30 @@
 //!
 //! @author kongweiguang
 
+#[path = "session_pumps_datagram.rs"]
+mod datagram;
+
+pub(super) use datagram::{DatagramRxArgs, spawn_datagram_rx_task};
+
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use nndesk_application::{
-    AppError, CodecCapabilities, ControlMessage, ReliableInputEvent, ShutdownDeadline,
-    SystemControlKind,
-    ports::{
-        media::{AudioFrame, AudioPlayer, DisplayInfo, EncoderConfig, InputInjector},
-        transport::PeerTransport,
-    },
+    AppError, CodecCapabilities, ReliableInputEvent, ShutdownDeadline,
+    ports::media::{DisplayInfo, EncoderConfig, InputInjector},
 };
-use nndesk_domain::{AccessMode, StreamProfile, VideoCodecKind};
+use nndesk_domain::{StreamProfile, VideoCodecKind};
 use nndesk_media::{
     DEFAULT_FRAME_POOL_MAX_BYTES, FrameBufferPool, HostMediaConfig, HostMediaRunner,
-    STREAM_AUDIO_SAMPLE_RATE,
 };
-use nndesk_protocol::DatagramPacket;
 use nndesk_transport::IrohPeerTransport;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{SessionPumpDeps, start_host_media_runner};
-use crate::shared_peer::now_unix_us;
 
 /// 免视频流轻量 Plane 0+3 会话专用零副作用输入注入器。
 pub(crate) struct NoopInputInjector;
@@ -74,6 +69,7 @@ struct SubordinateEntry {
 pub(crate) struct SubordinateDisplayMap {
     inner: Arc<Mutex<HashMap<u16, SubordinateEntry>>>,
     wire_seq: Arc<Mutex<u64>>,
+    webrtc_bridge: Arc<Mutex<Option<nndesk_transport::WebRtcHostBridge>>>,
 }
 
 impl Default for SubordinateDisplayMap {
@@ -81,6 +77,7 @@ impl Default for SubordinateDisplayMap {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
             wire_seq: Arc::new(Mutex::new(1)),
+            webrtc_bridge: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -110,20 +107,42 @@ impl SubordinateDisplayMap {
         Self::default()
     }
 
-    /// 为主屏与全部拆出副屏统一分配严格单调递增的连接级 `frame_seq` 并零拷贝同步入队，
-    /// 彻底消除中间 `mpsc(4)` 隐藏排队延迟、二次异步任务调度与载荷拷贝。
+    pub(crate) fn attach_webrtc_bridge_slot(
+        &mut self,
+        slot: Arc<Mutex<Option<nndesk_transport::WebRtcHostBridge>>>,
+    ) {
+        self.webrtc_bridge = slot;
+    }
+
+    /// 为主屏与全部拆出副屏统一分配严格单调递增的连接级 `frame_seq` 并零拷贝同步入队（优先走已升级的 WebRTC P2P）。
     pub(crate) fn send_sequenced_video_frame_owned(
         &self,
         peer: &IrohPeerTransport,
         mut header: nndesk_protocol::VideoFrameHeader,
         payload: Vec<u8>,
     ) -> Result<(), AppError> {
+        let maybe_bridge = self
+            .webrtc_bridge
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(ref bridge) = maybe_bridge
+            && bridge.should_hold_relay_video()
+        {
+            return Ok(());
+        }
         let mut next_seq = self
             .wire_seq
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         header.frame_seq = *next_seq;
         *next_seq = next_seq.saturating_add(1);
+        drop(next_seq);
+        if let Some(bridge) = maybe_bridge
+            && bridge.try_send_video_frame(&header, &payload)?
+        {
+            return Ok(());
+        }
         let is_keepalive = (header.flags & nndesk_protocol::FrameFlags::STILL_KEEPALIVE) != 0;
         peer.try_enqueue_video_frame_owned(header, payload, is_keepalive)
     }
@@ -400,123 +419,5 @@ async fn stop_entry(mut entry: SubordinateEntry, deadline: ShutdownDeadline) {
             continue;
         }
         handle.abort();
-    }
-}
-
-/// 生成单会话 Plane 1 Datagram 接收任务（回传真实 `host_encode_us`，并在鼠标注入遇 UIPI 拦截/恢复时边缘上报）。
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_datagram_rx_task(
-    peer: Arc<IrohPeerTransport>,
-    injector: Arc<Mutex<Box<dyn InputInjector>>>,
-    media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
-    mic_passthrough_enabled: Arc<AtomicBool>,
-    voice_intercom_enabled: Arc<AtomicBool>,
-    mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
-    input_uipi_blocked: Arc<AtomicBool>,
-    granted_mode: AccessMode,
-    cancel: CancellationToken,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let pkt = tokio::select! {
-                _ = cancel.cancelled() => break,
-                received = peer.recv_datagram() => match received {
-                    Ok(Some(pkt)) => pkt,
-                    Ok(None) | Err(_) => break,
-                }
-            };
-            match pkt {
-                DatagramPacket::MouseMove {
-                    display_id,
-                    x_norm,
-                    y_norm,
-                    ..
-                } if granted_mode == AccessMode::FullControl => {
-                    let res = {
-                        let mut inj = injector.lock().unwrap_or_else(|p| p.into_inner());
-                        inj.inject_mouse_move(display_id, x_norm, y_norm)
-                    };
-                    sync_uipi_blocked_edge(&peer, &input_uipi_blocked, res);
-                }
-                DatagramPacket::MouseRelative { dx, dy, .. }
-                    if granted_mode == AccessMode::FullControl =>
-                {
-                    let res = {
-                        let mut inj = injector.lock().unwrap_or_else(|p| p.into_inner());
-                        inj.inject_mouse_relative(dx, dy)
-                    };
-                    sync_uipi_blocked_edge(&peer, &input_uipi_blocked, res);
-                }
-                DatagramPacket::MicAudio {
-                    seq,
-                    timestamp_us,
-                    channels,
-                    frame_ms,
-                    payload,
-                } if granted_mode == AccessMode::FullControl
-                    && (mic_passthrough_enabled.load(Ordering::Relaxed)
-                        || voice_intercom_enabled.load(Ordering::Relaxed)) =>
-                {
-                    let frame = AudioFrame {
-                        seq,
-                        timestamp_us,
-                        sample_rate: STREAM_AUDIO_SAMPLE_RATE,
-                        channels,
-                        frame_ms,
-                        payload,
-                    };
-                    let mut guard = mic_player.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(player) = guard.as_mut() {
-                        let _ = player.play(&frame);
-                    }
-                }
-                DatagramPacket::TelemetryPing { seq, client_ts_us } => {
-                    let host_encode_us = media_runner
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
-                        .map_or(0, |r| r.stats().last_encode_time_us);
-                    let _ = peer
-                        .send_datagram(&DatagramPacket::TelemetryPong {
-                            seq,
-                            client_ts_us,
-                            host_rx_us: now_unix_us(),
-                            host_encode_us,
-                        })
-                        .await;
-                }
-                _ => {}
-            }
-        }
-    })
-}
-
-/// 非阻塞保序同步无头被控端输入注入的 UIPI 提权拦截态：通过连接级 FIFO 控制队列在状态边沿上报一次通知，
-/// 杜绝 Plane 1 Datagram 接收循环阻塞、边沿乱序与无界任务堆积。
-fn sync_uipi_blocked_edge(
-    peer: &IrohPeerTransport,
-    uipi_blocked: &AtomicBool,
-    result: Result<(), AppError>,
-) {
-    match result {
-        Ok(()) => {
-            if uipi_blocked.swap(false, Ordering::AcqRel) {
-                let _ = peer.try_enqueue_control(ControlMessage::SystemControlAck {
-                    action: SystemControlKind::InputElevationRequired,
-                    accepted: true,
-                    detail: None,
-                });
-            }
-        }
-        Err(AppError::PermissionDenied(reason)) => {
-            if !uipi_blocked.swap(true, Ordering::AcqRel) {
-                let _ = peer.try_enqueue_control(ControlMessage::SystemControlAck {
-                    action: SystemControlKind::InputElevationRequired,
-                    accepted: false,
-                    detail: Some(reason),
-                });
-            }
-        }
-        Err(_) => {}
     }
 }

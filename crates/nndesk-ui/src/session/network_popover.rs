@@ -12,7 +12,7 @@ pub use model::{
     SignalQualityTone, build_signal_trigger_tooltip, evaluate_signal_quality,
     format_bandwidth_label, format_capture_method_label, format_codec_accel_label,
     format_codec_mode_label, format_encrypted_channel_label, format_local_os_label_for,
-    format_remote_os_label, format_resolution_label,
+    format_remote_os_label, format_resolution_label, resolve_capture_method_label,
 };
 
 use gpui_kit::{
@@ -26,6 +26,7 @@ use gpui_kit::{
 use nndesk_domain::TelemetrySnapshot;
 
 use crate::{
+    link_diagnostics_panel::{LinkDiagSectionSpec, render_link_diagnostics_section},
     session::{
         RemoteSessionView,
         input_bridge::{LocalShortcutAction, current_local_os, format_local_shortcut},
@@ -355,7 +356,7 @@ pub fn render_network_stats_popover(
                 ))
                 .child(stat_row(
                     "采集方式：",
-                    model.capture_method_label.to_owned(),
+                    model.capture_method_label,
                     theme.foreground,
                     theme,
                 )),
@@ -375,6 +376,32 @@ pub fn render_network_stats_popover(
                 view.toggle_telemetry_hud(cx);
             }),
             None,
+        ))
+        .child(popup_divider(theme))
+        .child(render_link_diagnostics_section(
+            LinkDiagSectionSpec {
+                id_prefix: "net-pop",
+                expanded: view.link_diag.expanded,
+                compact: true,
+                model: view.build_session_link_diag_model(),
+                on_toggle: cx.listener(|view, _, _, cx| {
+                    view.toggle_session_link_diag(cx);
+                    cx.stop_propagation();
+                }),
+                on_run_probe: cx.listener(|view, _, _, cx| {
+                    view.trigger_session_link_diag(cx);
+                    cx.stop_propagation();
+                }),
+                on_copy_rules: cx.listener(|view, _, _, cx| {
+                    view.copy_session_proxy_rules(cx);
+                    cx.stop_propagation();
+                }),
+                on_copy_ai_prompt: cx.listener(|view, _, _, cx| {
+                    view.copy_session_ai_prompt(cx);
+                    cx.stop_propagation();
+                }),
+            },
+            theme,
         ));
 
     div()

@@ -44,21 +44,25 @@ use nndesk_domain::{AccessMode, ChromaSubsampling, ColorDepth, SessionId, VideoC
 use nndesk_media::HostMediaRunner;
 use nndesk_transport::{AbrController, IrohPeerTransport};
 use tokio::{
-    sync::{Mutex as AsyncMutex, Notify},
+    sync::{Mutex as AsyncMutex, Notify, mpsc},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
-    host_pumps::subordinate::SubordinateDisplayMap, host_service::HostRuntimeDeps,
-    shared_peer::now_unix_us, viewer_pumps::LatestClipboardWriter,
+    host_bulk::DropTargetDirResolver, host_ext_handlers::WebRtcSessionSlot,
+    host_net_diag::reply_diag_probe_request, host_pumps::subordinate::SubordinateDisplayMap,
+    host_service::HostRuntimeDeps, shared_peer::now_unix_us, viewer_pumps::LatestClipboardWriter,
 };
 
 /// Plane 0 控制流接收泵构造参数。
 pub(crate) struct ControlRxArgs {
     pub deps: HostRuntimeDeps,
     pub peer_ctrl: Arc<IrohPeerTransport>,
+    pub webrtc_slot: WebRtcSessionSlot,
+    pub webrtc_ctrl_rx: mpsc::Receiver<ControlMessage>,
+    pub drop_target_resolver: Option<DropTargetDirResolver>,
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub clipboard: Option<Arc<dyn ClipboardPort>>,
     pub system_control: Arc<dyn HostPowerControlPort>,
@@ -71,6 +75,8 @@ pub(crate) struct ControlRxArgs {
     pub abr_for_ctrl: Arc<Mutex<AbrController>>,
     pub cfg_for_ctrl: Arc<Mutex<EncoderConfig>>,
     pub active_codec: Arc<Mutex<VideoCodecKind>>,
+    pub active_hw_encode: Arc<AtomicBool>,
+    pub capture_backend: &'static str,
     pub audio_enabled: Arc<AtomicBool>,
     pub selected_output_device: Arc<Mutex<Option<String>>>,
     pub selected_input_device: Arc<Mutex<Option<String>>>,
@@ -96,6 +102,8 @@ pub(crate) struct ControlRxArgs {
 pub(crate) struct ControlRxContext {
     pub deps: HostRuntimeDeps,
     pub peer_ctrl: Arc<IrohPeerTransport>,
+    pub webrtc_slot: WebRtcSessionSlot,
+    pub drop_target_resolver: Option<DropTargetDirResolver>,
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub clipboard: Option<Arc<dyn ClipboardPort>>,
     pub system_control: Arc<dyn HostPowerControlPort>,
@@ -108,6 +116,8 @@ pub(crate) struct ControlRxContext {
     pub abr_for_ctrl: Arc<Mutex<AbrController>>,
     pub cfg_for_ctrl: Arc<Mutex<EncoderConfig>>,
     pub active_codec: Arc<Mutex<VideoCodecKind>>,
+    pub active_hw_encode: Arc<AtomicBool>,
+    pub capture_backend: &'static str,
     pub prefer_hardware_codec: Arc<AtomicBool>,
     pub saved_hw_format: Mutex<Option<(VideoCodecKind, ChromaSubsampling, ColorDepth)>>,
     pub audio_enabled: Arc<AtomicBool>,
@@ -144,6 +154,8 @@ impl From<ControlRxArgs> for ControlRxContext {
         Self {
             deps: args.deps,
             peer_ctrl: args.peer_ctrl,
+            webrtc_slot: args.webrtc_slot,
+            drop_target_resolver: args.drop_target_resolver,
             orchestrator: args.orchestrator,
             clipboard: args.clipboard,
             system_control: args.system_control,
@@ -156,6 +168,8 @@ impl From<ControlRxArgs> for ControlRxContext {
             abr_for_ctrl: args.abr_for_ctrl,
             cfg_for_ctrl: args.cfg_for_ctrl,
             active_codec: args.active_codec,
+            active_hw_encode: args.active_hw_encode,
+            capture_backend: args.capture_backend,
             prefer_hardware_codec: Arc::new(AtomicBool::new(prefer_hw)),
             saved_hw_format: Mutex::new(None),
             audio_enabled: args.audio_enabled,
@@ -184,7 +198,8 @@ impl From<ControlRxArgs> for ControlRxContext {
 }
 
 /// 生成单会话 Plane 0 非阻塞控制消息接收任务。
-pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
+pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
+    let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
     let ctx = Arc::new(ControlRxContext::from(args));
     tokio::spawn(async move {
         let clip_writer = ctx.clipboard.clone().map(|clip| {
@@ -196,6 +211,13 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
         loop {
             let msg = tokio::select! {
                 _ = ctx.cancel_ctrl.cancelled() => break,
+                maybe_p2p = webrtc_ctrl_rx.recv() => match maybe_p2p {
+                    Some(msg) => msg,
+                    None => match ctx.peer_ctrl.recv_control().await {
+                        Ok(Some(msg)) => msg,
+                        Ok(None) | Err(_) => break,
+                    },
+                },
                 received = ctx.peer_ctrl.recv_control() => match received {
                     Ok(Some(msg)) => msg,
                     Ok(None) | Err(_) => break,
@@ -208,6 +230,24 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
                     client_ts_us,
                     host_rx_us: now_unix_us(),
                 });
+                continue;
+            }
+            if let ControlMessage::DiagProbeRequest {
+                probe_id,
+                client_send_us,
+                echo_bytes,
+                ..
+            } = msg
+            {
+                reply_diag_probe_request(
+                    &ctx.peer_ctrl,
+                    probe_id,
+                    client_send_us,
+                    echo_bytes,
+                    ctx.active_hw_encode.load(Ordering::Relaxed),
+                    ctx.capture_backend,
+                    ctx.system_control.capabilities().missing_permissions,
+                );
                 continue;
             }
 
@@ -259,6 +299,14 @@ pub(crate) fn spawn_control_rx_task(args: ControlRxArgs) -> JoinHandle<()> {
                             SystemControlKind::InputElevationRequired,
                             false,
                             Some(err.to_string()),
+                        );
+                    } else if matches!(msg, ControlMessage::MobileViewportFitRequest { .. }) {
+                        let _ = ctx.peer_ctrl.try_enqueue_control(
+                            ControlMessage::MobileViewportFitAck {
+                                active: false,
+                                user_overridden: false,
+                                detail: Some(err.to_string()),
+                            },
                         );
                     } else if let Some(action) = system_control_kind_for(&msg) {
                         enqueue_system_control_ack(

@@ -22,6 +22,9 @@ use crate::{
         spawn_privacy_mode_op, spawn_request_input_elevation_op, spawn_set_display_mode_op,
         spawn_set_display_scale_op,
     },
+    host_ext_handlers::{
+        WebRtcOfferDeps, spawn_list_apps_catalog_v2_op, spawn_mobile_viewport_fit_op,
+    },
     viewer_pumps::LatestClipboardWriter,
 };
 
@@ -249,6 +252,54 @@ pub(super) fn dispatch_authorized_side_effects(
         }
         ControlMessage::ListInstalledApps => {
             spawn_list_installed_apps_op(Arc::clone(ctx));
+        }
+        ControlMessage::ListAppsCatalogV2 => {
+            spawn_list_apps_catalog_v2_op(
+                Arc::clone(&ctx.peer_ctrl),
+                ctx.webrtc_slot.clone(),
+                Arc::clone(&ctx.system_control),
+                ctx.cancel_ctrl.clone(),
+            );
+        }
+        ControlMessage::PeerCapabilitiesExt { .. } if ctx.video_free => {
+            let peer = Arc::clone(&ctx.peer_ctrl);
+            let slot = ctx.webrtc_slot.clone();
+            let reply = crate::host_net_diag::build_host_peer_capabilities_ext(
+                ctx.active_hw_encode.load(Ordering::Relaxed),
+                ctx.capture_backend,
+            );
+            tokio::spawn(async move {
+                let _ = slot.send_control_prefer_p2p(&peer, &reply).await;
+            });
+        }
+        ControlMessage::MobileViewportFitRequest { .. }
+            if ctx.granted_mode == AccessMode::FullControl =>
+        {
+            if let Some(params) = nndesk_protocol::MobileViewportFitParams::from_message(&msg) {
+                spawn_mobile_viewport_fit_op(
+                    Arc::clone(&ctx.peer_ctrl),
+                    ctx.webrtc_slot.clone(),
+                    Arc::clone(&ctx.system_control),
+                    ctx.power_guard.clone(),
+                    params,
+                    ctx.cancel_ctrl.clone(),
+                );
+            }
+        }
+        ControlMessage::WebRtcSignal { kind, payload, .. } => {
+            ctx.webrtc_slot.handle_signal(
+                kind,
+                payload,
+                WebRtcOfferDeps {
+                    peer: Arc::clone(&ctx.peer_ctrl),
+                    host_deps: ctx.deps.clone(),
+                    drop_target_resolver: ctx.drop_target_resolver.clone(),
+                    primary_runner: Arc::clone(&ctx.runner_for_ctrl),
+                    subordinate_runners: ctx.subordinate_runners.clone(),
+                    granted_mode: ctx.granted_mode,
+                    cancel: ctx.cancel_ctrl.clone(),
+                },
+            );
         }
         ControlMessage::LaunchRemoteApp {
             name,

@@ -275,3 +275,22 @@ pub struct HostServiceStatusSnapshot {
     /// 当前桌面实例是否已成功进入后台系统服务委派模式。
     pub delegated_active: bool,
 }
+
+/// 从偏好端口出发推荐一个当前未冲突的非特权本地监听端口（供 `UiAppBridge` 与 `SessionCommandBridge` 共用单一实现）。
+pub(crate) fn recommend_nonprivileged_port(
+    preferred: u16,
+    mut is_available: impl FnMut(u16) -> bool,
+) -> u16 {
+    let base = if preferred < 1024 {
+        preferred.saturating_add(10_000)
+    } else {
+        preferred
+    };
+    for offset in 0..=200u16 {
+        let candidate = base.saturating_add(offset);
+        if candidate >= 1024 && is_available(candidate) {
+            return candidate;
+        }
+    }
+    18080
+}

@@ -173,7 +173,45 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     }
                 }
             };
+            if args.session.diag_router.deliver_control_message(&msg) {
+                continue;
+            }
             match msg {
+                ControlMessage::PeerCapabilitiesExt {
+                    feature_bits,
+                    hw_encode,
+                    capture_backend,
+                } => {
+                    let _ = args.session.orchestrator.update_remote_capabilities_ext(
+                        args.generation,
+                        nndesk_application::PeerCapabilitiesExtInfo {
+                            feature_bits,
+                            hw_encode,
+                            capture_backend,
+                        },
+                    );
+                    args.session.notify_all_session_windows();
+                }
+                ControlMessage::RemoteFilesOffered { offer_id, files } => {
+                    if args.session.clipboard_sync.load(Ordering::Relaxed) {
+                        crate::viewer_virtual_files::mount_offered_remote_files(
+                            &args.session,
+                            offer_id,
+                            files,
+                        );
+                    }
+                }
+                ControlMessage::AppsCatalogV2 { apps } => {
+                    let mapped = apps
+                        .into_iter()
+                        .map(|entry| nndesk_application::InstalledAppDescriptor {
+                            name: entry.name,
+                            executable_path: entry.executable_path,
+                            icon_key: entry.icon_key,
+                        })
+                        .collect();
+                    args.session.update_installed_apps(mapped);
+                }
                 ControlMessage::ClipboardUpdate(payload) => {
                     if args.session.clipboard_sync.load(Ordering::Relaxed)
                         && let Some((ref writer, _)) = clip_writer

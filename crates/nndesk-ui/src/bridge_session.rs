@@ -6,8 +6,8 @@
 //! @author kongweiguang
 
 use nndesk_application::{
-    DisplayModeDescriptor, IdrReason, MacKeyMapping, ReliableInputEvent, RemotePowerAction,
-    ports::media::VirtualDisplaySpec,
+    DisplayModeDescriptor, IdrReason, LinkDiagReport, MacKeyMapping, PeerNetEnvSnapshot,
+    ReliableInputEvent, RemotePowerAction, ports::media::VirtualDisplaySpec,
 };
 use nndesk_domain::{PrivacyScreenMode, StreamProfile};
 use uuid::Uuid;
@@ -123,18 +123,7 @@ pub trait SessionCommandBridge: Send + Sync {
 
     /// 基于偏好端口推荐一个当前未冲突的本地非特权端口。
     fn recommend_available_local_port(&self, preferred: u16) -> u16 {
-        let base = if preferred < 1024 {
-            preferred.saturating_add(10_000)
-        } else {
-            preferred
-        };
-        for offset in 0..=200u16 {
-            let candidate = base.saturating_add(offset);
-            if candidate >= 1024 && self.is_local_port_available(candidate) {
-                return candidate;
-            }
-        }
-        18080
+        super::types::recommend_nonprivileged_port(preferred, |p| self.is_local_port_available(p))
     }
 
     /// 在当前远控会话内新增并立即启用一条 TCP 端口映射规则。
@@ -391,5 +380,33 @@ pub trait SessionCommandBridge: Send + Sync {
     /// 设计原因与取舍：提供带可读错误提示的默认实现，使非 Windows 平台、内存测试桩及尚未覆盖该能力的桥接器保持零编译中断，同时绝不伪造成功态。
     fn request_input_elevation(&self) -> Result<(), String> {
         Err("当前平台暂不支持请求远程服务提权".to_owned())
+    }
+
+    /// 读取本机当前网络环境快照（供会话顶栏链路诊断折叠区合成零等待基线）。
+    fn local_net_env_snapshot(&self) -> PeerNetEnvSnapshot {
+        PeerNetEnvSnapshot::default()
+    }
+
+    /// 返回当前会话关联的自建服务器与中继地址列表，供生成精确的 `DIRECT` + `fake-ip-filter` 代理规则。
+    fn diagnostic_direct_endpoints(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// 在当前远控会话上执行 1.5s 无感双向突发链路诊断并返回 `LinkDiagReport`（在后台线程调用）。
+    fn run_link_diagnostics(&self) -> Result<LinkDiagReport, String> {
+        Err("当前会话通道尚未接入无感链路诊断探针".to_owned())
+    }
+
+    /// 在向远端透传 `Ctrl+V` / `Cmd+V` 前执行 `<= 80ms` 微超时本地剪贴板抢同步（序列号未变时 0ms 立即返回）。
+    fn pre_paste_clipboard_sync(&self) {}
+
+    /// 当前会话是否持有被控端通过 `RemoteFilesOffered` 通告的可按需拉取远端文件。
+    fn has_offered_remote_files(&self) -> bool {
+        false
+    }
+
+    /// 当用户在持有远端供给文件时拖拽至会话窗口边缘，启动宿主机原生虚拟文件流式 Drag-Out。
+    fn begin_edge_file_drag_out(&self) -> Result<(), String> {
+        Ok(())
     }
 }

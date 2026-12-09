@@ -4,18 +4,18 @@
 //!
 //! @author kongweiguang
 
-use std::{sync::Arc, time::Duration};
+#[path = "actions_launch.rs"]
+mod launch;
+
+use std::time::Duration;
 
 use gpui_kit::Context;
-use nndesk_domain::{AccessMode, Device, DeviceId, StreamProfile};
+use nndesk_domain::{Device, DeviceId};
 
 pub use super::actions_settings::relay_policy_matches_url;
-use crate::{
-    bridge::SessionLaunchRequest,
-    console::{
-        ConsoleNav, ConsoleNotice, MainConsoleView, NoticeKind,
-        controlled_view::reconcile_controlled_nav_transition, modals::ConsoleModal,
-    },
+use crate::console::{
+    ConsoleNav, ConsoleNotice, MainConsoleView, NoticeKind,
+    controlled_view::reconcile_controlled_nav_transition, modals::ConsoleModal,
 };
 
 impl MainConsoleView {
@@ -386,166 +386,6 @@ impl MainConsoleView {
             Ok(()) => self.show_notice(NoticeKind::Success, success_message, cx),
             Err(err) => self.show_notice(NoticeKind::Error, format!("复制失败：{err}"), cx),
         }
-    }
-
-    /// 按设备与指定模式/画质发起远程桌面连接。
-    pub(crate) fn launch_device_session(
-        &mut self,
-        device_id: DeviceId,
-        access_mode: AccessMode,
-        profile: StreamProfile,
-        preferred_display_id: Option<u16>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(device) = self
-            .devices
-            .iter()
-            .find(|item| item.id == device_id)
-            .cloned()
-        else {
-            self.show_notice(NoticeKind::Error, "未找到目标设备", cx);
-            return;
-        };
-        let req = SessionLaunchRequest {
-            device_id: Some(device.id),
-            target_input: device.endpoint_id.as_str().to_owned(),
-            credential: None,
-            access_mode,
-            profile,
-            preferred_display_id,
-        };
-        match self.bridge.open_session(req) {
-            Ok(()) => {
-                let mode_text = match access_mode {
-                    AccessMode::FullControl => "远控会话",
-                    AccessMode::ViewOnly => "观看模式会话",
-                };
-                self.show_notice(
-                    NoticeKind::Success,
-                    format!("正在打开 {} 的{}", device.name, mode_text),
-                    cx,
-                );
-            }
-            Err(err) => self.show_notice(NoticeKind::Error, err, cx),
-        }
-    }
-
-    /// 在后台线程拉起指定设备的独立原生远程终端窗口（未建链时自动按需建立轻量 Plane 0+3 会话，绝不阻塞 UI）。
-    pub(crate) fn open_terminal_for(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        if self.terminal_opening_for.is_some() {
-            return;
-        }
-        self.device_menu_open = false;
-        self.more_actions_open = false;
-        self.terminal_opening_for = Some(device_id);
-        let target_name = self
-            .devices
-            .iter()
-            .find(|d| d.id == device_id)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| "远端设备".to_owned());
-        self.show_notice(
-            NoticeKind::Info,
-            format!("正在连接 {target_name} 的远程持久化终端…"),
-            cx,
-        );
-
-        let bridge = Arc::clone(&self.bridge);
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { bridge.open_terminal(device_id) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.terminal_opening_for = None;
-                match result {
-                    Ok(()) => view.show_notice(
-                        NoticeKind::Success,
-                        format!("已打开 {target_name} 的远程终端窗口"),
-                        cx,
-                    ),
-                    Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// 优先异步拉起独立双栏文件传输窗口；仅当桥接层尚未接入独立窗口时回退到右侧文件传输抽屉。
-    pub(crate) fn open_file_transfer_for(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        self.device_menu_open = false;
-        self.more_actions_open = false;
-        let bridge = Arc::clone(&self.bridge);
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { bridge.open_file_transfer_window(device_id) })
-                .await;
-            let _ = this.update(cx, |view, cx| match result {
-                Ok(()) => cx.notify(),
-                Err(err) if err.contains("尚未接入独立文件传输窗口") => {
-                    view.open_file_drawer(device_id, cx);
-                }
-                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-            });
-        })
-        .detach();
-    }
-
-    /// 打开指定设备对应的右侧文件传输抽屉并启动进度刷新轮询。
-    pub(crate) fn open_file_drawer(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        self.open_file_drawer_for(Some(device_id), cx);
-    }
-
-    /// 供组合根或控制台内打开文件传输抽屉，可选指定目标设备并在打开期间刷新流式进度。
-    pub fn open_file_drawer_for(&mut self, device_id: Option<DeviceId>, cx: &mut Context<Self>) {
-        let resolved = device_id
-            .or_else(|| self.selected_device().map(|device| device.id))
-            .or_else(|| self.devices.first().map(|device| device.id));
-        self.port_forward_drawer_open = false;
-        self.device_menu_open = false;
-        self.more_actions_open = false;
-        self.confirming_cancel_transfer = None;
-        self.file_drawer_device_id = resolved;
-        let was_open = self.file_drawer_open;
-        self.file_drawer_open = true;
-        self.pending_root_focus = true;
-        self.transfers = self.bridge.transfers();
-        if !was_open {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(450))
-                        .await;
-                    let keep_polling = this
-                        .update(cx, |view, cx| {
-                            if !view.file_drawer_open {
-                                return false;
-                            }
-                            let next = view.bridge.transfers();
-                            if next != view.transfers {
-                                view.transfers = next;
-                                cx.notify();
-                            }
-                            true
-                        })
-                        .unwrap_or(false);
-                    if !keep_polling {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
-        cx.notify();
-    }
-
-    /// 关闭文件传输抽屉并将键盘焦点安全交还控制台根节点。
-    pub(crate) fn close_file_drawer(&mut self, cx: &mut Context<Self>) {
-        self.file_drawer_open = false;
-        self.confirming_cancel_transfer = None;
-        self.pending_root_focus = true;
-        cx.notify();
     }
 }
 

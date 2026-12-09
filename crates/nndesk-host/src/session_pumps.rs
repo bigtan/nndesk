@@ -7,8 +7,11 @@ mod media;
 #[path = "session_pumps_subordinate.rs"]
 pub(crate) mod subordinate;
 
+pub use media::{build_negotiated_abr_controller, build_negotiated_stream_profile};
 use media::{spawn_abr_task, spawn_audio_tx_task};
-pub(crate) use media::{spawn_runner_bridges, start_host_media_runner};
+pub(crate) use media::{
+    spawn_runner_bridges, start_host_media_runner, start_host_media_runner_with_meta,
+};
 pub(crate) use subordinate::{SubscribeDisplayRequest, SyncSubordinatesRequest};
 
 use std::{
@@ -22,7 +25,7 @@ use std::{
 
 use nndesk_application::{
     AppError, AudioEndpointPort, ControlMessage, FileTransferService, HostSessionOrchestrator,
-    HostSessionRecord, ShutdownDeadline, StreamNegotiation,
+    HostSessionRecord, ShutdownDeadline,
     ports::{
         media::{AudioPlayer, DisplayInfo, EncoderConfig, InputInjector, ScreenCapturer},
         system::HostPowerControlPort,
@@ -39,12 +42,19 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use subordinate::{NoopInputInjector, SubordinateDisplayMap, spawn_datagram_rx_task};
+use subordinate::{
+    DatagramRxArgs, NoopInputInjector, SubordinateDisplayMap, spawn_datagram_rx_task,
+};
 
 use crate::{
     bulk_handler::{BulkRxDeps, spawn_bulk_rx_task},
+    host_ext_handlers::WebRtcSessionSlot,
+    host_net_diag::{
+        build_host_peer_capabilities_ext, default_platform_capture_backend_label,
+        warm_local_net_env_async,
+    },
     session_control::{
-        ControlRxArgs, SessionControlState, enforce_software_codec_clamp,
+        ClipboardTxArgs, ControlRxArgs, SessionControlState, enforce_software_codec_clamp,
         restore_system_control_bounded, spawn_clipboard_tx_task, spawn_control_rx_task,
     },
     terminal_ipc::RemoteTerminalBackend,
@@ -84,6 +94,7 @@ pub struct SessionPumpDeps {
 pub struct RunningHostSession {
     session_id: SessionId,
     peer: Arc<IrohPeerTransport>,
+    webrtc_slot: WebRtcSessionSlot,
     granted_mode: AccessMode,
     cancel: CancellationToken,
     media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
@@ -118,6 +129,7 @@ impl RunningHostSession {
 
     pub async fn shutdown(self, deadline: ShutdownDeadline) {
         self.cancel.cancel();
+        self.webrtc_slot.shutdown();
         let voice_wait = deadline.remaining().min(Duration::from_secs(2));
         let _voice_guard = if voice_wait.is_zero() {
             None
@@ -179,39 +191,6 @@ impl RunningHostSession {
     }
 }
 
-/// 根据宿主机基础 `StreamProfile` 与真实协商出的 `StreamNegotiation` 合成会话初始有效配置。
-pub fn build_negotiated_stream_profile(
-    base: &StreamProfile,
-    negotiated: &StreamNegotiation,
-) -> StreamProfile {
-    let mut profile = base.clone();
-    profile.preferred_codec = negotiated.selected_codec;
-    profile.chroma = negotiated.chroma;
-    profile.color_depth = negotiated.color_depth;
-    profile.target_fps = negotiated.target_fps.clamp(1, 240);
-    profile.audio_enabled = negotiated.audio_enabled;
-    let init_kbps = negotiated.initial_bitrate_kbps.max(256);
-    profile.min_bitrate_kbps = base.min_bitrate_kbps.min(init_kbps).max(256);
-    profile.max_bitrate_kbps = base
-        .max_bitrate_kbps
-        .max(init_kbps)
-        .max(profile.min_bitrate_kbps);
-    profile
-}
-
-/// 使用协商后的真实 `StreamProfile` 与初始码率构造 `AbrController`。
-pub fn build_negotiated_abr_controller(
-    base: &StreamProfile,
-    negotiated: &StreamNegotiation,
-) -> AbrController {
-    let negotiated_profile = build_negotiated_stream_profile(base, negotiated);
-    let mut cfg = AbrConfig::from_profile(&negotiated_profile);
-    cfg.initial_bitrate_kbps = negotiated
-        .initial_bitrate_kbps
-        .clamp(cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
-    AbrController::new(cfg)
-}
-
 /// 为通过鉴权的单条入站连接拉起受管任务（自动识别 `supported_codecs.is_empty()` 免视频轻量会话）。
 pub async fn spawn_session_pumps(
     deps: &SessionPumpDeps,
@@ -220,6 +199,7 @@ pub async fn spawn_session_pumps(
     peer: Arc<IrohPeerTransport>,
 ) -> Result<RunningHostSession, AppError> {
     let session_cancel = parent_cancel.child_token();
+    warm_local_net_env_async(&tokio::runtime::Handle::current());
     let video_free = record.peer_capabilities.supported_codecs.is_empty();
     if !video_free && !deps.prefer_hardware_encoder {
         let _ = deps
@@ -268,15 +248,19 @@ pub async fn spawn_session_pumps(
 
     let (cursor_tx, mut cursor_rx) = mpsc::channel(16);
     let initial_bridge_cancel = session_cancel.child_token();
-    let subordinate_runners = SubordinateDisplayMap::new();
+    let (webrtc_slot, webrtc_ctrl_rx, webrtc_dgram_rx) = WebRtcSessionSlot::new();
+    let mut subordinate_runners = SubordinateDisplayMap::new();
+    subordinate_runners.attach_webrtc_bridge_slot(webrtc_slot.bridge_arc());
     let mut tasks = Vec::new();
 
-    let (media_runner, injector) = if video_free {
+    let (media_runner, injector, initial_hw_encode, capture_backend) = if video_free {
         (
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(
                 Box::new(NoopInputInjector) as Box<dyn InputInjector>
             )),
+            deps.prefer_hardware_encoder,
+            default_platform_capture_backend_label(),
         )
     } else {
         let pool = FrameBufferPool::new(4, nndesk_media::DEFAULT_FRAME_POOL_MAX_BYTES);
@@ -288,7 +272,7 @@ pub async fn spawn_session_pumps(
             cursor_queue_depth: 16,
             ..HostMediaConfig::default()
         };
-        let runner = start_host_media_runner(
+        let started = start_host_media_runner_with_meta(
             deps,
             record.negotiated.selected_codec,
             enc_cfg.clone(),
@@ -297,9 +281,9 @@ pub async fn spawn_session_pumps(
             &record.peer_capabilities,
         )
         .await?;
-        runner.request_idr();
+        started.runner.request_idr();
         let (video_bridge, cursor_bridge) = spawn_runner_bridges(
-            &runner,
+            &started.runner,
             Arc::clone(&peer),
             subordinate_runners.clone(),
             cursor_tx.clone(),
@@ -308,21 +292,39 @@ pub async fn spawn_session_pumps(
         tasks.push(video_bridge);
         tasks.push(cursor_bridge);
         let inj = Arc::new(Mutex::new((deps.injector_factory)(deps.displays.clone())?));
-        (Arc::new(Mutex::new(Some(runner))), inj)
+        (
+            Arc::new(Mutex::new(Some(started.runner))),
+            inj,
+            started.hw_encode,
+            started.capture_backend,
+        )
     };
+
+    let active_hw_encode = Arc::new(AtomicBool::new(initial_hw_encode));
+    // 仅在完整音视频远控会话（`!video_free`）握手完成后主动下推 `PeerCapabilitiesExt`；
+    // 免视频轻量工具连接（`video_free`）不启动画面采集/编码且兼容单发 RPC 交互，改由对端显式发送扩展能力帧时按需回包。
+    if !video_free {
+        let _ = peer
+            .send_control(&build_host_peer_capabilities_ext(
+                initial_hw_encode,
+                capture_backend,
+            ))
+            .await;
+    }
 
     if !video_free {
         let primary_idr = Arc::clone(&media_runner);
         let sub_idr = subordinate_runners.clone();
-        peer.set_on_idr_needed(Arc::new(move || {
-            if let Some(runner) = primary_idr
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
+        peer.set_on_display_idr_needed(Arc::new(move |display_id| {
+            let hit_sub = sub_idr.request_idr_for(display_id);
+            if !hit_sub
+                && let Some(runner) = primary_idr
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
             {
                 runner.request_idr();
             }
-            sub_idr.request_idr_all();
         }));
     }
 
@@ -371,6 +373,8 @@ pub async fn spawn_session_pumps(
     tasks.push(spawn_control_rx_task(ControlRxArgs {
         deps: deps.clone(),
         peer: Arc::clone(&peer),
+        webrtc_slot: webrtc_slot.clone(),
+        webrtc_ctrl_rx,
         orchestrator: Arc::clone(&deps.orchestrator),
         clipboard: deps.clipboard.clone(),
         clipboard_sync_enabled: Arc::clone(&clipboard_sync_enabled),
@@ -393,6 +397,8 @@ pub async fn spawn_session_pumps(
         abr: Arc::clone(&abr),
         active_enc_cfg: Arc::clone(&active_enc_cfg),
         active_codec,
+        active_hw_encode: Arc::clone(&active_hw_encode),
+        capture_backend,
         peer_capabilities: record.peer_capabilities,
         session_id: record.session_id,
         granted_mode: record.granted_mode,
@@ -404,25 +410,31 @@ pub async fn spawn_session_pumps(
         && record.granted_mode == AccessMode::FullControl
         && let Some(clip) = &deps.clipboard
     {
-        tasks.push(spawn_clipboard_tx_task(
-            Arc::clone(&peer),
-            Arc::clone(clip),
-            Arc::clone(&clipboard_sync_enabled),
-            session_cancel.clone(),
-        ));
+        tasks.push(spawn_clipboard_tx_task(ClipboardTxArgs {
+            peer: Arc::clone(&peer),
+            webrtc_slot: webrtc_slot.clone(),
+            orchestrator: Arc::clone(&deps.orchestrator),
+            session_id: record.session_id,
+            allow_file_transfer: deps.allow_file_transfer,
+            clipboard: Arc::clone(clip),
+            clipboard_sync_enabled: Arc::clone(&clipboard_sync_enabled),
+            cancel: session_cancel.clone(),
+        }));
     }
 
-    tasks.push(spawn_datagram_rx_task(
-        Arc::clone(&peer),
-        Arc::clone(&injector),
-        Arc::clone(&media_runner),
-        Arc::clone(&mic_passthrough_enabled),
-        Arc::clone(&voice_intercom_enabled),
-        Arc::clone(&mic_player),
-        Arc::clone(&input_uipi_blocked),
-        record.granted_mode,
-        session_cancel.clone(),
-    ));
+    tasks.push(spawn_datagram_rx_task(DatagramRxArgs {
+        peer: Arc::clone(&peer),
+        webrtc_slot: webrtc_slot.clone(),
+        webrtc_dgram_rx,
+        injector: Arc::clone(&injector),
+        media_runner: Arc::clone(&media_runner),
+        mic_passthrough_enabled: Arc::clone(&mic_passthrough_enabled),
+        voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
+        mic_player: Arc::clone(&mic_player),
+        input_uipi_blocked: Arc::clone(&input_uipi_blocked),
+        granted_mode: record.granted_mode,
+        cancel: session_cancel.clone(),
+    }));
 
     tasks.push(spawn_bulk_rx_task(BulkRxDeps {
         peer: Arc::clone(&peer),
@@ -446,6 +458,7 @@ pub async fn spawn_session_pumps(
         if deps.enable_audio_capture {
             tasks.push(spawn_audio_tx_task(
                 Arc::clone(&peer),
+                webrtc_slot.clone(),
                 audio_enabled,
                 selected_output_device,
                 audio_notify,
@@ -457,6 +470,7 @@ pub async fn spawn_session_pumps(
     Ok(RunningHostSession {
         session_id: record.session_id,
         peer,
+        webrtc_slot,
         granted_mode: record.granted_mode,
         cancel: session_cancel,
         media_runner,

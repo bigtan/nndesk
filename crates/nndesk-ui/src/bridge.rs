@@ -11,7 +11,7 @@ pub use nndesk_application::{
     UpdatePhase, UpdateStatusSnapshot,
 };
 use nndesk_application::{
-    RemotePowerAction,
+    LinkDiagReport, PeerNetEnvSnapshot, RemotePowerAction,
     ports::{
         storage::AppSettings,
         system::{PermissionStatus, PlatformPermissionState},
@@ -151,12 +151,10 @@ pub trait UiAppBridge: Send + Sync {
     /// 取消进行中的文件传输任务。
     fn cancel_transfer(&self, transfer_id: TransferId) -> Result<(), String>;
 
-    /// 暂停进行中的文件传输任务。
+    /// 暂停/恢复进行中的文件传输任务。
     fn pause_transfer(&self, _transfer_id: TransferId) -> Result<(), String> {
         Err("当前传输通道暂不支持中途暂停，可先取消后重试".to_owned())
     }
-
-    /// 恢复已暂停的文件传输任务。
     fn resume_transfer(&self, _transfer_id: TransferId) -> Result<(), String> {
         Err("当前传输通道暂不支持恢复暂停任务".to_owned())
     }
@@ -267,18 +265,7 @@ pub trait UiAppBridge: Send + Sync {
 
     /// 从偏好端口出发推荐一个当前未冲突的非特权本地监听端口。
     fn recommend_available_local_port(&self, preferred: u16) -> u16 {
-        let base = if preferred < 1024 {
-            preferred.saturating_add(10_000)
-        } else {
-            preferred
-        };
-        for offset in 0..=200u16 {
-            let candidate = base.saturating_add(offset);
-            if candidate >= 1024 && self.is_local_port_available(candidate) {
-                return candidate;
-            }
-        }
-        18080
+        types::recommend_nonprivileged_port(preferred, |port| self.is_local_port_available(port))
     }
 
     /// 新增并立即激活一条本地到远端的 TCP 端口映射规则。
@@ -499,24 +486,34 @@ pub trait UiAppBridge: Send + Sync {
         Err("当前尚未接入远端文件下载服务".to_owned())
     }
 
-    /// 批量暂停全部进行中的传输任务。
+    /// 批量暂停/恢复/取消/清理传输任务。
     fn pause_all_transfers(&self) -> Result<(), String> {
         Ok(())
     }
-
-    /// 批量恢复全部已暂停的传输任务。
     fn resume_all_transfers(&self) -> Result<(), String> {
         Ok(())
     }
-
-    /// 批量取消全部未完结传输任务。
     fn cancel_all_transfers(&self) -> Result<(), String> {
         Ok(())
     }
-
-    /// 清除已完成/已取消/已失败的历史传输记录。
     fn clear_finished_transfers(&self) -> Result<(), String> {
         Ok(())
+    }
+
+    /// 读取本机网络环境快速快照（NAT 类型、公网 IPv6、TUN 虚拟网卡与系统代理状态）。
+    fn local_net_env_snapshot(&self) -> PeerNetEnvSnapshot {
+        PeerNetEnvSnapshot::default()
+    }
+
+    /// 执行一次无感链路诊断（若有活跃远控会话则联合探测双端吞吐与 NAT，否则探测本机 STUN/IPv6/TUN 环境）。
+    fn run_link_diagnostics(&self) -> Result<(LinkDiagReport, bool), String> {
+        Ok((
+            LinkDiagReport {
+                local_env: self.local_net_env_snapshot(),
+                ..LinkDiagReport::default()
+            },
+            false,
+        ))
     }
 
     /// 读取本机 Windows 后台系统服务运行态快照（0ms 纯内存读取；非 Windows 返回 `supported = false`）。

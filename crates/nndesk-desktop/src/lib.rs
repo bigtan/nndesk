@@ -11,10 +11,13 @@ pub mod file_browser_client;
 pub mod host_bulk;
 pub mod host_control;
 pub mod host_control_os;
+pub mod host_ext_handlers;
 pub mod host_file_transfer_io;
 pub mod host_fs_browser;
+pub mod host_net_diag;
 pub mod host_pumps;
 pub mod host_service;
+pub mod link_diagnostics_bridge;
 #[cfg(target_os = "macos")]
 mod mac_window_ops;
 pub mod port_forward_runtime;
@@ -29,10 +32,14 @@ pub mod transfer_manager;
 pub mod tray;
 pub mod ui_bridge;
 pub mod update_manager;
+pub mod viewer_force_relay;
 pub mod viewer_pumps;
 pub mod viewer_session;
+pub mod viewer_virtual_files;
+pub mod viewer_wire_seq;
 pub mod win_cursor_lock;
 pub mod win_key_hook;
+pub mod win_taskbar_identity;
 pub mod win_window_ops;
 pub mod windowing;
 

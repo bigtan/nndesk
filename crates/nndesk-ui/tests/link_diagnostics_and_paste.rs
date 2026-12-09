@@ -1,0 +1,210 @@
+//! `PeerCapabilitiesExt` 权威软硬编/采集标签、「白话链路诊断」面板模型及 `Ctrl+V`/边缘 Drag-Out 判定回归测试。
+//!
+//! @author kongweiguang
+
+use gpui_kit::{Keystroke, Modifiers};
+use nndesk_application::{
+    DiagHealthLevel, LinkDiagReport, LinkPathMode, MacKeyMapping, NatTopologyKind,
+    PeerNetEnvSnapshot,
+};
+use nndesk_domain::{DeviceOs, TelemetrySnapshot, TransportPathKind, VideoCodecKind};
+use nndesk_ui::{
+    link_diagnostics_panel::{
+        LinkDiagPanelModel, LinkDiagViewState, build_ai_prompt_clipboard_text,
+        build_proxy_rules_clipboard_text, synthesize_passive_link_report,
+    },
+    session::{
+        NetworkPopoverInput, NetworkPopoverModel,
+        paste_and_drag_out::{
+            EdgeDragOutCheck, is_remote_paste_keystroke, should_trigger_edge_drag_out,
+        },
+    },
+};
+
+#[test]
+fn peer_capabilities_ext_authoritatively_drives_hw_encode_and_capture_backend_without_chinese_guessing()
+ {
+    // 即使 HEVC 且无中文降级说明，若被控端通过 PeerCapabilitiesExt 权威上报 `host_hw_encode = Some(false)`
+    // 与 `capture_backend = Some("WGC")`，UI 必须如实展示 `软编 / 硬解` 与 `WGC`，消除猜测盲区。
+    let snap = TelemetrySnapshot {
+        path_kind: TransportPathKind::DirectLan,
+        rtt_ms: 2,
+        codec: Some(VideoCodecKind::Hevc),
+        hw_accelerated: true,
+        host_hw_encode: Some(false),
+        capture_backend: Some("WGC".to_owned()),
+        ..TelemetrySnapshot::default()
+    };
+    let model = NetworkPopoverModel::build(NetworkPopoverInput {
+        telemetry: &snap,
+        negotiated: None,
+        effective_res: (2560, 1440),
+        remote_os: Some(DeviceOs::Windows),
+        hardware_codec_enabled: true,
+        local_os: DeviceOs::Windows,
+        local_arch: "x86_64",
+        client_version: "0.1.10",
+    });
+    assert_eq!(model.codec_accel_label, "软编 / 硬解");
+    assert_eq!(model.capture_method_label, "WGC");
+
+    // 反向校验：H.264 即使本地关闭开关，只要对端权威上报 `Some(true)` + `"PipeWire"`，即显示 `硬编 / 软解` 与 `PipeWire`。
+    let hw_snap = TelemetrySnapshot {
+        path_kind: TransportPathKind::DirectWan,
+        rtt_ms: 15,
+        codec: Some(VideoCodecKind::H264),
+        hw_accelerated: false,
+        host_hw_encode: Some(true),
+        capture_backend: Some("PipeWire".to_owned()),
+        ..TelemetrySnapshot::default()
+    };
+    let hw_model = NetworkPopoverModel::build(NetworkPopoverInput {
+        telemetry: &hw_snap,
+        negotiated: None,
+        effective_res: (1920, 1080),
+        remote_os: Some(DeviceOs::Linux),
+        hardware_codec_enabled: false,
+        local_os: DeviceOs::Windows,
+        local_arch: "x86_64",
+        client_version: "0.1.10",
+    });
+    assert_eq!(hw_model.codec_accel_label, "硬编 / 软解");
+    assert_eq!(hw_model.capture_method_label, "PipeWire");
+}
+
+#[test]
+fn link_diag_panel_preserves_stable_rows_during_loading_and_rejects_stale_generations() {
+    let mut state = LinkDiagViewState::default();
+    let gen1 = state.begin_probe().expect("首次触发应返回有效代次");
+    assert!(state.running);
+    assert_eq!(state.begin_probe(), None, "单飞期间重入必须被拦截");
+
+    let base_report = synthesize_passive_link_report(
+        Some(&TelemetrySnapshot {
+            path_kind: TransportPathKind::Relay,
+            rtt_ms: 48,
+            jitter_ms: 5,
+            bitrate_kbps: 12_400,
+            tx_bitrate_kbps: 800,
+            ..TelemetrySnapshot::default()
+        }),
+        PeerNetEnvSnapshot {
+            nat_kind: NatTopologyKind::Cone,
+            has_global_ipv6: false,
+            tun_interface: Some("Mihomo".to_owned()),
+            proxy_detected: true,
+            ..PeerNetEnvSnapshot::default()
+        },
+    );
+    let loading_model = LinkDiagPanelModel::build(&base_report, true, state.running, None);
+    assert_eq!(loading_model.probe_button_label, "诊断中…");
+    assert!(loading_model.probe_button_disabled);
+    assert_eq!(loading_model.level, DiagHealthLevel::Warning);
+    assert!(loading_model.headline.contains("TUN"));
+    assert!(loading_model.local_env_line.contains("Mihomo"));
+
+    // 会话重置递增代次后，旧代次迟到回包必须被拒绝。
+    state.reset_report();
+    assert!(!state.finish_probe(gen1, Ok(base_report.clone())));
+    assert!(state.last_report.is_none());
+
+    let gen2 = state.begin_probe().expect("重置后可重新发起探测");
+    assert!(state.finish_probe(gen2, Ok(base_report.clone())));
+    assert!(!state.running);
+    let ready_model = LinkDiagPanelModel::build(&base_report, true, state.running, None);
+    assert_eq!(ready_model.probe_button_label, "无感诊断");
+    assert!(!ready_model.probe_button_disabled);
+}
+
+#[test]
+fn proxy_rules_and_ai_prompt_include_custom_endpoints_and_process_names() {
+    let endpoints = vec![
+        "https://desk.example.com:8787".to_owned(),
+        "203.0.113.10:3340".to_owned(),
+    ];
+    let rules = build_proxy_rules_clipboard_text(&endpoints);
+    assert!(rules.contains("PROCESS-NAME,nndesk-desktop.exe,DIRECT"));
+    assert!(rules.contains("DOMAIN,desk.example.com,DIRECT"));
+    assert!(rules.contains("IP-CIDR,203.0.113.10/32,DIRECT"));
+    assert!(rules.contains("fake-ip-filter:"));
+
+    let report = LinkDiagReport {
+        path_mode: LinkPathMode::Relay,
+        rtt_avg_ms: 52,
+        local_env: PeerNetEnvSnapshot {
+            nat_kind: NatTopologyKind::Cone,
+            tun_interface: Some("Clash".to_owned()),
+            ..PeerNetEnvSnapshot::default()
+        },
+        ..LinkDiagReport::default()
+    };
+    let prompt = build_ai_prompt_clipboard_text(&report, &endpoints, "Windows 64-bit");
+    assert!(prompt.contains("Clash"));
+    assert!(prompt.contains("desk.example.com"));
+    assert!(prompt.contains("nndesk-bak"));
+}
+
+#[test]
+fn remote_paste_keystroke_and_edge_drag_out_respect_platform_mappings_and_thresholds() {
+    let ctrl_v = Keystroke {
+        modifiers: Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+        key: "v".to_owned(),
+        key_char: None,
+    };
+    let cmd_v = Keystroke {
+        modifiers: Modifiers {
+            platform: true,
+            ..Modifiers::default()
+        },
+        key: "v".to_owned(),
+        key_char: None,
+    };
+    assert!(is_remote_paste_keystroke(
+        &ctrl_v,
+        Some(DeviceOs::Windows),
+        DeviceOs::Windows,
+        MacKeyMapping::default(),
+    ));
+    // Windows 控 macOS 且启用 Ctrl ↔ Cmd 互换时，按下本地 Ctrl+V 映射为远端 Cmd+V，必须触发抢同步！
+    assert!(is_remote_paste_keystroke(
+        &ctrl_v,
+        Some(DeviceOs::MacOs),
+        DeviceOs::Windows,
+        MacKeyMapping::ctrl_command_swap(),
+    ));
+    assert!(is_remote_paste_keystroke(
+        &cmd_v,
+        Some(DeviceOs::MacOs),
+        DeviceOs::MacOs,
+        MacKeyMapping::default(),
+    ));
+
+    // 边缘 Drag-Out：从画布内部拖向边缘且位移 >= 18px 才触发；边缘单击或无供给文件绝不误触发。
+    assert!(should_trigger_edge_drag_out(EdgeDragOutCheck {
+        has_offered_files: true,
+        left_button_dragging: true,
+        already_triggered_this_drag: false,
+        drag_origin: (300.0, 200.0),
+        current_pos: (4.0, 205.0),
+        canvas_size: (1280.0, 720.0),
+    }));
+    assert!(!should_trigger_edge_drag_out(EdgeDragOutCheck {
+        has_offered_files: true,
+        left_button_dragging: true,
+        already_triggered_this_drag: false,
+        drag_origin: (6.0, 200.0),
+        current_pos: (2.0, 202.0),
+        canvas_size: (1280.0, 720.0),
+    }));
+    assert!(!should_trigger_edge_drag_out(EdgeDragOutCheck {
+        has_offered_files: false,
+        left_button_dragging: true,
+        already_triggered_this_drag: false,
+        drag_origin: (300.0, 200.0),
+        current_pos: (4.0, 205.0),
+        canvas_size: (1280.0, 720.0),
+    }));
+}

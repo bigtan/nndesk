@@ -138,17 +138,17 @@ pub fn spawn_bulk_rx_task(cfg: BulkRxConfig) -> JoinHandle<()> {
     })
 }
 
-struct BulkStreamTaskCtx {
-    file_transfer: Arc<FileTransferService>,
-    download_dir: PathBuf,
-    drop_target_resolver: Option<DropTargetDirResolver>,
-    allow_file_transfer: bool,
-    terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
-    granted_mode: AccessMode,
-    cancel: CancellationToken,
+pub(crate) struct BulkStreamTaskCtx {
+    pub(crate) file_transfer: Arc<FileTransferService>,
+    pub(crate) download_dir: PathBuf,
+    pub(crate) drop_target_resolver: Option<DropTargetDirResolver>,
+    pub(crate) allow_file_transfer: bool,
+    pub(crate) terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
+    pub(crate) granted_mode: AccessMode,
+    pub(crate) cancel: CancellationToken,
 }
 
-async fn handle_bulk_stream(
+pub(crate) async fn handle_bulk_stream(
     kind: BulkChannelKind,
     stream: Box<dyn BulkStream>,
     ctx: BulkStreamTaskCtx,

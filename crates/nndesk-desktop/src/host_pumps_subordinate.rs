@@ -9,7 +9,8 @@
 mod aux;
 
 pub(super) use aux::{
-    spawn_abr_loop_task, spawn_audio_tx_task, spawn_clipboard_tx_task, spawn_datagram_rx_task,
+    ClipboardTxArgs, DatagramRxArgs, spawn_abr_loop_task, spawn_audio_tx_task,
+    spawn_clipboard_tx_task, spawn_datagram_rx_task, spawn_primary_video_and_cursor_bridges,
 };
 
 use std::{
@@ -75,6 +76,7 @@ struct SubordinateEntry {
 pub(crate) struct SubordinateDisplayMap {
     inner: Arc<Mutex<HashMap<u16, SubordinateEntry>>>,
     wire_seq: Arc<Mutex<u64>>,
+    webrtc_bridge: Arc<Mutex<Option<nndesk_transport::WebRtcHostBridge>>>,
 }
 
 impl Default for SubordinateDisplayMap {
@@ -82,6 +84,7 @@ impl Default for SubordinateDisplayMap {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
             wire_seq: Arc::new(Mutex::new(1)),
+            webrtc_bridge: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -112,20 +115,44 @@ impl SubordinateDisplayMap {
         Self::default()
     }
 
-    /// 为主屏与全部拆出副屏统一分配严格单调递增的连接级 `frame_seq` 并零拷贝同步入队，
-    /// 彻底消除中间 `mpsc(4)` 隐藏排队延迟、二次异步任务调度与载荷拷贝。
+    /// 绑定当前会话的可选 `WebRtcHostBridge` 共享句柄槽，使主屏与所有从属副屏视频自动升级至 P2P `nndesk-media`。
+    pub(crate) fn attach_webrtc_bridge_slot(
+        &mut self,
+        slot: Arc<Mutex<Option<nndesk_transport::WebRtcHostBridge>>>,
+    ) {
+        self.webrtc_bridge = slot;
+    }
+
+    /// 为主屏与全部拆出副屏统一分配严格单调递增的连接级 `frame_seq` 并零拷贝同步入队：
+    /// 若浏览器会话正处于 WebRTC `1.8s` 首帧憋帧期则暂缓中继写入；若 `nndesk-media` 已就绪则 0 中继流量直发 P2P。
     pub(crate) fn send_sequenced_video_frame_owned(
         &self,
         peer: &IrohPeerTransport,
         mut header: nndesk_protocol::VideoFrameHeader,
         payload: Vec<u8>,
     ) -> Result<(), AppError> {
+        let maybe_bridge = self
+            .webrtc_bridge
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(ref bridge) = maybe_bridge
+            && bridge.should_hold_relay_video()
+        {
+            return Ok(());
+        }
         let mut next_seq = self
             .wire_seq
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         header.frame_seq = *next_seq;
         *next_seq = next_seq.saturating_add(1);
+        drop(next_seq);
+        if let Some(bridge) = maybe_bridge
+            && bridge.try_send_video_frame(&header, &payload)?
+        {
+            return Ok(());
+        }
         let is_keepalive = (header.flags & nndesk_protocol::FrameFlags::STILL_KEEPALIVE) != 0;
         peer.try_enqueue_video_frame_owned(header, payload, is_keepalive)
     }

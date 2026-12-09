@@ -34,10 +34,12 @@ use crate::{
 mod ack_tracker;
 mod actions;
 mod actions_controls;
+mod actions_diagnostics;
 mod actions_display;
 mod actions_input;
 mod actions_security;
 pub mod capabilities;
+pub mod capture_policy;
 pub mod control_center;
 mod control_center_display;
 pub mod control_center_quality;
@@ -50,6 +52,7 @@ pub mod input_bridge;
 mod lifecycle;
 pub mod network_popover;
 mod overlays;
+pub mod paste_and_drag_out;
 mod port_forward_modal;
 mod render;
 pub mod security_popover;
@@ -83,7 +86,7 @@ pub use network_popover::{
     MetricSeverity, NetworkPopoverInput, NetworkPopoverModel, SignalQualitySummary,
     SignalQualityTone, evaluate_signal_quality, format_bandwidth_label,
     format_capture_method_label, format_codec_accel_label, format_codec_mode_label,
-    format_encrypted_channel_label, format_local_os_label_for,
+    format_encrypted_channel_label, format_local_os_label_for, resolve_capture_method_label,
 };
 pub use overlays::{
     UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY, WAITING_FIRST_FRAME_COPY,
@@ -204,6 +207,9 @@ pub struct RemoteSessionView {
     pub(crate) uac_secure_desktop_warning: bool,
     pub(crate) uac_warning_dismissed: bool,
     pub(crate) uipi_elevation: InputElevationRequestTracker,
+    pub(crate) link_diag: crate::link_diagnostics_panel::LinkDiagViewState,
+    pub(crate) left_drag_origin: Option<(f32, f32)>,
+    pub(crate) edge_drag_out_triggered: bool,
     pub(crate) reconnect_in_flight: bool,
     pub(crate) banner_note: Option<(u64, BannerTone, String)>,
     pub(crate) last_negotiation_reasons: Vec<String>,
@@ -451,6 +457,9 @@ impl RemoteSessionView {
             uac_secure_desktop_warning: false,
             uac_warning_dismissed: false,
             uipi_elevation: InputElevationRequestTracker::default(),
+            link_diag: crate::link_diagnostics_panel::LinkDiagViewState::default(),
+            left_drag_origin: None,
+            edge_drag_out_triggered: false,
             reconnect_in_flight: false,
             banner_note: None,
             last_negotiation_reasons: Vec::new(),

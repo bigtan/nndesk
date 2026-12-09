@@ -3,87 +3,29 @@
 //! @author kongweiguang
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
-use nndesk_application::{AppError, ControlMessage, ShutdownDeadline, ViewerSessionSnapshot};
-use nndesk_domain::{ChromaSubsampling, ColorDepth, TransportPathKind, VideoCodecKind};
-use nndesk_media::ViewerMediaRunner;
-use tokio::task::JoinHandle;
+use nndesk_application::{
+    AppError, ControlMessage, PeerCapabilitiesExtInfo, ShutdownDeadline, ViewerSessionSnapshot,
+};
+use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
+use nndesk_protocol::{FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_REMOTE_FILE_OFFER};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::LiveViewerSession;
-use crate::viewer_pumps::start_viewer_pipelines;
+use crate::{
+    viewer_force_relay::apply_force_relay_to_target, viewer_pumps::start_viewer_pipelines,
+};
 
-/// 主控端活跃会话内部运行任务与主/副屏解码线程集合。
-pub struct ActiveViewerPipelines {
-    pub(crate) cancel: CancellationToken,
-    pub(crate) decoder_runner: Arc<Mutex<Option<ViewerMediaRunner>>>,
-    pub(crate) secondary_decoders: Arc<Mutex<HashMap<u16, ViewerMediaRunner>>>,
-    pub(crate) tasks: Vec<JoinHandle<()>>,
-}
-
-impl ActiveViewerPipelines {
-    /// 单独停止并回收指定拆出副屏的从属解码 OS 线程。
-    pub(crate) async fn stop_secondary_decoder(&self, display_id: u16) {
-        let runner = self
-            .secondary_decoders
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&display_id);
-        if let Some(mut runner) = runner {
-            let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio::task::spawn_blocking(move || {
-                    let _ = runner.shutdown(stop_deadline);
-                }),
-            )
-            .await;
-        }
-    }
-
-    /// 按共享截止时间停止全部接收任务、主屏解码器与所有副屏解码线程。
-    pub(crate) async fn shutdown(self, deadline: ShutdownDeadline) {
-        self.cancel.cancel();
-        let mut runners: Vec<ViewerMediaRunner> = self
-            .secondary_decoders
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .drain()
-            .map(|(_, r)| r)
-            .collect();
-        if let Some(primary) = self
-            .decoder_runner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            runners.push(primary);
-        }
-        for mut runner in runners {
-            let remaining = deadline.remaining();
-            let stop_task = tokio::task::spawn_blocking(move || {
-                let _ = runner.shutdown(deadline);
-            });
-            if !remaining.is_zero() {
-                let _ = tokio::time::timeout(remaining, stop_task).await;
-            }
-        }
-        for mut handle in self.tasks {
-            let grace = deadline.remaining().min(Duration::from_millis(250));
-            if !grace.is_zero() && tokio::time::timeout(grace, &mut handle).await.is_ok() {
-                continue;
-            }
-            handle.abort();
-            let remaining = deadline.remaining();
-            if !remaining.is_zero() {
-                let _ = tokio::time::timeout(remaining, handle).await;
-            }
-        }
+/// 构造桌面主控端建链/重连握手完成后向被控端声明的扩展能力集合。
+fn viewer_capabilities_ext() -> PeerCapabilitiesExtInfo {
+    PeerCapabilitiesExtInfo {
+        feature_bits: FEAT_DIAG_PROBE | FEAT_REMOTE_FILE_OFFER | FEAT_APPS_CATALOG_V2,
+        hw_encode: false,
+        capture_backend: String::new(),
     }
 }
 
@@ -155,6 +97,10 @@ impl LiveViewerSession {
         if let Some(ref host_name) = snapshot.remote_host_name {
             self.notify_remote_host_name(snapshot.remote_os, host_name);
         }
+        let _ = self
+            .orchestrator
+            .send_peer_capabilities_ext(viewer_capabilities_ext())
+            .await;
         self.start_media_and_rx_loops(&snapshot).await?;
         self.notify_transport_ready();
         let final_snapshot = self.apply_preferred_display_if_needed(snapshot).await;
@@ -191,6 +137,10 @@ impl LiveViewerSession {
         if let Some(ref host_name) = snapshot.remote_host_name {
             self.notify_remote_host_name(snapshot.remote_os, host_name);
         }
+        let _ = self
+            .orchestrator
+            .send_peer_capabilities_ext(viewer_capabilities_ext())
+            .await;
         self.start_media_and_rx_loops(&snapshot).await?;
         self.notify_transport_ready();
         let final_snapshot = self.apply_preferred_display_if_needed(snapshot).await;
@@ -233,40 +183,10 @@ impl LiveViewerSession {
         if self.orchestrator.snapshot().active_display_id == Some(display_id) {
             return Ok(());
         }
-        self.orchestrator.unsubscribe_display(display_id).await
-    }
-
-    /// 仅针对本次会话开启或关闭强制安全中转（Relay）路径：下发 `SetForceRelay` 并在需要切换底层传输路径时平滑重连。
-    pub async fn apply_force_relay(self: &Arc<Self>, enabled: bool) -> Result<(), AppError> {
-        self.force_relay.store(enabled, Ordering::Release);
-        let _ = self.orchestrator.set_force_relay(enabled).await;
-        if let Some(transport) = self.active_transport() {
-            let current_path = transport.stats().path_kind;
-            let needs_rebind = (enabled && current_path != TransportPathKind::Relay)
-                || (!enabled && current_path == TransportPathKind::Relay);
-            if needs_rebind {
-                let has_relay_hint = self
-                    .request
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .target
-                    .relay_url
-                    .is_some();
-                if !enabled || has_relay_hint {
-                    let _ = self
-                        .reconnect_and_restart(
-                            if enabled {
-                                "切换至强制安全中转路径"
-                            } else {
-                                "恢复 P2P 直连优先路径"
-                            },
-                            ShutdownDeadline::from_timeout(Duration::from_secs(10)),
-                        )
-                        .await;
-                }
-            }
+        if let Some(iroh) = self.current_iroh_transport() {
+            iroh.release_display(display_id);
         }
-        Ok(())
+        self.orchestrator.unsubscribe_display(display_id).await
     }
 
     /// 清空旧代次残留的显示器分辨率档位缓存与未消费 `SystemControlAck` 队列。
@@ -279,6 +199,10 @@ impl LiveViewerSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        *self
+            .offered_remote_files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// 按统一绝对截止时间停止全部主/副屏解码线程、收发循环并优雅关闭底层 Iroh 传输连接；
@@ -314,6 +238,10 @@ impl LiveViewerSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        *self
+            .offered_remote_files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         self.orchestrator.disconnect(reason, deadline).await
     }
 
@@ -408,8 +336,13 @@ impl LiveViewerSession {
                 .unwrap_or_else(|p| p.into_inner())
                 .target = refreshed;
         }
-        if self.force_relay.load(Ordering::Acquire) && req.target.relay_url.is_some() {
-            req.target.direct_addrs.clear();
+        if self.force_relay.load(Ordering::Acquire) {
+            let local_relay = self.local_home_relay();
+            let resolution =
+                apply_force_relay_to_target(&mut req.target, true, local_relay.as_deref());
+            if !resolution.has_relay() {
+                warn!("强制中转已开启但目标与本机均无可用中继，本次建链保留直连地址");
+            }
         }
         if !self.prefer_hardware_decoder() && !req.capabilities.supported_codecs.is_empty() {
             req.capabilities.supported_codecs = vec![VideoCodecKind::H264];
