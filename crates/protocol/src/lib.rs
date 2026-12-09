@@ -4,24 +4,34 @@
 //!
 //! @author kongweiguang
 
+pub mod auth;
 pub mod bulk;
 pub mod control;
+pub mod control_ext;
+pub mod control_types;
 pub mod datagram;
 pub mod error;
 pub mod frame;
 pub mod hid;
 pub mod input;
+pub mod webrtc_chunk;
 
+pub use auth::compute_auth_proof_digest;
 pub use bulk::{
     BulkChannelKind, BulkFrame, FileBrowserFrame, FileTransferFrame, MAX_BULK_FRAME_BYTES,
     PortForwardFrame, RemoteFsEntry, RemoteFsEntryKind, RemoteTerminalFrame, decode_bulk_frame,
     encode_bulk_frame, try_decode_bulk_frame,
 };
 pub use control::{
-    AuthMethod, AuthProof, ClipboardPayload, CodecCapabilities, ControlMessage, CursorShapeUpdate,
-    DisplayDescriptor, DisplayModeDescriptor, HandshakeHello, HostPlatformCapabilities, IdrReason,
-    InstalledAppDescriptor, MAX_CONTROL_FRAME_BYTES, RemotePowerAction, StreamNegotiation,
-    SystemControlKind, decode_control_frame, encode_control_frame, try_decode_control_frame,
+    AppCatalogEntryV2, AuthMethod, AuthProof, ClipboardPayload, CodecCapabilities, ControlMessage,
+    CursorShapeUpdate, DisplayDescriptor, DisplayModeDescriptor, FEAT_APPS_CATALOG_V2,
+    FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL,
+    HandshakeHello, HostPlatformCapabilities, IdrReason, InstalledAppDescriptor,
+    KNOWN_FEATURE_BITS, MAX_CONTROL_FRAME_BYTES, MAX_CONTROL_MESSAGE_DISCRIMINANT,
+    MAX_DIAG_PROBE_PAYLOAD_BYTES, MobileViewportFitParams, OfferedRemoteFile,
+    PeerCapabilitiesExtInfo, RemotePowerAction, StreamNegotiation, SystemControlKind,
+    WebRtcSignalKind, decode_control_frame, encode_control_frame, fill_xorshift64_payload,
+    try_decode_control_frame, try_decode_control_frame_tolerant, xorshift64_payload,
 };
 pub use datagram::DatagramPacket;
 pub use error::ProtocolError;
@@ -34,5 +44,12 @@ pub use hid::{
 };
 pub use input::{KeyState, ModifierFlags, MouseButton, NormalizedCoord, ReliableInputEvent};
 pub use nndesk_domain::{
-    AudioDeviceBrief, MAX_PERSISTENT_TERMINAL_SESSIONS, TerminalSessionInfo, VirtualDisplayMode,
+    AudioDeviceBrief, LinkDiagReport, MAX_PERSISTENT_TERMINAL_SESSIONS, NatTopologyKind,
+    PeerNetEnvSnapshot, TerminalSessionInfo, VirtualDisplayMode,
+};
+pub use webrtc_chunk::{
+    WEBRTC_BULK_MUX_PREFIX_SIZE, WEBRTC_CHUNK_HEADER_SIZE, WEBRTC_DC_BULK, WEBRTC_DC_CTRL,
+    WEBRTC_DC_MEDIA, WEBRTC_MAX_CHUNK_BYTES, WEBRTC_MAX_CHUNK_PAYLOAD,
+    WEBRTC_MAX_CHUNKS_PER_MESSAGE, WEBRTC_MAX_MESSAGE_BYTES, WebRtcChannelKind, WebRtcChunkHeader,
+    WebRtcReassembler, decode_webrtc_bulk_mux, encode_webrtc_bulk_mux, split_webrtc_message,
 };

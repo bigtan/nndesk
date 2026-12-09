@@ -8,5 +8,6 @@ pub mod session_orchestrator;
 
 pub use handshake::compute_auth_proof_digest;
 pub use session_orchestrator::{
-    ViewerConnectRequest, ViewerSessionOrchestrator, ViewerSessionSnapshot,
+    OLD_TRANSPORT_MICRO_TIMEOUT, ViewerConnectRequest, ViewerSessionOrchestrator,
+    ViewerSessionSnapshot,
 };

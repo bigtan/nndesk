@@ -5,6 +5,7 @@
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, atomic::AtomicU32},
+    time::{Duration, Instant},
 };
 
 use chrono::Utc;
@@ -14,18 +15,18 @@ use nndesk_domain::{
 };
 use nndesk_protocol::{
     AuthMethod, CodecCapabilities, ControlMessage, DisplayDescriptor, HostPlatformCapabilities,
-    ReliableInputEvent, StreamNegotiation,
+    PeerCapabilitiesExtInfo, ReliableInputEvent, StreamNegotiation,
 };
 
 use crate::{
     error::AppError,
     executor::ShutdownDeadline,
-    ports::{
-        storage::is_placeholder_device_name,
-        transport::{PeerAddress, PeerTransport, TransportEndpoint},
-    },
+    ports::transport::{PeerAddress, PeerTransport, TransportEndpoint},
     viewer::handshake::{execute_viewer_auth, execute_viewer_stream_negotiation},
 };
+
+/// 旧连接释放修饰键与有界回收的独立微超时（200ms），严禁耗尽外层 10s 重连握手或关闭总预算。
+pub const OLD_TRANSPORT_MICRO_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// 发起主控端远程桌面连接所需的完整请求参数。
 #[derive(Clone, Debug)]
@@ -73,6 +74,7 @@ pub(crate) struct ViewerRuntimeState {
     pub remote_os: Option<DeviceOs>,
     pub remote_host_name: Option<String>,
     pub remote_capabilities: Option<HostPlatformCapabilities>,
+    pub remote_capabilities_ext: Option<PeerCapabilitiesExtInfo>,
 }
 
 /// 主控端远程会话用例编排器，串行推进状态机并与 `PeerTransport` 协作执行四平面协议。
@@ -106,6 +108,7 @@ impl ViewerSessionOrchestrator {
                 remote_os: None,
                 remote_host_name: None,
                 remote_capabilities: None,
+                remote_capabilities_ext: None,
             }),
             mouse_seq: AtomicU32::new(1),
         })
@@ -172,20 +175,30 @@ impl ViewerSessionOrchestrator {
             guard.remote_os = None;
             guard.remote_host_name = None;
             guard.remote_capabilities = None;
+            guard.remote_capabilities_ext = None;
             (guard.transport.take(), can_input, transition.generation)
         };
 
         if let Some(transport) = old_transport {
             if should_release_modifiers && !deadline.is_expired() {
+                let release_budget = OLD_TRANSPORT_MICRO_TIMEOUT.min(deadline.remaining());
                 let _ = tokio::time::timeout(
-                    deadline.remaining(),
+                    release_budget,
                     transport.send_control(&ControlMessage::InputReliable(
                         ReliableInputEvent::ReleaseAllModifiers,
                     )),
                 )
                 .await;
             }
-            let _ = transport.close("reconnecting", deadline.as_instant()).await;
+            let close_budget = OLD_TRANSPORT_MICRO_TIMEOUT.min(deadline.remaining());
+            if !close_budget.is_zero() {
+                let close_until = deadline.as_instant().min(Instant::now() + close_budget);
+                let _ = tokio::time::timeout(
+                    close_budget,
+                    transport.close("reconnecting", close_until),
+                )
+                .await;
+            }
         }
 
         {
@@ -252,27 +265,6 @@ impl ViewerSessionOrchestrator {
         Ok(())
     }
 
-    /// 按会话代次更新远端宿主机操作系统、可选真实计算机名与平台能力矩阵。
-    pub fn update_remote_host_info(
-        &self,
-        generation: SessionGeneration,
-        host_os: DeviceOs,
-        host_name: Option<String>,
-        capabilities: HostPlatformCapabilities,
-    ) -> Result<(), AppError> {
-        let mut guard = self.state.lock().expect("viewer state mutex poisoned");
-        self.ensure_generation(&guard.session, generation)?;
-        guard.remote_os = Some(host_os);
-        if let Some(raw_name) = host_name {
-            let trimmed = raw_name.trim();
-            if !is_placeholder_device_name(trimmed) {
-                guard.remote_host_name = Some(trimmed.chars().take(64).collect());
-            }
-        }
-        guard.remote_capabilities = Some(capabilities);
-        Ok(())
-    }
-
     /// 有界优雅断开（对 `Disconnecting`/终态幂等）：递增代次、尽力释放修饰键并在共享截止时间内关闭传输。
     pub async fn disconnect(
         &self,
@@ -302,8 +294,9 @@ impl ViewerSessionOrchestrator {
 
         if let Some(transport) = transport {
             if should_release_modifiers && !deadline.is_expired() {
+                let release_budget = OLD_TRANSPORT_MICRO_TIMEOUT.min(deadline.remaining());
                 let _ = tokio::time::timeout(
-                    deadline.remaining(),
+                    release_budget,
                     transport.send_control(&ControlMessage::InputReliable(
                         ReliableInputEvent::ReleaseAllModifiers,
                     )),
@@ -311,8 +304,9 @@ impl ViewerSessionOrchestrator {
                 .await;
             }
             if !deadline.is_expired() {
+                let closing_budget = OLD_TRANSPORT_MICRO_TIMEOUT.min(deadline.remaining());
                 let _ = tokio::time::timeout(
-                    deadline.remaining(),
+                    closing_budget,
                     transport.send_control(&ControlMessage::SessionClosing {
                         reason: reason.to_owned(),
                     }),
@@ -385,6 +379,7 @@ impl ViewerSessionOrchestrator {
                                 guard.remote_os = bootstrap.remote_os;
                                 guard.remote_host_name = bootstrap.remote_host_name;
                                 guard.remote_capabilities = bootstrap.remote_capabilities;
+                                guard.remote_capabilities_ext = bootstrap.remote_capabilities_ext;
                                 guard.transport = Some(Arc::clone(&transport));
                                 self.snapshot_locked(&guard)
                             })

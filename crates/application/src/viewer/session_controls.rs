@@ -5,10 +5,16 @@
 use std::sync::atomic::Ordering;
 
 use chrono::Utc;
-use nndesk_domain::{StreamProfile, VirtualDisplayMode};
-use nndesk_protocol::{ControlMessage, DatagramPacket, IdrReason, ReliableInputEvent};
+use nndesk_domain::{DeviceOs, SessionGeneration, StreamProfile, VirtualDisplayMode};
+use nndesk_protocol::{
+    ControlMessage, DatagramPacket, HostPlatformCapabilities, IdrReason, MobileViewportFitParams,
+    PeerCapabilitiesExtInfo, ReliableInputEvent, WebRtcSignalKind,
+};
 
-use crate::{error::AppError, viewer::session_orchestrator::ViewerSessionOrchestrator};
+use crate::{
+    error::AppError, ports::storage::is_placeholder_device_name,
+    viewer::session_orchestrator::ViewerSessionOrchestrator,
+};
 
 impl ViewerSessionOrchestrator {
     /// 推流期间热切换画质/帧率/编码器/色度档位，不断开连接直接下发 `UpdateProfile`。
@@ -255,6 +261,120 @@ impl ViewerSessionOrchestrator {
         let transport = self.require_control_transport()?;
         transport
             .send_control(&ControlMessage::SelectAudioInputDevice { device_id })
+            .await
+    }
+
+    /// 按会话代次更新远端宿主机操作系统、可选真实计算机名与平台能力矩阵。
+    pub fn update_remote_host_info(
+        &self,
+        generation: SessionGeneration,
+        host_os: DeviceOs,
+        host_name: Option<String>,
+        capabilities: HostPlatformCapabilities,
+    ) -> Result<(), AppError> {
+        let mut guard = self.state.lock().expect("viewer state mutex poisoned");
+        self.ensure_generation(&guard.session, generation)?;
+        guard.remote_os = Some(host_os);
+        if let Some(raw_name) = host_name {
+            let trimmed = raw_name.trim();
+            if !is_placeholder_device_name(trimmed) {
+                guard.remote_host_name = Some(trimmed.chars().take(64).collect());
+            }
+        }
+        guard.remote_capabilities = Some(capabilities);
+        Ok(())
+    }
+
+    /// 按会话代次记录被控端上报的 `PeerCapabilitiesExt`（真实硬编状态、采集后端与扩展特性位）。
+    pub fn update_remote_capabilities_ext(
+        &self,
+        generation: SessionGeneration,
+        ext: PeerCapabilitiesExtInfo,
+    ) -> Result<(), AppError> {
+        let mut guard = self.state.lock().expect("viewer state mutex poisoned");
+        self.ensure_generation(&guard.session, generation)?;
+        guard.remote_capabilities_ext = Some(ext);
+        Ok(())
+    }
+
+    /// 读取当前会话缓存的被控端扩展能力快照（旧版被控端未上报时为 `None`）。
+    pub fn remote_capabilities_ext(&self) -> Option<PeerCapabilitiesExtInfo> {
+        self.state
+            .lock()
+            .expect("viewer state mutex poisoned")
+            .remote_capabilities_ext
+            .clone()
+    }
+
+    /// 向对端发送本端 `PeerCapabilitiesExt` 扩展能力握手帧（观看模式同样允许）。
+    pub async fn send_peer_capabilities_ext(
+        &self,
+        ext: PeerCapabilitiesExtInfo,
+    ) -> Result<(), AppError> {
+        let transport = self
+            .active_transport()
+            .ok_or_else(|| AppError::InvalidState("会话尚未连接".to_owned()))?;
+        transport.send_control(&ext.to_message()).await
+    }
+
+    /// 发送无感链路诊断探针请求（只读探测，观看模式同样允许）。
+    pub async fn send_diag_probe_request(
+        &self,
+        probe_id: u64,
+        client_send_us: u64,
+        echo_bytes: u32,
+        uplink_payload: Vec<u8>,
+    ) -> Result<(), AppError> {
+        let transport = self
+            .active_transport()
+            .ok_or_else(|| AppError::InvalidState("会话尚未连接".to_owned()))?;
+        transport
+            .send_control(&ControlMessage::DiagProbeRequest {
+                probe_id,
+                client_send_us,
+                echo_bytes,
+                uplink_payload,
+            })
+            .await
+    }
+
+    /// 请求被控端返回增强应用目录 V2（含英文名、运行态与窗口标题）。
+    pub async fn request_apps_catalog_v2(&self) -> Result<(), AppError> {
+        let transport = self
+            .active_transport()
+            .ok_or_else(|| AppError::InvalidState("会话尚未连接".to_owned()))?;
+        transport
+            .send_control(&ControlMessage::ListAppsCatalogV2)
+            .await
+    }
+
+    /// 请求被控端对活动窗口执行或还原移动端画布就地自适应（会改动远端窗口几何，观看模式严格拦截）。
+    pub async fn send_mobile_viewport_fit(
+        &self,
+        params: MobileViewportFitParams,
+    ) -> Result<(), AppError> {
+        let transport = self.require_control_transport()?;
+        transport.send_control(&params.to_message()).await
+    }
+
+    /// 发送 WebRTC P2P 升级或回退信令（已鉴权会话的传输层升级，观看模式同样允许）。
+    pub async fn send_webrtc_signal(
+        &self,
+        kind: WebRtcSignalKind,
+        payload: String,
+        mid: Option<String>,
+        mline_index: Option<u16>,
+    ) -> Result<(), AppError> {
+        let transport = self
+            .active_transport()
+            .ok_or_else(|| AppError::InvalidState("会话尚未连接".to_owned()))?;
+        transport
+            .send_control(&ControlMessage::WebRtcSignal {
+                kind,
+                payload,
+                mid,
+                mline_index,
+            })
             .await
     }
 }

@@ -110,6 +110,10 @@ fn generation_advances_on_reconnect_and_disconnect_and_rejects_stale_telemetry()
         chroma: Some(ChromaSubsampling::Yuv444),
         remote_addr: None,
         local_addr: None,
+        tx_bitrate_kbps: 1_200,
+        jitter_ms: 2,
+        host_hw_encode: Some(true),
+        capture_backend: Some("DXGI".to_owned()),
     };
     session
         .record_telemetry(gen1, snapshot.clone(), now)

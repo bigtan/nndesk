@@ -4,8 +4,8 @@
 
 use nndesk_domain::{PrivacyScreenMode, WakeOnLanConfig};
 pub use nndesk_protocol::{
-    ClipboardPayload, DisplayModeDescriptor, HostPlatformCapabilities, InstalledAppDescriptor,
-    RemotePowerAction,
+    AppCatalogEntryV2, ClipboardPayload, ControlMessage, DisplayModeDescriptor,
+    HostPlatformCapabilities, InstalledAppDescriptor, MobileViewportFitParams, RemotePowerAction,
 };
 use serde::{Deserialize, Serialize};
 
@@ -126,6 +126,53 @@ pub trait HostPowerControlPort: Send + Sync {
         Err(AppError::InvalidState(
             "当前平台暂不支持远程快速启动应用".to_owned(),
         ))
+    }
+
+    /// 枚举增强应用目录 V2（含英文名、运行态与可见顶层窗口标题）；默认回退转换 `list_installed_apps` 以保持既有实现零破坏兼容。
+    fn list_apps_catalog_v2(&self) -> Result<Vec<AppCatalogEntryV2>, AppError> {
+        Ok(self
+            .list_installed_apps()?
+            .into_iter()
+            .map(|app| AppCatalogEntryV2 {
+                name: app.name,
+                english_name: None,
+                executable_path: app.executable_path,
+                icon_key: app.icon_key,
+                is_running: false,
+                window_titles: Vec::new(),
+            })
+            .collect())
+    }
+
+    /// 执行或还原移动端画布活动窗口就地自适应（默认返回未启用，由具备 Write-Ahead 窗口账本的桌面平台覆写）。
+    fn apply_mobile_viewport_fit(
+        &self,
+        _params: MobileViewportFitParams,
+    ) -> Result<MobileViewportFitOutcome, AppError> {
+        Ok(MobileViewportFitOutcome {
+            active: false,
+            user_overridden: false,
+            detail: Some("当前被控端平台暂不支持活动窗口就地自适应".to_owned()),
+        })
+    }
+}
+
+/// 被控端执行活动窗口就地自适应的结果回执值对象。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MobileViewportFitOutcome {
+    pub active: bool,
+    pub user_overridden: bool,
+    pub detail: Option<String>,
+}
+
+impl MobileViewportFitOutcome {
+    /// 转换为线缆回执 `ControlMessage::MobileViewportFitAck`。
+    pub fn into_ack_message(self) -> ControlMessage {
+        ControlMessage::MobileViewportFitAck {
+            active: self.active,
+            user_overridden: self.user_overridden,
+            detail: self.detail,
+        }
     }
 }
 

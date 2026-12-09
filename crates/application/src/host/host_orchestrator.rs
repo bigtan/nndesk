@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use chrono::{DateTime, Utc};
@@ -13,7 +13,8 @@ use nndesk_domain::{
     StreamProfile, TemporaryPin,
 };
 use nndesk_protocol::{
-    AuthMethod, CodecCapabilities, DisplayDescriptor, HostPlatformCapabilities, StreamNegotiation,
+    AuthMethod, CodecCapabilities, DisplayDescriptor, HostPlatformCapabilities,
+    PeerCapabilitiesExtInfo, StreamNegotiation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -78,6 +79,7 @@ pub(crate) struct ActiveHostSession {
     pub transport: Arc<dyn PeerTransport>,
     pub display_slots: SessionVirtualDisplaySlots,
     pub prefer_hardware_codec: bool,
+    pub peer_capabilities_ext: Option<PeerCapabilitiesExtInfo>,
 }
 
 pub(crate) struct HostInternalState {
@@ -96,6 +98,7 @@ pub(crate) struct HostInternalState {
 /// 被控端核心编排器：强制执行访问策略、防爆破锁定、能力协商、多槽位虚拟屏归属隔离与同对端重连顶替回收。
 pub struct HostSessionOrchestrator {
     pub(crate) virtual_display_op_lock: Mutex<()>,
+    pub(crate) peer_handshake_locks: Mutex<HashMap<EndpointIdentity, Weak<tokio::sync::Mutex<()>>>>,
     pub(crate) state: Mutex<HostInternalState>,
     pub(crate) verifier: Arc<dyn HostAuthVerifier>,
     pub(crate) virtual_display_port: Option<Arc<dyn VirtualDisplayPort>>,
@@ -114,6 +117,7 @@ impl HostSessionOrchestrator {
         let last_physical_displays = extract_physical_displays(&config.displays);
         Ok(Self {
             virtual_display_op_lock: Mutex::new(()),
+            peer_handshake_locks: Mutex::new(HashMap::new()),
             state: Mutex::new(HostInternalState {
                 policy,
                 assist_auth_mode: AssistAuthMode::Both,
@@ -363,6 +367,37 @@ impl HostSessionOrchestrator {
             .sessions
             .get(&session_id)
             .map(|entry| entry.prefer_hardware_codec)
+    }
+
+    /// 查询指定会话对端上报的扩展能力快照（旧版主控端未上报时为 `None`）。
+    pub fn peer_capabilities_ext(&self, session_id: SessionId) -> Option<PeerCapabilitiesExtInfo> {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .sessions
+            .get(&session_id)
+            .and_then(|entry| entry.peer_capabilities_ext.clone())
+    }
+
+    /// 获取或惰性创建按 `peer_id` 隔离的异步握手互斥锁，并自动回收已无活跃握手的弱引用条目。
+    ///
+    /// 设计原因：同一主控端并发重连时必须串行化完整握手至会话登记，确保后一条连接在鉴权后必然顶替前一条会话，
+    /// 彻底根治双活跃视频会话与双编码泵竞态；采用 `Weak` 存储防止海量随机 `EndpointIdentity` 造成内存泄漏。
+    pub(crate) fn peer_handshake_mutex(
+        &self,
+        peer_id: &EndpointIdentity,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .peer_handshake_locks
+            .lock()
+            .expect("peer handshake locks mutex poisoned");
+        if let Some(existing) = guard.get(peer_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        let mutex = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(peer_id.clone(), Arc::downgrade(&mutex));
+        mutex
     }
 
     /// 断开并彻底回收单个入站会话：移出活跃表、优先按归属表还原该会话持有的全部虚拟屏槽位，再有界关闭底层传输。

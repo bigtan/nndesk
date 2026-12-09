@@ -1,0 +1,197 @@
+//! Plane 0 v3 扩展能力值类型：扩展特性位、远端文件供给、移动端窗口适配参数、增强应用目录、
+//! WebRTC 信令类型，以及诊断测速用 `xorshift64` 确定性抗压缩填充纯函数。
+//!
+//! 这些类型只出现在 `ControlMessage` 末尾追加的扩展变体中；一经发布同样严禁增删改字段。
+//!
+//! @author kongweiguang
+
+use serde::{Deserialize, Serialize};
+
+use crate::control::ControlMessage;
+
+/// 特性位：支持无感链路诊断探针 `DiagProbeRequest` / `DiagProbeResponse`。
+pub const FEAT_DIAG_PROBE: u64 = 1 << 0;
+/// 特性位：支持被控端复制文件供给 `RemoteFilesOffered`。
+pub const FEAT_REMOTE_FILE_OFFER: u64 = 1 << 1;
+/// 特性位：支持移动端窗口就地适配 `MobileViewportFitRequest` / `MobileViewportFitAck`。
+pub const FEAT_MOBILE_VIEWPORT_FIT: u64 = 1 << 2;
+/// 特性位：支持增强应用目录 `ListAppsCatalogV2` / `AppsCatalogV2`。
+pub const FEAT_APPS_CATALOG_V2: u64 = 1 << 3;
+/// 特性位：支持 WebRTC P2P 升级信令 `WebRtcSignal`。
+pub const FEAT_WEBRTC_SIGNAL: u64 = 1 << 4;
+/// 当前版本已定义的全部特性位（未来新增位只许追加更高位）。
+pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
+    | FEAT_REMOTE_FILE_OFFER
+    | FEAT_MOBILE_VIEWPORT_FIT
+    | FEAT_APPS_CATALOG_V2
+    | FEAT_WEBRTC_SIGNAL;
+
+/// 诊断探针单向测速填充上限（512 KiB），远低于 4 MiB 控制帧上限，避免挤占 Plane 0。
+pub const MAX_DIAG_PROBE_PAYLOAD_BYTES: usize = 512 * 1024;
+
+/// 被控端剪贴板中可供主控端按需拉取的单个远端文件描述。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct OfferedRemoteFile {
+    /// 仅文件名（不含目录），主控端落盘前仍须净化防路径穿越。
+    pub file_name: String,
+    /// 被控端绝对路径，主控端经 Plane 3 `FileTransferFrame::DownloadRequest` 拉取时原样回传。
+    pub remote_path: String,
+    pub size_bytes: u64,
+}
+
+/// 增强应用目录条目（V2）：在 `InstalledAppDescriptor` 基础上补充英文名、运行态与可见窗口标题。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct AppCatalogEntryV2 {
+    pub name: String,
+    pub english_name: Option<String>,
+    pub executable_path: String,
+    pub icon_key: Option<String>,
+    pub is_running: bool,
+    pub window_titles: Vec<String>,
+}
+
+/// WebRTC P2P 升级信令类型。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum WebRtcSignalKind {
+    /// SDP Offer（浏览器/主控端 → 被控端），`payload` 为完整 SDP。
+    Offer,
+    /// SDP Answer（被控端 → 主控端），`payload` 为完整 SDP。
+    Answer,
+    /// Trickle ICE 候选，`payload` 为 `candidate:...` 行，`mid` / `mline_index` 标识所属媒体段。
+    IceCandidate,
+    /// ICE 候选收集结束。
+    EndOfCandidates,
+    /// 三条 DataChannel 均已打开，可把媒体切到 P2P 通道（`payload` 可附路径描述）。
+    UpgradeReady,
+    /// ICE 失败或断开，回退 iroh-relay QUIC 四平面（`payload` 为原因）。
+    FallbackRelay,
+}
+
+/// 扩展能力握手内容（`ControlMessage::PeerCapabilitiesExt` 的值对象形态，便于在会话状态中存储）。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct PeerCapabilitiesExtInfo {
+    pub feature_bits: u64,
+    pub hw_encode: bool,
+    pub capture_backend: String,
+}
+
+impl PeerCapabilitiesExtInfo {
+    /// 判断对端是否声明支持指定特性位（`0` 表示基础能力，恒为 `true`）。
+    pub fn supports(&self, feature_bit: u64) -> bool {
+        feature_bit == 0 || self.feature_bits & feature_bit == feature_bit
+    }
+
+    /// 从控制消息中提取扩展能力；非 `PeerCapabilitiesExt` 变体返回 `None`。
+    pub fn from_message(message: &ControlMessage) -> Option<Self> {
+        match message {
+            ControlMessage::PeerCapabilitiesExt {
+                feature_bits,
+                hw_encode,
+                capture_backend,
+            } => Some(Self {
+                feature_bits: *feature_bits,
+                hw_encode: *hw_encode,
+                capture_backend: capture_backend.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// 转换为待发送的 `ControlMessage::PeerCapabilitiesExt`。
+    pub fn to_message(&self) -> ControlMessage {
+        ControlMessage::PeerCapabilitiesExt {
+            feature_bits: self.feature_bits,
+            hw_encode: self.hw_encode,
+            capture_backend: self.capture_backend.clone(),
+        }
+    }
+}
+
+/// 移动端窗口就地适配请求参数（`ControlMessage::MobileViewportFitRequest` 的值对象形态，供端口 Trait 传参）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct MobileViewportFitParams {
+    pub enabled: bool,
+    pub canvas_width_pt: u32,
+    pub canvas_height_pt: u32,
+    pub device_pixel_ratio_x100: u16,
+    pub is_tablet: bool,
+    pub font_zoom_delta: i8,
+    pub force_restore_all: bool,
+}
+
+impl MobileViewportFitParams {
+    /// 从控制消息中提取窗口适配参数；非 `MobileViewportFitRequest` 变体返回 `None`。
+    pub fn from_message(message: &ControlMessage) -> Option<Self> {
+        match message {
+            ControlMessage::MobileViewportFitRequest {
+                enabled,
+                canvas_width_pt,
+                canvas_height_pt,
+                device_pixel_ratio_x100,
+                is_tablet,
+                font_zoom_delta,
+                force_restore_all,
+            } => Some(Self {
+                enabled: *enabled,
+                canvas_width_pt: *canvas_width_pt,
+                canvas_height_pt: *canvas_height_pt,
+                device_pixel_ratio_x100: *device_pixel_ratio_x100,
+                is_tablet: *is_tablet,
+                font_zoom_delta: *font_zoom_delta,
+                force_restore_all: *force_restore_all,
+            }),
+            _ => None,
+        }
+    }
+
+    /// 转换为待发送的 `ControlMessage::MobileViewportFitRequest`。
+    pub fn to_message(self) -> ControlMessage {
+        ControlMessage::MobileViewportFitRequest {
+            enabled: self.enabled,
+            canvas_width_pt: self.canvas_width_pt,
+            canvas_height_pt: self.canvas_height_pt,
+            device_pixel_ratio_x100: self.device_pixel_ratio_x100,
+            is_tablet: self.is_tablet,
+            font_zoom_delta: self.font_zoom_delta,
+            force_restore_all: self.force_restore_all,
+        }
+    }
+
+    /// 计算画布像素尺寸（pt × DPR），DPR 为 0 时按 1.0 处理，结果饱和防溢出。
+    pub fn canvas_pixels(&self) -> (u32, u32) {
+        let ratio = if self.device_pixel_ratio_x100 == 0 {
+            100
+        } else {
+            u64::from(self.device_pixel_ratio_x100)
+        };
+        let scale = |pt: u32| u32::try_from(u64::from(pt) * ratio / 100).unwrap_or(u32::MAX);
+        (scale(self.canvas_width_pt), scale(self.canvas_height_pt))
+    }
+}
+
+/// 生成长度为 `len`（饱和到 512 KiB）的 `xorshift64` 确定性伪随机填充。
+///
+/// 设计原因：测速填充必须不可压缩（防止中继/代理链路上的透明压缩让测速虚高），同时要求
+/// 双端可按同一 `seed` 复现以便校验；`seed` 为 0 时替换为固定非零常量（xorshift 零点不动）。
+pub fn xorshift64_payload(seed: u64, len: usize) -> Vec<u8> {
+    let mut buf = vec![0_u8; len.min(MAX_DIAG_PROBE_PAYLOAD_BYTES)];
+    fill_xorshift64_payload(seed, &mut buf);
+    buf
+}
+
+/// 用 `xorshift64` 序列原地填充缓冲区（每 8 字节取一次状态的小端字节），返回最终状态供续写。
+pub fn fill_xorshift64_payload(seed: u64, buf: &mut [u8]) -> u64 {
+    let mut state = if seed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        seed
+    };
+    for chunk in buf.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let bytes = state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    state
+}

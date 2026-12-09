@@ -22,17 +22,30 @@ pub use host::{
     negotiate_stream_parameters, resolve_color_and_hdr_exclusivity, resolve_h264_profile_hint,
 };
 pub use nndesk_domain::{
-    AudioDeviceBrief, MAX_EXTEND_VIRTUAL_DISPLAYS, MAX_PERSISTENT_TERMINAL_SESSIONS,
-    MAX_STREAM_BITRATE_KBPS, MAX_TOTAL_DISPLAYS, TerminalSessionInfo, VirtualDisplayMode,
+    AiPromptRole, AudioDeviceBrief, DOMESTIC_STUN_HOSTS, DiagHealthLevel, LinkDiagReport,
+    LinkDiagnosis, LinkPathMode, LinkQualityVerdict, LinkRootCause, MAX_EXTEND_VIRTUAL_DISPLAYS,
+    MAX_PERSISTENT_TERMINAL_SESSIONS, MAX_STREAM_BITRATE_KBPS, MAX_TOTAL_DISPLAYS,
+    NNDESK_DIRECT_PROCESS_NAMES, NatTopologyKind, PeerNetEnvSnapshot, ProxyDirectTargets,
+    ProxyRuleFlavor, RttStats, TerminalSessionInfo, VirtualDisplayMode,
+    build_ai_troubleshoot_prompt, build_fake_ip_filter, build_proxy_direct_rules, char_pinyin,
+    collect_direct_targets, compute_rtt_stats, diagnose_link, evaluate_link_quality,
+    ipv6_status_note, matches_app_query, throughput_mbps, to_pinyin_full, to_pinyin_initials,
 };
 pub use nndesk_protocol::{
-    AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload, CodecCapabilities,
-    ControlMessage, CursorShapeUpdate, DisplayDescriptor, DisplayModeDescriptor, FileBrowserFrame,
-    HostPlatformCapabilities, IdrReason, InstalledAppDescriptor, KeyState, MacKeyMapping,
-    MacKeyboardLayout, MacModifierTarget, ModifierFlags, ModifierMappingPolicy, MouseButton,
-    NormalizedCoord, PROTOCOL_VERSION, ReliableInputEvent, RemoteFsEntry, RemoteFsEntryKind,
-    RemotePowerAction, RemoteTerminalFrame, StreamNegotiation, SystemControlKind, WinScancode,
-    compute_frame_delay_ms, hid,
+    AppCatalogEntryV2, AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload,
+    CodecCapabilities, ControlMessage, CursorShapeUpdate, DisplayDescriptor, DisplayModeDescriptor,
+    FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER,
+    FEAT_WEBRTC_SIGNAL, FileBrowserFrame, HostPlatformCapabilities, IdrReason,
+    InstalledAppDescriptor, KNOWN_FEATURE_BITS, KeyState, MAX_DIAG_PROBE_PAYLOAD_BYTES,
+    MacKeyMapping, MacKeyboardLayout, MacModifierTarget, MobileViewportFitParams, ModifierFlags,
+    ModifierMappingPolicy, MouseButton, NormalizedCoord, OfferedRemoteFile, PROTOCOL_VERSION,
+    PeerCapabilitiesExtInfo, ReliableInputEvent, RemoteFsEntry, RemoteFsEntryKind,
+    RemotePowerAction, RemoteTerminalFrame, StreamNegotiation, SystemControlKind,
+    WEBRTC_BULK_MUX_PREFIX_SIZE, WEBRTC_CHUNK_HEADER_SIZE, WEBRTC_DC_BULK, WEBRTC_DC_CTRL,
+    WEBRTC_DC_MEDIA, WEBRTC_MAX_CHUNK_BYTES, WEBRTC_MAX_CHUNK_PAYLOAD, WEBRTC_MAX_MESSAGE_BYTES,
+    WebRtcChannelKind, WebRtcChunkHeader, WebRtcReassembler, WebRtcSignalKind, WinScancode,
+    compute_auth_proof_digest, compute_frame_delay_ms, decode_webrtc_bulk_mux,
+    encode_webrtc_bulk_mux, fill_xorshift64_payload, hid, split_webrtc_message, xorshift64_payload,
 };
 pub use ports::{
     audio::AudioEndpointPort,
@@ -40,6 +53,7 @@ pub use ports::{
         clean_peer_display_name, clean_peer_display_name_for_os, default_device_display_name,
         is_placeholder_device_name,
     },
+    system::MobileViewportFitOutcome,
     terminal::{PersistentTerminalPort, TerminalOutputChunk},
     update::{UpdatePhase, UpdateStatusSnapshot, normalize_version_tag},
 };
@@ -47,4 +61,7 @@ pub use tools::{
     DEFAULT_SCROLLBACK_LINES, FileTransferService, PortForwardService, SendBytesOptions,
     TerminalCell, TerminalCellFlags, TerminalColor, TerminalCursor, TerminalScreenGrid,
 };
-pub use viewer::{ViewerConnectRequest, ViewerSessionOrchestrator, ViewerSessionSnapshot};
+pub use viewer::{
+    OLD_TRANSPORT_MICRO_TIMEOUT, ViewerConnectRequest, ViewerSessionOrchestrator,
+    ViewerSessionSnapshot,
+};

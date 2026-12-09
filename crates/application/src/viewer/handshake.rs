@@ -5,9 +5,10 @@
 use std::sync::Arc;
 
 use nndesk_domain::{AccessMode, DeviceOs};
+pub use nndesk_protocol::compute_auth_proof_digest;
 use nndesk_protocol::{
     AuthProof, ControlMessage, DisplayDescriptor, HandshakeHello, HostPlatformCapabilities,
-    PROTOCOL_VERSION, StreamNegotiation,
+    PROTOCOL_VERSION, PeerCapabilitiesExtInfo, StreamNegotiation,
 };
 use uuid::Uuid;
 
@@ -17,20 +18,6 @@ use crate::{
     ports::{storage::is_placeholder_device_name, transport::PeerTransport},
     viewer::session_orchestrator::ViewerConnectRequest,
 };
-
-/// 计算挑战响应 BLAKE3 证明摘要，确保 PIN 或无人值守凭据不以明文形式在线缆上传输。
-pub fn compute_auth_proof_digest(
-    server_nonce: &[u8; 32],
-    client_nonce: &[u8; 16],
-    credential: &[u8],
-) -> Vec<u8> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"nndesk-auth-v1:");
-    hasher.update(server_nonce);
-    hasher.update(client_nonce);
-    hasher.update(credential);
-    hasher.finalize().as_bytes().to_vec()
-}
 
 /// 在共享绝对截止时间内发送控制消息，超时立即返回 `AppError::Timeout`。
 pub async fn send_control_with_deadline(
@@ -138,6 +125,7 @@ pub struct NegotiatedSessionBootstrap {
     pub remote_os: Option<DeviceOs>,
     pub remote_host_name: Option<String>,
     pub remote_capabilities: Option<HostPlatformCapabilities>,
+    pub remote_capabilities_ext: Option<PeerCapabilitiesExtInfo>,
 }
 
 /// 执行主控端 `UpdateProfile` → `HostInfo` + `DisplayTopology` + `NegotiateStream` 流参数协商子流程。
@@ -157,6 +145,7 @@ pub async fn execute_viewer_stream_negotiation(
     let mut remote_os = None;
     let mut remote_host_name = None;
     let mut remote_capabilities = None;
+    let mut remote_capabilities_ext = None;
     let negotiated = loop {
         match recv_control_with_deadline(transport, deadline).await? {
             ControlMessage::HostInfo {
@@ -170,6 +159,17 @@ pub async fn execute_viewer_stream_negotiation(
                     remote_host_name = Some(trimmed.chars().take(64).collect());
                 }
                 remote_capabilities = Some(capabilities);
+            }
+            ControlMessage::PeerCapabilitiesExt {
+                feature_bits,
+                hw_encode,
+                capture_backend,
+            } => {
+                remote_capabilities_ext = Some(PeerCapabilitiesExtInfo {
+                    feature_bits,
+                    hw_encode,
+                    capture_backend,
+                });
             }
             ControlMessage::DisplayTopology(list) => displays = list,
             ControlMessage::NegotiateStream(negotiation) => break negotiation,
@@ -185,5 +185,6 @@ pub async fn execute_viewer_stream_negotiation(
         remote_os,
         remote_host_name,
         remote_capabilities,
+        remote_capabilities_ext,
     })
 }

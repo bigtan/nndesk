@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
-use nndesk_domain::{DeviceOs, EndpointIdentity, TransportPathKind};
+use nndesk_domain::{DeviceOs, EndpointIdentity, PeerNetEnvSnapshot, TransportPathKind};
 use nndesk_protocol::{
     BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, VideoFrameHeader,
 };
@@ -129,6 +129,11 @@ pub trait TransportEndpoint: Send + Sync {
     /// 供遥测模块按活跃传输路径类型匹配展示真实本机 IP；测试桩默认返回空列表。
     fn local_direct_addrs(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// 采样本机当前网络环境快照（NAT 类型、全局 IPv6、TUN 虚拟网卡与系统代理状态），测试桩默认返回空快照。
+    fn local_net_env_snapshot(&self) -> PeerNetEnvSnapshot {
+        PeerNetEnvSnapshot::default()
     }
 
     /// 热更新中继策略（默认 N0 / 自定义中继 / 禁用公网中继）。

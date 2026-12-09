@@ -3,7 +3,9 @@
 //! @author kongweiguang
 
 use nndesk_domain::{AccessMode, SessionId, StreamProfile, VirtualDisplayMode};
-use nndesk_protocol::{CodecCapabilities, ControlMessage, DisplayDescriptor};
+use nndesk_protocol::{
+    CodecCapabilities, ControlMessage, DisplayDescriptor, PeerCapabilitiesExtInfo,
+};
 
 use crate::{
     error::AppError,
@@ -323,6 +325,30 @@ impl HostSessionOrchestrator {
             ControlMessage::RequestInputElevation => {
                 require_full_control(entry.record.granted_mode, "请求启用被控端高权限系统服务")
             }
+            ControlMessage::PeerCapabilitiesExt {
+                feature_bits,
+                hw_encode,
+                capture_backend,
+            } => {
+                entry.peer_capabilities_ext = Some(PeerCapabilitiesExtInfo {
+                    feature_bits: *feature_bits,
+                    hw_encode: *hw_encode,
+                    capture_backend: capture_backend.clone(),
+                });
+                Ok(())
+            }
+            ControlMessage::RemoteFilesOffered { .. } => {
+                require_full_control(entry.record.granted_mode, "向被控端投递远端文件供给")
+            }
+            ControlMessage::MobileViewportFitRequest { .. } => {
+                require_full_control(entry.record.granted_mode, "调整被控端活动窗口视口自适应")
+            }
+            ControlMessage::DiagProbeRequest { .. }
+            | ControlMessage::DiagProbeResponse { .. }
+            | ControlMessage::MobileViewportFitAck { .. }
+            | ControlMessage::ListAppsCatalogV2
+            | ControlMessage::AppsCatalogV2 { .. }
+            | ControlMessage::WebRtcSignal { .. } => Ok(()),
             _ => Ok(()),
         }
     }

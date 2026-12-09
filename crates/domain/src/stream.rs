@@ -247,6 +247,18 @@ pub struct TelemetrySnapshot {
     /// 与当前传输路径域（LAN / WAN）匹配的本机（控制端）出口 IP 地址（来自本机 Iroh 端点实测地址）。
     #[serde(default)]
     pub local_addr: Option<String>,
+    /// 本机（主控端）上行实测发送码率（kbps，来自 QUIC 路径统计），用于 HUD 双向带宽展示与诊断。
+    #[serde(default)]
+    pub tx_bitrate_kbps: u32,
+    /// 相邻 RTT 样本一阶差分抖动（ms），驱动顶栏信号格与链路诊断抖动判定。
+    #[serde(default)]
+    pub jitter_ms: u32,
+    /// 被控端是否使用硬件编码（来自 `PeerCapabilitiesExt`；旧版对端未上报时为 `None`，UI 不得猜测）。
+    #[serde(default)]
+    pub host_hw_encode: Option<bool>,
+    /// 被控端屏幕采集后端（如 `DXGI` / `WGC` / `SCK` / `PipeWire`；旧版对端未上报时为 `None`）。
+    #[serde(default)]
+    pub capture_backend: Option<String>,
 }
 
 impl TelemetrySnapshot {

@@ -34,6 +34,25 @@ impl HostSessionOrchestrator {
         let transport: Arc<dyn PeerTransport> = Arc::from(transport);
         let peer_id = transport.remote_endpoint_id();
 
+        let peer_lock = self.peer_handshake_mutex(&peer_id);
+        let lock_budget = deadline.remaining();
+        if lock_budget.is_zero() {
+            let _ = transport
+                .close("handshake deadline expired", deadline.as_instant())
+                .await;
+            return Err(AppError::Timeout("入站握手前已到达截止时间".to_owned()));
+        }
+        let _peer_handshake_guard = match tokio::time::timeout(lock_budget, peer_lock.lock()).await
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                let _ = transport
+                    .close("handshake lock timeout", deadline.as_instant())
+                    .await;
+                return Err(AppError::Timeout("等待同对端并发握手互斥锁超时".to_owned()));
+            }
+        };
+
         let precheck = {
             let guard = self.state.lock().expect("host state mutex poisoned");
             match guard.brute_force.check_allowed(&peer_id, now) {
@@ -237,6 +256,7 @@ impl HostSessionOrchestrator {
                 transport,
                 display_slots,
                 prefer_hardware_codec: true,
+                peer_capabilities_ext: None,
             },
         );
         Ok(record)

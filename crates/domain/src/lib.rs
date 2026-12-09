@@ -3,7 +3,11 @@
 //! @author kongweiguang
 
 pub mod device;
+pub mod diagnostics;
+pub mod diagnostics_eval;
+pub mod diagnostics_rules;
 pub mod error;
+pub mod pinyin;
 pub mod security;
 pub mod session;
 pub mod stream;
@@ -16,7 +20,21 @@ pub use device::{
     MAX_QUICK_LAUNCH_APPS, MAX_QUICK_LAUNCH_PRESETS, MacAddress, QuickLaunchApp, QuickLaunchPreset,
     WakeOnLanConfig,
 };
+pub use diagnostics::{
+    LinkDiagReport, LinkPathMode, NatTopologyKind, PeerNetEnvSnapshot, RttStats, compute_rtt_stats,
+    throughput_mbps,
+};
+pub use diagnostics_eval::{
+    DiagHealthLevel, LinkDiagnosis, LinkQualityVerdict, LinkRootCause, diagnose_link,
+    evaluate_link_quality, ipv6_status_note,
+};
+pub use diagnostics_rules::{
+    AiPromptRole, DOMESTIC_STUN_HOSTS, NNDESK_DIRECT_PROCESS_NAMES, ProxyDirectTargets,
+    ProxyRuleFlavor, build_ai_troubleshoot_prompt, build_fake_ip_filter, build_proxy_direct_rules,
+    collect_direct_targets,
+};
 pub use error::{DomainError, DomainErrorCode};
+pub use pinyin::{char_pinyin, matches_app_query, to_pinyin_full, to_pinyin_initials};
 pub use security::{
     AccessDecision, AccessPolicy, BruteForceGuard, BruteForceRecord, PinRotationPolicy,
     TemporaryPin, TrustRecord,
