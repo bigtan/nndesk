@@ -35,13 +35,18 @@ impl Drop for AutoReconnectFlightGuard {
     }
 }
 
+/// 被控端切换至高权限 `NNDeskHostService` 托管期间的主控端自动重连退避序列（累计退避 ~19.4s，
+/// 覆盖 Windows SCM 启动服务、身份移交 Worker 重启与中继重连窗口，彻底消除 10.4s 过短导致的误报超时）。
+pub const SERVICE_TAKEOVER_RETRY_DELAYS_MS: [u64; 9] =
+    [400, 1000, 1500, 2000, 2500, 3000, 3000, 3000, 3000];
+
 /// 被控端回发 `HostServiceTakeover` 并主动退出旧宿主交接身份期间，
 /// 在独立后台任务中以单飞守卫和递增退避执行无破坏自动重连（保留最后一帧 + 顶缘重连条，绝不闪现大红框失败卡）。
 ///
 /// 设计原因、约束与取舍：
 /// - 通过 `auto_reconnect_in_flight` 防止重复启动多个并发重连协程；
 /// - 若用户已关闭窗口（`closed_by_user`）或连接已处于活跃/手动建链中（`Streaming | ConnectingTransport | Authenticating | NegotiatingStream`），立即退让绝不强拆正常会话；
-/// - 若遇 `AppError::AuthFailed` 或 6 轮退避（共 ~10.4s）全部失败，才显式落回 `remote_failure` 并通知界面展示可操作重试。
+/// - 若遇 `AppError::AuthFailed` 或 9 轮退避（累计 ~19.4s）全部失败，才显式落回 `remote_failure` 并通知界面展示可操作重试。
 pub(super) fn spawn_service_takeover_auto_reconnect(
     session: Arc<LiveViewerSession>,
     failed_generation: SessionGeneration,
@@ -54,10 +59,9 @@ pub(super) fn spawn_service_takeover_auto_reconnect(
     }
     tokio::spawn(async move {
         let _guard = AutoReconnectFlightGuard(Arc::clone(&session));
-        const RETRY_DELAYS_MS: [u64; 6] = [400, 1000, 1500, 2000, 2500, 3000];
         let mut last_err: Option<String> = None;
 
-        for delay_ms in RETRY_DELAYS_MS {
+        for delay_ms in SERVICE_TAKEOVER_RETRY_DELAYS_MS {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             if session.closed_by_user.load(Ordering::Acquire) {
                 return;

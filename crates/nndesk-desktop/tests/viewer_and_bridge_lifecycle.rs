@@ -214,7 +214,8 @@ async fn host_capture_access_denied_propagates_failed_phase_and_uac_warning() {
         .connect_and_start(ShutdownDeadline::from_timeout(Duration::from_secs(8)))
         .await;
 
-    // 必须收到被控端可读中文关闭原因、切入 Failed 且触发 UAC 安全桌面告警开关。
+    // 必须收到被控端可读中文关闭原因、切入 Failed，且终态断线后不得残留 `uac_warning = true`
+    // 以免顶缘 UAC 横幅与终态失败弹窗重叠（操作引导统一收口在 Failed 卡片内）。
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let snap = viewer.snapshot();
@@ -223,13 +224,13 @@ async fn host_capture_access_denied_propagates_failed_phase_and_uac_warning() {
                 .last_error
                 .as_deref()
                 .is_some_and(|e| e.contains("0x80070005") && e.contains("UAC"))
-            && viewer.uac_warning()
+            && !viewer.uac_warning()
         {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "期望捕获 0x80070005 后主控端切入 Failed + UAC 告警，实际 phase={:?}, err={:?}, uac={}",
+            "期望捕获 0x80070005 后主控端切入 Failed 且不残留 UAC 横幅告警，实际 phase={:?}, err={:?}, uac={}",
             snap.phase,
             snap.last_error,
             viewer.uac_warning()

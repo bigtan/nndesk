@@ -62,6 +62,34 @@ pub(crate) struct DiscoveredRelayInfo {
     pub(crate) relay_quic_cert_pem: Option<String>,
 }
 
+/// 在 `DesktopRuntime` 首次绑定 `IrohTransportEndpoint` 前，从 Vault 持久化会话 JSON 提取匹配当前 `RelayPolicy` 的自定义 QAD 端口与固定证书提示：
+/// - 保证冷启动首次绑定即信任自建中继证书并绑定正确 QAD 端口，避免初始 4s 预热失败及后续二次热换端点产生旧 UDP 端口抖动；
+/// - 仅在 `RelayPolicy::Custom` 包含会话通告的 `relay_url` 时挂载提示，不干扰其他自定义中继或 `DefaultN0` 模式。
+pub(crate) fn extract_startup_custom_relay_hint(
+    saved_session_json: Option<&str>,
+    policy: &nndesk_application::ports::transport::RelayPolicy,
+) -> CustomRelayHint {
+    let nndesk_application::ports::transport::RelayPolicy::Custom(urls) = policy else {
+        return CustomRelayHint::default();
+    };
+    let Some(raw) = saved_session_json else {
+        return CustomRelayHint::default();
+    };
+    let Ok(stored) = serde_json::from_str::<StoredAccountSession>(raw) else {
+        return CustomRelayHint::default();
+    };
+    let Some(advertised) = stored.relay_url.as_deref() else {
+        return CustomRelayHint::default();
+    };
+    if !urls_contain_relay(urls, advertised) {
+        return CustomRelayHint::default();
+    }
+    CustomRelayHint {
+        quic_port: stored.relay_quic_port,
+        extra_root_certs_der: parse_pem_certs_to_der(stored.relay_quic_cert_pem.as_deref()),
+    }
+}
+
 /// 账号同步运行时共享内存状态。
 #[derive(Default)]
 pub(crate) struct AccountRuntimeState {
@@ -156,7 +184,8 @@ impl AccountSyncManager {
                 info!(username = %me.username, "已自动恢复自建服务器账号登录态");
                 if let Ok((health, _)) = self.api.health(&stored.server_url).await {
                     self.record_discovered_health(&health);
-                    self.update_session_relay_metadata(&health);
+                    self.update_session_relay_metadata_and_persist(&health)
+                        .await;
                 }
                 self.push_current_session_to_service_host();
                 self.reapply_matching_custom_relay_hint().await;

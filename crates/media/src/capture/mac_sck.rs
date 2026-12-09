@@ -215,6 +215,11 @@ unsafe impl Send for MacSckScreenCapturer {}
 
 impl MacSckScreenCapturer {
     /// 创建并启动 ScreenCaptureKit 采集器；`display_id` 为 `None` 时自动选择主显示器。
+    ///
+    /// 设计取舍：
+    /// - 屏幕录制 TCC 权限被拒绝（`AppError::PermissionDenied` / `rc = -2`）时必须立即返回错误提示用户授权；
+    /// - 锁屏、熄屏或瞬态无活跃输出/启动超时等可恢复错误，以 `handle = null` 延迟恢复态启动，
+    ///   由 `capture_next` 现有指数退避 `try_recover_stream` 保持会话存活并在解锁/亮屏瞬间自动恢复出画。
     pub fn new(display_id: Option<u16>, pool: FrameBufferPool) -> Result<Self, AppError> {
         if !is_sck_available() {
             return Err(AppError::Media(
@@ -224,9 +229,18 @@ impl MacSckScreenCapturer {
 
         let bindings = collect_mac_display_bindings();
         if bindings.is_empty() {
-            return Err(AppError::Media(
-                "未检测到可采集的 macOS 活跃显示器".to_owned(),
-            ));
+            warn!(
+                "macOS 启动采屏时暂未检测到活跃显示器（可能处于熄屏/锁屏态），以延迟恢复态启动保持会话存活"
+            );
+            return Ok(Self {
+                pool,
+                selected_display_id: display_id.unwrap_or(0),
+                selected_cg_display_id: 0,
+                target_fps: DEFAULT_CAPTURE_FPS,
+                handle: ptr::null_mut(),
+                last_rebuild_attempt: None,
+                rebuild_backoff_ms: SCK_REBUILD_INITIAL_BACKOFF_MS,
+            });
         }
 
         let selected = match display_id {
@@ -249,17 +263,29 @@ impl MacSckScreenCapturer {
             last_rebuild_attempt: None,
             rebuild_backoff_ms: SCK_REBUILD_INITIAL_BACKOFF_MS,
         };
-        capturer.start_stream_for_cg_display(selected.cg_display_id)?;
-        info!(
-            display_id = selected.info.id,
-            cg_display_id = selected.cg_display_id,
-            width = selected.info.width,
-            height = selected.info.height,
-            scale_percent = selected.info.scale_percent,
-            fps = capturer.target_fps,
-            "macOS ScreenCaptureKit 屏幕采集流已启动"
-        );
-        Ok(capturer)
+        match capturer.start_stream_for_cg_display(selected.cg_display_id) {
+            Ok(()) => {
+                info!(
+                    display_id = selected.info.id,
+                    cg_display_id = selected.cg_display_id,
+                    width = selected.info.width,
+                    height = selected.info.height,
+                    scale_percent = selected.info.scale_percent,
+                    fps = capturer.target_fps,
+                    "macOS ScreenCaptureKit 屏幕采集流已启动"
+                );
+                Ok(capturer)
+            }
+            Err(AppError::PermissionDenied(msg)) => Err(AppError::PermissionDenied(msg)),
+            Err(err) => {
+                warn!(
+                    display_id = selected.info.id,
+                    cg_display_id = selected.cg_display_id,
+                    "macOS SCK 初始启动遇到瞬态异常（可能处于锁屏/熄屏），转入延迟自动恢复态保持会话存活：{err}"
+                );
+                Ok(capturer)
+            }
+        }
     }
 
     /// 销毁既有流并为指定 `CGDirectDisplayID` 启动新 `SCStream`。

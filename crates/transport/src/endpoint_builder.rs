@@ -119,6 +119,22 @@ pub struct RelayConnectionSnapshot {
     pub observed_public_addrs: usize,
 }
 
+/// RFC 9002 默认 QUIC 初始 RTT（333ms）：
+/// `noq-proto` 基于 `initial_rtt / 10` 计算全部 9 轮 QNT UDP 打洞探测窗口（约 4.13s）；
+/// 严禁为局域网微调而将其压低（例如 30ms 会将整个跨网打洞窗口坍缩至 384ms，直接扼杀 WAN UDP P2P）。
+pub const DEFAULT_QUIC_INITIAL_RTT: Duration = Duration::from_millis(333);
+
+/// 判断给定校验后中继模式与端点配置是否应执行国内多节点 STUN NAT 映射预探测：
+/// - `DefaultN0` 与自建 `Custom` 单中继模式均开启（单中继部署同样依赖多 STUN 节点判定 Cone NAT、预热公网 `external_addr` 与复用本地 UDP 端口）；
+/// - 仅在环回隔离模式、显式关闭 STUN 探测或 `Disabled` 纯局域网模式下跳过。
+pub fn should_probe_domestic_stun(mode: &ValidatedRelayMode, config: &EndpointConfig) -> bool {
+    matches!(
+        mode,
+        ValidatedRelayMode::DefaultN0 | ValidatedRelayMode::Custom(_)
+    ) && !config.bind_loopback_only
+        && config.enable_domestic_stun_probe
+}
+
 /// 按校验后的中继策略、国内 STUN 探测与自定义 QAD/证书提示构造底层 `iroh::Endpoint`。
 pub(crate) async fn bind_raw_endpoint(
     secret_key: &SecretKey,
@@ -126,10 +142,7 @@ pub(crate) async fn bind_raw_endpoint(
     mode: &ValidatedRelayMode,
     hint: &CustomRelayHint,
 ) -> Result<Endpoint, AppError> {
-    let stun_probe = if matches!(mode, ValidatedRelayMode::DefaultN0)
-        && !config.bind_loopback_only
-        && config.enable_domestic_stun_probe
-    {
+    let stun_probe = if should_probe_domestic_stun(mode, config) {
         probe_domestic_stun_mapping().await
     } else {
         None
@@ -409,7 +422,9 @@ pub fn default_congestion_controller_factory()
 ///   `Bbr3::on_end_acks` 的 `else if app_limited` 缺陷会在后台静置低速率保活（500ms Ping / 750ms 静帧）期间
 ///   将 `is_app_limited` 误清零并覆写 `max_bw_filter`，导致 12 秒内 `pacing_rate` 塌缩数千倍、切回前台时画面与点击卡死；
 ///   CUBIC 在 `app_limited` 期间严格保持窗口不衰减且由 `cwnd / srtt` 稳定驱动平滑 pacing；
-/// - `initial_rtt(30ms)` 替代 RFC 默认 `333ms`，加速局域网与常规链路首帧收敛；
+/// - 保留 RFC 9002 默认 `initial_rtt(333ms)`（`DEFAULT_QUIC_INITIAL_RTT`）：
+///   `noq-proto` 按 `initial_rtt / 10` 推导整个 9 轮 QNT 打洞窗口，必须维持 333ms 保障跨网 WAN UDP P2P 有完整 ~4.13s 打洞窗口；
+///   局域网真实 RTT 在首个握手 RTT 样本到达后即刻收敛，不牺牲 LAN 首帧延迟；
 /// - `AckFrequencyConfig(max_ack_delay = 2ms)` 将对端延迟 ACK 上限从默认 `25ms` 收紧至 `2ms`，
 ///   消除局域网低包率与控制交互路径上多余的 25ms QUIC Delayed ACK 惩罚。
 fn build_quic_transport_config() -> QuicTransportConfig {
@@ -420,7 +435,7 @@ fn build_quic_transport_config() -> QuicTransportConfig {
 
     let mut builder = QuicTransportConfig::builder()
         .congestion_controller_factory(default_congestion_controller_factory())
-        .initial_rtt(Duration::from_millis(30))
+        .initial_rtt(DEFAULT_QUIC_INITIAL_RTT)
         .ack_frequency_config(Some(ack_freq))
         .receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW_BYTES))
         .send_window(CONNECTION_SEND_WINDOW_BYTES)

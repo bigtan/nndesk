@@ -330,6 +330,54 @@ impl DesktopRuntime {
         session.set_on_remote_host_name(Arc::new(move |ep, os, real_name| {
             rt_for_name.heal_peer_device_name(ep, os, real_name);
         }));
+        let account_sync_for_refresh = Arc::clone(&self.account_sync);
+        let lan_discovery_for_refresh = self.lan_discovery.clone();
+        let service_host_for_refresh = self.service_host.clone();
+        session.set_peer_address_refresher(Arc::new(move |current| {
+            let mut refreshed = PeerAddress {
+                endpoint_id: current.endpoint_id.clone(),
+                relay_url: None,
+                direct_addrs: Vec::new(),
+            };
+            if let Some(ref svc) = service_host_for_refresh
+                && current.endpoint_id == svc.endpoint_id()
+            {
+                let svc_addr = svc.peer_address();
+                crate::shared_peer::enrich_peer_address_with_hints(
+                    &mut refreshed,
+                    Some(&svc_addr),
+                    &svc_addr.direct_addrs,
+                );
+            }
+            let cloud_hint =
+                account_sync_for_refresh.peer_address_hint(current.endpoint_id.as_str());
+            let mdns_lan_addrs = lan_discovery_for_refresh
+                .as_ref()
+                .and_then(|mdns| {
+                    mdns.discovered_peers_at(Instant::now())
+                        .into_iter()
+                        .find(|p| p.endpoint_id == current.endpoint_id)
+                })
+                .map(|p| p.addresses)
+                .unwrap_or_default();
+            crate::shared_peer::enrich_peer_address_with_hints(
+                &mut refreshed,
+                cloud_hint.as_ref(),
+                &mdns_lan_addrs,
+            );
+            // 仅当云端与 mDNS 均未返回新地址时（如纯离线静态票据直连），才回退保留旧直连地址。
+            if refreshed.direct_addrs.is_empty() {
+                refreshed.direct_addrs = current.direct_addrs.clone();
+            }
+            if refreshed
+                .relay_url
+                .as_deref()
+                .is_none_or(|raw| raw.trim().is_empty())
+            {
+                refreshed.relay_url = current.relay_url.clone();
+            }
+            refreshed
+        }));
 
         {
             let mut guard = self

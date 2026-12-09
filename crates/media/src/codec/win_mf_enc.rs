@@ -36,7 +36,7 @@ use crate::{
     codec::{
         annex_b::ParameterSetCache,
         probe::CodecBackendKind,
-        win_d3d11_vp::D3d11VideoColorConverter,
+        win_d3d11_vp::{D3d11VideoColorConverter, ReadbackStagingCache},
         win_mf_common::{
             ActivatedMftGuard, AsyncMftEvents, MfRuntimeGuard, allocate_output_sample,
             find_hardware_mfts, query_output_stream_requirements, read_encoded_sample_into_vec,
@@ -65,6 +65,7 @@ pub struct MfHardwareEncoder {
     pub(crate) events: AsyncMftEvents,
     pub(crate) vp_converter: Option<D3d11VideoColorConverter>,
     pub(crate) vp_scaler: Option<D3d11VideoScalingConverter>,
+    pub(crate) readback_staging: ReadbackStagingCache,
     pub(crate) codec_api: Option<ICodecAPI>,
     pub(crate) transform: IMFTransform,
     pub(crate) activate: IMFActivate,
@@ -350,6 +351,7 @@ impl MfHardwareEncoder {
             events,
             vp_converter: None,
             vp_scaler: None,
+            readback_staging: ReadbackStagingCache::new(),
             codec_api,
             transform,
             activate: guard.into_inner(),

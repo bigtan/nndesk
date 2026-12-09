@@ -4,7 +4,8 @@
 
 use nndesk_application::ports::transport::PeerAddress;
 use nndesk_desktop::{
-    shared_peer::enrich_peer_address_with_hints, viewer_pumps::resolve_measured_rtt_ms,
+    shared_peer::enrich_peer_address_with_hints,
+    viewer_pumps::{resolve_measured_rtt_ms, update_telemetry_ewma_ms},
 };
 use nndesk_domain::EndpointIdentity;
 use nndesk_transport::has_lan_direct_addr;
@@ -103,4 +104,22 @@ fn has_lan_direct_addr_accurately_distinguishes_private_and_public_candidates() 
     assert!(!has_lan_direct_addr(&["203.0.113.1:4433".to_owned()]));
     assert!(!has_lan_direct_addr(&["not-a-socket-addr".to_owned()]));
     assert!(!has_lan_direct_addr(&[]));
+}
+
+/// 回归测试：编解码耗时 EWMA（alpha = 0.25）平滑单次 IDR 尖峰并在静屏无新帧期间冻结历史值，
+/// 防止 `frm.` 在静屏期长时间钉红。
+#[test]
+fn telemetry_ewma_damps_single_idr_spike_and_holds_during_idle() {
+    let mut ewma = None;
+    assert!((update_telemetry_ewma_ms(&mut ewma, 4.0, true) - 4.0).abs() < 1e-4);
+    assert!((update_telemetry_ewma_ms(&mut ewma, 4.0, true) - 4.0).abs() < 1e-4);
+
+    let after_spike = update_telemetry_ewma_ms(&mut ewma, 28.0, true);
+    assert!((after_spike - 10.0).abs() < 1e-4);
+
+    assert!((update_telemetry_ewma_ms(&mut ewma, 28.0, false) - 10.0).abs() < 1e-4);
+    assert!((update_telemetry_ewma_ms(&mut ewma, 28.0, false) - 10.0).abs() < 1e-4);
+
+    let recovered = update_telemetry_ewma_ms(&mut ewma, 4.0, true);
+    assert!((recovered - 8.5).abs() < 1e-4);
 }

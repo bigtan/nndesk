@@ -384,6 +384,10 @@ impl ClipboardBackend for ArboardClipboardBackend {
         self.worker.write_raw(payload)
     }
 
+    fn change_sequence(&self) -> Option<u64> {
+        system_clipboard_change_sequence()
+    }
+
     fn read_files_raw(&self) -> Result<Vec<PathBuf>, InfraError> {
         read_system_clipboard_files()
     }
@@ -393,11 +397,74 @@ impl ClipboardBackend for ArboardClipboardBackend {
     }
 }
 
-/// 带 `blake3` 指纹、1000ms 保护窗口、大图压缩与文件列表同步支持的 `ClipboardPort` 实现。
+/// 读取宿主机操作系统剪贴板单调变更序列号（零分配、非阻塞、不抢占剪贴板锁）：
+/// - Windows：调用 `user32::GetClipboardSequenceNumber()`（返回 `0` 表示当前桌面不可访问，降级返回 `None`）；
+/// - macOS：在临时自动释放池内通过 Objective-C 运行时读取 `[NSPasteboard generalPasteboard].changeCount`；
+/// - 其他平台：返回 `None`，由调用方回退常规读取与摘要去重。
+pub fn system_clipboard_change_sequence() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetClipboardSequenceNumber() -> u32;
+        }
+        // SAFETY: `GetClipboardSequenceNumber` 无参数、线程安全、只读系统剪贴板全局计数器。
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        (seq != 0).then_some(u64::from(seq))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_void};
+
+        #[link(name = "objc")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *const c_void;
+            fn sel_registerName(str: *const c_char) -> *const c_void;
+            fn objc_msgSend();
+            fn objc_autoreleasePoolPush() -> *mut c_void;
+            fn objc_autoreleasePoolPop(pool: *mut c_void);
+        }
+
+        // SAFETY: 在独立 autorelease pool 内调用 AppKit `+[NSPasteboard generalPasteboard]` 与 `-[NSPasteboard changeCount]`，
+        // 严格按精确函数签名转换 `objc_msgSend` 以兼容 ARM64 与 x86_64 ABI，任何空指针均安全返回 `None`。
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let result = (|| {
+                let cls = objc_getClass(c"NSPasteboard".as_ptr());
+                if cls.is_null() {
+                    return None;
+                }
+                let sel_general = sel_registerName(c"generalPasteboard".as_ptr());
+                let sel_change_count = sel_registerName(c"changeCount".as_ptr());
+                type MsgGeneralFn =
+                    unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void;
+                type MsgCountFn = unsafe extern "C" fn(*const c_void, *const c_void) -> isize;
+                let send_ptr = objc_msgSend as *const ();
+                let msg_general = std::mem::transmute::<*const (), MsgGeneralFn>(send_ptr);
+                let pb = msg_general(cls, sel_general);
+                if pb.is_null() {
+                    return None;
+                }
+                let msg_count = std::mem::transmute::<*const (), MsgCountFn>(send_ptr);
+                let count = msg_count(pb, sel_change_count);
+                Some(count as u64)
+            })();
+            objc_autoreleasePoolPop(pool);
+            result
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// 带 `blake3` 指纹、1000ms 保护窗口、OS 序列号快路径、大图压缩与文件列表同步支持的 `ClipboardPort` 实现。
 #[derive(Clone)]
 pub struct SystemClipboardPort {
     backend: Arc<dyn ClipboardBackend>,
     guard: Arc<Mutex<ClipboardLoopSuppressor>>,
+    last_polled_seq: Arc<Mutex<Option<u64>>>,
 }
 
 impl SystemClipboardPort {
@@ -411,11 +478,22 @@ impl SystemClipboardPort {
         Self {
             backend,
             guard: Arc::new(Mutex::new(ClipboardLoopSuppressor::default())),
+            last_polled_seq: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// 面向定时轮询的增量读取。
+    /// 面向定时轮询的增量读取：当系统剪贴板序列号自上次轮询/写入以来未发生变化时，
+    /// 直接 O(1) 返回 `Ok(None)`，彻底避免 250ms 周期反复唤醒 `spawn_blocking`、`arboard` 与 PNG 编解码。
     pub async fn poll_changed(&self) -> Result<Option<ClipboardPayload>, AppError> {
+        if let Some(seq) = self.backend.change_sequence()
+            && self
+                .last_polled_seq
+                .lock()
+                .ok()
+                .is_some_and(|last| *last == Some(seq))
+        {
+            return Ok(None);
+        }
         let port = self.clone();
         task::spawn_blocking(move || port.read_inner(true))
             .await
@@ -469,13 +547,38 @@ impl SystemClipboardPort {
         let mut state = self.guard.lock().map_err(|_| InfraError::Clipboard {
             reason: "剪贴板防回环状态锁已中毒".to_owned(),
         })?;
+        let seq_before = if deduplicate_local {
+            let seq = self.backend.change_sequence();
+            if let Some(current) = seq
+                && self
+                    .last_polled_seq
+                    .lock()
+                    .ok()
+                    .is_some_and(|last| *last == Some(current))
+            {
+                return Ok(None);
+            }
+            seq
+        } else {
+            None
+        };
         let now = Instant::now();
         let Some(raw_payload) = self.backend.read_raw()? else {
             state.on_empty_read(now);
+            if let Some(seq) = seq_before
+                && let Ok(mut last) = self.last_polled_seq.lock()
+            {
+                *last = Some(seq);
+            }
             return Ok(None);
         };
         let payload = normalize_clipboard_payload(raw_payload);
         let digest = canonical_clipboard_digest(&payload)?;
+        if let Some(seq) = seq_before
+            && let Ok(mut last) = self.last_polled_seq.lock()
+        {
+            *last = Some(seq);
+        }
         match state.evaluate_read(digest, deduplicate_local, now) {
             ClipboardReadDecision::SuppressRemoteEcho
             | ClipboardReadDecision::SuppressUnchangedLocal => Ok(None),
@@ -491,6 +594,11 @@ impl SystemClipboardPort {
         })?;
         self.backend.write_raw(&normalized)?;
         state.record_remote_write(digest, Instant::now());
+        if let Some(seq_after) = self.backend.change_sequence()
+            && let Ok(mut last) = self.last_polled_seq.lock()
+        {
+            *last = Some(seq_after);
+        }
         Ok(())
     }
 }
@@ -505,6 +613,10 @@ impl ClipboardPort for SystemClipboardPort {
                 reason: format!("读取系统剪贴板：{err}"),
             })?
             .map_err(AppError::from)
+    }
+
+    async fn poll_changed(&self) -> Result<Option<ClipboardPayload>, AppError> {
+        Self::poll_changed(self).await
     }
 
     async fn write(&self, payload: &ClipboardPayload) -> Result<(), AppError> {

@@ -110,6 +110,14 @@ impl From<DxgiDuplicateFailure> for DuplicationInitError {
     }
 }
 
+/// 判定 DXGI 启动重试预算耗尽时是否应降级进入延迟恢复态（`duplication: None`）而非直接中止会话：
+/// - 仅当最后一次失败属于可恢复瞬态错误（如锁屏 `0x80070005`、`DXGI_ERROR_ACCESS_LOST` 或熄屏期暂无活跃输出）时允许降级，
+///   让运行期恢复循环保持连接存活并在解锁/亮屏瞬间自动出画；
+/// - 显式不可恢复错误（如指定不存在的显示器 ID）仍立即向上报错。
+pub const fn should_defer_dxgi_startup_recovery(recoverable: bool) -> bool {
+    recoverable
+}
+
 /// Windows DXGI Desktop Duplication 屏幕采集器。
 pub struct DxgiScreenCapturer {
     pool: FrameBufferPool,
@@ -155,7 +163,23 @@ impl DxgiScreenCapturer {
             match Self::try_init_once(display_id, pool.clone(), shared_device.clone(), last_wake) {
                 Ok(capturer) => return Ok(capturer),
                 Err(init_err) => {
-                    if !init_err.recoverable || attempt >= budget.max_attempts {
+                    if !init_err.recoverable {
+                        return Err(init_err.error);
+                    }
+                    if attempt >= budget.max_attempts {
+                        if should_defer_dxgi_startup_recovery(init_err.recoverable) {
+                            warn!(
+                                attempts = budget.max_attempts,
+                                error = %init_err.error,
+                                "DXGI 启动期重试预算耗尽但错误可恢复（锁屏/熄屏过渡态），以延迟恢复态启动采集器保持会话存活"
+                            );
+                            return Ok(Self::new_deferred_recovery(
+                                display_id,
+                                pool,
+                                shared_device,
+                                last_wake,
+                            ));
+                        }
                         return Err(init_err.error);
                     }
                     let now = Instant::now();
@@ -177,6 +201,45 @@ impl DxgiScreenCapturer {
         Err(AppError::Media(
             "DXGI 桌面复制初始化超出最大唤醒重试次数".to_owned(),
         ))
+    }
+
+    /// 构造延迟恢复态 DXGI 采集器（`duplication: None`）：
+    /// 由运行期 `acquire_and_process` 周期性切桌面、触发唤醒并重试 `init_duplication_for`，
+    /// 确保锁屏/息屏时连接不断并在解锁瞬间自动恢复画面。
+    fn new_deferred_recovery(
+        display_id: Option<u16>,
+        pool: FrameBufferPool,
+        shared_device: Option<ID3D11Device>,
+        last_wake_at: Option<Instant>,
+    ) -> Self {
+        let bindings = collect_output_bindings().unwrap_or_default();
+        let matched = match display_id {
+            Some(id) => bindings.iter().find(|b| b.info.id == id),
+            None => bindings
+                .iter()
+                .find(|b| b.info.is_primary)
+                .or_else(|| bindings.first()),
+        };
+        let (selected_display_id, selected_display_info) = match matched {
+            Some(binding) => (binding.info.id, binding.info.clone()),
+            None => (display_id.unwrap_or(0), DisplayInfo::default()),
+        };
+        Self {
+            pool,
+            selected_display_id,
+            selected_display_info,
+            shared_device,
+            uses_shared_device: false,
+            device: None,
+            context: None,
+            duplication: None,
+            staging_cache: StagingTextureCache::new(),
+            gpu_copy_cache: GpuCopyTextureCache::new(),
+            cross_adapter_bridge: CrossAdapterTextureBridge::new(),
+            metadata: DxgiMetadataExtractor::new(),
+            has_presented_initial_frame: false,
+            last_wake_at,
+        }
     }
 
     /// 执行单次 DXGI 输出枚举与桌面复制会话初始化，区分可重试瞬态错误与明确不可恢复错误。

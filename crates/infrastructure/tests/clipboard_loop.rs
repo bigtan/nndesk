@@ -7,7 +7,7 @@ use std::{
     error::Error,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, ThreadId},
     time::{Duration, Instant},
@@ -359,5 +359,75 @@ fn persistent_clipboard_worker_reuses_single_instance_and_drops_gracefully() -> 
     assert_eq!(threads.len(), 4);
     assert!(threads.iter().all(|&tid| tid != caller_thread));
     assert!(threads.iter().all(|&tid| tid == threads[0]));
+    Ok(())
+}
+
+/// 带 OS 剪贴板序列号模拟的内存后端，用于验证 `poll_changed` 序列号未变时直接跳过底层读取。
+struct SequencedMockClipboardBackend {
+    seq: AtomicU64,
+    read_calls: AtomicUsize,
+    slot: Mutex<Option<ClipboardPayload>>,
+}
+
+impl SequencedMockClipboardBackend {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(1),
+            read_calls: AtomicUsize::new(0),
+            slot: Mutex::new(None),
+        }
+    }
+
+    fn set_local(&self, payload: Option<ClipboardPayload>) {
+        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = payload;
+        self.seq.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl ClipboardBackend for SequencedMockClipboardBackend {
+    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.slot.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+
+    fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
+        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        Some(self.seq.load(Ordering::SeqCst))
+    }
+}
+
+/// 回归测试：当 OS 剪贴板序列号未变时，`poll_changed` 直接走快路径返回 `None`，绝不触发底层 `read_raw`。
+#[tokio::test]
+async fn clipboard_poll_changed_skips_backend_read_when_os_sequence_unchanged() -> TestResult {
+    let backend = Arc::new(SequencedMockClipboardBackend::new());
+    let port = SystemClipboardPort::with_backend(backend.clone());
+
+    backend.set_local(Some(ClipboardPayload::Text("hello".to_owned())));
+    assert_eq!(
+        port.poll_changed().await?,
+        Some(ClipboardPayload::Text("hello".to_owned()))
+    );
+    assert_eq!(backend.read_calls.load(Ordering::SeqCst), 1);
+
+    assert_eq!(port.poll_changed().await?, None);
+    assert_eq!(port.poll_changed().await?, None);
+    assert_eq!(backend.read_calls.load(Ordering::SeqCst), 1);
+
+    port.write(&ClipboardPayload::Text("from-remote".to_owned()))
+        .await?;
+    assert_eq!(port.poll_changed().await?, None);
+    assert_eq!(backend.read_calls.load(Ordering::SeqCst), 1);
+
+    backend.set_local(Some(ClipboardPayload::Text("local-v2".to_owned())));
+    assert_eq!(
+        port.poll_changed().await?,
+        Some(ClipboardPayload::Text("local-v2".to_owned()))
+    );
+    assert_eq!(backend.read_calls.load(Ordering::SeqCst), 2);
     Ok(())
 }

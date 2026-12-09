@@ -54,6 +54,41 @@ pub struct StoredHostAccountSession {
     pub relay_quic_cert_pem: Option<String>,
 }
 
+/// 在无头/系统服务首次绑定 `IrohTransportEndpoint` 前，从 Vault 已保存的云端会话提取匹配 `RelayPolicy` 的 QAD 端口与固定证书提示：
+/// 确保冷启动首次绑定即挂载自建中继证书与正确 UDP QAD 端口，避免后续二次换绑造成旧端口短暂上报。
+pub fn extract_startup_custom_relay_hint(
+    raw_session_bytes: Option<&[u8]>,
+    policy: &RelayPolicy,
+) -> CustomRelayHint {
+    let RelayPolicy::Custom(urls) = policy else {
+        return CustomRelayHint::default();
+    };
+    let Some(raw) = raw_session_bytes else {
+        return CustomRelayHint::default();
+    };
+    let Ok(stored) = serde_json::from_slice::<StoredHostAccountSession>(raw) else {
+        return CustomRelayHint::default();
+    };
+    let Some(advertised) = stored.relay_url.as_deref() else {
+        return CustomRelayHint::default();
+    };
+    let target = advertised.trim().trim_end_matches('/');
+    if target.is_empty()
+        || !urls.iter().any(|entry| {
+            entry
+                .trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(target)
+        })
+    {
+        return CustomRelayHint::default();
+    }
+    CustomRelayHint {
+        quic_port: stored.relay_quic_port,
+        extra_root_certs_der: parse_pem_certs_to_der(stored.relay_quic_cert_pem.as_deref()),
+    }
+}
+
 #[derive(Default)]
 struct CloudSyncState {
     session: Option<StoredHostAccountSession>,
@@ -105,18 +140,45 @@ impl HostCloudSyncManager {
         }))
     }
 
-    /// 启动时从加密 Vault 恢复已保存的云端账号会话并拉起 30s 后台心跳。
+    /// 启动时从加密 Vault 恢复已保存的云端账号会话，尽最大努力拉取 `/api/v1/health` 刷新并回写 QAD 元信息，
+    /// 再按匹配提示挂载中继并执行首次注册同步与 30s 后台心跳。
     pub async fn restore_saved_session(self: &Arc<Self>) {
         let Ok(Some(raw)) = self.vault.load_secret(HOST_ACCOUNT_SESSION_VAULT_KEY).await else {
             return;
         };
-        let Ok(stored) = serde_json::from_slice::<StoredHostAccountSession>(&raw) else {
+        let Ok(mut stored) = serde_json::from_slice::<StoredHostAccountSession>(&raw) else {
             warn!("服务 Vault 中的云端账号会话 JSON 损坏，已忽略");
             return;
         };
         {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard.session = Some(stored.clone());
+        }
+        if let Ok((health, _)) = self.api.health(&stored.server_url).await {
+            let changed = stored.relay_url != health.relay_url
+                || stored.relay_quic_port != health.relay_quic_port
+                || stored.relay_quic_cert_pem != health.relay_quic_cert_pem;
+            if changed {
+                stored.relay_url = health.relay_url;
+                stored.relay_quic_port = health.relay_quic_port;
+                stored.relay_quic_cert_pem = health.relay_quic_cert_pem;
+                {
+                    let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.session = Some(stored.clone());
+                }
+                match serde_json::to_vec(&stored) {
+                    Ok(encoded) => {
+                        if let Err(err) = self
+                            .vault
+                            .store_secret(HOST_ACCOUNT_SESSION_VAULT_KEY, &encoded)
+                            .await
+                        {
+                            warn!("回写刷新后的服务中继 QAD 元信息至加密 Vault 失败：{err}");
+                        }
+                    }
+                    Err(err) => warn!("编码刷新后的服务账号会话失败：{err}"),
+                }
+            }
         }
         self.apply_relay_policy_with_matching_hint(&self.endpoint.relay_policy())
             .await;
@@ -138,14 +200,12 @@ impl HostCloudSyncManager {
         self.restart_heartbeat_task().await;
     }
 
-    /// 接收来自桌面端控制管道同步的最新云端账号会话，加密落盘并立即上报上线。
-    pub async fn apply_session(
-        self: &Arc<Self>,
-        session: Option<StoredHostAccountSession>,
+    /// 仅将最新云端账号会话加密落盘并写入内存态（不立即上报注册），供调用方在完成中继策略/端点热切换后再统一触发上线注册，
+    /// 避免在端点重绑定前把旧 UDP 监听端口误上报给服务端。
+    pub async fn store_session_without_sync(
+        &self,
+        stored: StoredHostAccountSession,
     ) -> Result<(), String> {
-        let Some(stored) = session else {
-            return self.clear_session().await;
-        };
         let encoded =
             serde_json::to_vec(&stored).map_err(|err| format!("编码服务账号会话失败：{err}"))?;
         self.vault
@@ -156,8 +216,39 @@ impl HostCloudSyncManager {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard.session = Some(stored);
         }
+        Ok(())
+    }
+
+    /// 判断当前是否已持有登录态云端会话。
+    pub fn has_session(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .is_some()
+    }
+
+    /// 在中继策略与端点热切换就绪后立即执行一次本机设备注册/云端同步并重启 30s 心跳。
+    pub async fn sync_and_restart_heartbeat(self: &Arc<Self>) {
+        if !self.has_session() {
+            return;
+        }
         let _ = self.register_and_sync_once().await;
         self.restart_heartbeat_task().await;
+    }
+
+    /// 接收来自桌面端控制管道同步的最新云端账号会话：先加密落盘并按当前策略挂载匹配中继提示，再立即上报最新端点地址上线。
+    pub async fn apply_session(
+        self: &Arc<Self>,
+        session: Option<StoredHostAccountSession>,
+    ) -> Result<(), String> {
+        let Some(stored) = session else {
+            return self.clear_session().await;
+        };
+        self.store_session_without_sync(stored).await?;
+        self.apply_relay_policy_with_matching_hint(&self.endpoint.relay_policy())
+            .await;
+        self.sync_and_restart_heartbeat().await;
         Ok(())
     }
 

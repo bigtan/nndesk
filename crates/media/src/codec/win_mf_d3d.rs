@@ -339,6 +339,14 @@ fn ensure_staging_texture<'a>(
         .ok_or_else(|| AppError::Media("解码 staging 纹理为空".to_owned()))
 }
 
+/// DXGI NV12 零中转直出 BGRA8 的目标画幅参数（聚合宽高与行步长，保持接口清晰）。
+#[derive(Clone, Copy, Debug)]
+pub struct DirectBgraOutputSpec {
+    pub width: u32,
+    pub height: u32,
+    pub bgra_stride: u32,
+}
+
 /// 零中转快路径：当 D3D11VA 解码输出为 `DXGI_FORMAT_NV12` 时，直接在 `Map` 窗口内将 Y/UV 一步 SIMD 转为 BGRA8，
 /// 彻底省掉整帧 5.5~12.4 MiB `surface_scratch` 读写中转拷贝；同时支持 `RowPitch == width` 与带行对齐填充的步长，
 /// 仅在非 NV12（如 P010 / AYUV）或非常规奇数尺寸时在拷贝前即返回 `Ok(false)`，绝不触发二次 `CopySubresourceRegion`。
@@ -346,11 +354,15 @@ pub fn try_convert_dxgi_nv12_direct_to_bgra(
     d3d: &MfD3d11Context,
     cache: &mut StagingTextureCache,
     dxgi_buf: &IMFDXGIBuffer,
-    width: u32,
-    height: u32,
-    bgra_stride: u32,
+    output: DirectBgraOutputSpec,
+    uv_scratch: &mut Vec<u8>,
     dst_bgra: &mut Vec<u8>,
 ) -> Result<bool, AppError> {
+    let DirectBgraOutputSpec {
+        width,
+        height,
+        bgra_stride,
+    } = output;
     let mut raw_tex: *mut c_void = ptr::null_mut();
     // SAFETY: 按 `ID3D11Texture2D::IID` 查询底层纹理并构造所有权句柄。
     let (src_tex, subresource) = unsafe {
@@ -411,12 +423,13 @@ pub fn try_convert_dxgi_nv12_direct_to_bgra(
                 let y_plane = std::slice::from_raw_parts(base, layout.y_len);
                 let uv_base = base.add((src_desc.Height as usize) * row_pitch);
                 let uv_plane = std::slice::from_raw_parts(uv_base, layout.uv_len);
-                crate::color::nv12_planes_to_bgra_into(
+                crate::color::nv12_planes_to_bgra_into_with_scratch(
                     y_plane,
                     uv_plane,
                     layout,
                     crate::color::ColorSpace::Bt709Limited,
                     bgra_stride,
+                    uv_scratch,
                     dst_bgra,
                 )
             }

@@ -213,6 +213,14 @@ impl DesktopRuntime {
             .flatten()
             .and_then(|raw| String::from_utf8(raw).ok())
             .filter(|s| !s.trim().is_empty());
+        let startup_relay_hint = if loopback_only {
+            nndesk_transport::CustomRelayHint::default()
+        } else {
+            crate::account_sync::extract_startup_custom_relay_hint(
+                saved_account_session_json.as_deref(),
+                &settings.relay_policy,
+            )
+        };
 
         let (service_host, endpoint_seed) =
             connect_service_host_and_select_seed(ServiceHostBootstrapArgs {
@@ -267,6 +275,7 @@ impl DesktopRuntime {
             EndpointConfig::default()
                 .with_secret_key(*endpoint_seed)
                 .with_relay_policy(settings.relay_policy.clone())
+                .with_custom_relay_hint(startup_relay_hint)
                 .with_mdns(false)
                 .with_online_timeout(STARTUP_RELAY_WARMUP)
         };

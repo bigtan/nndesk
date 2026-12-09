@@ -39,6 +39,35 @@ pub use crate::session::{
     topbar_tabs::{display_tab_label, effective_display_tabs, format_display_tab_title},
 };
 
+/// 顶栏在不同窗口宽度与紧凑小窗模式（520×340）下的自适应布局决策。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TopbarLayoutPolicy {
+    pub compact_bar: bool,
+    pub show_mini_restore_button: bool,
+    pub show_elapsed_timer: bool,
+    pub show_device_name: bool,
+    pub show_security_trigger: bool,
+    pub show_control_center_label: bool,
+}
+
+/// 根据当前窗口逻辑像素宽度与 `mini_window_mode` 计算顶栏自适应可见性，
+/// 确保 520×340 紧凑小窗模式下中间显示器页签区受 `flex_1().min_w_0().overflow_hidden()` 约束、
+/// 右侧动作簇（含一键「还原」与「控制中心」）恒定 `flex_shrink_0()` 永不溢出或被裁切。
+pub fn compute_topbar_layout_policy(
+    viewport_width_px: f32,
+    mini_window_mode: bool,
+) -> TopbarLayoutPolicy {
+    let compact_bar = mini_window_mode || viewport_width_px < 720.0;
+    TopbarLayoutPolicy {
+        compact_bar,
+        show_mini_restore_button: mini_window_mode,
+        show_elapsed_timer: !compact_bar,
+        show_device_name: !mini_window_mode,
+        show_security_trigger: !mini_window_mode,
+        show_control_center_label: !mini_window_mode || viewport_width_px >= 480.0,
+    }
+}
+
 /// 渲染 `36px` 超薄远程会话顶栏，让 95% 以上窗口面积留给远端画面。
 pub fn render(
     view: &RemoteSessionView,
@@ -93,7 +122,11 @@ pub fn render(
         theme.muted
     };
     let view_only = view.snapshot.access_mode == AccessMode::ViewOnly;
-    let compact_bar = f32::from(window.viewport_size().width) < 720.0;
+    let layout_policy = compute_topbar_layout_policy(
+        f32::from(window.viewport_size().width),
+        view.mini_window_mode,
+    );
+    let compact_bar = layout_policy.compact_bar;
 
     div()
         .id("session-topbar")
@@ -117,62 +150,87 @@ pub fn render(
                 .overflow_hidden()
                 .items_center()
                 .h_full()
-                .gap(px(6.0))
-                .child(brand_mark(20.0))
+                .gap(px(if view.mini_window_mode { 4.0 } else { 6.0 }))
+                .child(div().flex_shrink_0().child(brand_mark(20.0)))
+                .when(layout_policy.show_device_name, |left| {
+                    left.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .max_w(px(if compact_bar { 76.0 } else { 120.0 }))
+                            .child(view.device_name.clone()),
+                    )
+                })
+                .when(layout_policy.show_security_trigger, |left| {
+                    left.child(
+                        div()
+                            .relative()
+                            .mr(px(2.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("session-security-status-trigger")
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(theme.radius_ctrl)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(security_icon_color)
+                                    .when(security_open, |btn| btn.bg(theme.selected))
+                                    .hover(move |style| style.bg(theme.hover))
+                                    .when(!security_open, |btn| {
+                                        btn.tooltip(|window, cx| {
+                                            Tooltip::new("安全状态").build(window, cx)
+                                        })
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.toggle_security_popover(window, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(Icon::new(IconName::Shield).size(px(14.0))),
+                            )
+                            .when(security_open, |anchor_host| {
+                                anchor_host.child(
+                                    div().absolute().top_full().left_0().child(
+                                        deferred(
+                                            anchored()
+                                                .anchor(Anchor::TopLeft)
+                                                .snap_to_window_with_margin(px(8.0))
+                                                .child(render_security_popover(view, theme, cx)),
+                                        )
+                                        .with_priority(DEFERRED_PRIORITY_TOPBAR_POPOVER),
+                                    ),
+                                )
+                            }),
+                    )
+                })
                 .child(
                     div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .truncate()
-                        .max_w(px(if compact_bar { 76.0 } else { 120.0 }))
-                        .child(view.device_name.clone()),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .mr(px(2.0))
-                        .flex_shrink_0()
+                        .id("session-topbar-display-tabs-slot")
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .child(render_display_tabs_cluster(view, theme, cx))
                         .child(
                             div()
-                                .id("session-security-status-trigger")
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded(theme.radius_ctrl)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .text_color(security_icon_color)
-                                .when(security_open, |btn| btn.bg(theme.selected))
-                                .hover(move |style| style.bg(theme.hover))
-                                .when(!security_open, |btn| {
-                                    btn.tooltip(|window, cx| {
-                                        Tooltip::new("安全状态").build(window, cx)
-                                    })
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.toggle_security_popover(window, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(Icon::new(IconName::Shield).size(px(14.0))),
-                        )
-                        .when(security_open, |anchor_host| {
-                            anchor_host.child(
-                                div().absolute().top_full().left_0().child(
-                                    deferred(
-                                        anchored()
-                                            .anchor(Anchor::TopLeft)
-                                            .snap_to_window_with_margin(px(8.0))
-                                            .child(render_security_popover(view, theme, cx)),
-                                    )
-                                    .with_priority(DEFERRED_PRIORITY_TOPBAR_POPOVER),
-                                ),
-                            )
-                        }),
+                                .id("session-topbar-drag-space")
+                                .flex_1()
+                                .min_w(px(if compact_bar { 4.0 } else { 16.0 }))
+                                .h_full()
+                                .window_control_area(WindowControlArea::Drag),
+                        ),
                 )
-                .child(render_display_tabs_cluster(view, theme, cx))
                 .child(
                     div()
                         .id("session-net-indicator")
@@ -188,9 +246,11 @@ pub fn render(
                             Tooltip::new(net_tooltip.clone()).build(window, cx)
                         })
                         .child(render_signal_bars(signal_level, signal_color, theme))
-                        .when(!compact_bar, |el| el.child(elapsed_text)),
+                        .when(layout_policy.show_elapsed_timer, |el| {
+                            el.child(elapsed_text)
+                        }),
                 )
-                .when(active_pf_count > 0, |left| {
+                .when(active_pf_count > 0 && !view.mini_window_mode, |left| {
                     let pf_tip = SharedString::from(format!(
                         "当前有 {active_pf_count} 条活跃端口映射隧道（点击管理）"
                     ));
@@ -225,15 +285,9 @@ pub fn render(
                             .child(format!("{active_pf_count}")),
                     )
                 })
-                .when(view_only, |left| left.child(soft_tag(theme, "观看模式")))
-                .child(
-                    div()
-                        .id("session-topbar-drag-space")
-                        .flex_1()
-                        .min_w(px(if compact_bar { 6.0 } else { 16.0 }))
-                        .h_full()
-                        .window_control_area(WindowControlArea::Drag),
-                ),
+                .when(view_only && !view.mini_window_mode, |left| {
+                    left.child(soft_tag(theme, "观看模式"))
+                }),
         )
         .child(
             div()
@@ -242,6 +296,38 @@ pub fn render(
                 .h_full()
                 .flex_shrink_0()
                 .gap(px(4.0))
+                // 0. 紧凑小窗模式显式一键「还原」按钮，杜绝 520×340 小窗无显式退出入口困住用户
+                .when(layout_policy.show_mini_restore_button, |right| {
+                    right.child(
+                        div()
+                            .id("session-mini-restore-btn")
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(theme.radius_ctrl)
+                            .border_1()
+                            .border_color(theme.accent)
+                            .bg(theme.accent_soft)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.accent)
+                            .hover(move |style| style.bg(theme.selected))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("退出小窗模式并还原窗口大小").build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.toggle_mini_window_mode(cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(Icon::new(IconName::Maximize2).size(px(13.0)))
+                            .child("还原"),
+                    )
+                })
                 // 1. 🎙 麦克风快捷开关（同时反映虚拟麦克风与语音对讲态，消除隐私误导）
                 .child(render_mic_toggle_button(mic_button_state, theme, cx))
                 // 2. 🔊 本地静音快捷开关
@@ -335,7 +421,9 @@ pub fn render(
                             cx.stop_propagation();
                         }))
                         .child(Icon::new(IconName::SlidersHorizontal).size(px(14.0)))
-                        .child("控制中心"),
+                        .when(layout_policy.show_control_center_label, |btn| {
+                            btn.child("控制中心")
+                        }),
                 )
                 // 4. 窗口控制按钮
                 .when(budget.show_right_window_controls, |right| {

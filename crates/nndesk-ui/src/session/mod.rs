@@ -78,9 +78,11 @@ pub use display_resolution_model::{
 };
 pub use overlays::{UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY};
 pub use render::resolve_escape_disconnect_reason;
+pub use topbar::{TopbarLayoutPolicy, compute_topbar_layout_policy};
 pub use uipi_elevation_model::{
     INPUT_ELEVATION_REQUEST_TIMEOUT, InputElevationRequestTracker,
     evaluate_input_elevation_outcome, is_passive_uipi_block_probe, is_passive_uipi_recovery_probe,
+    should_show_uac_warning_bar_for_phase,
 };
 
 /// 顶栏弹出层（安全卡片、虚拟屏选择器、页签右键菜单）的 `deferred` 绘制优先级，严格高于基础画布与遥测 HUD。
@@ -183,6 +185,7 @@ pub struct RemoteSessionView {
     pub(crate) banner_generation: u64,
     pub(crate) started_at: Instant,
     pub(crate) frozen_elapsed_secs: Option<u64>,
+    pub(crate) last_notified_elapsed_secs: Option<u64>,
     pub(crate) last_hook_state: Option<(bool, bool)>,
     pub(crate) last_pointer_lock_state: Option<bool>,
     pub(crate) focus_handle: FocusHandle,
@@ -431,6 +434,7 @@ impl RemoteSessionView {
             banner_generation: 0,
             started_at: Instant::now(),
             frozen_elapsed_secs: None,
+            last_notified_elapsed_secs: None,
             last_hook_state: None,
             last_pointer_lock_state: None,
             focus_handle,

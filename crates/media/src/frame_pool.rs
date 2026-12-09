@@ -121,12 +121,34 @@ impl FrameBufferPool {
         }
     }
 
+    /// 获取一块保留既已初始化长度的可覆写缓冲区（不清空旧 `len`），供色彩转换与解码器整帧覆写路径复用：
+    /// 当目标帧尺寸不变时，`dst.len() == target_len` 使得后续 `resize` 成为 O(1) 无操作，免除每帧 8~33 MiB 清零写穿。
+    pub fn acquire_reusable_len(&self, min_capacity: usize) -> PooledBuffer {
+        let data = match self.inner.rx.try_recv() {
+            Ok(mut reused) => {
+                self.inner.reuses.fetch_add(1, Ordering::Relaxed);
+                if reused.capacity() < min_capacity {
+                    reused.reserve(min_capacity - reused.capacity());
+                }
+                reused
+            }
+            Err(_) => {
+                self.inner.allocations.fetch_add(1, Ordering::Relaxed);
+                Vec::with_capacity(min_capacity)
+            }
+        };
+        PooledBuffer {
+            data: Some(data),
+            pool: Arc::clone(&self.inner),
+        }
+    }
+
     /// 显式归还一块外部所有权 `Vec<u8>` 到缓冲池，供桥接 `CapturedFrame`/`DecodedFrame` 复用内存。
-    pub fn recycle(&self, mut buf: Vec<u8>) {
+    /// 保留已初始化长度（由 `acquire_sized` / `acquire_with_capacity` 按需清空），让 `acquire_reusable_len` 零清零复用。
+    pub fn recycle(&self, buf: Vec<u8>) {
         if buf.capacity() == 0 || buf.capacity() > self.inner.max_retained_bytes {
             return;
         }
-        buf.clear();
         if self.inner.tx.try_send(buf).is_ok() {
             self.inner.recycles.fetch_add(1, Ordering::Relaxed);
         }
@@ -188,14 +210,12 @@ impl DerefMut for PooledBuffer {
 
 impl Drop for PooledBuffer {
     fn drop(&mut self) {
-        if let Some(mut buf) = self.data.take()
+        if let Some(buf) = self.data.take()
             && buf.capacity() > 0
             && buf.capacity() <= self.pool.max_retained_bytes
+            && self.pool.tx.try_send(buf).is_ok()
         {
-            buf.clear();
-            if self.pool.tx.try_send(buf).is_ok() {
-                self.pool.recycles.fetch_add(1, Ordering::Relaxed);
-            }
+            self.pool.recycles.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

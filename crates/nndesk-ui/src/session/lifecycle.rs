@@ -189,17 +189,24 @@ impl RemoteSessionView {
     }
 
     /// 接收应用层推送的最新只读会话快照，同步修饰键映射，并在发生 4:4:4/HDR 硬件互斥降级时主动弹 Toast 提示。
+    ///
+    /// 设计约束（GPU/CPU 节能）：
+    /// - 仅在快照视觉字段（阶段、分辨率、遥测有效展示位、端口规则、设备名或整秒计时）实际发生变化时调用 `cx.notify()`，
+    ///   杜绝 240ms 空闲轮询持续触发 GPUI Metal/DX12 重绘。
     pub fn apply_snapshot(&mut self, next: ViewerSessionSnapshot, cx: &mut Context<Self>) {
+        let mut ui_changed = false;
         let gen_changed = next.generation != self.snapshot.generation;
         let left_streaming =
             self.snapshot.phase == SessionPhase::Streaming && next.phase != SessionPhase::Streaming;
         if gen_changed || left_streaming {
             self.reset_os_input_hooks();
             self.release_input_guard(cx);
+            ui_changed = true;
         }
         if gen_changed {
             self.started_at = Instant::now();
             self.frozen_elapsed_secs = None;
+            self.last_notified_elapsed_secs = None;
             self.control_ack.reset_for_new_session();
             self.pending_virtual_display_preset = None;
             self.adaptive_window_resolution = false;
@@ -213,19 +220,30 @@ impl RemoteSessionView {
             self.uac_warning_dismissed = false;
             self.uipi_elevation.reset();
             self.last_negotiation_reasons.clear();
+            ui_changed = true;
         } else if next.phase.is_terminal() {
             if self.frozen_elapsed_secs.is_none() {
                 self.frozen_elapsed_secs = Some(self.started_at.elapsed().as_secs());
+                ui_changed = true;
             }
         } else if self.frozen_elapsed_secs.is_some() {
             self.started_at = Instant::now();
             self.frozen_elapsed_secs = None;
+            self.last_notified_elapsed_secs = None;
+            ui_changed = true;
         }
-        self.granted_access_mode = next.access_mode;
-        if next.phase != self.snapshot.phase || gen_changed {
+        if self.granted_access_mode != next.access_mode {
+            self.granted_access_mode = next.access_mode;
+            ui_changed = true;
+        }
+        if (next.phase != self.snapshot.phase || gen_changed) && self.reconnect_in_flight {
             self.reconnect_in_flight = false;
+            ui_changed = true;
         }
-        self.force_relay_enabled = next.force_relay;
+        if self.force_relay_enabled != next.force_relay {
+            self.force_relay_enabled = next.force_relay;
+            ui_changed = true;
+        }
         if let Some(host_name) = next.remote_host_name.as_deref()
             && !host_name.is_empty()
             && self.device_name != host_name
@@ -233,6 +251,7 @@ impl RemoteSessionView {
                 || self.device_name == self.snapshot.target_endpoint.short_label())
         {
             self.device_name = host_name.to_owned();
+            ui_changed = true;
         }
         let adjustment_toast = next
             .negotiated
@@ -243,7 +262,14 @@ impl RemoteSessionView {
             })
             .map(|neg| neg.adjustment_reasons.clone());
         let prev_active_id = self.snapshot.active_display_id.unwrap_or(0);
-        self.snapshot = next;
+        let mut effective_next = next;
+        if self.local_view_only_override {
+            effective_next.access_mode = AccessMode::ViewOnly;
+        }
+        if !viewer_snapshot_visibly_equal(&self.snapshot, &effective_next) {
+            ui_changed = true;
+        }
+        self.snapshot = effective_next;
         let next_active_id = self.snapshot.active_display_id.unwrap_or(0);
         // 仅当确实存在在途分辨率切换（例如超物理上限自动回退超级屏产生新 `display_id`）时才迁移旧屏模式，
         // 避免用户普通点击顶栏切到新建扩展虚拟屏时偷走物理屏显式分辨率记录。
@@ -264,6 +290,7 @@ impl RemoteSessionView {
         {
             self.display_resolution_modes
                 .insert(next_active_id, prev_mode);
+            ui_changed = true;
         }
         let saw_physical = sync_baseline_display_resolutions(
             &mut self.baseline_display_resolutions,
@@ -273,9 +300,6 @@ impl RemoteSessionView {
         if self.refresh_baseline_on_next_snapshot && saw_physical {
             self.refresh_baseline_on_next_snapshot = false;
         }
-        if self.local_view_only_override {
-            self.snapshot.access_mode = AccessMode::ViewOnly;
-        }
         sync_input_bridge_from_snapshot(
             &mut self.input_bridge,
             self.bridge.as_ref(),
@@ -284,13 +308,24 @@ impl RemoteSessionView {
             self.capture_system_combos,
         );
         if self.port_forward_modal_open {
-            self.port_forward_rules = self.bridge.port_forward_rules();
+            let next_rules = self.bridge.port_forward_rules();
+            if next_rules != self.port_forward_rules {
+                self.port_forward_rules = next_rules;
+                ui_changed = true;
+            }
         }
         self.sync_local_cursor_visibility();
+        let current_elapsed = self
+            .frozen_elapsed_secs
+            .unwrap_or_else(|| self.started_at.elapsed().as_secs());
+        if self.last_notified_elapsed_secs != Some(current_elapsed) {
+            self.last_notified_elapsed_secs = Some(current_elapsed);
+            ui_changed = true;
+        }
         if let Some(reasons) = adjustment_toast {
             self.last_negotiation_reasons = reasons.clone();
             self.show_banner_with_tone(BannerTone::Info, reasons.join("；"), cx);
-        } else {
+        } else if ui_changed {
             cx.notify();
         }
     }
@@ -462,4 +497,40 @@ pub(crate) fn resolve_window_local_display_spec(
         window.scale_factor(),
         refresh_hz,
     )
+}
+
+/// 比较两份 `ViewerSessionSnapshot` 的所有 UI 展示相关字段（遥测浮点按界面展示精度量化），
+/// 避免未发生任何可见变化的轮询滴答触发无意义的 GPUI 重绘。
+fn viewer_snapshot_visibly_equal(a: &ViewerSessionSnapshot, b: &ViewerSessionSnapshot) -> bool {
+    a.session_id == b.session_id
+        && a.generation == b.generation
+        && a.phase == b.phase
+        && a.target_endpoint == b.target_endpoint
+        && a.access_mode == b.access_mode
+        && a.profile == b.profile
+        && a.negotiated == b.negotiated
+        && a.displays == b.displays
+        && a.active_display_id == b.active_display_id
+        && a.subscribed_displays == b.subscribed_displays
+        && a.force_relay == b.force_relay
+        && a.remote_os == b.remote_os
+        && a.remote_host_name == b.remote_host_name
+        && a.remote_capabilities == b.remote_capabilities
+        && a.last_error == b.last_error
+        && a.telemetry.path_kind == b.telemetry.path_kind
+        && a.telemetry.rtt_ms == b.telemetry.rtt_ms
+        && a.telemetry.e2e_est_ms == b.telemetry.e2e_est_ms
+        && a.telemetry.bitrate_kbps == b.telemetry.bitrate_kbps
+        && a.telemetry.width == b.telemetry.width
+        && a.telemetry.height == b.telemetry.height
+        && a.telemetry.codec == b.telemetry.codec
+        && a.telemetry.hw_accelerated == b.telemetry.hw_accelerated
+        && a.telemetry.chroma == b.telemetry.chroma
+        && (a.telemetry.encode_ms * 10.0).round() as i64
+            == (b.telemetry.encode_ms * 10.0).round() as i64
+        && (a.telemetry.decode_ms * 10.0).round() as i64
+            == (b.telemetry.decode_ms * 10.0).round() as i64
+        && a.telemetry.fps.round() as i64 == b.telemetry.fps.round() as i64
+        && (a.telemetry.packet_loss_pct * 10.0).round() as i64
+            == (b.telemetry.packet_loss_pct * 10.0).round() as i64
 }

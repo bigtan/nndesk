@@ -13,7 +13,7 @@ use gpui_kit::{
     },
     div,
     prelude::*,
-    px,
+    px, relative,
 };
 use nndesk_application::ports::system::PlatformPermissionState;
 
@@ -187,7 +187,7 @@ pub fn render_local_device_card(
                         div()
                             .id("assist-permission-readiness-bar")
                             .px(px(10.0))
-                            .py(px(7.0))
+                            .py(px(8.0))
                             .rounded(theme.radius_ctrl)
                             .border_1()
                             .border_color(theme.warning)
@@ -198,46 +198,56 @@ pub fn render_local_device_card(
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .flex_1()
                                     .flex()
-                                    .items_center()
+                                    .items_start()
                                     .gap(px(7.0))
                                     .min_w_0()
                                     .child(
                                         div()
                                             .flex_shrink_0()
+                                            .mt(px(1.5))
                                             .text_color(theme.warning)
                                             .child(Icon::new(IconName::Shield).size(px(14.0))),
                                     )
                                     .child(
+                                        // 禁止单行 `.truncate()` 截断权限名称，允许多行完整展示缺失的 macOS/Linux 具体权限项。
                                         div()
+                                            .flex_1()
                                             .min_w_0()
-                                            .truncate()
                                             .text_size(theme.text_xs)
+                                            .line_height(relative(1.4))
                                             .text_color(theme.foreground)
                                             .child(summary),
                                     ),
                             )
                             .child(
-                                Button::new("assist-open-permission-settings")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("打开系统设置")
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        match view.bridge.open_permission_settings(&primary_perm) {
-                                            Ok(()) => {
-                                                view.permission_state =
-                                                    view.bridge.platform_permission_state();
-                                                view.show_notice(
-                                                    NoticeKind::Info,
-                                                    "已打开系统权限设置，授权完成后将自动就绪",
-                                                    cx,
-                                                );
+                                div().flex_shrink_0().child(
+                                    Button::new("assist-open-permission-settings")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("去授权")
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            match view
+                                                .bridge
+                                                .open_permission_settings(&primary_perm)
+                                            {
+                                                Ok(()) => {
+                                                    view.permission_state = view
+                                                        .bridge
+                                                        .platform_permission_state();
+                                                    view.show_notice(
+                                                        NoticeKind::Info,
+                                                        "已打开系统权限设置，授权完成后将自动就绪",
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    view.show_notice(NoticeKind::Error, err, cx);
+                                                }
                                             }
-                                            Err(err) => {
-                                                view.show_notice(NoticeKind::Error, err, cx);
-                                            }
-                                        }
-                                    })),
+                                        })),
+                                ),
                             ),
                     )
                 })

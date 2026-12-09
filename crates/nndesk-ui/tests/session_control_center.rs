@@ -502,3 +502,58 @@ fn cascade_geometry_respects_topbar_in_short_viewports_and_positions_horizontall
     assert!(narrow_flyout_x >= 8.0 && narrow_flyout_x + 176.0 <= 520.0 - 8.0);
     assert!((narrow_sub_x - narrow_flyout_x).abs() >= 32.0);
 }
+
+/// 回归测试：顶缘 UIPI/UAC 告警横幅仅在 `SessionPhase::Streaming` 展示，绝不与终态 `Failed`/`Closed` 卡片重叠。
+#[test]
+fn uac_warning_bar_suppressed_outside_streaming_phase() {
+    use nndesk_domain::SessionPhase;
+    use nndesk_ui::session::should_show_uac_warning_bar_for_phase;
+
+    assert!(should_show_uac_warning_bar_for_phase(
+        SessionPhase::Streaming,
+        true,
+        false
+    ));
+    assert!(!should_show_uac_warning_bar_for_phase(
+        SessionPhase::Streaming,
+        true,
+        true
+    ));
+    assert!(!should_show_uac_warning_bar_for_phase(
+        SessionPhase::Failed,
+        true,
+        false
+    ));
+    assert!(!should_show_uac_warning_bar_for_phase(
+        SessionPhase::Closed,
+        true,
+        false
+    ));
+    assert!(!should_show_uac_warning_bar_for_phase(
+        SessionPhase::Reconnecting { attempt: 1 },
+        true,
+        false
+    ));
+}
+
+/// 回归测试：520×340 紧凑小窗模式显式提供一键「还原」按钮并压缩次要元素，防止顶栏右侧动作簇溢出裁切。
+#[test]
+fn mini_mode_topbar_layout_exposes_restore_and_prevents_520px_overflow() {
+    use nndesk_ui::session::compute_topbar_layout_policy;
+
+    let mini = compute_topbar_layout_policy(520.0, true);
+    assert!(mini.compact_bar);
+    assert!(mini.show_mini_restore_button);
+    assert!(!mini.show_elapsed_timer);
+    assert!(!mini.show_device_name);
+    assert!(!mini.show_security_trigger);
+    assert!(mini.show_control_center_label);
+
+    let regular = compute_topbar_layout_policy(1280.0, false);
+    assert!(!regular.compact_bar);
+    assert!(!regular.show_mini_restore_button);
+    assert!(regular.show_elapsed_timer);
+    assert!(regular.show_device_name);
+    assert!(regular.show_security_trigger);
+    assert!(regular.show_control_center_label);
+}

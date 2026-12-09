@@ -35,7 +35,10 @@ pub use control::{
     should_auto_reconnect_for_service_takeover,
 };
 use control::{ViewerControlRxArgs, spawn_viewer_audio_worker, spawn_viewer_control_rx};
-pub use telemetry::{FrameRecoveryDecision, ViewerFrameRecoveryGate, resolve_measured_rtt_ms};
+pub use telemetry::{
+    FrameRecoveryDecision, ViewerFrameRecoveryGate, resolve_measured_rtt_ms,
+    update_telemetry_ewma_ms,
+};
 use telemetry::{
     IdrRequestDispatcher, SecondaryFrameDispatch, TelemetryTaskArgs, bind_decoder_idr_callback,
     dispatch_to_secondary_decoder, recv_next_video_event, spawn_decoder_runner_blocking,
@@ -315,7 +318,10 @@ pub(crate) async fn start_viewer_pipelines(
                     frame_ms,
                     payload,
                 } => {
-                    if !session_dgram.audio_enabled.load(Ordering::Relaxed) {
+                    let volume = session_dgram.audio_volume();
+                    if !session_dgram.audio_enabled.load(Ordering::Relaxed)
+                        || volume <= f32::EPSILON
+                    {
                         continue;
                     }
                     if let Some(tx) = &audio_tx {
@@ -328,7 +334,7 @@ pub(crate) async fn start_viewer_pipelines(
                                 frame_ms,
                                 payload,
                             },
-                            session_dgram.audio_volume(),
+                            volume,
                         ));
                     }
                 }
@@ -371,18 +377,20 @@ pub(crate) async fn start_viewer_pipelines(
                         if !sess_clip.clipboard_sync.load(Ordering::Relaxed) {
                             continue;
                         }
-                        match clipboard.read().await {
+                        // 使用 `poll_changed()` 复用操作系统剪贴板序列号快路径与内部防回环去重，
+                        // 并仅以原始载荷字节哈希做轻量二次去重，彻底消除每 250ms 重复 PNG 解码开销。
+                        match clipboard.poll_changed().await {
                             Ok(Some(payload)) => {
-                                let digest = nndesk_infrastructure::canonical_clipboard_digest(&payload).ok();
-                                if digest.is_some() && digest == last_sent_digest {
+                                let digest = fast_clipboard_payload_hash(&payload);
+                                if Some(digest) == last_sent_digest {
                                     continue;
                                 }
                                 if t_clip.send_control(&ControlMessage::ClipboardUpdate(payload)).await.is_err() {
                                     break;
                                 }
-                                last_sent_digest = digest;
+                                last_sent_digest = Some(digest);
                             }
-                            Ok(None) => last_sent_digest = None,
+                            Ok(None) => {}
                             Err(_) => {}
                         }
                     }
@@ -412,4 +420,22 @@ pub(crate) async fn start_viewer_pipelines(
         secondary_decoders,
         tasks,
     })
+}
+
+/// 计算剪贴板载荷的快速原始字节 `blake3` 哈希（不触发二次 PNG 解码，配合 `ClipboardPort::poll_changed` 零冗余去重）。
+fn fast_clipboard_payload_hash(
+    payload: &nndesk_application::ports::system::ClipboardPayload,
+) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    match payload {
+        nndesk_application::ports::system::ClipboardPayload::Text(text) => {
+            hasher.update(b"T:");
+            hasher.update(text.as_bytes());
+        }
+        nndesk_application::ports::system::ClipboardPayload::ImagePng(png) => {
+            hasher.update(b"I:");
+            hasher.update(png);
+        }
+    }
+    hasher.finalize()
 }

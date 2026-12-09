@@ -8,16 +8,18 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nndesk_application::{ControlMessage, SystemControlKind, ports::transport::PeerTransport};
 use nndesk_infrastructure::{
-    DriverSetupAction, HostServiceRuntimeState, InfraError, NNDESK_SERVICE_NAME,
-    PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE, launch_elevated_host_driver_setup,
-    query_windows_service_status,
+    DriverSetupAction, HOST_CONTROL_PIPE_NAME, HostServiceAdoptPayload, HostServiceConfigPatch,
+    HostServiceRequest, HostServiceResponse, HostServiceRuntimeState, InfraError,
+    NNDESK_SERVICE_NAME, PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE, encode_host_secret_b64,
+    endpoint_id_from_ed25519_seed, launch_elevated_host_driver_setup, query_windows_service_status,
+    send_host_control_request,
 };
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::{
     run_blocking_bounded,
@@ -37,6 +39,11 @@ pub const AUTO_SWITCH_HOST_SERVICE_ACK_DETAIL: &str =
 
 /// 触发被控端桌面进程自重启前用于确保 QUIC 控制回执帧刷出的有界让步时长（300ms）。
 pub const AUTO_SWITCH_QUIC_FLUSH_DELAY: Duration = Duration::from_millis(300);
+
+/// 远程安装并启动 `NNDeskHostService` 后、发出 `HostServiceTakeover` 前等待控制管道就绪并移交 `host_seed` 的有界预算。
+const PRE_TAKEOVER_ADOPT_PIPE_BUDGET: Duration = Duration::from_secs(6);
+const PRE_TAKEOVER_RESPAWN_BUDGET: Duration = Duration::from_secs(6);
+const PRE_TAKEOVER_IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 当物理屏不支持请求分辨率且被控端未启用虚拟屏驱动导致超级屏回退亦不可用时，返回给终端用户的统一中文提示（严禁裸露内部英文标识）。
 pub const PHYSICAL_DISPLAY_FALLBACK_USER_HINT: &str =
@@ -140,6 +147,95 @@ impl Drop for ElevationInProgressGuard {
     }
 }
 
+/// 在向主控端发出 `HostServiceTakeover` 并退出旧 `nnDesk.exe` 之前，提前通过控制管道将当前宿主 32 字节 `host_seed`
+/// 与核心配置移交（`AdoptAndSync`）给刚启动的 `NNDeskHostService` 并等待服务以同一 `EndpointId` 重启就绪。
+///
+/// 设计原因：避免主控端在收到 `HostServiceTakeover` 后按旧 `EndpointId` 自动重连时，新安装的系统服务尚持有随机临时种子
+/// 或仍在等待新版桌面进程二次冷启动才完成身份移交，从而大幅缩短切换黑屏窗口并消除重连超时。
+async fn adopt_host_seed_into_service_before_takeover(ctx: &ControlRxContext) {
+    let host_seed = ctx.deps.endpoint.secret_key_bytes();
+    let Ok(expected_ep) = endpoint_id_from_ed25519_seed(&host_seed) else {
+        return;
+    };
+    let pipe_name = HOST_CONTROL_PIPE_NAME;
+    let pipe_deadline = Instant::now() + PRE_TAKEOVER_ADOPT_PIPE_BUDGET;
+    let mut initial_snap = None;
+    while Instant::now() < pipe_deadline {
+        if let Ok(HostServiceResponse::Snapshot(snap)) = send_host_control_request(
+            pipe_name,
+            &HostServiceRequest::GetSnapshot,
+            PRE_TAKEOVER_IPC_TIMEOUT,
+        )
+        .await
+        {
+            initial_snap = Some(snap);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let Some(snap) = initial_snap else {
+        warn!(
+            "服务托管切换前等待 NNDeskHostService 控制管道超时，将交由重启后的桌面端补完身份移交"
+        );
+        return;
+    };
+    if snap.identity_adopted && snap.endpoint_id == expected_ep {
+        return;
+    }
+
+    let adopt_payload = HostServiceAdoptPayload {
+        node_seed_b64: encode_host_secret_b64(&host_seed),
+        config: HostServiceConfigPatch {
+            device_name: Some(ctx.deps.orchestrator.host_name()),
+            relay_policy: Some(ctx.deps.endpoint.relay_policy()),
+            access_policy: Some(ctx.deps.orchestrator.access_policy()),
+            allow_file_transfer: Some(ctx.deps.allow_file_transfer.load(Ordering::Relaxed)),
+            ..HostServiceConfigPatch::default()
+        },
+    };
+    match send_host_control_request(
+        pipe_name,
+        &HostServiceRequest::AdoptAndSync(adopt_payload),
+        Duration::from_secs(3),
+    )
+    .await
+    {
+        Ok(HostServiceResponse::AdoptedRestarting) => {
+            let respawn_deadline = Instant::now() + PRE_TAKEOVER_RESPAWN_BUDGET;
+            while Instant::now() < respawn_deadline {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if let Ok(HostServiceResponse::Snapshot(next_snap)) = send_host_control_request(
+                    pipe_name,
+                    &HostServiceRequest::GetSnapshot,
+                    PRE_TAKEOVER_IPC_TIMEOUT,
+                )
+                .await
+                    && next_snap.endpoint_id == expected_ep
+                {
+                    info!(
+                        endpoint_id = %expected_ep.short_label(),
+                        "远程提权前已将 host_seed 移交 NNDeskHostService 并确认同 EndpointId 重启就绪"
+                    );
+                    return;
+                }
+            }
+            warn!("远程提权身份移交后等待系统服务以同 EndpointId 重启超时，仍继续切换托管");
+        }
+        Ok(HostServiceResponse::Snapshot(next_snap)) if next_snap.endpoint_id == expected_ep => {
+            info!(
+                endpoint_id = %expected_ep.short_label(),
+                "NNDeskHostService 已同步持有当前 host_seed，准备移交托管"
+            );
+        }
+        Ok(other) => {
+            warn!("远程提权预移交 AdoptAndSync 返回非预期响应：{other:?}");
+        }
+        Err(err) => {
+            warn!("远程提权预移交 host_seed 至系统服务失败（将由重启后桌面端补完）：{err}");
+        }
+    }
+}
+
 /// 异步派发 `ControlMessage::RequestInputElevation`（仅限 `FullControl` 会话）：
 /// 在有界阻塞任务中检测 `NNDeskHostService` 状态并按需拉起受控 UAC 服务安装，完成后回发结构化 `EnableHostService` 或 `HostServiceTakeover`。
 pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
@@ -187,6 +283,9 @@ pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
                 let relaunch_tx = (!is_isolated_runtime())
                     .then(|| ctx.window_cmd_tx.clone())
                     .flatten();
+                if relaunch_tx.is_some() {
+                    adopt_host_seed_into_service_before_takeover(&ctx).await;
+                }
                 let peer_ctrl = Arc::clone(&ctx.peer_ctrl);
                 let _ = finalize_elevation_success_with(
                     relaunch_tx.is_some(),

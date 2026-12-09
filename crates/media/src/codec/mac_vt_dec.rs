@@ -44,7 +44,10 @@ use crate::{
         },
         mac_vt_policy::VtDecodeRecoveryState,
     },
-    color::{ColorSpace, Nv12Layout, P010Layout, nv12_planes_to_bgra_into, p010_to_bgra_into},
+    color::{
+        ColorSpace, Nv12Layout, P010Layout, nv12_planes_to_bgra_into_with_scratch,
+        p010_to_bgra_into,
+    },
 };
 
 /// `VTDecompressionSessionRef` RAII 守卫：严格先等待异步帧结束、再 `Invalidate`、最后 `CFRelease`。
@@ -74,6 +77,7 @@ struct DecodeCallbackSlot {
     height: u32,
     bgra_out: Vec<u8>,
     convert_error: Option<AppError>,
+    uv_scratch: Vec<u8>,
     p010_scratch: Vec<u8>,
     p010_u16_scratch: Vec<u16>,
     delivered: bool,
@@ -88,18 +92,18 @@ impl DecodeCallbackSlot {
             height: 0,
             bgra_out: Vec::new(),
             convert_error: None,
+            uv_scratch: Vec::new(),
             p010_scratch: Vec::new(),
             p010_u16_scratch: Vec::new(),
             delivered: false,
         }
     }
 
-    /// 每帧解码前清零当帧输出状态并保留底层 scratch 容量。
+    /// 每帧解码前清零当帧输出状态，保留 `bgra_out` 与各 scratch 缓冲已初始化容量避免每帧重新分配与清零写穿。
     fn prepare_for_frame(&mut self) {
         self.status = 0;
         self.width = 0;
         self.height = 0;
-        self.bgra_out.clear();
         self.convert_error = None;
         self.delivered = false;
     }
@@ -318,18 +322,12 @@ impl MacVtDecoder {
             self.pending_idr_request = true;
         }
     }
-}
-
-impl VideoDecoder for MacVtDecoder {
-    fn kind(&self) -> VideoCodecKind {
-        self.codec
-    }
-
-    fn is_hardware(&self) -> bool {
-        true
-    }
-
-    fn decode(&mut self, packet: &EncodedFrame) -> Result<Option<DecodedFrame>, AppError> {
+    /// 解码单帧并复用调用方传入的 `dst_bgra` 缓冲区与内部 `uv_scratch`，消除 IOSurface 对齐 UV 与 BGRA 输出的每帧堆分配。
+    fn decode_with_bgra_buffer(
+        &mut self,
+        packet: &EncodedFrame,
+        dst_bgra: &mut Vec<u8>,
+    ) -> Result<Option<DecodedFrame>, AppError> {
         let now = Instant::now();
         let flags = packet.header.frame_flags().unwrap_or_default();
         let is_hdr10 = flags.is_hdr10();
@@ -384,6 +382,7 @@ impl VideoDecoder for MacVtDecoder {
             .ok_or_else(|| AppError::Media("缺少 VTDecompressionSession".to_owned()))?
             .raw;
 
+        std::mem::swap(&mut self.decode_slot.bgra_out, dst_bgra);
         self.decode_slot.prepare_for_frame();
         let slot_ptr = (&raw mut *self.decode_slot).cast::<c_void>();
 
@@ -408,25 +407,29 @@ impl VideoDecoder for MacVtDecoder {
         let slot_status = self.decode_slot.status;
         let slot_width = self.decode_slot.width;
         let slot_height = self.decode_slot.height;
-        let slot_bgra_out = std::mem::take(&mut self.decode_slot.bgra_out);
         let slot_convert_error = self.decode_slot.convert_error.take();
         let slot_delivered = self.decode_slot.delivered;
 
         if decode_status != 0 {
+            std::mem::swap(&mut self.decode_slot.bgra_out, dst_bgra);
             self.handle_decode_failure(decode_status, Instant::now());
             return Ok(None);
         }
         if slot_status != 0 {
+            std::mem::swap(&mut self.decode_slot.bgra_out, dst_bgra);
             self.handle_decode_failure(slot_status, Instant::now());
             return Ok(None);
         }
         if let Some(err) = slot_convert_error {
+            std::mem::swap(&mut self.decode_slot.bgra_out, dst_bgra);
             return Err(err);
         }
         if !slot_delivered || slot_width == 0 || slot_height == 0 {
+            std::mem::swap(&mut self.decode_slot.bgra_out, dst_bgra);
             return Ok(None);
         }
 
+        let slot_bgra_out = std::mem::take(&mut self.decode_slot.bgra_out);
         self.recovery.on_decode_success();
         Ok(Some(DecodedFrame {
             frame_seq: packet.header.frame_seq,
@@ -438,6 +441,29 @@ impl VideoDecoder for MacVtDecoder {
             pixel_format: PixelFormat::Bgra8,
             data: slot_bgra_out,
         }))
+    }
+}
+
+impl VideoDecoder for MacVtDecoder {
+    fn kind(&self) -> VideoCodecKind {
+        self.codec
+    }
+
+    fn is_hardware(&self) -> bool {
+        true
+    }
+
+    fn decode(&mut self, packet: &EncodedFrame) -> Result<Option<DecodedFrame>, AppError> {
+        let mut bgra = Vec::new();
+        self.decode_with_bgra_buffer(packet, &mut bgra)
+    }
+
+    fn decode_into(
+        &mut self,
+        packet: &EncodedFrame,
+        dst_bgra: &mut Vec<u8>,
+    ) -> Result<Option<DecodedFrame>, AppError> {
+        self.decode_with_bgra_buffer(packet, dst_bgra)
     }
 
     fn flush(&mut self) {
@@ -554,6 +580,7 @@ unsafe extern "C" fn vt_decode_output_callback(
 
     let conv = convert_decoded_pixel_buffer_to_bgra(
         image_buffer,
+        &mut slot.uv_scratch,
         &mut slot.p010_scratch,
         &mut slot.p010_u16_scratch,
         &mut slot.bgra_out,
@@ -578,6 +605,7 @@ unsafe extern "C" fn vt_decode_output_callback(
 /// 转换为紧凑 BGRA8 缓冲并返回 `(width, height)`。
 fn convert_decoded_pixel_buffer_to_bgra(
     pixel_buffer: CvPixelBufferRef,
+    uv_scratch: &mut Vec<u8>,
     p010_scratch: &mut Vec<u8>,
     p010_u16_scratch: &mut Vec<u16>,
     dst_bgra: &mut Vec<u8>,
@@ -618,7 +646,15 @@ fn convert_decoded_pixel_buffer_to_bgra(
                 } else {
                     ColorSpace::Bt709Limited
                 };
-                nv12_planes_to_bgra_into(y_slice, uv_slice, layout, cs, bgra_stride, dst_bgra)?;
+                nv12_planes_to_bgra_into_with_scratch(
+                    y_slice,
+                    uv_slice,
+                    layout,
+                    cs,
+                    bgra_stride,
+                    uv_scratch,
+                    dst_bgra,
+                )?;
                 Ok((width, height))
             }
             K_CV_PIXEL_FORMAT_TYPE_P010_VIDEO | K_CV_PIXEL_FORMAT_TYPE_P010_FULL => {
@@ -679,7 +715,10 @@ fn convert_decoded_pixel_buffer_to_bgra(
                     base.cast::<u8>(),
                     src_stride.saturating_mul(height as usize),
                 );
-                dst_bgra.resize(row_bytes.saturating_mul(height as usize), 0);
+                let dst_len = row_bytes.saturating_mul(height as usize);
+                if dst_bgra.len() != dst_len {
+                    dst_bgra.resize(dst_len, 0);
+                }
                 for row in 0..height as usize {
                     dst_bgra[row * row_bytes..(row + 1) * row_bytes]
                         .copy_from_slice(&src[row * src_stride..row * src_stride + row_bytes]);

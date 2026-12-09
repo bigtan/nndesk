@@ -41,15 +41,15 @@ use crate::{
             unlock_and_query_async, unpack_u64,
         },
         win_mf_d3d::{
-            DecodedSurfaceLayout, MfD3d11Context, StagingTextureCache, codec_api_set_bool,
-            copy_dxgi_surface_to_scratch, copy_i420_planar_strided, copy_packed_rows_strided,
-            copy_semiplanar_strided, try_attach_d3d11_manager,
+            DecodedSurfaceLayout, DirectBgraOutputSpec, MfD3d11Context, StagingTextureCache,
+            codec_api_set_bool, copy_dxgi_surface_to_scratch, copy_i420_planar_strided,
+            copy_packed_rows_strided, copy_semiplanar_strided, try_attach_d3d11_manager,
             try_convert_dxgi_nv12_direct_to_bgra,
         },
     },
     color::{
         AyuvLayout, ColorSpace, I420Layout, Nv12Layout, P010Layout, ayuv_to_bgra_into,
-        i420_to_bgra_into, nv12_planes_to_bgra_into, p010_to_bgra_into,
+        i420_to_bgra_into, nv12_planes_to_bgra_into_with_scratch, p010_to_bgra_into,
     },
 };
 
@@ -111,6 +111,7 @@ pub struct MfHardwareDecoder {
     output_sample_size: u32,
     output_format: OutputFormatInfo,
     surface_scratch: Vec<u8>,
+    uv_scratch: Vec<u8>,
     p010_u16_scratch: Vec<u16>,
     _runtime: MfRuntimeGuard,
 }
@@ -222,6 +223,7 @@ impl MfHardwareDecoder {
             output_sample_size,
             output_format,
             surface_scratch: Vec::new(),
+            uv_scratch: Vec::new(),
             p010_u16_scratch: Vec::new(),
             _runtime: runtime,
         })
@@ -323,12 +325,14 @@ impl MfHardwareDecoder {
     }
 
     /// 将解码得到的 `IMFSample`（支持 D3D11 `IMFDXGIBuffer` / `IMF2DBuffer` / 线性缓冲，
-    /// 涵盖 NV12 / 10-bit P010 / 4:4:4 AYUV）统一转为 BGRA8 `DecodedFrame`。
+    /// 涵盖 NV12 / 10-bit P010 / 4:4:4 AYUV）统一转为 BGRA8 `DecodedFrame`；
+    /// 优先复用调用方传入的池化 `dst_bgra` 与内部 `uv_scratch`，消除每帧 8~33 MiB 大块分配与对齐 UV 堆分配。
     fn sample_to_bgra_frame(
         &mut self,
         sample: &IMFSample,
         packet: &EncodedFrame,
         started: Instant,
+        dst_bgra: &mut Vec<u8>,
     ) -> Result<DecodedFrame, AppError> {
         let fmt = self.output_format;
         let width = fmt.display_width & !1;
@@ -348,9 +352,14 @@ impl MfHardwareDecoder {
         };
 
         let bgra_stride = width * 4;
-        // 直接通过 `vec![0u8; len]` 走 `alloc_zeroed`（大页在 Windows 下由 `VirtualAlloc` 原生零页返回），
-        // 避免 `Vec::with_capacity` 后 `resize(len, 0)` 触发整帧 8~33 MiB 冗余 `memset` 写穿。
-        let mut bgra = vec![0u8; (bgra_stride as usize) * (height as usize)];
+        let target_len = (bgra_stride as usize) * (height as usize);
+        // 首次冷分配走 `vec![0u8; len]` (`alloc_zeroed` / Windows 原生零页)；
+        // 稳态直接复用 `ViewerMediaRunner` 池化缓冲，且当 `len == target_len` 时零分配、零 `memset`。
+        if dst_bgra.capacity() == 0 {
+            *dst_bgra = vec![0u8; target_len];
+        } else if dst_bgra.len() != target_len {
+            dst_bgra.resize(target_len, 0);
+        }
 
         // 零中转快路径：1080p/2K/4K 对齐 NV12 纹理直接一步 SIMD 转为 BGRA，免除整帧 surface_scratch 读写。
         let direct_converted = if let Ok(dxgi_buf) = buffer.cast::<IMFDXGIBuffer>()
@@ -360,10 +369,13 @@ impl MfHardwareDecoder {
                 d3d,
                 &mut self.staging,
                 &dxgi_buf,
-                width,
-                height,
-                bgra_stride,
-                &mut bgra,
+                DirectBgraOutputSpec {
+                    width,
+                    height,
+                    bgra_stride,
+                },
+                &mut self.uv_scratch,
+                dst_bgra,
             )
             .unwrap_or(false)
         } else {
@@ -379,13 +391,14 @@ impl MfHardwareDecoder {
                         Nv12Layout::with_strides(width, height, stride_bytes, stride_bytes)?;
                     let y_plane = &self.surface_scratch[..nv12_layout.y_len];
                     let uv_plane = &self.surface_scratch[nv12_layout.y_len..nv12_layout.total_len];
-                    nv12_planes_to_bgra_into(
+                    nv12_planes_to_bgra_into_with_scratch(
                         y_plane,
                         uv_plane,
                         nv12_layout,
                         ColorSpace::Bt709Limited,
                         bgra_stride,
-                        &mut bgra,
+                        &mut self.uv_scratch,
+                        dst_bgra,
                     )?;
                 }
                 DecodedSurfaceLayout::P010 { stride_bytes } => {
@@ -397,7 +410,7 @@ impl MfHardwareDecoder {
                         ColorSpace::Bt709Limited,
                         bgra_stride,
                         &mut self.p010_u16_scratch,
-                        &mut bgra,
+                        dst_bgra,
                     )?;
                 }
                 DecodedSurfaceLayout::Ayuv { stride_bytes } => {
@@ -407,7 +420,7 @@ impl MfHardwareDecoder {
                         ayuv_layout,
                         ColorSpace::Bt709Limited,
                         bgra_stride,
-                        &mut bgra,
+                        dst_bgra,
                     )?;
                 }
                 DecodedSurfaceLayout::I420 { stride_bytes } => {
@@ -423,12 +436,13 @@ impl MfHardwareDecoder {
                         i420_layout,
                         ColorSpace::Bt709Limited,
                         bgra_stride,
-                        &mut bgra,
+                        dst_bgra,
                     )?;
                 }
             }
         }
 
+        let bgra = std::mem::take(dst_bgra);
         Ok(DecodedFrame {
             frame_seq: packet.header.frame_seq,
             capture_timestamp_us: packet.header.capture_timestamp_us,
@@ -600,6 +614,15 @@ impl VideoDecoder for MfHardwareDecoder {
     }
 
     fn decode(&mut self, packet: &EncodedFrame) -> Result<Option<DecodedFrame>, AppError> {
+        let mut bgra = Vec::new();
+        self.decode_into(packet, &mut bgra)
+    }
+
+    fn decode_into(
+        &mut self,
+        packet: &EncodedFrame,
+        dst_bgra: &mut Vec<u8>,
+    ) -> Result<Option<DecodedFrame>, AppError> {
         if packet.payload.is_empty() {
             return Ok(None);
         }
@@ -608,7 +631,7 @@ impl VideoDecoder for MfHardwareDecoder {
         let Some(sample) = self.poll_decoded_sample()? else {
             return Ok(None);
         };
-        let frame = self.sample_to_bgra_frame(&sample, packet, started)?;
+        let frame = self.sample_to_bgra_frame(&sample, packet, started, dst_bgra)?;
         Ok(Some(frame))
     }
 

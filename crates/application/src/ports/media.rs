@@ -357,6 +357,17 @@ pub trait VideoDecoder: Send {
     /// 解码单个视频帧；若当前输入为参考帧尚未齐备可返回 `Ok(None)`。
     fn decode(&mut self, packet: &EncodedFrame) -> Result<Option<DecodedFrame>, AppError>;
 
+    /// 解码单个视频帧并优先复用调用方传入的 `dst_bgra` 帧缓冲区，避免硬件解码热路径每帧堆分配 8~33 MiB BGRA 缓冲；
+    /// 若返回 `Ok(Some(frame))`，实现应将复用的缓冲区所有权移交至 `frame.data`；默认回退调用 `decode`。
+    fn decode_into(
+        &mut self,
+        packet: &EncodedFrame,
+        dst_bgra: &mut Vec<u8>,
+    ) -> Result<Option<DecodedFrame>, AppError> {
+        let _ = dst_bgra;
+        self.decode(packet)
+    }
+
     /// 清空解码器内部参考帧缓冲，用于切屏或断线重连后立即接受新 IDR。
     fn flush(&mut self);
 

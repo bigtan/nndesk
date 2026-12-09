@@ -32,7 +32,7 @@ use crate::{
         annex_b::ParameterSetCache,
         probe::CodecBackendKind,
         win_d3d11_shader::D3d11Yuv444ShaderConverter,
-        win_d3d11_vp::D3d11VideoColorConverter,
+        win_d3d11_vp::{D3d11VideoColorConverter, ReadbackStagingCache},
         win_mf_tuning::{D3d11VideoScalingConverter, NegotiatedInputFormat},
         win_nvenc_config::{
             NvencBuildSpec, NvencSessionHandle, NvencTuningProfile, build_nvenc_configs,
@@ -64,6 +64,7 @@ pub struct NvencNativeEncoder {
     pub(crate) ayuv_shader: Option<D3d11Yuv444ShaderConverter>,
     pub(crate) vp_converter: Option<D3d11VideoColorConverter>,
     pub(crate) vp_scaler: Option<D3d11VideoScalingConverter>,
+    pub(crate) readback_staging: ReadbackStagingCache,
     pub(crate) registered_tex: ID3D11Texture2D,
     pub(crate) registered_ayuv_rtv: Option<ID3D11RenderTargetView>,
     pub(crate) upload_bgra_tex: Option<ID3D11Texture2D>,
@@ -252,7 +253,7 @@ impl NvencNativeEncoder {
             warn!(
                 ?codec,
                 status = init_status,
-                "原生 NVENC P4 双遍锐度档初始化被驱动拒绝，自动回退通用 P1 单遍超低延迟兼容档重试"
+                "原生 NVENC P3 单遍超低延迟锐度档初始化被驱动拒绝，自动回退通用 P1 单遍无 AQ 兼容档重试"
             );
             spec.tuning_profile = NvencTuningProfile::UniversalCompatUltraLowLatency;
             let (compat_cfg, mut compat_params) = build_nvenc_configs(api, session, &spec)?;
@@ -318,6 +319,7 @@ impl NvencNativeEncoder {
             ayuv_shader: None,
             vp_converter: None,
             vp_scaler: None,
+            readback_staging: ReadbackStagingCache::new(),
             registered_tex,
             registered_ayuv_rtv,
             upload_bgra_tex: None,

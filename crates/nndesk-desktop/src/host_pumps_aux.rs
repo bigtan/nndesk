@@ -165,10 +165,23 @@ pub(crate) fn spawn_clipboard_tx_task(
                     if !clip_enabled.load(Ordering::Relaxed) {
                         continue;
                     }
-                    match clipboard.read().await {
+                    match clipboard.poll_changed().await {
                         Ok(Some(payload)) => {
-                            let digest = nndesk_infrastructure::canonical_clipboard_digest(&payload).ok();
-                            if digest.is_some() && digest == last_sent_digest {
+                            let mut hasher = blake3::Hasher::new();
+                            match &payload {
+                                nndesk_application::ports::system::ClipboardPayload::Text(text) => {
+                                    hasher.update(b"T:");
+                                    hasher.update(text.as_bytes());
+                                }
+                                nndesk_application::ports::system::ClipboardPayload::ImagePng(
+                                    png,
+                                ) => {
+                                    hasher.update(b"I:");
+                                    hasher.update(png);
+                                }
+                            }
+                            let digest = Some(hasher.finalize());
+                            if digest == last_sent_digest {
                                 continue;
                             }
                             if peer_clip
@@ -180,9 +193,7 @@ pub(crate) fn spawn_clipboard_tx_task(
                             }
                             last_sent_digest = digest;
                         }
-                        Ok(None) => {
-                            last_sent_digest = None;
-                        }
+                        Ok(None) => {}
                         Err(_) => {
                             debug!("读取被控端剪贴板失败，等待下一轮重试");
                         }

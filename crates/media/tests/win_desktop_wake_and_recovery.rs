@@ -172,3 +172,18 @@ fn host_media_runner_builds_capturer_on_dedicated_media_thread() {
     .expect("构造失败必须同步透传错误");
     assert!(err.to_string().contains("0x80070005"));
 }
+
+/// 回归测试：DXGI 启动重试预算耗尽时，仅可恢复 HRESULT（如锁屏 `0x80070005` / `ACCESS_LOST`）进入延迟恢复态。
+#[cfg(windows)]
+#[test]
+fn deferred_dxgi_startup_recovery_policy_matches_recoverable_hresults() {
+    use nndesk_media::should_defer_dxgi_startup_recovery;
+
+    assert!(should_defer_dxgi_startup_recovery(
+        is_recoverable_dxgi_capture_hresult(HRESULT_E_ACCESSDENIED)
+    ));
+    assert!(should_defer_dxgi_startup_recovery(
+        is_recoverable_dxgi_capture_hresult(HRESULT_DXGI_ERROR_ACCESS_LOST)
+    ));
+    assert!(!should_defer_dxgi_startup_recovery(false));
+}

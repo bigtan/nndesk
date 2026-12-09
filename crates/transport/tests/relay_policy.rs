@@ -15,12 +15,12 @@ use nndesk_application::{
 };
 use nndesk_domain::{DeviceOs, EndpointIdentity, TransportPathKind};
 use nndesk_transport::{
-    CustomRelayHint, EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
-    RelayConnectionSnapshot, RelayPolicy, ValidatedRelayMode, build_share_ticket,
-    build_stun_binding_request, classify_ip_path_kind, decode_mdns_user_data,
+    CustomRelayHint, DEFAULT_QUIC_INITIAL_RTT, EndpointConfig, IrohTransportEndpoint,
+    LanDiscoveryConfig, MdnsLanDiscovery, RelayConnectionSnapshot, RelayPolicy, ValidatedRelayMode,
+    build_share_ticket, build_stun_binding_request, classify_ip_path_kind, decode_mdns_user_data,
     diagnose_connect_failure, encode_mdns_user_data, normalize_http_proxy_url, parse_share_ticket,
     parse_stun_binding_response, parse_windows_proxy_server, peer_address_to_endpoint_addr,
-    select_cone_external_addr, validate_relay_policy,
+    select_cone_external_addr, should_probe_domestic_stun, validate_relay_policy,
 };
 
 /// 验证三态 `RelayPolicy` 的解析、去重与非法配置拦截规则。
@@ -462,5 +462,37 @@ async fn mdns_attach_to_transport_survives_relay_policy_hot_swap()
     discovery.stop_advertising().await?;
 
     ep.shutdown(Instant::now() + Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+/// 回归测试：QUIC 初始 RTT 保持 RFC 9002 默认 333ms，保留 QNT ~4.13s 打洞窗口，
+/// 同时 `Custom` 与 `DefaultN0` 中继策略在非环回模式下均启用国内 STUN 预探测。
+#[test]
+fn quic_initial_rtt_and_custom_relay_stun_probe_policy() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(DEFAULT_QUIC_INITIAL_RTT, Duration::from_millis(333));
+
+    let cfg = EndpointConfig::default();
+    let custom_mode = validate_relay_policy(&RelayPolicy::Custom(vec![
+        "https://relay.example.com".to_owned(),
+    ]))?;
+
+    assert!(should_probe_domestic_stun(
+        &ValidatedRelayMode::DefaultN0,
+        &cfg
+    ));
+    assert!(should_probe_domestic_stun(&custom_mode, &cfg));
+    assert!(!should_probe_domestic_stun(
+        &ValidatedRelayMode::Disabled,
+        &cfg
+    ));
+
+    let loopback_cfg = EndpointConfig::loopback();
+    assert!(!should_probe_domestic_stun(&custom_mode, &loopback_cfg));
+
+    let disabled_stun_cfg = EndpointConfig::default().with_domestic_stun_probe(false);
+    assert!(!should_probe_domestic_stun(
+        &custom_mode,
+        &disabled_stun_cfg
+    ));
     Ok(())
 }

@@ -27,7 +27,7 @@ use nndesk_application::{
     ports::{
         media::{DecodedFrame, VirtualDisplaySpec},
         system::ClipboardPort,
-        transport::{PeerTransport, TransportEndpoint},
+        transport::{PeerAddress, PeerTransport, TransportEndpoint},
     },
 };
 use nndesk_domain::{
@@ -66,6 +66,9 @@ pub type TransportReadyHook =
 
 /// 收到远端 `HostInfo.host_name` 真实计算机名后的自愈通知钩子。
 pub type RemoteHostNameHook = Arc<dyn Fn(EndpointIdentity, Option<DeviceOs>, String) + Send + Sync>;
+
+/// 重连前按最新云端心跳、mDNS 局域网发现与本地系统服务快照动态刷新目标直连地址与中继提示的回调类型。
+pub type PeerAddressRefresher = Arc<dyn Fn(&PeerAddress) -> PeerAddress + Send + Sync>;
 
 pub use lifecycle::ActiveViewerPipelines;
 pub use mic::{
@@ -125,6 +128,7 @@ pub struct LiveViewerSession {
     pub(crate) iroh_transport_slot: Mutex<Option<SharedIrohTransportSlot>>,
     pub(crate) on_transport_ready: Mutex<Option<TransportReadyHook>>,
     pub(crate) on_remote_host_name: Mutex<Option<RemoteHostNameHook>>,
+    pub(crate) peer_address_refresher: Mutex<Option<PeerAddressRefresher>>,
     pub(crate) latest_slot: Mutex<Arc<AtomicLatestFrameSlot<DecodedFrame>>>,
     pub(crate) ui_wakeup: Arc<Notify>,
     pub(crate) force_ui_refresh: AtomicBool,
@@ -222,6 +226,7 @@ impl LiveViewerSession {
             iroh_transport_slot: Mutex::new(None),
             on_transport_ready: Mutex::new(None),
             on_remote_host_name: Mutex::new(None),
+            peer_address_refresher: Mutex::new(None),
             latest_slot: Mutex::new(Arc::new(AtomicLatestFrameSlot::new())),
             ui_wakeup: Arc::new(Notify::new()),
             force_ui_refresh: AtomicBool::new(false),
@@ -255,6 +260,14 @@ impl LiveViewerSession {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .and_then(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+
+    /// 注册重连前动态刷新目标直连地址与中继提示的回调，避免重连复用对端换绑前的过期 UDP 地址。
+    pub fn set_peer_address_refresher(&self, refresher: PeerAddressRefresher) {
+        *self
+            .peer_address_refresher
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(refresher);
     }
 
     /// 注册会话传输连接就绪/重连钩子。

@@ -44,9 +44,8 @@ use crate::codec::{
         NV_ENC_HEVC_PROFILE_FREXT_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID,
         NV_ENC_HEVC_PROFILE_MAIN10_GUID, NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_MULTI_PASS_DISABLED,
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PARAMS_RC_CBR, NV_ENC_PARAMS_RC_VBR,
-        NV_ENC_PRESET_CONFIG_VER, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_SUCCESS,
-        NV_ENC_TUNING_INFO_LOW_LATENCY, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-        NV_ENC_TWO_PASS_QUARTER_RESOLUTION, NV_ENC_VUI_COLOR_PRIMARIES_BT709,
+        NV_ENC_PRESET_CONFIG_VER, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P3_GUID, NV_ENC_SUCCESS,
+        NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_VUI_COLOR_PRIMARIES_BT709,
         NV_ENC_VUI_MATRIX_COEFFS_BT709, NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709, NVENCAPI_VERSION,
         NvEncBuf, NvEncodeApi, load_nvenc_api, nvenc_err,
     },
@@ -157,14 +156,30 @@ impl Drop for NvencSessionHandle {
     }
 }
 
-/// 原生 NVENC 预设调优档位：优先启用 P4 + 低延迟四分之一分辨率双遍码控（极致文字锐度），
-/// 若老旧显卡（Maxwell/Pascal/MX 或 Baseline 驱动组合）拒绝初始化，则自动回退通用 P1 单遍超低延迟档位。
+/// 原生 NVENC 预设调优档位：优先启用 P3 + ULTRA_LOW_LATENCY 单遍码控 + Spatial AQ（兼顾极致交互低延迟与细文字锐度），
+/// 若老旧显卡（Maxwell/Pascal/MX 或 Baseline 驱动组合）拒绝初始化，则自动回退通用 P1 单遍超低延迟无 AQ 档位。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum NvencTuningProfile {
-    /// 首选档位：P4 + LOW_LATENCY + Two-Pass Quarter-Res + Spatial AQ（零重排，RTX 20/30/40/50 锐度最优）。
+pub enum NvencTuningProfile {
+    /// 首选档位：P3 + ULTRA_LOW_LATENCY + Single-Pass + Spatial AQ（消除双遍四分之一分辨率额外耗时，降低单帧编码延迟）。
     PrimarySharpLowLatency,
     /// 通用兼容兜底档位：P1 + ULTRA_LOW_LATENCY + Single-Pass（兼容老旧 NVENC 硬件与受限驱动）。
     UniversalCompatUltraLowLatency,
+}
+
+/// 解析给定 `NvencTuningProfile` 对应的 `(preset_guid, tuning_info, multi_pass_mode)` 组合。
+pub const fn resolve_nvenc_tuning_params(profile: NvencTuningProfile) -> (GUID, u32, u32) {
+    match profile {
+        NvencTuningProfile::PrimarySharpLowLatency => (
+            NV_ENC_PRESET_P3_GUID,
+            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            NV_ENC_MULTI_PASS_DISABLED,
+        ),
+        NvencTuningProfile::UniversalCompatUltraLowLatency => (
+            NV_ENC_PRESET_P1_GUID,
+            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            NV_ENC_MULTI_PASS_DISABLED,
+        ),
+    }
 }
 
 /// 构建 NVENC 初始化配置所需的参数包。
@@ -418,17 +433,7 @@ pub(crate) fn build_nvenc_configs(
         caps_custom_vbv,
         tuning_profile,
     } = *spec;
-    let (preset_guid, tuning) = match tuning_profile {
-        // 首选 P4 + LOW_LATENCY（显式锁定零 B 帧、零 lookahead、zeroReorderDelay=1）：
-        // 在保持零重排超低延迟的同时，允许 IDR 关键帧与复杂滚屏充分动用 VBV 水库输出高锐度画面。
-        NvencTuningProfile::PrimarySharpLowLatency => {
-            (NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO_LOW_LATENCY)
-        }
-        // 老旧显卡/受限驱动兼容兜底：P1 + ULTRA_LOW_LATENCY + 单遍码控，确保原生显存零拷贝不轻易降级。
-        NvencTuningProfile::UniversalCompatUltraLowLatency => {
-            (NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY)
-        }
-    };
+    let (preset_guid, tuning, multi_pass_mode) = resolve_nvenc_tuning_params(tuning_profile);
 
     let mut preset_cfg = NvEncBuf::<5128>::with_version(NV_ENC_PRESET_CONFIG_VER);
     preset_cfg.write_u32(8, NV_ENC_CONFIG_VER);
@@ -477,8 +482,8 @@ pub(crate) fn build_nvenc_configs(
     enc_cfg.write_u32(20, gop_length);
     enc_cfg.write_i32(24, 1);
 
-    // 首选档位采用 CBR + 0.5s VBV 水库 + 四分之一分辨率双遍码控 + 空间自适应量化（细文字锐度最优）；
-    // 通用兼容档位切为单遍无 AQ，兼容老旧 Maxwell/Pascal/MX 显卡与受限 Baseline 驱动，始终锁定零重排。
+    // 首选档位采用 CBR + 0.5s VBV 水库 + 单遍超低延迟 + 空间自适应量化（消除双遍分析额外延迟同时维持细文字锐度）；
+    // 通用兼容档位切为 P1 单遍无 AQ，兼容老旧 Maxwell/Pascal/MX 显卡与受限 Baseline 驱动，始终锁定零重排。
     let _ = NV_ENC_PARAMS_RC_VBR;
     enc_cfg.write_u32(44, NV_ENC_PARAMS_RC_CBR);
     enc_cfg.write_u32(60, mean_bps);
@@ -493,14 +498,14 @@ pub(crate) fn build_nvenc_configs(
             // bit 3 (0x0008)=enableAQ=1, bit 5 (0x0020)=enableLookahead=0,
             // bit 9 (0x0200)=zeroReorderDelay=1, bits 12..15 (0xF000)=aqStrength=8。
             enc_cfg.update_bits_u32(76, 0x0000_F228, 0x0000_8208);
-            enc_cfg.write_u8(132, 2);
-            enc_cfg.write_u32(140, NV_ENC_TWO_PASS_QUARTER_RESOLUTION);
+            enc_cfg.write_u8(132, 0);
+            enc_cfg.write_u32(140, multi_pass_mode);
         }
         NvencTuningProfile::UniversalCompatUltraLowLatency => {
             // 关闭 AQ 与 Lookahead，仅保留 zeroReorderDelay=1，单遍码控最大程度兼容全代 NVIDIA 显卡。
             enc_cfg.update_bits_u32(76, 0x0000_F228, 0x0000_0200);
             enc_cfg.write_u8(132, 0);
-            enc_cfg.write_u32(140, NV_ENC_MULTI_PASS_DISABLED);
+            enc_cfg.write_u32(140, multi_pass_mode);
         }
     }
 

@@ -441,13 +441,16 @@ async fn apply_config_patch(
             .map_err(|err| format!("更新服务访问策略失败：{err}"))?;
     }
 
+    let mut session_stored_for_sync = false;
     if let Some(session_update) = patch.account_session_json {
         match session_update {
             Some(json) if !json.trim().is_empty() => {
                 let parsed: StoredHostAccountSession = serde_json::from_str(&json)
                     .map_err(|err| format!("解析同步云端会话 JSON 失败：{err}"))?;
                 if let Some(ref mgr) = host.cloud_sync {
-                    mgr.apply_session(Some(parsed)).await?;
+                    // 先落盘并写入内存态，延后至中继策略/端点热切换完成后再上报，避免把换绑前的旧 UDP 端口发给服务端。
+                    mgr.store_session_without_sync(parsed).await?;
+                    session_stored_for_sync = true;
                 } else {
                     host.vault
                         .store_secret(HOST_ACCOUNT_SESSION_VAULT_KEY, json.as_bytes())
@@ -490,6 +493,14 @@ async fn apply_config_patch(
                 mdns.stop_advertising().await
             };
         }
+    }
+
+    // 必须在 `apply_relay_policy_with_matching_hint` 完成端点重绑定后再执行注册与心跳同步，
+    // 确保服务端收到的始终是最新绑定后的公网/局域网 UDP 端口。
+    if let Some(ref mgr) = host.cloud_sync
+        && (session_stored_for_sync || (relay_patch_present && mgr.has_session()))
+    {
+        mgr.sync_and_restart_heartbeat().await;
     }
 
     Ok(())

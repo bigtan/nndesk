@@ -47,14 +47,17 @@ pub use capture::win_desktop_wake::{
     should_trigger_wake_pulse, startup_capture_retry_budget, sync_current_thread_to_input_desktop,
     wake_windows_display,
 };
-#[cfg(all(feature = "desktop", windows))]
-pub use capture::win_dxgi_gpu::{GpuCaptureOutcome, GpuCapturedFrame};
 #[cfg(feature = "desktop")]
 pub use capture::{
     CaptureBackendKind, CaptureFactory, HostCaptureAndInput, MS_BASIC_RENDER_DEVICE_ID,
     MS_BASIC_RENDER_VENDOR_ID, compute_display_scale_percent, is_microsoft_basic_render_adapter,
     is_virtual_display_device_string, normalize_display_scale_percent,
     normalize_monitor_model_name, should_include_dxgi_adapter_output,
+};
+#[cfg(all(feature = "desktop", windows))]
+pub use capture::{
+    win_dxgi::should_defer_dxgi_startup_recovery,
+    win_dxgi_gpu::{GpuCaptureOutcome, GpuCapturedFrame},
 };
 pub use codec::annex_b::{
     ANNEX_B_START_CODE, AccessUnitSummary, AnnexBNal, ParameterSetCache, ParameterSetUpdate,
@@ -88,8 +91,9 @@ pub use codec::{
 pub use color::{
     AyuvLayout, ColorSpace, I420Layout, Nv12Layout, P010Layout, Yuv444Layout, ayuv_to_bgra_into,
     bgra_to_i420_into, bgra_to_nv12_into, bgra_to_yuv444_into, i420_planes_to_bgra_into,
-    i420_to_bgra_into, i420_to_nv12_into, nv12_planes_to_bgra_into, nv12_to_bgra_into,
-    nv12_to_i420_into, p010_to_bgra_into, yuv444_to_bgra_into,
+    i420_to_bgra_into, i420_to_nv12_into, nv12_planes_to_bgra_into,
+    nv12_planes_to_bgra_into_with_scratch, nv12_to_bgra_into, nv12_to_i420_into, p010_to_bgra_into,
+    yuv444_to_bgra_into,
 };
 #[cfg(feature = "desktop")]
 pub use frame_pool::{

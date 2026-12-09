@@ -404,7 +404,13 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
                 }
 
                 let mut trigger_rebuild_reason: Option<&'static str> = None;
-                match decoder.decode(&packet) {
+                let decode_result = if let Some(pool) = &recycle_pool {
+                    let mut pooled = pool.acquire_reusable_len(0);
+                    decoder.decode_into(&packet, pooled.as_vec_mut())
+                } else {
+                    decoder.decode(&packet)
+                };
+                match decode_result {
                     Ok(Some(decoded)) => {
                         consecutive_errors = 0;
                         consecutive_none_packets = 0;

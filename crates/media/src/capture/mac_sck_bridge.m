@@ -69,25 +69,33 @@ typedef struct NNDeskSckFrameResult {
   uint64_t capture_timestamp_us;
 } NNDeskSckFrameResult;
 
-/// 同步拉取最新 `SCShareableContent`（用于显示器查找与唤醒重刷）。
-static SCShareableContent *nndesk_copy_shareable_content(void) API_AVAILABLE(macos(12.3)) {
+/// 同步拉取最新 `SCShareableContent`（用于显示器查找与唤醒重刷），同时回传系统错误码以区分权限拒绝（-3801）与无屏。
+static SCShareableContent *nndesk_copy_shareable_content(NSInteger *outErrorCode)
+    API_AVAILABLE(macos(12.3)) {
   __block SCShareableContent *captured = nil;
+  __block NSInteger errCode = 0;
   dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
   [SCShareableContent
       getShareableContentExcludingDesktopWindows:NO
                              onScreenWindowsOnly:YES
                                completionHandler:^(SCShareableContent *content, NSError *error) {
-                                 if (!error && content) {
+                                 if (error) {
+                                   errCode = error.code;
+                                 } else if (content) {
                                    captured = NNDESK_RETAIN(content);
                                  }
                                  dispatch_semaphore_signal(sem);
                                }];
 
-  dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+  long waitRes = dispatch_semaphore_wait(
+      sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
 #if !__has_feature(objc_arc)
   dispatch_release(sem);
 #endif
+  if (outErrorCode) {
+    *outErrorCode = (waitRes != 0) ? -3 : errCode;
+  }
   return captured;
 }
 
@@ -170,7 +178,8 @@ API_AVAILABLE(macos(12.3))
       DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
   _sampleQueue = dispatch_queue_create("com.nndesk.sck.sample", attr);
 
-  SCShareableContent *content = nndesk_copy_shareable_content();
+  NSInteger initialContentErr = 0;
+  SCShareableContent *content = nndesk_copy_shareable_content(&initialContentErr);
   if (content) {
     self.shareableContent = content;
     NNDESK_RELEASE(content);
@@ -207,18 +216,38 @@ API_AVAILABLE(macos(12.3))
   return nil;
 }
 
-/// 查找目标显示器；休眠唤醒瞬间 WindowServer 尚未刷新时最多执行 3 次退避重试（0.3s/0.6s/1.0s）。
-- (SCDisplay *)findDisplayWithIDRetrying:(CGDirectDisplayID)displayID {
+/// 查找目标显示器；休眠唤醒瞬间 WindowServer 尚未刷新时最多执行 3 次退避重试（0.3s/0.6s/1.0s）；
+/// 若系统明确返回 `SCStreamErrorUserDeclined (-3801)` 立即终止重试并回报权限拒绝（`-2`），避免误报「未找到目标显示器」。
+- (SCDisplay *)findDisplayWithIDRetrying:(CGDirectDisplayID)displayID
+                               outStatus:(int32_t *)outStatus {
+  if (outStatus) {
+    *outStatus = -1;
+  }
   SCDisplay *display = [self findDisplayWithID:displayID];
   if (display) {
+    if (outStatus) {
+      *outStatus = 0;
+    }
     return display;
   }
 
   static const double kBackoffSeconds[NNDESK_WAKE_RETRY_MAX] = {0.3, 0.6, 1.0};
   for (int attempt = 0; attempt < NNDESK_WAKE_RETRY_MAX; attempt++) {
-    [NSThread sleepForTimeInterval:kBackoffSeconds[attempt]];
-    SCShareableContent *refreshed = nndesk_copy_shareable_content();
+    if (attempt > 0) {
+      [NSThread sleepForTimeInterval:kBackoffSeconds[attempt - 1]];
+    }
+    NSInteger fetchErr = 0;
+    SCShareableContent *refreshed = nndesk_copy_shareable_content(&fetchErr);
+    if (fetchErr == -3801) {
+      if (outStatus) {
+        *outStatus = -2;
+      }
+      return nil;
+    }
     if (!refreshed) {
+      if (fetchErr == -3 && outStatus) {
+        *outStatus = -3;
+      }
       continue;
     }
     self.shareableContent = refreshed;
@@ -226,6 +255,9 @@ API_AVAILABLE(macos(12.3))
 
     display = [self findDisplayWithID:displayID];
     if (display) {
+      if (outStatus) {
+        *outStatus = 0;
+      }
       return display;
     }
   }
@@ -346,9 +378,10 @@ static void nndesk_align_pixel_dimensions(uint32_t logical_w,
     self.streamFailed = NO;
   }
 
-  SCDisplay *display = [self findDisplayWithIDRetrying:self.displayID];
+  int32_t findStatus = -1;
+  SCDisplay *display = [self findDisplayWithIDRetrying:self.displayID outStatus:&findStatus];
   if (!display) {
-    return -1;
+    return findStatus != 0 ? findStatus : -1;
   }
 
   SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];

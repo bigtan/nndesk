@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, Window};
 use nndesk_application::SystemControlKind;
-use nndesk_domain::AccessMode;
+use nndesk_domain::{AccessMode, SessionPhase};
 
 use crate::{
     bridge::SystemControlAck,
@@ -175,6 +175,16 @@ pub fn evaluate_input_elevation_outcome(
     }
 }
 
+/// 判定当前会话阶段与 UIPI 告警标志下是否应展示顶缘高权限提示横幅：
+/// 仅在活跃 `SessionPhase::Streaming` 阶段展示，严禁与终态 `Failed` / `Closed` 模态卡片重叠。
+pub const fn should_show_uac_warning_bar_for_phase(
+    phase: SessionPhase,
+    uac_secure_desktop_warning: bool,
+    uac_warning_dismissed: bool,
+) -> bool {
+    matches!(phase, SessionPhase::Streaming) && uac_secure_desktop_warning && !uac_warning_dismissed
+}
+
 impl RemoteSessionView {
     /// 更新被控端高权限窗口（UIPI / UAC 安全桌面）权限不足提示开关，并在解除拦截时自动重置手动关闭标记。
     ///
@@ -194,9 +204,13 @@ impl RemoteSessionView {
         }
     }
 
-    /// 判断当前是否应在画布顶缘呈现可操作的 UIPI 高权限提示横幅。
+    /// 判断当前是否应在画布顶缘呈现可操作的 UIPI 高权限提示横幅（仅活跃 `Streaming` 态可见，绝不叠在终态失败弹窗上）。
     pub(crate) const fn should_show_uac_warning_bar(&self) -> bool {
-        self.uac_secure_desktop_warning && !self.uac_warning_dismissed
+        should_show_uac_warning_bar_for_phase(
+            self.snapshot.phase,
+            self.uac_secure_desktop_warning,
+            self.uac_warning_dismissed,
+        )
     }
 
     /// 响应顶缘 UIPI 横幅右侧 `×` 按钮：在当前触发周期内手动收起横幅并立即归还画布焦点。

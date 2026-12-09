@@ -247,13 +247,41 @@ impl AccountSyncManager {
         };
     }
 
-    /// 刷新已登录会话内存快照中的中继元信息。
-    pub(super) fn update_session_relay_metadata(&self, health: &ServerHealthResponse) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(sess) = guard.session.as_mut() {
+    /// 刷新已登录会话内存快照中的中继元信息；当 `relay_url`、`relay_quic_port` 或 `relay_quic_cert_pem`
+    /// 较本地 Vault 缓存发生变化时同步加密写回 `EncryptedSecretVault`，确保下次冷启动直接使用最新 QAD 证书与端口。
+    pub(super) async fn update_session_relay_metadata_and_persist(
+        &self,
+        health: &ServerHealthResponse,
+    ) {
+        let updated_to_persist = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(sess) = guard.session.as_mut() else {
+                return;
+            };
+            let changed = sess.relay_url != health.relay_url
+                || sess.relay_quic_port != health.relay_quic_port
+                || sess.relay_quic_cert_pem != health.relay_quic_cert_pem;
+            if !changed {
+                return;
+            }
             sess.relay_url = health.relay_url.clone();
             sess.relay_quic_port = health.relay_quic_port;
             sess.relay_quic_cert_pem = health.relay_quic_cert_pem.clone();
+            sess.clone()
+        };
+        match serde_json::to_vec(&updated_to_persist) {
+            Ok(encoded) => {
+                if let Err(err) = self
+                    .vault
+                    .store_secret(ACCOUNT_SESSION_VAULT_KEY, &encoded)
+                    .await
+                {
+                    warn!("持久化刷新后的自建中继 QAD 元信息至加密 Vault 失败：{err}");
+                }
+            }
+            Err(err) => {
+                warn!("编码刷新后的账号会话 JSON 失败：{err}");
+            }
         }
     }
 

@@ -79,13 +79,20 @@ pub fn bgra_to_nv12_into(
     }
 }
 
-/// 将 NV12（独立或连续 Y / UV 平面）通过 SIMD 转换为 BGRA8 缓冲区，支持任意对齐行步长。
-pub fn nv12_planes_to_bgra_into(
+/// 将 NV12（独立或连续 Y / UV 平面）通过 SIMD 转换为 BGRA8 缓冲区，支持任意对齐行步长，
+/// 并复用调用方传入的 `uv_scratch` 与 `dst_bgra` 容量消除每帧对齐 UV 重排堆分配与重复清零开销。
+///
+/// 设计说明与权衡：
+/// - 当 `layout.uv_stride != layout.width`（如 macOS IOSurface 64B 对齐或 D3D11 256B 对齐步长）时，
+///   使用调用方复用的 `uv_scratch` 暂存紧凑 UV 平面，稳态下实现零堆分配；
+/// - 若 `dst_bgra.len() == dst_len`（如缓冲池保留已初始化长度复用），跳过整帧 `resize` 填零写穿，零 `unsafe` 实现最高吞吐。
+pub fn nv12_planes_to_bgra_into_with_scratch(
     y_plane: &[u8],
     uv_plane: &[u8],
     layout: Nv12Layout,
     color_space: ColorSpace,
     bgra_stride: u32,
+    uv_scratch: &mut Vec<u8>,
     dst_bgra: &mut Vec<u8>,
 ) -> Result<(), AppError> {
     if y_plane.len() < layout.y_len || uv_plane.len() < layout.uv_len {
@@ -98,7 +105,9 @@ pub fn nv12_planes_to_bgra_into(
         )));
     }
     let dst_len = validate_bgra_stride(layout.width, layout.height, bgra_stride)?;
-    dst_bgra.resize(dst_len, 0);
+    if dst_bgra.len() != dst_len {
+        dst_bgra.resize(dst_len, 0);
+    }
     let (matrix, range) = color_space.to_yuvutils();
 
     if layout.uv_stride == layout.width {
@@ -123,15 +132,18 @@ pub fn nv12_planes_to_bgra_into(
         let chroma_h = (layout.height / 2) as usize;
         let width_usize = layout.width as usize;
         let src_stride = layout.uv_stride as usize;
-        let mut uv_compact = vec![0u8; width_usize * chroma_h];
+        let compact_len = width_usize.saturating_mul(chroma_h);
+        if uv_scratch.len() != compact_len {
+            uv_scratch.resize(compact_len, 0);
+        }
         for row in 0..chroma_h {
-            uv_compact[row * width_usize..(row + 1) * width_usize]
+            uv_scratch[row * width_usize..(row + 1) * width_usize]
                 .copy_from_slice(&uv_plane[row * src_stride..row * src_stride + width_usize]);
         }
         let image = YuvBiPlanarImage {
             y_plane: &y_plane[..layout.y_len],
             y_stride: layout.y_stride,
-            uv_plane: &uv_compact,
+            uv_plane: &uv_scratch[..compact_len],
             uv_stride: layout.width,
             width: layout.width,
             height: layout.height,
@@ -146,6 +158,27 @@ pub fn nv12_planes_to_bgra_into(
         )
         .map_err(|err| AppError::Media(format!("NV12 -> BGRA 色彩转换失败：{err}")))
     }
+}
+
+/// 将 NV12（独立或连续 Y / UV 平面）通过 SIMD 转换为 BGRA8 缓冲区，支持任意对齐行步长。
+pub fn nv12_planes_to_bgra_into(
+    y_plane: &[u8],
+    uv_plane: &[u8],
+    layout: Nv12Layout,
+    color_space: ColorSpace,
+    bgra_stride: u32,
+    dst_bgra: &mut Vec<u8>,
+) -> Result<(), AppError> {
+    let mut uv_scratch = Vec::new();
+    nv12_planes_to_bgra_into_with_scratch(
+        y_plane,
+        uv_plane,
+        layout,
+        color_space,
+        bgra_stride,
+        &mut uv_scratch,
+        dst_bgra,
+    )
 }
 
 /// 将连续存储的 NV12 缓冲区转换为 BGRA8。

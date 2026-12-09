@@ -153,6 +153,13 @@ pub trait ClipboardPort: Send + Sync {
     /// 读取本机当前剪贴板文本或 PNG 图像，无支持内容时返回 `Ok(None)`。
     async fn read(&self) -> Result<Option<ClipboardPayload>, AppError>;
 
+    /// 面向高频轮询的增量读取：优先依据操作系统剪贴板序列号（Windows `GetClipboardSequenceNumber` /
+    /// macOS `NSPasteboard.changeCount`）在无变更时直接返回 `Ok(None)`，避免每 250ms 触发 `arboard` 与 PNG 编解码；
+    /// 默认实现回退 `read()` 以兼容简单测试替身。
+    async fn poll_changed(&self) -> Result<Option<ClipboardPayload>, AppError> {
+        self.read().await
+    }
+
     /// 将远端同步的剪贴板内容写入本机剪贴板。
     async fn write(&self, payload: &ClipboardPayload) -> Result<(), AppError>;
 }

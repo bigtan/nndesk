@@ -170,12 +170,27 @@ impl HeadlessHostRuntime {
         };
         let display_descriptors = display_infos_to_descriptors(&displays);
 
+        let startup_relay_hint = if config.loopback_only {
+            nndesk_transport::CustomRelayHint::default()
+        } else {
+            let saved_session_raw = vault
+                .load_secret(crate::cloud_sync::HOST_ACCOUNT_SESSION_VAULT_KEY)
+                .await
+                .ok()
+                .flatten();
+            crate::cloud_sync::extract_startup_custom_relay_hint(
+                saved_session_raw.as_deref(),
+                &settings.relay_policy,
+            )
+        };
+
         let ep_config = if config.loopback_only {
             EndpointConfig::loopback().with_secret_key(*seed)
         } else {
             EndpointConfig::default()
                 .with_secret_key(*seed)
                 .with_relay_policy(settings.relay_policy.clone())
+                .with_custom_relay_hint(startup_relay_hint)
                 .with_mdns(false)
                 // 系统服务控制面管道需在 ~1s 内就绪供桌面端接管，中继在后台持续异步重连，不在此长时间阻塞。
                 .with_online_timeout(Duration::from_secs(1))

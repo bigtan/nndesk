@@ -393,6 +393,21 @@ impl LiveViewerSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        // 重连前刷新目标节点的最新云端心跳与 mDNS 直连地址，避免继续拨打对端换绑/重启前遗留的失效 UDP 端口。
+        if is_reconnect
+            && let Some(refresher) = self
+                .peer_address_refresher
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        {
+            let refreshed = refresher(&req.target);
+            req.target = refreshed.clone();
+            self.request
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .target = refreshed;
+        }
         if self.force_relay.load(Ordering::Acquire) && req.target.relay_url.is_some() {
             req.target.direct_addrs.clear();
         }

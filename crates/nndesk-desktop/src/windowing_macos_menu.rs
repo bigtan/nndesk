@@ -70,7 +70,12 @@ mod macos {
 
         let reg_close = Rc::clone(&registry);
         cx.on_action(move |_: &CloseActiveWindow, cx: &mut App| {
-            if let Some(active) = cx.active_window() {
+            // 原生菜单栏或辅助功能触发时 `active_window()` 可能因菜单抢焦点返回 `None`，回退至控制台/首个存活窗口。
+            let target = cx
+                .active_window()
+                .or_else(|| reg_close.borrow().console.as_ref().map(|(h, _)| *h))
+                .or_else(|| cx.windows().into_iter().next());
+            if let Some(active) = target {
                 let is_console = reg_close
                     .borrow()
                     .console
@@ -88,8 +93,13 @@ mod macos {
             }
         });
 
-        cx.on_action(|_: &MinimizeActiveWindow, cx: &mut App| {
-            if let Some(active) = cx.active_window() {
+        let reg_min = Rc::clone(&registry);
+        cx.on_action(move |_: &MinimizeActiveWindow, cx: &mut App| {
+            let target = cx
+                .active_window()
+                .or_else(|| reg_min.borrow().console.as_ref().map(|(h, _)| *h))
+                .or_else(|| cx.windows().into_iter().next());
+            if let Some(active) = target {
                 let _ = active.update(cx, |_, window, _| {
                     window.minimize_window();
                 });

@@ -894,4 +894,29 @@ mod win_wave5_tests {
             drop(player);
         }
     }
+
+    /// 回归测试：NVENC 默认主交互档位切换为单遍 `P3 + ULTRA_LOW_LATENCY + MULTI_PASS_DISABLED`，
+    /// 消除双遍四分之一分辨率预分析引入的单帧编码延迟。
+    #[test]
+    fn primary_nvenc_profile_uses_single_pass_ultra_low_latency_p3() {
+        use nndesk_media::codec::{
+            win_nvenc_config::{NvencTuningProfile, resolve_nvenc_tuning_params},
+            win_nvenc_ffi::{
+                NV_ENC_MULTI_PASS_DISABLED, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P3_GUID,
+                NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            },
+        };
+
+        let (preset, tuning, multi_pass) =
+            resolve_nvenc_tuning_params(NvencTuningProfile::PrimarySharpLowLatency);
+        assert_eq!(preset, NV_ENC_PRESET_P3_GUID);
+        assert_eq!(tuning, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
+        assert_eq!(multi_pass, NV_ENC_MULTI_PASS_DISABLED);
+
+        let (compat_preset, compat_tuning, compat_multi_pass) =
+            resolve_nvenc_tuning_params(NvencTuningProfile::UniversalCompatUltraLowLatency);
+        assert_eq!(compat_preset, NV_ENC_PRESET_P1_GUID);
+        assert_eq!(compat_tuning, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
+        assert_eq!(compat_multi_pass, NV_ENC_MULTI_PASS_DISABLED);
+    }
 }

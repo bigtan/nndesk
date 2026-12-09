@@ -405,6 +405,42 @@ pub const fn resolve_measured_rtt_ms(peer_rtt_ms: u32, ping_rtt_ms: u32) -> u32 
     }
 }
 
+/// 遥测 `encode_ms` / `decode_ms` 指数加权移动平均（EWMA）平滑系数：
+/// 避免偶发单帧 IDR 尖峰在随后静屏期将 HUD `frm.` 长时间钉红，同时保持对真实负载上升的快速响应。
+pub const TELEMETRY_EWMA_ALPHA: f32 = 0.25;
+
+/// 使用 EWMA（`alpha = 0.25`）平滑单帧编码/解码耗时（毫秒）：
+/// - 仅在采样窗口内确实出现新帧（`has_new_frame == true`）或尚未初始化且样本有效（`> 0`）时吸纳新样本，
+///   彻底杜绝静屏期反复用同一帧旧 IDR 尖峰迭代导致 EWMA 反向收敛到尖峰值的失真；
+/// - 非有限或负样本自动忽略并维持当前平滑值。
+pub fn update_telemetry_ewma_ms(
+    smoothed: &mut Option<f32>,
+    sample_ms: f32,
+    has_new_frame: bool,
+) -> f32 {
+    if !sample_ms.is_finite() || sample_ms < 0.0 {
+        return smoothed.unwrap_or(0.0);
+    }
+    match *smoothed {
+        None => {
+            if has_new_frame || sample_ms > 0.0 {
+                *smoothed = Some(sample_ms);
+                sample_ms
+            } else {
+                0.0
+            }
+        }
+        Some(prev) => {
+            if !has_new_frame {
+                return prev;
+            }
+            let next = TELEMETRY_EWMA_ALPHA * sample_ms + (1.0 - TELEMETRY_EWMA_ALPHA) * prev;
+            *smoothed = Some(next);
+            next
+        }
+    }
+}
+
 /// 生成 `200ms` 交互无帧 `800ms` 看门狗检查与 `500ms` 遥测汇总协程。
 pub(super) fn spawn_telemetry_and_watchdog_task(
     args: TelemetryTaskArgs,
@@ -419,6 +455,8 @@ pub(super) fn spawn_telemetry_and_watchdog_task(
         let mut last_handled_interaction_us = 0u64;
         let mut last_watchdog_idr_at: Option<Instant> = None;
         let mut last_path_kind: Option<nndesk_domain::TransportPathKind> = None;
+        let mut smoothed_encode_ms: Option<f32> = None;
+        let mut smoothed_decode_ms: Option<f32> = None;
         let mut ping_seq = 1u64;
 
         loop {
@@ -484,7 +522,12 @@ pub(super) fn spawn_telemetry_and_watchdog_task(
                     let fps = delta_frames as f32 / dt;
                     let ping_rtt_ms = (args.last_rtt_us.load(Ordering::Relaxed) / 1000) as u32;
                     let measured_rtt = resolve_measured_rtt_ms(peer_stats.rtt_ms, ping_rtt_ms);
-                    let encode_ms = args.last_encode_us.load(Ordering::Relaxed) as f32 / 1000.0;
+                    let raw_encode_ms = args.last_encode_us.load(Ordering::Relaxed) as f32 / 1000.0;
+                    let has_new_frame = delta_frames > 0;
+                    let encode_ms =
+                        update_telemetry_ewma_ms(&mut smoothed_encode_ms, raw_encode_ms, has_new_frame);
+                    let decode_ms =
+                        update_telemetry_ewma_ms(&mut smoothed_decode_ms, decode_ms, has_new_frame);
                     let e2e_est_ms = (measured_rtt as f32 * 0.5 + encode_ms + decode_ms)
                         .ceil()
                         .max(0.0) as u32;

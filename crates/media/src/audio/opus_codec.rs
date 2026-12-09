@@ -85,6 +85,8 @@ impl OpusAudioEncoder {
         let nz_bps = NonZeroU32::new(clamped_bps).unwrap_or(NonZeroU32::MIN);
         inner.set_bitrate(Bitrate::BitsPerSecond(nz_bps));
         inner.set_inband_fec(InbandFec::On);
+        // 启用 Opus DTX（不连续传输）：远端静音/无声时段将 10ms 帧自动压为 1~2B 舒适噪声包，显著降低空闲网络与解码 CPU 占用。
+        inner.set_dtx(true);
         inner
             .set_packet_loss_perc(expected_loss_perc.min(100))
             .map_err(|err| AppError::Media(format!("设置 Opus 丢包率预期失败：{err}")))?;
@@ -119,6 +121,11 @@ impl OpusAudioEncoder {
     /// 返回带内 FEC 是否已开启。
     pub fn is_inband_fec_enabled(&self) -> bool {
         self.inner.inband_fec() != InbandFec::Off
+    }
+
+    /// 返回 Opus DTX（不连续传输）是否已开启。
+    pub fn is_dtx_enabled(&self) -> bool {
+        self.inner.dtx()
     }
 
     /// 动态热调整目标编码码率（立体声自动钳位 `96~128 kbps`，单声道钳位 `48~64 kbps`）。

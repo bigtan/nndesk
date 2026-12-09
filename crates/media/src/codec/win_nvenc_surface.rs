@@ -24,7 +24,8 @@ use crate::{
     codec::{
         win_d3d11_shader::D3d11Yuv444ShaderConverter,
         win_d3d11_vp::{
-            D3d11VideoColorConverter, readback_texture_to_captured_frame, texture_belongs_to_device,
+            D3d11VideoColorConverter, readback_texture_to_captured_frame_cached,
+            texture_belongs_to_device,
         },
         win_mf_tuning::{
             D3d11VideoScalingConverter, VideoScaleSpec, clamp_encode_dimensions,
@@ -81,11 +82,12 @@ impl NvencNativeEncoder {
             return self.encode_registered_surface(started, out);
         }
 
-        let captured = readback_texture_to_captured_frame(
+        let captured = readback_texture_to_captured_frame_cached(
             texture,
             0,
             capture_timestamp_us,
             &self.fallback_pool,
+            &mut self.readback_staging,
         )?;
         let res = self.encode(&captured, out);
         self.fallback_pool.recycle(captured.data);

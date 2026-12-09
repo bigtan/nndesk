@@ -33,10 +33,7 @@ use renegotiate::{
 };
 
 use super::telemetry::IdrRequestDispatcher;
-use crate::{
-    shared_peer::{is_access_denied_or_uac_reason, now_unix_us},
-    viewer_session::LiveViewerSession,
-};
+use crate::{shared_peer::now_unix_us, viewer_session::LiveViewerSession};
 
 /// 主控端 Plane 0 收到远端剪贴板时异步写入本机剪贴板的有界超时，避免阻塞控制流接收循环。
 const VIEWER_CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -365,8 +362,9 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     .disconnect(&reason, cleanup_deadline)
                     .await
             {
-                let is_uac = is_access_denied_or_uac_reason(&reason);
-                args.session.uac_warning.store(is_uac, Ordering::Relaxed);
+                // 会话已进入终态断开：清除活跃期 UIPI 横幅标记，避免与终态 `Failed`/`Closed` 模态卡片重叠；
+                // 锁屏/安全桌面（0x80070005）的具体可操作引导由终态失败卡片自身呈现。
+                args.session.uac_warning.store(false, Ordering::Relaxed);
                 if auto_reconnect_on_service_takeover
                     && !args.session.closed_by_user.load(Ordering::Acquire)
                 {

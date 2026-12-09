@@ -79,6 +79,8 @@ struct MacSleepState {
     display_assertion_id: Option<u32>,
     #[cfg(target_os = "macos")]
     system_assertion_id: Option<u32>,
+    #[cfg(target_os = "macos")]
+    user_activity_assertion_id: Option<u32>,
 }
 
 /// 基于原生 macOS `IOKit` `IOPMAssertionCreateWithName` / `IOPMAssertionRelease` 的防休眠抑制器。
@@ -110,23 +112,38 @@ impl SleepInhibitPort for MacSleepInhibitor {
             }
             if inhibited {
                 let safe_reason = sanitize_mac_assertion_reason(reason);
+                // 仅 `PreventUserIdleDisplaySleep` 不会点亮已熄屏的显示器；入站连接开启防休眠时同步调用
+                // `IOPMAssertionDeclareUserActivity` 立即主动唤醒息屏 macOS 显示器。
+                let wake_id = mac_impl::declare_user_activity(&safe_reason).ok();
                 let display_id =
                     mac_impl::create_pm_assertion(MAC_ASSERTION_TYPE_DISPLAY_SLEEP, &safe_reason)
-                        .map_err(AppError::from)?;
+                        .map_err(|err| {
+                        if let Some(id) = wake_id {
+                            let _ = mac_impl::release_pm_assertion(id);
+                        }
+                        AppError::from(err)
+                    })?;
                 match mac_impl::create_pm_assertion(MAC_ASSERTION_TYPE_SYSTEM_SLEEP, &safe_reason) {
                     Ok(system_id) => {
                         state.display_assertion_id = Some(display_id);
                         state.system_assertion_id = Some(system_id);
+                        state.user_activity_assertion_id = wake_id;
                         state.inhibited = true;
                         Ok(())
                     }
                     Err(err) => {
                         let _ = mac_impl::release_pm_assertion(display_id);
+                        if let Some(id) = wake_id {
+                            let _ = mac_impl::release_pm_assertion(id);
+                        }
                         Err(AppError::from(err))
                     }
                 }
             } else {
                 let mut errors = Vec::new();
+                if let Some(id) = state.user_activity_assertion_id.take() {
+                    let _ = mac_impl::release_pm_assertion(id);
+                }
                 if let Some(id) = state.display_assertion_id.take()
                     && let Err(err) = mac_impl::release_pm_assertion(id)
                 {
@@ -177,6 +194,9 @@ impl Drop for MacSleepInhibitor {
         #[cfg(target_os = "macos")]
         {
             if let Ok(mut state) = self.state.lock() {
+                if let Some(id) = state.user_activity_assertion_id.take() {
+                    let _ = mac_impl::release_pm_assertion(id);
+                }
                 if let Some(id) = state.display_assertion_id.take() {
                     let _ = mac_impl::release_pm_assertion(id);
                 }
@@ -490,6 +510,8 @@ mod mac_impl {
 
     const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
     const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
+    /// `kIOPMUserActiveLocal`（IOKit `IOPMLib.h`）：声明本地用户活动以立即点亮已休眠的 macOS 显示器。
+    const K_IOPM_USER_ACTIVE_LOCAL: u32 = 0;
 
     const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
     const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = u32::from_be_bytes(*b"dOut");
@@ -529,6 +551,11 @@ mod mac_impl {
             assertion_type: CFStringRef,
             assertion_level: u32,
             assertion_name: CFStringRef,
+            assertion_id: *mut u32,
+        ) -> i32;
+        fn IOPMAssertionDeclareUserActivity(
+            assertion_name: CFStringRef,
+            user_type: u32,
             assertion_id: *mut u32,
         ) -> i32;
         fn IOPMAssertionRelease(assertion_id: u32) -> i32;
@@ -610,6 +637,28 @@ mod mac_impl {
                     libc::dlclose(self.0);
                 }
             }
+        }
+    }
+
+    /// 声明一次本地用户活动以主动唤醒已熄屏/休眠的 macOS 显示器，返回由调用方负责释放的断言 ID。
+    pub(super) fn declare_user_activity(reason: &str) -> Result<u32, InfraError> {
+        let cf_reason = OwnedCfString::from_str(reason)?;
+        let mut assertion_id: u32 = 0;
+        // SAFETY: `cf_reason` 在调用期间有效，`assertion_id` 为有效可写栈变量。
+        let status = unsafe {
+            IOPMAssertionDeclareUserActivity(
+                cf_reason.0,
+                K_IOPM_USER_ACTIVE_LOCAL,
+                &mut assertion_id,
+            )
+        };
+        if status == 0 {
+            Ok(assertion_id)
+        } else {
+            Err(InfraError::SystemControl {
+                action: "mac_display_wake",
+                reason: format!("IOKit IOPMAssertionDeclareUserActivity 失败（IOReturn={status}）"),
+            })
         }
     }
 

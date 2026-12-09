@@ -48,6 +48,10 @@ pub(crate) fn spawn_viewer_audio_worker(
                         }
                     }
                     ViewerAudioCommand::Frame(frame, volume) => {
+                        // 本地静音或音量为 0 时直接跳过 Opus 解码与播放管线，节省空转 CPU。
+                        if !volume.is_finite() || volume <= f32::EPSILON {
+                            continue;
+                        }
                         if player.is_none()
                             && last_open_attempt
                                 .is_none_or(|prev| prev.elapsed() >= AUDIO_REOPEN_BACKOFF)

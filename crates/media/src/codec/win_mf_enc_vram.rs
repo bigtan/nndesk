@@ -28,8 +28,8 @@ use windows::Win32::{
 
 use crate::codec::{
     win_d3d11_vp::{
-        D3d11VideoColorConverter, create_dxgi_surface_sample, readback_texture_to_captured_frame,
-        texture_belongs_to_device,
+        D3d11VideoColorConverter, create_dxgi_surface_sample,
+        readback_texture_to_captured_frame_cached, texture_belongs_to_device,
     },
     win_mf_common::create_memory_sample,
     win_mf_d3d::codec_api_set_u32,
@@ -161,11 +161,12 @@ impl MfHardwareEncoder {
             }
         }
 
-        let captured = readback_texture_to_captured_frame(
+        let captured = readback_texture_to_captured_frame_cached(
             texture,
             0,
             capture_timestamp_us,
             &self.fallback_pool,
+            &mut self.readback_staging,
         )?;
         let res = self.encode(&captured, out);
         self.fallback_pool.recycle(captured.data);

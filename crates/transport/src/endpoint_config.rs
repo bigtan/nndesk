@@ -104,7 +104,7 @@ impl EndpointConfig {
         self
     }
 
-    /// 控制 `DefaultN0` 模式下是否执行国内 STUN 端口映射预探测。
+    /// 控制 `DefaultN0` 与 `Custom` 自建中继模式下是否执行国内 STUN 端口映射预探测。
     pub fn with_domestic_stun_probe(mut self, enabled: bool) -> Self {
         self.enable_domestic_stun_probe = enabled;
         self

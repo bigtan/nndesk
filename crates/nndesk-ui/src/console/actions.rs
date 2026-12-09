@@ -37,24 +37,61 @@ impl MainConsoleView {
     }
 
     /// 静默刷新设备、mDNS 发现、入站被控会话、权限状态、协助票据/PIN、设置修订号、账号、更新与文件/端口快照。
+    ///
+    /// 设计约束：逐项做变更比对（diff-gate），仅当至少一项展示态数据发生实质变化时才调用 `cx.notify()`，
+    /// 杜绝后台常驻主控台窗口在无变化轮询周期内反复触发 Metal/DX12 GPU 重绘。
     pub fn refresh_snapshots(&mut self, cx: &mut Context<Self>) {
-        self.node_status = self.bridge.local_node_status();
-        self.permission_state = self.bridge.platform_permission_state();
-        self.share_ticket = self.bridge.local_share_ticket();
-        self.temporary_pin = self.bridge.local_temporary_pin();
+        let mut ui_changed = false;
+
+        let next_node_status = self.bridge.local_node_status();
+        if next_node_status != self.node_status {
+            self.node_status = next_node_status;
+            ui_changed = true;
+        }
+        let next_perm = self.bridge.platform_permission_state();
+        if next_perm != self.permission_state {
+            self.permission_state = next_perm;
+            ui_changed = true;
+        }
+        let next_ticket = self.bridge.local_share_ticket();
+        if next_ticket != self.share_ticket {
+            self.share_ticket = next_ticket;
+            ui_changed = true;
+        }
+        let next_pin = self.bridge.local_temporary_pin();
+        if next_pin != self.temporary_pin {
+            self.temporary_pin = next_pin;
+            ui_changed = true;
+        }
         let persisted_settings = self.bridge.settings();
         if persisted_settings.revision != self.settings_committed_revision {
             self.settings_committed_revision = persisted_settings.revision;
             self.allow_remote_assist = persisted_settings.access_policy.allow_incoming;
             self.settings_draft = persisted_settings;
+            ui_changed = true;
         }
-        self.devices = self.bridge.devices();
-        self.lan_peers = self.bridge.discovered_lan_peers();
+        let next_devices = self.bridge.devices();
+        if next_devices != self.devices {
+            self.devices = next_devices;
+            ui_changed = true;
+        }
+        let next_lan_peers = self.bridge.discovered_lan_peers();
+        if next_lan_peers != self.lan_peers {
+            self.lan_peers = next_lan_peers;
+            ui_changed = true;
+        }
         let was_controllers_empty = self.incoming_controllers.is_empty();
         let next_controllers = self.bridge.incoming_controllers();
         let now_controllers_empty = next_controllers.is_empty();
-        self.incoming_controllers = next_controllers;
-        self.transfers = self.bridge.transfers();
+        if next_controllers != self.incoming_controllers {
+            self.incoming_controllers = next_controllers;
+            ui_changed = true;
+        }
+        let next_transfers = self.bridge.transfers();
+        if next_transfers != self.transfers {
+            self.transfers = next_transfers;
+            ui_changed = true;
+        }
         let pf_target = match self.active_modal {
             Some(ConsoleModal::PortForward { device_id }) => device_id
                 .or_else(|| self.selected_device().map(|d| d.id))
@@ -63,18 +100,43 @@ impl MainConsoleView {
                 .port_forward_drawer_device_id
                 .or_else(|| self.selected_device().map(|d| d.id)),
         };
-        self.refresh_port_forward_rules_for(pf_target);
-        self.account_snapshot = self.bridge.account_snapshot();
-        self.update_status = self.bridge.update_status();
+        let next_pf_rules = match pf_target {
+            Some(id) => self.bridge.port_forward_rules_for(id),
+            None => self.bridge.port_forward_rules(),
+        };
+        if next_pf_rules != self.port_forward_rules {
+            self.port_forward_rules = next_pf_rules;
+            ui_changed = true;
+        }
+        let next_account = self.bridge.account_snapshot();
+        if next_account != self.account_snapshot {
+            self.account_snapshot = next_account;
+            ui_changed = true;
+        }
+        let next_update = self.bridge.update_status();
+        let update_changed = next_update != self.update_status;
+        if update_changed {
+            self.update_status = next_update;
+            ui_changed = true;
+        }
         let suppress_update_panel = self.is_viewing_about_settings();
+        let panel_was_open = self.update_panel.is_open();
         self.update_panel
             .sync_with_snapshot(&self.update_status, suppress_update_panel);
+        if self.update_panel.is_open() != panel_was_open {
+            ui_changed = true;
+        }
         if self.update_panel.take_up_to_date_notice() {
             self.show_notice(NoticeKind::Success, "当前已是最新版本", cx);
+            ui_changed = true;
         }
-        self.host_service_status = self.bridge.host_service_status();
+        let next_host_service = self.bridge.host_service_status();
+        if next_host_service != self.host_service_status {
+            self.host_service_status = next_host_service;
+            ui_changed = true;
+        }
         if self.peripheral_driver_busy.is_none() {
-            let next_drivers = self.bridge.peripheral_driver_snapshot();
+            let mut next_drivers = self.bridge.peripheral_driver_snapshot();
             let preserve_error = next_drivers.last_error.is_none()
                 && self.peripheral_drivers.last_error.is_some()
                 && next_drivers.virtual_display == self.peripheral_drivers.virtual_display
@@ -82,11 +144,11 @@ impl MainConsoleView {
             let changed = next_drivers.virtual_display != self.peripheral_drivers.virtual_display
                 || next_drivers.virtual_audio != self.peripheral_drivers.virtual_audio;
             if preserve_error {
-                let prev_err = self.peripheral_drivers.last_error.take();
+                next_drivers.last_error = self.peripheral_drivers.last_error.clone();
+            }
+            if next_drivers != self.peripheral_drivers {
                 self.peripheral_drivers = next_drivers;
-                self.peripheral_drivers.last_error = prev_err;
-            } else {
-                self.peripheral_drivers = next_drivers;
+                ui_changed = true;
             }
             if changed {
                 self.driver_selects_dirty = true;
@@ -100,6 +162,7 @@ impl MainConsoleView {
                 .first()
                 .map(|device| ConsoleNav::Device(device.id))
                 .unwrap_or(ConsoleNav::QuickAssist);
+            ui_changed = true;
         }
         if was_controllers_empty
             && !now_controllers_empty
@@ -119,9 +182,14 @@ impl MainConsoleView {
             self.controlled_view_dismissed,
             fallback,
         );
-        self.active_nav = next_nav;
-        self.controlled_view_dismissed = next_dismissed;
-        cx.notify();
+        if next_nav != self.active_nav || next_dismissed != self.controlled_view_dismissed {
+            self.active_nav = next_nav;
+            self.controlled_view_dismissed = next_dismissed;
+            ui_changed = true;
+        }
+        if ui_changed {
+            cx.notify();
+        }
     }
 
     /// 按指定设备 ID 刷新端口映射规则列表（未指定时回退全局规则列表）。

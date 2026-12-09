@@ -27,6 +27,13 @@ pub trait ClipboardBackend: Send + Sync {
     /// 将文本或 PNG 图像写入底层剪贴板。
     fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError>;
 
+    /// 查询底层操作系统剪贴板单调变更序列号（Windows `GetClipboardSequenceNumber` /
+    /// macOS `NSPasteboard.generalPasteboard.changeCount`）；
+    /// 返回 `None` 表示当前平台或测试后端不提供序列号，轮询将回退至常规读取。
+    fn change_sequence(&self) -> Option<u64> {
+        None
+    }
+
     /// 读取底层剪贴板中的文件路径列表（默认返回空列表）。
     fn read_files_raw(&self) -> Result<Vec<PathBuf>, InfraError> {
         Ok(Vec::new())
