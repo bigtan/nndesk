@@ -462,7 +462,6 @@ fn p0_7_8_9_viewport_controller_grace_poller_handoff_and_startup_self_heal() -> 
 /// 2. Windows 应用目录 V2 解析多字节 UTF-8 非 `.exe` 路径绝不因切片边界 panic。
 #[test]
 fn file_guard_blocks_unc_ads_and_win_apps_utf8_never_panics() {
-    use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -492,6 +491,7 @@ fn file_guard_blocks_unc_ads_and_win_apps_utf8_never_panics() {
 
     #[cfg(windows)]
     {
+        use std::path::Path;
         for blocked in [
             r"\\192.0.2.99\share\secret.txt",
             r"\\.\PhysicalDrive0",
