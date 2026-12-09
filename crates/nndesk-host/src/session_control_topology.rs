@@ -4,10 +4,7 @@
 
 use std::{collections::HashSet, time::Duration};
 
-use nndesk_application::{
-    ControlMessage,
-    ports::{media::DisplayInfo, transport::PeerTransport},
-};
+use nndesk_application::{ControlMessage, ports::media::DisplayInfo};
 use nndesk_media::CaptureFactory;
 use nndesk_protocol::SystemControlKind;
 
@@ -156,8 +153,8 @@ pub(super) async fn apply_runner_and_broadcast_topology(
     let descriptors = display_infos_to_descriptors(&refreshed);
     ctx.orchestrator.update_displays(descriptors.clone());
     let _ = ctx
-        .peer
-        .send_control(&ControlMessage::DisplayTopology(descriptors))
+        .webrtc_slot
+        .send_control_prefer_p2p(&ctx.peer, &ControlMessage::DisplayTopology(descriptors))
         .await;
 }
 
@@ -168,5 +165,5 @@ pub(super) async fn switch_runner_and_broadcast_topology(
     ack_kind: SystemControlKind,
 ) {
     apply_runner_and_broadcast_topology(ctx, switch_to_display, refreshed).await;
-    send_system_control_ack(&ctx.peer, ack_kind, true, None).await;
+    send_system_control_ack(&ctx.peer, &ctx.webrtc_slot, ack_kind, true, None).await;
 }

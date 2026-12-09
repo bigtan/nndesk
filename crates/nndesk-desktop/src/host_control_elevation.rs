@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nndesk_application::{ControlMessage, SystemControlKind, ports::transport::PeerTransport};
+use nndesk_application::{ControlMessage, SystemControlKind};
 use nndesk_infrastructure::{
     DriverSetupAction, HOST_CONTROL_PIPE_NAME, HostServiceAdoptPayload, HostServiceConfigPatch,
     HostServiceRequest, HostServiceResponse, HostServiceRuntimeState, InfraError,
@@ -263,6 +263,7 @@ pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
         tokio::spawn(async move {
             send_system_control_ack(
                 &ctx.peer_ctrl,
+                &ctx.webrtc_slot,
                 SystemControlKind::EnableHostService,
                 false,
                 Some(
@@ -303,18 +304,29 @@ pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
                 let relaunch_tx = (!is_isolated_runtime())
                     .then(|| ctx.window_cmd_tx.clone())
                     .flatten();
-                if relaunch_tx.is_some() {
+                let will_relaunch = relaunch_tx.is_some();
+                if will_relaunch {
+                    ctx.power_guard.begin_service_handoff();
                     adopt_host_seed_into_service_before_takeover(&ctx).await;
                 }
                 let peer_ctrl = Arc::clone(&ctx.peer_ctrl);
-                let _ = finalize_elevation_success_with(
-                    relaunch_tx.is_some(),
+                let webrtc_slot = ctx.webrtc_slot.clone();
+                let scheduled = finalize_elevation_success_with(
+                    will_relaunch,
                     fallback_detail,
                     AUTO_SWITCH_QUIC_FLUSH_DELAY,
                     move |kind, detail| {
                         let peer_ctrl = Arc::clone(&peer_ctrl);
+                        let webrtc_slot = webrtc_slot.clone();
                         async move {
-                            send_system_control_ack(&peer_ctrl, kind, true, Some(detail)).await;
+                            send_system_control_ack(
+                                &peer_ctrl,
+                                &webrtc_slot,
+                                kind,
+                                true,
+                                Some(detail),
+                            )
+                            .await;
                         }
                     },
                     move || {
@@ -324,11 +336,15 @@ pub(crate) fn spawn_request_input_elevation_op(ctx: Arc<ControlRxContext>) {
                     },
                 )
                 .await;
+                if will_relaunch && !scheduled {
+                    ctx.power_guard.cancel_service_handoff();
+                }
             }
             Err(reason) => {
                 warn!(session_id = %ctx.session_id, "远程请求启用高权限系统服务未成功：{reason}");
                 send_system_control_ack(
                     &ctx.peer_ctrl,
+                    &ctx.webrtc_slot,
                     SystemControlKind::EnableHostService,
                     false,
                     Some(reason),
@@ -355,8 +371,11 @@ pub(crate) fn spawn_list_display_modes_op(ctx: Arc<ControlRxContext>, display_id
             }
         };
         let _ = ctx
-            .peer_ctrl
-            .send_control(&ControlMessage::DisplayModesList { display_id, modes })
+            .webrtc_slot
+            .send_control_prefer_p2p(
+                &ctx.peer_ctrl,
+                &ControlMessage::DisplayModesList { display_id, modes },
+            )
             .await;
     });
 }
@@ -378,7 +397,7 @@ pub(crate) fn spawn_set_display_scale_op(
             Ok(()) => {
                 ctx.power_guard.mark_display_mode_modified(true);
                 if ctx.cancel_ctrl.is_cancelled() {
-                    restore_power_guard_bounded(ctx.power_guard.clone()).await;
+                    restore_power_guard_bounded(ctx.power_guard.clone(), true).await;
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(120)).await;
@@ -394,6 +413,7 @@ pub(crate) fn spawn_set_display_scale_op(
             Err(reason) => {
                 send_system_control_ack(
                     &ctx.peer_ctrl,
+                    &ctx.webrtc_slot,
                     SystemControlKind::DisplayScale,
                     false,
                     Some(reason),
@@ -418,8 +438,8 @@ pub(crate) fn spawn_list_installed_apps_op(ctx: Arc<ControlRxContext>) {
                 }
             };
         let _ = ctx
-            .peer_ctrl
-            .send_control(&ControlMessage::InstalledAppsList { apps })
+            .webrtc_slot
+            .send_control_prefer_p2p(&ctx.peer_ctrl, &ControlMessage::InstalledAppsList { apps })
             .await;
     });
 }

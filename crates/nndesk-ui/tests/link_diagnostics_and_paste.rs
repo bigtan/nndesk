@@ -9,8 +9,10 @@ use nndesk_application::{
 };
 use nndesk_domain::{DeviceOs, TelemetrySnapshot, TransportPathKind, VideoCodecKind};
 use nndesk_ui::{
+    LocalNetProbeSnapshot,
     link_diagnostics_panel::{
-        LinkDiagPanelModel, LinkDiagViewState, build_ai_prompt_clipboard_text,
+        DiagCopyTarget, DiagVisualTone, LinkDiagPanelModel, LinkDiagViewState,
+        build_ai_prompt_clipboard_text, build_local_ai_prompt_clipboard_text,
         build_proxy_rules_clipboard_text, synthesize_passive_link_report,
     },
     session::{
@@ -207,4 +209,53 @@ fn remote_paste_keystroke_and_edge_drag_out_respect_platform_mappings_and_thresh
         current_pos: (4.0, 205.0),
         canvas_size: (1280.0, 720.0),
     }));
+}
+
+#[test]
+fn local_only_diagnostics_uses_five_state_neutral_tone_and_zero_fake_remote_claims() {
+    // 1. 冷启动尚未主动探测时必须呈中性灰「待检测」，绝不谎报绿灯「直连正常」或红灯「连接受阻」，且不渲染虚假「对端」行。
+    let unprobed = LocalNetProbeSnapshot::default();
+    let neutral_model = LinkDiagPanelModel::build_local(&unprobed, false, None);
+    assert_eq!(neutral_model.tone, DiagVisualTone::Neutral);
+    assert_eq!(neutral_model.collapsed_badge, "待检测");
+    assert!(neutral_model.remote_env_line.is_none());
+
+    // 2. 探测中呈现 Probing 态，且复制按钮具备 1.5s 瞬态「已复制 ✓」代次反馈。
+    let mut view_state = LinkDiagViewState::default();
+    let copy_gen = view_state.mark_copied(DiagCopyTarget::ProxyRules);
+    let probing_model = LinkDiagPanelModel::build_local(&unprobed, true, None)
+        .with_copy_feedback(view_state.active_copied_target());
+    assert_eq!(probing_model.tone, DiagVisualTone::Probing);
+    assert_eq!(probing_model.collapsed_badge, "检测中…");
+    assert_eq!(probing_model.rules_button_label, "已复制 ✓");
+    assert!(view_state.clear_copied(copy_gen));
+    assert_eq!(view_state.active_copied_target(), None);
+
+    // 3. 单端本机 STUN 实测完成后展示真实反射公网端点与探测耗时，AI 排障提示词严禁捏造对端离线或远端 NAT。
+    let probed = LocalNetProbeSnapshot {
+        env: PeerNetEnvSnapshot {
+            nat_kind: NatTopologyKind::Cone,
+            has_global_ipv6: true,
+            ..PeerNetEnvSnapshot::default()
+        },
+        probed: true,
+        probe_elapsed_ms: Some(19),
+        reflexive_addr: Some("203.0.113.8:54120".to_owned()),
+        checked_at_label: Some("18:20:05".to_owned()),
+    };
+    let good_model = LinkDiagPanelModel::build_local(&probed, false, None);
+    assert_eq!(good_model.tone, DiagVisualTone::Good);
+    assert_eq!(good_model.collapsed_badge, "直连就绪");
+    assert!(good_model.remote_env_line.is_none());
+    assert!(good_model.metrics_line.contains("19 ms"));
+    assert!(good_model.metrics_line.contains("203.0.113.8:54120"));
+
+    let local_prompt = build_local_ai_prompt_clipboard_text(
+        &probed,
+        &["desk.example.com".to_owned()],
+        "Windows 64-bit",
+    );
+    assert!(local_prompt.contains("单端"));
+    assert!(!local_prompt.contains("远端 NAT"));
+    assert!(!local_prompt.contains("对端未响应"));
 }

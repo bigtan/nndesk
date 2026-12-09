@@ -4,10 +4,7 @@
 
 use std::{collections::HashSet, time::Duration};
 
-use nndesk_application::{
-    ControlMessage, SystemControlKind,
-    ports::{media::DisplayInfo, transport::PeerTransport},
-};
+use nndesk_application::{ControlMessage, SystemControlKind, ports::media::DisplayInfo};
 use nndesk_media::CaptureFactory;
 
 use crate::{
@@ -117,8 +114,11 @@ pub(super) async fn switch_runner_and_broadcast_topology(
     let descriptors = display_infos_to_descriptors(&refreshed);
     ctx.orchestrator.update_displays(descriptors.clone());
     let _ = ctx
-        .peer_ctrl
-        .send_control(&ControlMessage::DisplayTopology(descriptors))
+        .webrtc_slot
+        .send_control_prefer_p2p(
+            &ctx.peer_ctrl,
+            &ControlMessage::DisplayTopology(descriptors),
+        )
         .await;
-    send_system_control_ack(&ctx.peer_ctrl, ack_kind, true, None).await;
+    send_system_control_ack(&ctx.peer_ctrl, &ctx.webrtc_slot, ack_kind, true, None).await;
 }

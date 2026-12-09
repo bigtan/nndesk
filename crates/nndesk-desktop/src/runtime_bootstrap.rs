@@ -189,6 +189,8 @@ pub(super) async fn probe_drivers_and_apply_host_capabilities(
 
 /// 组装被控端宿主依赖并按委派状态启动 `HostRuntimeService`（同步注入 `window_cmd_tx` 以支持远程一键提权后无缝重启切入服务托管）。
 pub(super) struct HostServiceStartParams {
+    pub(super) config_root: std::path::PathBuf,
+    pub(super) viewport_fit_controller: Arc<nndesk_infrastructure::HostViewportFitController>,
     pub(super) runtime_handle: tokio::runtime::Handle,
     pub(super) loopback_only: bool,
     pub(super) isolated_env: bool,
@@ -252,6 +254,8 @@ pub(super) fn build_and_start_host_service(
         svc.set_preferred_virtual_mic(params.preferred_virtual_audio);
         svc
     };
+    host_service.set_config_root(params.config_root);
+    host_service.set_viewport_fit_controller(params.viewport_fit_controller);
     host_service.set_system_clipboard(sys_clip);
     host_service.set_window_command_sender(tx_for_service);
     host_service.set_service_adopt_patch_builder(Arc::new(move || {

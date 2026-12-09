@@ -12,6 +12,7 @@ pub mod host_bulk;
 pub mod host_control;
 pub mod host_control_os;
 pub mod host_ext_handlers;
+pub mod host_file_security;
 pub mod host_file_transfer_io;
 pub mod host_fs_browser;
 pub mod host_net_diag;

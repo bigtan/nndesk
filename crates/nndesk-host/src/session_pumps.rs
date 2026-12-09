@@ -8,7 +8,7 @@ mod media;
 pub(crate) mod subordinate;
 
 pub use media::{build_negotiated_abr_controller, build_negotiated_stream_profile};
-use media::{spawn_abr_task, spawn_audio_tx_task};
+use media::{spawn_abr_task, spawn_audio_tx_task, spawn_cursor_shape_tx_task};
 pub(crate) use media::{
     spawn_runner_bridges, start_host_media_runner, start_host_media_runner_with_meta,
 };
@@ -71,6 +71,9 @@ pub type InjectorFactoryFn =
 /// 单会话四平面媒体与控制泵共享依赖上下文。
 #[derive(Clone)]
 pub struct SessionPumpDeps {
+    pub config_root: Option<PathBuf>,
+    pub is_system_service: bool,
+    pub viewport_fit: Option<Arc<nndesk_infrastructure::HostViewportFitController>>,
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub file_transfer: Arc<FileTransferService>,
     pub clipboard: Option<Arc<SystemClipboardPort>>,
@@ -114,15 +117,12 @@ impl RunningHostSession {
     pub fn session_id(&self) -> SessionId {
         self.session_id
     }
-
     pub fn peer(&self) -> &Arc<IrohPeerTransport> {
         &self.peer
     }
-
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
-
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
@@ -140,25 +140,21 @@ impl RunningHostSession {
         };
         self.mic_passthrough_enabled.store(false, Ordering::SeqCst);
         self.voice_intercom_enabled.store(false, Ordering::SeqCst);
-        *self
-            .mic_player
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self.mic_player.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if let Some(ref ep) = self.audio_endpoint {
             let _ = ep.restore_original_default_mic();
         }
         drop(_voice_guard);
         if self.granted_mode == AccessMode::FullControl {
-            {
-                let mut inj = self
-                    .injector
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let _ = inj.release_all_modifiers();
-            }
+            let _ = self
+                .injector
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .release_all_modifiers();
             restore_system_control_bounded(
                 self.system_control.clone(),
                 Arc::clone(&self.control_state),
+                true,
             )
             .await;
         }
@@ -166,7 +162,7 @@ impl RunningHostSession {
         let runner = self
             .media_runner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|p| p.into_inner())
             .take();
         if let Some(mut runner) = runner {
             let remaining = deadline.remaining();
@@ -205,18 +201,10 @@ pub async fn spawn_session_pumps(
         let _ = deps
             .orchestrator
             .set_session_hardware_codec(record.session_id, false);
-        let before = (
-            record.negotiated.selected_codec,
-            record.negotiated.chroma,
-            record.negotiated.color_depth,
-        );
-        enforce_software_codec_clamp(&mut record.negotiated, false);
-        if (
-            record.negotiated.selected_codec,
-            record.negotiated.chroma,
-            record.negotiated.color_depth,
-        ) != before
-        {
+        let n = &mut record.negotiated;
+        let before = (n.selected_codec, n.chroma, n.color_depth);
+        enforce_software_codec_clamp(n, false);
+        if (n.selected_codec, n.chroma, n.color_depth) != before {
             let _ = peer
                 .send_control(&ControlMessage::NegotiateStream(record.negotiated.clone()))
                 .await;
@@ -224,14 +212,10 @@ pub async fn spawn_session_pumps(
     }
     let negotiated_profile =
         build_negotiated_stream_profile(&deps.default_profile, &record.negotiated);
-    let initial_stats = peer.stats();
-    let path_initial_kbps = initial_bitrate_for_path(
-        &negotiated_profile,
-        initial_stats.path_kind,
-        initial_stats.rtt_ms,
-    );
+    let st = peer.stats();
+    let path_kbps = initial_bitrate_for_path(&negotiated_profile, st.path_kind, st.rtt_ms);
     let mut abr_cfg = AbrConfig::from_profile(&negotiated_profile);
-    let initial_bitrate_kbps = path_initial_kbps
+    let initial_bitrate_kbps = path_kbps
         .min(record.negotiated.initial_bitrate_kbps)
         .clamp(abr_cfg.min_bitrate_kbps, abr_cfg.max_bitrate_kbps);
     abr_cfg.initial_bitrate_kbps = initial_bitrate_kbps;
@@ -246,7 +230,7 @@ pub async fn spawn_session_pumps(
         intra_refresh: true,
     };
 
-    let (cursor_tx, mut cursor_rx) = mpsc::channel(16);
+    let (cursor_tx, cursor_rx) = mpsc::channel(16);
     let initial_bridge_cancel = session_cancel.child_token();
     let (webrtc_slot, webrtc_ctrl_rx, webrtc_dgram_rx) = WebRtcSessionSlot::new();
     let mut subordinate_runners = SubordinateDisplayMap::new();
@@ -301,9 +285,12 @@ pub async fn spawn_session_pumps(
     };
 
     let active_hw_encode = Arc::new(AtomicBool::new(initial_hw_encode));
-    // 仅在完整音视频远控会话（`!video_free`）握手完成后主动下推 `PeerCapabilitiesExt`；
-    // 免视频轻量工具连接（`video_free`）不启动画面采集/编码且兼容单发 RPC 交互，改由对端显式发送扩展能力帧时按需回包。
-    if !video_free {
+    let push_initial_ext = !video_free
+        || deps
+            .orchestrator
+            .peer_capabilities_ext(record.session_id)
+            .is_some();
+    if push_initial_ext {
         let _ = peer
             .send_control(&build_host_peer_capabilities_ext(
                 initial_hw_encode,
@@ -316,14 +303,13 @@ pub async fn spawn_session_pumps(
         let primary_idr = Arc::clone(&media_runner);
         let sub_idr = subordinate_runners.clone();
         peer.set_on_display_idr_needed(Arc::new(move |display_id| {
-            let hit_sub = sub_idr.request_idr_for(display_id);
-            if !hit_sub
-                && let Some(runner) = primary_idr
+            if !sub_idr.request_idr_for(display_id)
+                && let Some(r) = primary_idr
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .as_ref()
             {
-                runner.request_idr();
+                r.request_idr();
             }
         }));
     }
@@ -339,7 +325,30 @@ pub async fn spawn_session_pumps(
     let selected_output_device = Arc::new(Mutex::new(None::<String>));
     let selected_input_device = Arc::new(Mutex::new(None::<String>));
     let audio_notify = Arc::new(Notify::new());
-    let control_state = Arc::new(SessionControlState::new(deps.prefer_hardware_encoder));
+    let mut inherit_viewport_fit = false;
+    if !video_free
+        && record.granted_mode == AccessMode::FullControl
+        && let Some(ref vf) = deps.viewport_fit
+    {
+        let _ = vf.on_session_reconnected();
+        inherit_viewport_fit = vf.active_record_count() > 0;
+    }
+    let control_state = Arc::new(
+        SessionControlState::new(deps.prefer_hardware_encoder)
+            .with_viewport_fit(deps.viewport_fit.clone()),
+    );
+    if inherit_viewport_fit {
+        control_state
+            .viewport_fit_touched
+            .store(true, Ordering::SeqCst);
+    }
+    let file_guard = crate::host_file_security::build_headless_file_access_guard(
+        deps.config_root.as_deref(),
+        &deps.download_dir,
+        deps.is_system_service,
+        record.auth_method,
+        deps.allow_file_transfer,
+    );
     let mic_passthrough_enabled = Arc::new(AtomicBool::new(false));
     let voice_intercom_enabled = Arc::new(AtomicBool::new(false));
     let mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>> = Arc::new(Mutex::new(None));
@@ -347,25 +356,12 @@ pub async fn spawn_session_pumps(
     let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
 
     if !video_free {
-        let peer_cursor = Arc::clone(&peer);
-        let cancel_cursor = session_cancel.clone();
-        tasks.push(tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel_cursor.cancelled() => break,
-                    maybe_cursor = cursor_rx.recv() => match maybe_cursor {
-                        Some(cursor) => {
-                            if let Some(shape) = cursor.shape_update
-                                && peer_cursor.send_control(&ControlMessage::CursorShape(shape)).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }));
+        tasks.push(spawn_cursor_shape_tx_task(
+            Arc::clone(&peer),
+            webrtc_slot.clone(),
+            cursor_rx,
+            session_cancel.clone(),
+        ));
     }
 
     let voice_op_lock = Arc::new(AsyncMutex::new(()));
@@ -375,6 +371,8 @@ pub async fn spawn_session_pumps(
         peer: Arc::clone(&peer),
         webrtc_slot: webrtc_slot.clone(),
         webrtc_ctrl_rx,
+        file_guard: Arc::clone(&file_guard),
+        ext_replied: AtomicBool::new(push_initial_ext),
         orchestrator: Arc::clone(&deps.orchestrator),
         clipboard: deps.clipboard.clone(),
         clipboard_sync_enabled: Arc::clone(&clipboard_sync_enabled),
@@ -413,6 +411,7 @@ pub async fn spawn_session_pumps(
         tasks.push(spawn_clipboard_tx_task(ClipboardTxArgs {
             peer: Arc::clone(&peer),
             webrtc_slot: webrtc_slot.clone(),
+            file_guard: Arc::clone(&file_guard),
             orchestrator: Arc::clone(&deps.orchestrator),
             session_id: record.session_id,
             allow_file_transfer: deps.allow_file_transfer,
@@ -440,6 +439,7 @@ pub async fn spawn_session_pumps(
         peer: Arc::clone(&peer),
         file_transfer: Arc::clone(&deps.file_transfer),
         download_dir: deps.download_dir.clone(),
+        file_guard: Some(file_guard),
         terminal_backend: deps.terminal_backend.clone(),
         granted_mode: record.granted_mode,
         allow_file_transfer: deps.allow_file_transfer,
@@ -449,6 +449,7 @@ pub async fn spawn_session_pumps(
     if !video_free {
         tasks.push(spawn_abr_task(
             Arc::clone(&peer),
+            webrtc_slot.clone(),
             Arc::clone(&media_runner),
             Arc::clone(&abr),
             Arc::clone(&active_enc_cfg),

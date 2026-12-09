@@ -31,10 +31,11 @@ mod types;
 pub use memory::InMemoryUiBridge;
 pub use session::{AudioDeviceItem, SessionCommandBridge};
 pub use types::{
-    AccountSessionSnapshot, AssistAuthMode, DriverChoiceOption, DriverReadiness,
-    FsDirectoryListing, HostServiceStatusSnapshot, IncomingControllerSession, LocalNodeStatus,
-    PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
-    SystemControlAck, TransferProgressItem, UiExtraPreferences, VirtualAudioDriverSummary,
+    AccountSessionSnapshot, AssistAuthMode, ConsoleLinkDiagOutcome, DriverChoiceOption,
+    DriverReadiness, FsDirectoryListing, HostServiceStatusSnapshot, IncomingControllerSession,
+    LocalNetProbeSnapshot, LocalNodeStatus, OfferedRemoteFilesSummary, PeripheralDriverSnapshot,
+    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, SystemControlAck,
+    TransferProgressItem, UiExtraPreferences, VirtualAudioDriverSummary,
     VirtualDisplayDriverSummary,
 };
 
@@ -42,53 +43,40 @@ pub use types::{
 pub trait UiAppBridge: Send + Sync {
     /// 返回本机节点状态胶囊数据与 `EndpointIdentity`。
     fn local_node_status(&self) -> LocalNodeStatus;
-
     /// 返回本机可分享的完整协助票据（`nnd1:...`）。
     fn local_share_ticket(&self) -> String;
-
     /// 返回当前生效的 6 位临时访问 PIN。
     fn local_temporary_pin(&self) -> String;
-
     /// 手动刷新 6 位临时访问 PIN 并返回最新值。
     fn refresh_temporary_pin(&self) -> Result<String, String>;
-
     /// 将指定文本复制到系统剪贴板（由基础设施层适配器执行）。
     fn copy_to_clipboard(&self, text: &str) -> Result<(), String>;
-
     /// 读取设备簿全部已配对远端设备快照（不包含本机）。
     fn devices(&self) -> Vec<Device>;
-
     /// 读取局域网 mDNS 自动发现的同网段节点列表。
     fn discovered_lan_peers(&self) -> Vec<DiscoveredLanPeer>;
-
     /// 读取当前正在远程控制或观看本机的全部入站会话快照。
     fn incoming_controllers(&self) -> Vec<IncomingControllerSession> {
         Vec::new()
     }
-
     /// 主动断开单个正在远控本机的入站会话。
     fn disconnect_incoming_controller(&self, _session_id: SessionId) -> Result<(), String> {
         Err("当前无匹配的入站远控会话可断开".to_owned())
     }
-
     /// 主动断开全部正在远控本机的入站会话。
     fn disconnect_all_incoming_controllers(&self) -> Result<(), String> {
         Ok(())
     }
-
     /// 读取当前文件传输任务列表及其实时吞吐快照。
     fn transfers(&self) -> Vec<TransferProgressItem>;
-
     /// 读取当前持久化设置模型。
     fn settings(&self) -> AppSettings;
-
     /// 按乐观 `expected_revision` 门禁保存设置；冲突或 I/O 失败必须返回可读中文原因。
     fn save_settings(
         &self,
         draft: AppSettings,
         expected_revision: u64,
     ) -> Result<AppSettings, String>;
-
     /// 修改本机对外显示的设备名称（同步更新设置、被控编排器、云端注册与 mDNS）。
     fn rename_local_device(&self, new_name: String) -> Result<AppSettings, String> {
         let trimmed = new_name.trim();
@@ -100,57 +88,44 @@ pub trait UiAppBridge: Send + Sync {
         draft.device_name = trimmed.chars().take(64).collect();
         self.save_settings(draft, rev)
     }
-
     /// 启动独立远程桌面会话窗口。
     fn open_session(&self, request: SessionLaunchRequest) -> Result<(), String>;
-
     /// 向离线设备发送 Wake-on-LAN 局域网唤醒魔术包。
     fn wake_device(&self, device_id: DeviceId) -> Result<(), String>;
-
     /// 重命名指定设备并返回更新后的设备聚合。
     fn rename_device(&self, device_id: DeviceId, new_name: String) -> Result<Device, String>;
-
     /// 切换设备收藏状态并返回更新后的设备聚合。
     fn toggle_favorite(&self, device_id: DeviceId) -> Result<Device, String>;
-
-    /// 将「最近连接」中的票据或 `EndpointId` 加入或取消收藏设备簿（若尚未在设备簿中则创建持久化设备记录）。
+    /// 将「最近连接」中的票据或 `EndpointId` 加入或取消收藏设备簿。
     fn toggle_recent_target_favorite(&self, _target_input: &str) -> Result<Option<Device>, String> {
         Ok(None)
     }
-
     /// 从设备簿移除指定设备。
     fn remove_device(&self, device_id: DeviceId) -> Result<(), String>;
-
     /// 新增或更新指定设备的快速启动预设。
     fn upsert_preset(
         &self,
         device_id: DeviceId,
         preset: QuickLaunchPreset,
     ) -> Result<Device, String>;
-
     /// 向远端设备下发电源或锁屏指令。
     fn send_power_action(
         &self,
         device_id: DeviceId,
         action: RemotePowerAction,
     ) -> Result<(), String>;
-
     /// 打开指定设备的独立原生远程终端窗口（尚未建立会话时按需建轻量通道）。
     fn open_terminal(&self, device_id: DeviceId) -> Result<(), String>;
-
     /// 打开指定设备的端口映射管理弹框。
     fn open_port_forward(&self, device_id: DeviceId) -> Result<(), String>;
-
     /// 触发向目标设备上传本地文件。
     fn start_file_upload(
         &self,
         device_id: DeviceId,
         local_paths: Vec<String>,
     ) -> Result<Vec<TransferProgressItem>, String>;
-
     /// 取消进行中的文件传输任务。
     fn cancel_transfer(&self, transfer_id: TransferId) -> Result<(), String>;
-
     /// 暂停/恢复进行中的文件传输任务。
     fn pause_transfer(&self, _transfer_id: TransferId) -> Result<(), String> {
         Err("当前传输通道暂不支持中途暂停，可先取消后重试".to_owned())
@@ -158,40 +133,32 @@ pub trait UiAppBridge: Send + Sync {
     fn resume_transfer(&self, _transfer_id: TransferId) -> Result<(), String> {
         Err("当前传输通道暂不支持恢复暂停任务".to_owned())
     }
-
     /// 重试已失败或已取消的文件传输任务。
     fn retry_transfer(&self, transfer_id: TransferId) -> Result<TransferProgressItem, String>;
-
     /// 返回指定设备当前活跃远控会话窗口数量。
     fn active_session_count(&self, _device_id: &DeviceId) -> usize {
         0
     }
-
     /// 聚焦并前置展示指定设备已打开的远控会话窗口。
     fn focus_device_session(&self, _device_id: &DeviceId) -> Result<(), String> {
         Err("当前未找到该设备的活跃远控窗口".to_owned())
     }
-
     /// 断开指定设备的全部活跃远控会话并清理窗口与传输资源。
     fn disconnect_device_sessions(&self, _device_id: &DeviceId) -> Result<(), String> {
         Err("当前无活跃远控会话可断开".to_owned())
     }
-
     /// 读取持久化的最近远程协助目标列表。
     fn recent_assist_targets(&self) -> Vec<String> {
         Vec::new()
     }
-
     /// 持久化保存最近远程协助目标列表。
     fn save_recent_assist_targets(&self, _targets: Vec<String>) -> Result<(), String> {
         Ok(())
     }
-
     /// 读取当前自建服务器账号登录态与设备同步摘要。
     fn account_snapshot(&self) -> AccountSessionSnapshot {
         AccountSessionSnapshot::default()
     }
-
     /// 登录自建 `nndesk-server` 账号并返回最新账号会话快照。
     fn login_account(
         &self,
@@ -201,7 +168,6 @@ pub trait UiAppBridge: Send + Sync {
     ) -> Result<AccountSessionSnapshot, String> {
         Err("当前尚未接入自建服务器客户端，可先在设置→网络配置服务器或使用 P2P 直连".to_owned())
     }
-
     /// 在自建 `nndesk-server` 注册新账号并登录。
     fn register_account(
         &self,
@@ -211,58 +177,46 @@ pub trait UiAppBridge: Send + Sync {
     ) -> Result<AccountSessionSnapshot, String> {
         Err("当前尚未接入自建服务器客户端，暂无法在线注册账号".to_owned())
     }
-
     /// 退出当前自建服务器账号并清理本地会话令牌。
     fn logout_account(&self) -> Result<(), String> {
         Ok(())
     }
-
     /// 立即向自建服务器同步账号下已绑定设备列表，返回同步到的设备数量。
     fn sync_account_devices(&self) -> Result<usize, String> {
         Err("请先登录自建服务器账号后再同步设备".to_owned())
     }
-
     /// 探测自建 `nndesk-server` HTTP 连通性、往返延迟与中继节点状态。
     fn test_server_connection(&self, _server_url: &str) -> Result<ServerProbeResult, String> {
         Err("当前未接入服务器连通性探测服务".to_owned())
     }
-
     /// 读取扩展界面偏好配置。
     fn ui_preferences(&self) -> UiExtraPreferences {
         UiExtraPreferences::default()
     }
-
     /// 保存扩展界面偏好配置。
     fn save_ui_preferences(&self, _prefs: UiExtraPreferences) -> Result<(), String> {
         Ok(())
     }
-
     /// 安全写入固定无人值守访问密码。
     fn set_unattended_password(&self, _password: &str) -> Result<(), String> {
         Err("当前尚未接入加密 Vault 无人值守密码保存服务".to_owned())
     }
-
     /// 读取当前全部端口映射规则及其本地监听运行态快照。
     fn port_forward_rules(&self) -> Vec<PortForwardRuleView> {
         Vec::new()
     }
-
     /// 读取指定设备专属的端口映射规则列表（默认回退全局列表以保向后兼容）。
     fn port_forward_rules_for(&self, _device_id: DeviceId) -> Vec<PortForwardRuleView> {
         self.port_forward_rules()
     }
-
-    /// 检查本地 `127.0.0.1:<local_port>` 当前是否可绑定（由基础设施/组合根探测，避免 UI 直接调 Socket）。
+    /// 检查本地 `127.0.0.1:<local_port>` 当前是否可绑定。
     fn is_local_port_available(&self, local_port: u16) -> bool {
-        if local_port < 1024 {
-            return false;
-        }
-        !self
-            .port_forward_rules()
-            .iter()
-            .any(|item| item.rule.bind_port == local_port)
+        local_port >= 1024
+            && !self
+                .port_forward_rules()
+                .iter()
+                .any(|item| item.rule.bind_port == local_port)
     }
-
     /// 从偏好端口出发推荐一个当前未冲突的非特权本地监听端口。
     fn recommend_available_local_port(&self, preferred: u16) -> u16 {
         types::recommend_nonprivileged_port(preferred, |port| self.is_local_port_available(port))
@@ -405,57 +359,46 @@ pub trait UiAppBridge: Send + Sync {
     fn update_status(&self) -> UpdateStatusSnapshot {
         UpdateStatusSnapshot::default()
     }
-
     /// 触发一次异步签名更新清单检查。
     fn check_for_updates(&self) -> Result<(), String> {
         Err("当前构建尚未接入应用内更新服务".to_owned())
     }
-
     /// 开始下载并校验最近一次检查命中的更新归档包。
     fn download_update(&self) -> Result<(), String> {
         Err("当前无待下载的更新版本".to_owned())
     }
-
     /// 取消进行中的更新包下载。
     fn cancel_update_download(&self) -> Result<(), String> {
         Ok(())
     }
-
     /// 应用已完成验签与解压的更新载荷并重启应用。
     fn install_update_and_restart(&self) -> Result<(), String> {
         Err("当前无已就绪的更新包可供安装".to_owned())
     }
-
     /// 在系统默认浏览器中打开官方 GitHub Releases 发布页。
     fn open_releases_page(&self) -> Result<(), String> {
         Err("当前构建暂不支持直接打开系统浏览器".to_owned())
     }
-
     /// 读取本机虚拟显示器与虚拟麦克风驱动的只读健康状态快照。
     fn peripheral_driver_snapshot(&self) -> PeripheralDriverSnapshot {
         PeripheralDriverSnapshot::default()
     }
-
     /// 主动重新探测本机虚拟外设驱动状态并返回最新快照。
     fn refresh_peripheral_drivers(&self) -> Result<PeripheralDriverSnapshot, String> {
         Ok(self.peripheral_driver_snapshot())
     }
-
     /// 安装或修复随包附带的签名虚拟显示器驱动，返回可读中文结果摘要。
     fn install_virtual_display_driver(&self) -> Result<String, String> {
         Err("当前构建暂不支持一键安装虚拟显示器驱动".to_owned())
     }
-
     /// 启用本机已安装的 Steam 官方 WHQL 虚拟音频驱动，返回可读中文结果摘要。
     fn enable_steam_virtual_audio(&self) -> Result<String, String> {
         Err("当前构建暂不支持启用 Steam 虚拟声卡".to_owned())
     }
-
     /// 在系统默认浏览器中安全打开受控的外部驱动获取链接（如 VB-Cable 官方页）。
     fn open_external_driver_url(&self, _url: &str) -> Result<(), String> {
         Err("当前构建暂不支持直接打开外部驱动页面".to_owned())
     }
-
     /// 在远端设备指定父目录下新建子文件夹。
     fn create_remote_dir(
         &self,
@@ -465,7 +408,6 @@ pub trait UiAppBridge: Send + Sync {
     ) -> Result<String, String> {
         Err("当前尚未接入远端目录创建服务".to_owned())
     }
-
     /// 将选中的本机文件或文件夹上传到远端指定目录。
     fn start_file_upload_to_dir(
         &self,
@@ -475,7 +417,6 @@ pub trait UiAppBridge: Send + Sync {
     ) -> Result<Vec<TransferProgressItem>, String> {
         self.start_file_upload(device_id, local_paths)
     }
-
     /// 将选中的远端文件或文件夹下载到本机指定目录。
     fn start_file_download_to_dir(
         &self,
@@ -485,7 +426,6 @@ pub trait UiAppBridge: Send + Sync {
     ) -> Result<Vec<TransferProgressItem>, String> {
         Err("当前尚未接入远端文件下载服务".to_owned())
     }
-
     /// 批量暂停/恢复/取消/清理传输任务。
     fn pause_all_transfers(&self) -> Result<(), String> {
         Ok(())
@@ -499,13 +439,21 @@ pub trait UiAppBridge: Send + Sync {
     fn clear_finished_transfers(&self) -> Result<(), String> {
         Ok(())
     }
-
-    /// 读取本机网络环境快速快照（NAT 类型、公网 IPv6、TUN 虚拟网卡与系统代理状态）。
+    /// 读取本机网络环境快速快照（零网络开销，仅读取本机静态网卡 IPv6/TUN 与已缓存状态）。
     fn local_net_env_snapshot(&self) -> PeerNetEnvSnapshot {
         PeerNetEnvSnapshot::default()
     }
-
-    /// 执行一次无感链路诊断（若有活跃远控会话则联合探测双端吞吐与 NAT，否则探测本机 STUN/IPv6/TUN 环境）。
+    /// 读取主控台本机单端预检完整快照（含是否已执行过公网 STUN 探测、耗时与反射地址）。
+    fn local_net_probe_snapshot(&self) -> LocalNetProbeSnapshot {
+        LocalNetProbeSnapshot {
+            env: self.local_net_env_snapshot(),
+            probed: false,
+            probe_elapsed_ms: None,
+            reflexive_addr: None,
+            checked_at_label: None,
+        }
+    }
+    /// 执行一次无感链路诊断（兼容旧签名）。
     fn run_link_diagnostics(&self) -> Result<(LinkDiagReport, bool), String> {
         Ok((
             LinkDiagReport {
@@ -515,17 +463,29 @@ pub trait UiAppBridge: Send + Sync {
             false,
         ))
     }
-
+    /// 执行主控台无感链路诊断：有活跃远控会话时返回双端 `ActiveSession`，否则返回零伪造的本机 `LocalOnly`。
+    fn run_console_link_diagnostics(&self) -> Result<ConsoleLinkDiagOutcome, String> {
+        let (report, has_remote) = self.run_link_diagnostics()?;
+        if has_remote {
+            Ok(ConsoleLinkDiagOutcome::ActiveSession(report))
+        } else {
+            Ok(ConsoleLinkDiagOutcome::LocalOnly(LocalNetProbeSnapshot {
+                env: report.local_env,
+                probed: true,
+                probe_elapsed_ms: None,
+                reflexive_addr: None,
+                checked_at_label: None,
+            }))
+        }
+    }
     /// 读取本机 Windows 后台系统服务运行态快照（0ms 纯内存读取；非 Windows 返回 `supported = false`）。
     fn host_service_status(&self) -> HostServiceStatusSnapshot {
         HostServiceStatusSnapshot::default()
     }
-
     /// 触发受控 UAC 提权安装并启动 Windows 后台系统服务（完成后自动切换为服务委派模式）。
     fn enable_host_service(&self) -> Result<String, String> {
         Err("当前平台暂不支持 Windows 后台系统服务".to_owned())
     }
-
     /// 触发受控 UAC 提权停用并卸载 Windows 后台系统服务（完成后自动切回普通单进程模式）。
     fn disable_host_service(&self) -> Result<String, String> {
         Err("当前平台暂不支持 Windows 后台系统服务".to_owned())

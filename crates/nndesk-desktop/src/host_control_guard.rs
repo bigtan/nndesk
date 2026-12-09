@@ -32,6 +32,7 @@ const CONTROL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Clone)]
 pub struct HostPowerSessionGuard {
     power: Arc<dyn HostPowerControlPort>,
+    viewport_fit: Option<Arc<nndesk_infrastructure::HostViewportFitController>>,
     privacy_screen_active: Arc<AtomicBool>,
     host_muted_touched: Arc<AtomicBool>,
     host_audio_muted: Arc<AtomicBool>,
@@ -46,6 +47,7 @@ impl HostPowerSessionGuard {
     pub fn new(power: Arc<dyn HostPowerControlPort>) -> Self {
         Self {
             power,
+            viewport_fit: None,
             privacy_screen_active: Arc::new(AtomicBool::new(false)),
             host_muted_touched: Arc::new(AtomicBool::new(false)),
             host_audio_muted: Arc::new(AtomicBool::new(false)),
@@ -53,6 +55,29 @@ impl HostPowerSessionGuard {
             display_mode_modified: Arc::new(AtomicBool::new(false)),
             input_locked_active: Arc::new(AtomicBool::new(false)),
             viewport_fit_touched: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// 绑定跨进程共享 `HostViewportFitController`，以支持闪断 120s 宽限期与系统服务平滑托管移交。
+    pub fn with_viewport_fit(
+        mut self,
+        ctrl: Option<Arc<nndesk_infrastructure::HostViewportFitController>>,
+    ) -> Self {
+        self.viewport_fit = ctrl;
+        self
+    }
+
+    /// 标记即将自重启移交系统服务托管（账本置 `handoff_pending: true`，旧进程退出不强制还原窗口）。
+    pub fn begin_service_handoff(&self) {
+        if let Some(ref vf) = self.viewport_fit {
+            let _ = vf.begin_service_handoff(nndesk_infrastructure::OwnerKind::HostService, None);
+        }
+    }
+
+    /// 取消未实际执行的系统服务托管移交标记。
+    pub fn cancel_service_handoff(&self) {
+        if let Some(ref vf) = self.viewport_fit {
+            let _ = vf.cancel_service_handoff();
         }
     }
 
@@ -112,8 +137,10 @@ impl HostPowerSessionGuard {
             || self.viewport_fit_touched.load(Ordering::SeqCst)
     }
 
-    /// 按原子脏标记幂等恢复由本会话修改过的系统状态。
-    pub fn restore_safe_defaults(&self) {
+    /// 按断开语义恢复由本会话修改过的系统状态：
+    /// - `active_client_exit == true`（主动挂断或宿主退出）：立即还原活动窗口视口账本；
+    /// - `active_client_exit == false`（网络闪断）：交由 `HostViewportFitController` 启动 120s 宽限期防抖。
+    pub fn restore_for_disconnect(&self, active_client_exit: bool) {
         if self.input_locked_active.swap(false, Ordering::SeqCst) {
             let _ = self.power.set_input_locked(false);
         }
@@ -130,26 +157,39 @@ impl HostPowerSessionGuard {
             let _ = self.power.restore_display_settings();
         }
         if self.viewport_fit_touched.swap(false, Ordering::SeqCst) {
-            let _ =
-                self.power
-                    .apply_mobile_viewport_fit(nndesk_protocol::MobileViewportFitParams {
+            if let Some(ref vf) = self.viewport_fit {
+                let _ = vf.on_session_disconnected(active_client_exit, None);
+            } else if active_client_exit {
+                let _ = self.power.apply_mobile_viewport_fit(
+                    nndesk_protocol::MobileViewportFitParams {
                         force_restore_all: true,
                         ..Default::default()
-                    });
+                    },
+                );
+            }
         }
+    }
+
+    /// 按原子脏标记幂等立即恢复由本会话修改过的全部系统状态。
+    pub fn restore_safe_defaults(&self) {
+        self.restore_for_disconnect(true);
     }
 }
 
-/// 在阻塞线程池中有界执行 `HostPowerSessionGuard::restore_safe_defaults`。
-pub(crate) async fn restore_power_guard_bounded(guard: HostPowerSessionGuard) {
+/// 在阻塞线程池中有界执行 `HostPowerSessionGuard::restore_for_disconnect`。
+pub(crate) async fn restore_power_guard_bounded(
+    guard: HostPowerSessionGuard,
+    active_client_exit: bool,
+) {
     if !guard.has_pending_restore() {
         return;
     }
-    let task = tokio::task::spawn_blocking(move || guard.restore_safe_defaults());
+    let task =
+        tokio::task::spawn_blocking(move || guard.restore_for_disconnect(active_client_exit));
     match tokio::time::timeout(CONTROL_CLEANUP_TIMEOUT, task).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => warn!("会话退出恢复系统安全控制任务异常：{err}"),
-        Err(_) => warn!("会话退出恢复系统安全控制超时（500ms）"),
+        Err(_) => warn!("会话退出恢复系统安全控制超时（3s）"),
     }
 }
 
@@ -222,6 +262,7 @@ pub(super) fn try_intercept_blocking_display_msg(
             if ctx.granted_mode == AccessMode::ViewOnly {
                 enqueue_system_control_ack(
                     &ctx.peer_ctrl,
+                    &ctx.webrtc_slot,
                     SystemControlKind::VirtualDisplay,
                     false,
                     Some("观看模式会话禁止变更远端显示器拓扑".to_owned()),
@@ -247,6 +288,7 @@ pub(super) fn try_intercept_blocking_display_msg(
             if ctx.granted_mode == AccessMode::ViewOnly {
                 enqueue_system_control_ack(
                     &ctx.peer_ctrl,
+                    &ctx.webrtc_slot,
                     SystemControlKind::VirtualDisplay,
                     false,
                     Some("观看模式会话禁止挂载远端虚拟显示器".to_owned()),
@@ -267,6 +309,7 @@ pub(super) fn try_intercept_blocking_display_msg(
             if ctx.granted_mode == AccessMode::ViewOnly {
                 enqueue_system_control_ack(
                     &ctx.peer_ctrl,
+                    &ctx.webrtc_slot,
                     SystemControlKind::VirtualDisplay,
                     false,
                     Some("观看模式会话禁止卸载远端虚拟显示器".to_owned()),
@@ -280,6 +323,7 @@ pub(super) fn try_intercept_blocking_display_msg(
             if ctx.granted_mode == AccessMode::ViewOnly {
                 enqueue_system_control_ack(
                     &ctx.peer_ctrl,
+                    &ctx.webrtc_slot,
                     SystemControlKind::RestoreDisplays,
                     false,
                     Some("观看模式会话禁止还原远端显示器拓扑".to_owned()),

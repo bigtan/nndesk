@@ -12,10 +12,12 @@ use gpui_kit::{
 use nndesk_application::{LinkDiagReport, ports::transport::RelayPolicy};
 
 use crate::{
+    bridge::LocalNetProbeSnapshot,
     console::{MainConsoleView, modals, port_forward_drawer},
     link_diagnostics_panel::{
-        LinkDiagPanelModel, build_ai_prompt_clipboard_text, build_proxy_rules_clipboard_text,
-        synthesize_passive_link_report,
+        DIAG_COPY_FEEDBACK_DURATION, DiagCopyTarget, LinkDiagPanelModel,
+        build_ai_prompt_clipboard_text, build_local_ai_prompt_clipboard_text,
+        build_proxy_rules_clipboard_text,
     },
     session::{input_bridge::current_local_os, network_popover::format_local_os_label_for},
 };
@@ -68,6 +70,11 @@ pub(super) fn init_port_forward_inputs(
     }
 }
 
+enum ConsoleEffectiveDiag {
+    ActiveSession(LinkDiagReport),
+    LocalOnly(LocalNetProbeSnapshot),
+}
+
 impl MainConsoleView {
     /// 收集主控台当前配置的自建服务器与自定义/通告中继地址，供生成精确代理直连规则与 AI 排障提示词。
     pub(crate) fn collect_console_diag_endpoints(&self, cx: &Context<Self>) -> Vec<String> {
@@ -94,26 +101,35 @@ impl MainConsoleView {
         endpoints
     }
 
-    /// 读取主控台设置页当前有效诊断报告与是否包含真实远端会话数据。
-    pub(crate) fn current_console_link_diag(&self) -> (LinkDiagReport, bool) {
-        match &self.link_diag.last_report {
-            Some(report) => (report.clone(), self.link_diag_has_remote),
-            None => (
-                synthesize_passive_link_report(None, self.bridge.local_net_env_snapshot()),
-                false,
-            ),
+    /// 读取主控台设置页当前有效的双端会话报告或零网络开销本机单端预检快照。
+    fn current_console_effective_diag(&self) -> ConsoleEffectiveDiag {
+        if self.link_diag_has_remote
+            && let Some(ref report) = self.link_diag.last_report
+        {
+            return ConsoleEffectiveDiag::ActiveSession(report.clone());
         }
+        if let Some(ref local_probe) = self.link_diag.last_local_probe {
+            return ConsoleEffectiveDiag::LocalOnly(local_probe.clone());
+        }
+        ConsoleEffectiveDiag::LocalOnly(self.bridge.local_net_probe_snapshot())
     }
 
-    /// 构造主控台「设置 → 网络」链路诊断折叠区的只读展示模型。
+    /// 构造主控台「设置 → 网络」链路诊断折叠区的只读展示模型（渲染期零网络请求）。
     pub(crate) fn build_console_link_diag_model(&self) -> LinkDiagPanelModel {
-        let (report, has_remote) = self.current_console_link_diag();
-        LinkDiagPanelModel::build(
-            &report,
-            has_remote,
-            self.link_diag.running,
-            self.link_diag.last_error.as_deref(),
-        )
+        let base = match self.current_console_effective_diag() {
+            ConsoleEffectiveDiag::ActiveSession(report) => LinkDiagPanelModel::build(
+                &report,
+                true,
+                self.link_diag.running,
+                self.link_diag.last_error.as_deref(),
+            ),
+            ConsoleEffectiveDiag::LocalOnly(probe) => LinkDiagPanelModel::build_local(
+                &probe,
+                self.link_diag.running,
+                self.link_diag.last_error.as_deref(),
+            ),
+        };
+        base.with_copy_feedback(self.link_diag.active_copied_target())
     }
 
     /// 展开或收起主控台「设置 → 网络」链路诊断折叠区。
@@ -132,19 +148,36 @@ impl MainConsoleView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { bridge.run_link_diagnostics() })
+                .spawn(async move { bridge.run_console_link_diagnostics() })
                 .await;
-            let _ = this.update(cx, |view, cx| match result {
-                Ok((report, has_remote)) => {
-                    if view.link_diag.finish_probe(req_gen, Ok(report)) {
-                        view.link_diag_has_remote = has_remote;
-                        cx.notify();
-                    }
+            let _ = this.update(cx, |view, cx| {
+                let is_remote = matches!(
+                    result,
+                    Ok(crate::bridge::ConsoleLinkDiagOutcome::ActiveSession(_))
+                );
+                if view.link_diag.finish_console_probe(req_gen, result) {
+                    view.link_diag_has_remote = is_remote;
+                    cx.notify();
                 }
-                Err(err) => {
-                    if view.link_diag.finish_probe(req_gen, Err(err)) {
-                        cx.notify();
-                    }
+            });
+        })
+        .detach();
+    }
+
+    fn record_console_diag_copy_feedback(
+        &mut self,
+        target: DiagCopyTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let copy_gen = self.link_diag.mark_copied(target);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(DIAG_COPY_FEEDBACK_DURATION)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.link_diag.clear_copied(copy_gen) {
+                    cx.notify();
                 }
             });
         })
@@ -156,14 +189,22 @@ impl MainConsoleView {
         let endpoints = self.collect_console_diag_endpoints(cx);
         let text = build_proxy_rules_clipboard_text(&endpoints);
         self.copy_text(&text, "已复制代理软件 DIRECT + fake-ip-filter 直连规则", cx);
+        self.record_console_diag_copy_feedback(DiagCopyTarget::ProxyRules, cx);
     }
 
-    /// 复制附带本机/双端网络环境与归因结论的 AI 排障提示词到系统剪贴板。
+    /// 复制与当前面板诊断结论 100% 同源的本机单端或双端 AI 排障提示词到系统剪贴板。
     pub(crate) fn copy_console_ai_prompt(&mut self, cx: &mut Context<Self>) {
         let endpoints = self.collect_console_diag_endpoints(cx);
-        let (report, _) = self.current_console_link_diag();
         let os_label = format_local_os_label_for(current_local_os(), std::env::consts::ARCH);
-        let prompt = build_ai_prompt_clipboard_text(&report, &endpoints, &os_label);
+        let prompt = match self.current_console_effective_diag() {
+            ConsoleEffectiveDiag::ActiveSession(report) => {
+                build_ai_prompt_clipboard_text(&report, &endpoints, &os_label)
+            }
+            ConsoleEffectiveDiag::LocalOnly(probe) => {
+                build_local_ai_prompt_clipboard_text(&probe, &endpoints, &os_label)
+            }
+        };
         self.copy_text(&prompt, "已复制 AI 排障提示词，可直接粘贴至 AI 助手", cx);
+        self.record_console_diag_copy_feedback(DiagCopyTarget::AiPrompt, cx);
     }
 }

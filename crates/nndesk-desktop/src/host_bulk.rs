@@ -20,6 +20,7 @@ use nndesk_application::{
     ports::transport::{BulkStream, PeerTransport},
 };
 use nndesk_domain::AccessMode;
+use nndesk_infrastructure::HostFileAccessGuard;
 use nndesk_protocol::{BulkFrame, FileTransferFrame, PortForwardFrame};
 use nndesk_transport::IrohPeerTransport;
 use tokio::task::JoinHandle;
@@ -29,8 +30,10 @@ use tracing::warn;
 use terminal_stream::{handle_persistent_terminal_stream, reject_remote_terminal_stream};
 
 use crate::{
-    host_file_transfer_io::{dispatch_file_transfer_stream, send_file_reject},
-    host_fs_browser::{handle_file_browser_stream, reject_file_browser_request},
+    host_file_transfer_io::{
+        dispatch_file_transfer_stream, dispatch_file_transfer_stream_with_guard, send_file_reject,
+    },
+    host_fs_browser::{handle_file_browser_stream_with_guard, reject_file_browser_request},
     port_forward_runtime::handle_host_port_forward_stream,
 };
 
@@ -56,6 +59,7 @@ pub struct BulkRxConfig {
     pub download_dir_resolver: DownloadDirResolver,
     pub drop_target_resolver: Option<DropTargetDirResolver>,
     pub allow_file_transfer: Arc<AtomicBool>,
+    pub file_guard: Option<Arc<HostFileAccessGuard>>,
     pub terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
     pub granted_mode: AccessMode,
     pub cancel: CancellationToken,
@@ -127,6 +131,7 @@ pub fn spawn_bulk_rx_task(cfg: BulkRxConfig) -> JoinHandle<()> {
                 download_dir: (cfg.download_dir_resolver)(),
                 drop_target_resolver: cfg.drop_target_resolver.clone(),
                 allow_file_transfer: cfg.allow_file_transfer.load(Ordering::Relaxed),
+                file_guard: cfg.file_guard.clone(),
                 terminal_port: cfg.terminal_port.clone(),
                 granted_mode: cfg.granted_mode,
                 cancel: cfg.cancel.child_token(),
@@ -143,6 +148,7 @@ pub(crate) struct BulkStreamTaskCtx {
     pub(crate) download_dir: PathBuf,
     pub(crate) drop_target_resolver: Option<DropTargetDirResolver>,
     pub(crate) allow_file_transfer: bool,
+    pub(crate) file_guard: Option<Arc<HostFileAccessGuard>>,
     pub(crate) terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
     pub(crate) granted_mode: AccessMode,
     pub(crate) cancel: CancellationToken,
@@ -153,7 +159,7 @@ pub(crate) async fn handle_bulk_stream(
     stream: Box<dyn BulkStream>,
     ctx: BulkStreamTaskCtx,
 ) {
-    let _ = &ctx.file_transfer;
+    let _ = (&ctx.file_transfer, send_file_reject);
     if ctx.granted_mode != AccessMode::FullControl {
         reject_unauthorized_bulk_stream(kind, &*stream, "观看模式会话禁止执行该批量通道操作").await;
         let _ = stream.close().await;
@@ -162,7 +168,7 @@ pub(crate) async fn handle_bulk_stream(
 
     match kind {
         BulkChannelKind::FileTransfer => {
-            if !ctx.allow_file_transfer {
+            if ctx.file_guard.is_none() && !ctx.allow_file_transfer {
                 reject_unauthorized_bulk_stream(
                     kind,
                     &*stream,
@@ -172,10 +178,11 @@ pub(crate) async fn handle_bulk_stream(
                 let _ = stream.close().await;
                 return;
             }
-            if let Err(err) = dispatch_file_transfer_stream(
+            if let Err(err) = dispatch_file_transfer_stream_with_guard(
                 &*stream,
                 &ctx.download_dir,
                 ctx.drop_target_resolver,
+                ctx.file_guard.as_deref(),
                 ctx.cancel,
             )
             .await
@@ -185,10 +192,11 @@ pub(crate) async fn handle_bulk_stream(
             let _ = stream.close().await;
         }
         BulkChannelKind::FileBrowser => {
-            handle_file_browser_stream(
+            handle_file_browser_stream_with_guard(
                 stream,
                 ctx.granted_mode,
                 ctx.allow_file_transfer,
+                ctx.file_guard,
                 ctx.cancel,
             )
             .await;

@@ -2,13 +2,19 @@
 //!
 //! @author kongweiguang
 
-use nndesk_host::host_net_diag::{
-    HOST_EXT_FEATURE_BITS, build_host_peer_capabilities_ext,
-    default_platform_capture_backend_label, read_local_net_env_fast,
+use nndesk_application::AuthMethod;
+use nndesk_host::{
+    fs_browser::list_directory_with_guard_blocking,
+    host_file_security::build_headless_file_access_guard,
+    host_net_diag::{
+        HOST_EXT_FEATURE_BITS, build_host_peer_capabilities_ext,
+        default_platform_capture_backend_label, read_local_net_env_fast,
+    },
 };
+use nndesk_infrastructure::FileAccessOperation;
 use nndesk_protocol::{
     FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER,
-    FEAT_WEBRTC_SIGNAL, PeerCapabilitiesExtInfo,
+    FEAT_WEBRTC_SIGNAL, FileBrowserFrame, PeerCapabilitiesExtInfo,
 };
 
 #[test]
@@ -37,4 +43,62 @@ fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
 
     let env = read_local_net_env_fast();
     assert!(env.missing_permissions.is_empty());
+}
+
+#[test]
+fn headless_file_access_guard_protects_config_secrets_and_filters_fs_browser_listing() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_root = temp.path().join("host-root");
+    let downloads = config_root.join("downloads");
+    std::fs::create_dir_all(&downloads).expect("create downloads");
+    let vault_path = config_root.join("vault.toml");
+    let key_path = config_root.join("local_vault.key");
+    let settings_path = config_root.join("settings.toml");
+    let safe_file = downloads.join("readme.txt");
+    std::fs::write(&vault_path, b"vault").expect("vault");
+    std::fs::write(&key_path, b"key").expect("key");
+    std::fs::write(&settings_path, b"settings").expect("settings");
+    std::fs::write(&safe_file, b"ok").expect("safe");
+
+    let guard = build_headless_file_access_guard(
+        Some(&config_root),
+        &downloads,
+        false,
+        AuthMethod::TrustedPeerKey,
+        true,
+    );
+    assert!(
+        guard
+            .authorize(&vault_path, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+    assert!(
+        guard
+            .authorize(&key_path, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+    assert!(
+        guard
+            .authorize(&settings_path, FileAccessOperation::WriteUpload)
+            .is_err()
+    );
+    assert!(
+        guard
+            .authorize(&safe_file, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+
+    let listing =
+        list_directory_with_guard_blocking(&config_root.to_string_lossy(), Some(guard.as_ref()));
+    match listing {
+        FileBrowserFrame::DirListing { entries, error, .. } => {
+            assert!(error.is_none());
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            assert!(names.contains(&"downloads"));
+            assert!(!names.contains(&"vault.toml"));
+            assert!(!names.contains(&"local_vault.key"));
+            assert!(!names.contains(&"settings.toml"));
+        }
+        other => panic!("expected DirListing, got {other:?}"),
+    }
 }

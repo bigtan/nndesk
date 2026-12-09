@@ -2,8 +2,15 @@
 //!
 //! @author kongweiguang
 
+#[path = "session_control_display_ops.rs"]
+mod display_ops;
 #[path = "session_control_topology.rs"]
 mod topology;
+
+pub(crate) use display_ops::{
+    spawn_list_display_modes_op, spawn_list_installed_apps_op, spawn_set_display_mode_op,
+    spawn_set_display_scale_op,
+};
 
 use std::{
     collections::HashSet,
@@ -11,9 +18,8 @@ use std::{
     time::Duration,
 };
 
-use nndesk_application::{AppError, ControlMessage, ports::transport::PeerTransport};
+use nndesk_application::{AppError, ControlMessage};
 use nndesk_domain::{PrivacyScreenMode, VirtualDisplayMode};
-use nndesk_infrastructure::PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE;
 use nndesk_protocol::SystemControlKind;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::warn;
@@ -28,7 +34,7 @@ use crate::session_control::{ControlContext, SessionControlState, send_system_co
 pub(crate) const OS_CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// 物理屏分辨率超限且未启用虚拟屏驱动时返回给主控端的人性化中文引导（严禁裸露内部英文标识）。
-const PHYSICAL_DISPLAY_FALLBACK_USER_HINT: &str =
+pub(super) const PHYSICAL_DISPLAY_FALLBACK_USER_HINT: &str =
     "被控端物理屏不支持该分辨率，请在被控端「设置 → 驱动」启用虚拟屏驱动后使用超高分或窗口自适应";
 
 /// 在阻塞线程池中有界执行同步 OS 操作。
@@ -64,15 +70,17 @@ pub(crate) fn spawn_bounded_system_ack_op<F, M>(
                     crate::session_control::restore_system_control_bounded(
                         Arc::clone(&ctx.system_control),
                         Arc::clone(&ctx.control_state),
+                        true,
                     )
                     .await;
                     return;
                 }
-                send_system_control_ack(&ctx.peer, kind, true, None).await;
+                send_system_control_ack(&ctx.peer, &ctx.webrtc_slot, kind, true, None).await;
             }
             Err(reason) => {
                 warn!(session_id = %ctx.session_id, action = ?kind, "{op_label}失败：{reason}");
-                send_system_control_ack(&ctx.peer, kind, false, Some(reason)).await;
+                send_system_control_ack(&ctx.peer, &ctx.webrtc_slot, kind, false, Some(reason))
+                    .await;
             }
         }
     });
@@ -151,7 +159,7 @@ async fn handle_control_blocking(
 /// 在已持有 `ctx.display_op_lock` 的前提下激活虚拟屏、对齐 DXGI `display_id` 并广播最新拓扑与指定 `ack_kind` 回执。
 ///
 /// 设计原因与约束：供显式虚拟屏请求与 `SetDisplayMode` 超物理屏上限自动回退超级屏复用，调用方必须已持有 `display_op_lock`。
-async fn attach_virtual_display_locked(
+pub(super) async fn attach_virtual_display_locked(
     ctx: &Arc<ControlContext>,
     req_msg: ControlMessage,
     ack_kind: SystemControlKind,
@@ -230,6 +238,7 @@ fn run_attach_virtual_display_task(ctx: Arc<ControlContext>, req_msg: ControlMes
             warn!(session_id = %ctx.session_id, "激活虚拟显示器失败：{reason}");
             send_system_control_ack(
                 &ctx.peer,
+                &ctx.webrtc_slot,
                 SystemControlKind::VirtualDisplay,
                 false,
                 Some(reason),
@@ -253,7 +262,7 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlContext>, display_
         .await
         {
             let kind = SystemControlKind::VirtualDisplay;
-            send_system_control_ack(&ctx.peer, kind, false, Some(reason)).await;
+            send_system_control_ack(&ctx.peer, &ctx.webrtc_slot, kind, false, Some(reason)).await;
             return;
         }
 
@@ -328,198 +337,12 @@ pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlContext>) {
         }
         send_system_control_ack(
             &ctx.peer,
+            &ctx.webrtc_slot,
             SystemControlKind::RestoreDisplays,
             false,
             Some(errors.join("；")),
         )
         .await;
-    });
-}
-
-pub(crate) fn spawn_list_display_modes_op(ctx: Arc<ControlContext>, display_id: u16) {
-    tokio::spawn(async move {
-        let control = Arc::clone(&ctx.system_control);
-        let modes = run_blocking_bounded("枚举显示器分辨率档位", move || {
-            control.list_display_modes(display_id)
-        })
-        .await
-        .unwrap_or_default();
-        let _ = ctx
-            .peer
-            .send_control(&ControlMessage::DisplayModesList { display_id, modes })
-            .await;
-    });
-}
-
-/// 提交物理屏分辨率或 DPI 缩放变更后的脏标记、取消回滚校验、测试覆盖补丁与最新拓扑广播。
-async fn commit_physical_display_mutation<F>(
-    ctx: &ControlContext,
-    display_id: u16,
-    ack_kind: SystemControlKind,
-    patch_override: F,
-) where
-    F: FnOnce(&mut nndesk_application::ports::media::DisplayInfo),
-{
-    ctx.control_state
-        .display_mode_modified
-        .store(true, Ordering::SeqCst);
-    if ctx.cancel.is_cancelled() {
-        crate::session_control::restore_system_control_bounded(
-            Arc::clone(&ctx.system_control),
-            Arc::clone(&ctx.control_state),
-        )
-        .await;
-        return;
-    }
-    let mut refreshed = enumerate_displays_or_override(ctx).await;
-    if ctx.deps.displays_override.is_some()
-        && let Some(item) = refreshed.iter_mut().find(|d| d.id == display_id)
-    {
-        patch_override(item);
-    }
-    switch_runner_and_broadcast_topology(ctx, None, refreshed, ack_kind).await;
-}
-
-/// 异步派发 `SetDisplayMode`：遇物理屏上限（`physical_display_mode_mismatch`）时自动无感回退独占超级屏；
-/// 若未启用虚拟屏驱动导致回退不可用，返回干净中文指引，杜绝向用户裸露 `physical_display_mode_mismatch`。
-pub(crate) fn spawn_set_display_mode_op(
-    ctx: Arc<ControlContext>,
-    display_id: u16,
-    width: u32,
-    height: u32,
-    refresh_hz: u16,
-) {
-    tokio::spawn(async move {
-        let _display_guard = ctx.display_op_lock.lock().await;
-        let control = Arc::clone(&ctx.system_control);
-        match run_blocking_bounded("调整分辨率", move || {
-            control.set_display_mode(display_id, width, height, refresh_hz)
-        })
-        .await
-        {
-            Ok(()) => {
-                commit_physical_display_mutation(
-                    &ctx,
-                    display_id,
-                    SystemControlKind::DisplayMode,
-                    |item| {
-                        item.width = width;
-                        item.height = height;
-                        item.refresh_hz = refresh_hz;
-                    },
-                )
-                .await;
-            }
-            Err(reason) if reason.contains(PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE) => {
-                // 若目标显示器本身已是虚拟屏/超级屏，严禁触发 `make_primary: true` 覆盖式回退拆毁扩展虚拟屏。
-                let target_is_virtual = ctx
-                    .orchestrator
-                    .displays()
-                    .into_iter()
-                    .find(|d| d.id == display_id)
-                    .is_some_and(|d| d.is_virtual);
-                if target_is_virtual {
-                    send_system_control_ack(
-                        &ctx.peer,
-                        SystemControlKind::DisplayMode,
-                        false,
-                        Some(format!(
-                            "当前虚拟显示器暂不支持 {width}×{height}，请在虚拟屏支持的分辨率档位中选择"
-                        )),
-                    )
-                    .await;
-                    return;
-                }
-                let fallback_msg = ControlMessage::RequestVirtualDisplay {
-                    width,
-                    height,
-                    refresh_hz: if refresh_hz == 0 { 60 } else { refresh_hz },
-                    make_primary: true,
-                };
-                if let Err(fallback_err) = attach_virtual_display_locked(
-                    &ctx,
-                    fallback_msg,
-                    SystemControlKind::DisplayMode,
-                )
-                .await
-                {
-                    warn!(session_id = %ctx.session_id, width, height, "自动回退独占超级屏不可用：{fallback_err}");
-                    let detail = if fallback_err.contains("正在使用虚拟屏")
-                        || fallback_err.contains("冲突")
-                    {
-                        fallback_err
-                    } else {
-                        PHYSICAL_DISPLAY_FALLBACK_USER_HINT.to_owned()
-                    };
-                    send_system_control_ack(
-                        &ctx.peer,
-                        SystemControlKind::DisplayMode,
-                        false,
-                        Some(detail),
-                    )
-                    .await;
-                }
-            }
-            Err(reason) => {
-                send_system_control_ack(
-                    &ctx.peer,
-                    SystemControlKind::DisplayMode,
-                    false,
-                    Some(reason),
-                )
-                .await;
-            }
-        }
-    });
-}
-
-/// 异步执行系统 DPI 缩放修改并等待 Windows 完成通知落盘后刷新显示器拓扑广播。
-pub(crate) fn spawn_set_display_scale_op(
-    ctx: Arc<ControlContext>,
-    display_id: u16,
-    scale_percent: u16,
-) {
-    tokio::spawn(async move {
-        let _display_guard = ctx.display_op_lock.lock().await;
-        let control = Arc::clone(&ctx.system_control);
-        match run_blocking_bounded("调整系统缩放", move || {
-            control.set_display_scale(display_id, scale_percent)
-        })
-        .await
-        {
-            Ok(()) => {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                commit_physical_display_mutation(
-                    &ctx,
-                    display_id,
-                    SystemControlKind::DisplayScale,
-                    |item| {
-                        item.scale_percent = scale_percent;
-                        item.dpi_scale_percent = scale_percent;
-                    },
-                )
-                .await;
-            }
-            Err(reason) => {
-                let kind = SystemControlKind::DisplayScale;
-                send_system_control_ack(&ctx.peer, kind, false, Some(reason)).await;
-            }
-        }
-    });
-}
-
-pub(crate) fn spawn_list_installed_apps_op(ctx: Arc<ControlContext>) {
-    tokio::spawn(async move {
-        let control = Arc::clone(&ctx.system_control);
-        let apps = run_blocking_bounded("枚举已安装应用", move || {
-            control.list_installed_apps()
-        })
-        .await
-        .unwrap_or_default();
-        let _ = ctx
-            .peer
-            .send_control(&ControlMessage::InstalledAppsList { apps })
-            .await;
     });
 }
 

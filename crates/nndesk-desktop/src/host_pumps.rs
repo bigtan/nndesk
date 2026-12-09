@@ -7,6 +7,7 @@
 pub(crate) mod subordinate;
 
 use std::{
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -75,27 +76,18 @@ pub struct RunningHostSession {
 }
 
 impl RunningHostSession {
-    /// 返回该后台媒体会话对应的领域 `SessionId`。
     pub fn session_id(&self) -> SessionId {
         self.session_id
     }
-
-    /// 返回该会话是否为免视频流的纯 Plane 0+3 轻量工具通道（不持有防休眠锁且不计入桌面被控提示）。
     pub fn is_video_free(&self) -> bool {
         self.video_free
     }
-
-    /// 返回该入站会话绑定的底层 `Arc<IrohPeerTransport>`，供主动踢出时先发送 `SessionClosing` 通知。
     pub fn peer(&self) -> &Arc<IrohPeerTransport> {
         &self.peer
     }
-
-    /// 克隆该会话专属取消令牌，供宿主服务监听退出并自动回收资源。
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
-
-    /// 判断该会话是否已进入退出/取消状态。
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
@@ -114,29 +106,24 @@ impl RunningHostSession {
         };
         self.mic_passthrough_enabled.store(false, Ordering::SeqCst);
         self.voice_intercom_enabled.store(false, Ordering::SeqCst);
-        *self
-            .mic_player
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self.mic_player.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if let Some(ref ep) = self.audio_endpoint {
             let _ = ep.restore_original_default_mic();
         }
         drop(_voice_guard);
         if self.granted_mode == AccessMode::FullControl {
-            {
-                let mut inj = self
-                    .injector
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let _ = inj.release_all_modifiers();
-            }
-            restore_power_guard_bounded(self.power_guard.clone()).await;
+            let _ = self
+                .injector
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .release_all_modifiers();
+            restore_power_guard_bounded(self.power_guard.clone(), true).await;
         }
         self.subordinate_runners.shutdown_all(deadline).await;
         let runner = self
             .media_runner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|p| p.into_inner())
             .take();
         if let Some(mut runner) = runner {
             let remaining = deadline.remaining();
@@ -163,6 +150,8 @@ impl RunningHostSession {
 
 /// 单会话入站管线共享的桌面宿主回调与跨会话并发守卫参数包（避免超长参数列表并保持调用点自解释）。
 pub struct SessionPumpHooks {
+    pub config_root: Option<PathBuf>,
+    pub viewport_fit: Option<Arc<nndesk_infrastructure::HostViewportFitController>>,
     pub drop_target_resolver: Option<DropTargetDirResolver>,
     pub system_clipboard: Option<Arc<nndesk_infrastructure::SystemClipboardPort>>,
     pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
@@ -180,6 +169,8 @@ pub async fn spawn_session_pumps(
     hooks: SessionPumpHooks,
 ) -> Result<RunningHostSession, AppError> {
     let SessionPumpHooks {
+        config_root,
+        viewport_fit,
         drop_target_resolver,
         system_clipboard,
         preferred_virtual_mic,
@@ -194,32 +185,20 @@ pub async fn spawn_session_pumps(
         let _ = deps
             .orchestrator
             .set_session_hardware_codec(record.session_id, false);
-        let before = (
-            record.negotiated.selected_codec,
-            record.negotiated.chroma,
-            record.negotiated.color_depth,
-        );
-        enforce_software_codec_clamp(&mut record.negotiated, false);
-        if (
-            record.negotiated.selected_codec,
-            record.negotiated.chroma,
-            record.negotiated.color_depth,
-        ) != before
-        {
+        let n = &mut record.negotiated;
+        let before = (n.selected_codec, n.chroma, n.color_depth);
+        enforce_software_codec_clamp(n, false);
+        if (n.selected_codec, n.chroma, n.color_depth) != before {
             let _ = peer
                 .send_control(&ControlMessage::NegotiateStream(record.negotiated.clone()))
                 .await;
         }
     }
     let clamped_profile = build_clamped_stream_profile(&record.initial_profile, &record.negotiated);
-    let initial_stats = peer.stats();
-    let path_initial_kbps = initial_bitrate_for_path(
-        &clamped_profile,
-        initial_stats.path_kind,
-        initial_stats.rtt_ms,
-    );
+    let st = peer.stats();
+    let path_kbps = initial_bitrate_for_path(&clamped_profile, st.path_kind, st.rtt_ms);
     let mut abr_cfg = AbrConfig::from_profile(&clamped_profile);
-    let initial_bitrate_kbps = path_initial_kbps
+    let initial_bitrate_kbps = path_kbps
         .min(record.negotiated.initial_bitrate_kbps)
         .clamp(abr_cfg.min_bitrate_kbps, abr_cfg.max_bitrate_kbps);
     abr_cfg.initial_bitrate_kbps = initial_bitrate_kbps;
@@ -293,9 +272,13 @@ pub async fn spawn_session_pumps(
     };
 
     let active_hw_encode = Arc::new(AtomicBool::new(initial_hw_encode));
-    // 仅在完整音视频远控会话（`!video_free`）握手完成后主动下推 `PeerCapabilitiesExt`；
-    // 免视频轻量工具连接（`video_free`）不启动画面采集/编码且兼容单发 RPC 交互，改由对端显式发送扩展能力帧时按需回包。
-    if !video_free {
+    // 音视频会话或对端握手中已发送 PeerCapabilitiesExt 的 v3 轻量池立即回发扩展能力；纯单发 RPC 保持静默按需回包。
+    let push_initial_ext = !video_free
+        || deps
+            .orchestrator
+            .peer_capabilities_ext(record.session_id)
+            .is_some();
+    if push_initial_ext {
         let _ = peer
             .send_control(&build_host_peer_capabilities_ext(
                 initial_hw_encode,
@@ -311,14 +294,13 @@ pub async fn spawn_session_pumps(
         let primary_idr = Arc::clone(&media_runner);
         let sub_idr = subordinate_runners.clone();
         peer.set_on_display_idr_needed(Arc::new(move |display_id| {
-            let hit_sub = sub_idr.request_idr_for(display_id);
-            if !hit_sub
-                && let Some(runner) = primary_idr
+            if !sub_idr.request_idr_for(display_id)
+                && let Some(r) = primary_idr
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .as_ref()
             {
-                runner.request_idr();
+                r.request_idr();
             }
         }));
     }
@@ -335,7 +317,25 @@ pub async fn spawn_session_pumps(
     let clipboard_sync = Arc::new(AtomicBool::new(
         !video_free && record.initial_profile.clipboard_sync,
     ));
-    let power_guard = HostPowerSessionGuard::new(Arc::clone(&deps.system_control));
+    let mut inherit_viewport_fit = false;
+    if !video_free
+        && record.granted_mode == AccessMode::FullControl
+        && let Some(ref vf) = viewport_fit
+    {
+        let _ = vf.on_session_reconnected();
+        inherit_viewport_fit = vf.active_record_count() > 0;
+    }
+    let power_guard = HostPowerSessionGuard::new(Arc::clone(&deps.system_control))
+        .with_viewport_fit(viewport_fit);
+    if inherit_viewport_fit {
+        power_guard.mark_viewport_fit_touched();
+    }
+    let file_guard = crate::host_file_security::build_desktop_file_access_guard(
+        config_root.as_deref(),
+        &(deps.download_dir_resolver)(),
+        record.auth_method,
+        deps.allow_file_transfer.load(Ordering::Relaxed),
+    );
     let mic_passthrough_enabled = Arc::new(AtomicBool::new(false));
     let voice_intercom_enabled = Arc::new(AtomicBool::new(false));
     let mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>> = Arc::new(Mutex::new(None));
@@ -346,6 +346,7 @@ pub async fn spawn_session_pumps(
         debug!("已挂载桌面被控端主屏视频与光标泵");
         spawn_primary_video_and_cursor_bridges(
             &peer,
+            &webrtc_slot,
             &subordinate_runners,
             &encoded_rx_slot,
             &cursor_rx_slot,
@@ -355,13 +356,14 @@ pub async fn spawn_session_pumps(
     }
 
     let input_uipi_blocked = Arc::new(AtomicBool::new(false));
-    // 3. Plane 0 非阻塞控制消息接收与热重配执行泵。
     tasks.push(spawn_control_rx_task(ControlRxArgs {
         deps: deps.clone(),
         peer_ctrl: Arc::clone(&peer),
         webrtc_slot: webrtc_slot.clone(),
         webrtc_ctrl_rx,
         drop_target_resolver: drop_target_resolver.clone(),
+        file_guard: Arc::clone(&file_guard),
+        ext_replied: AtomicBool::new(push_initial_ext),
         orchestrator: Arc::clone(&deps.orchestrator),
         clipboard: deps.clipboard.clone(),
         system_control: Arc::clone(&deps.system_control),
@@ -412,35 +414,35 @@ pub async fn spawn_session_pumps(
         cancel_dgram: session_cancel.clone(),
     }));
 
-    // 5. Plane 3 批量子流接收泵（强制校验 ViewOnly 门控、安全文件名落盘、端口映射与持久化远程终端）。
     tasks.push(spawn_bulk_rx_task(BulkRxConfig {
         peer: Arc::clone(&peer),
         file_transfer: Arc::clone(&deps.file_transfer),
         download_dir_resolver: Arc::clone(&deps.download_dir_resolver),
         drop_target_resolver,
         allow_file_transfer: Arc::clone(&deps.allow_file_transfer),
+        file_guard: Some(Arc::clone(&file_guard)),
         terminal_port: deps.terminal_port.clone(),
         granted_mode: record.granted_mode,
         cancel: session_cancel.clone(),
     }));
 
     if !video_free {
-        // 6. 250ms 静止感知 ABR 自适应码率调节循环。
         tasks.push(subordinate::spawn_abr_loop_task(
             Arc::clone(&peer),
+            webrtc_slot.clone(),
             Arc::clone(&media_runner),
             abr,
             Arc::clone(&active_enc_cfg),
             session_cancel.clone(),
         ));
 
-        // 7. 250ms 被控端剪贴板变化轮询发送泵（含普通文件 RemoteFilesOffered 下发）。
         if let Some(clipboard) = deps.clipboard.clone()
             && record.granted_mode == AccessMode::FullControl
         {
             tasks.push(subordinate::spawn_clipboard_tx_task(ClipboardTxArgs {
                 clipboard,
                 system_clipboard,
+                file_guard: Arc::clone(&file_guard),
                 orchestrator: Arc::clone(&deps.orchestrator),
                 session_id: record.session_id,
                 allow_file_transfer: Arc::clone(&deps.allow_file_transfer),

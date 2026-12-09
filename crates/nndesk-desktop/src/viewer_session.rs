@@ -37,6 +37,7 @@ use nndesk_domain::{
     DeviceId, DeviceOs, EndpointIdentity, QuickLaunchApp, SessionGeneration, SessionId,
     StreamProfile,
 };
+use nndesk_infrastructure::{SystemClipboardPort, VirtualFileDragHandle};
 use nndesk_media::{AtomicLatestFrameSlot, audio::AudioRenderReferenceTap};
 use nndesk_protocol::OfferedRemoteFile;
 use nndesk_transport::{DiagProbeRouter, IrohPeerTransport};
@@ -89,6 +90,8 @@ pub struct LiveViewerSession {
     pub(crate) request: Mutex<ViewerConnectRequest>,
     pub(crate) file_transfer: Arc<FileTransferService>,
     pub(crate) clipboard: Option<Arc<dyn ClipboardPort>>,
+    pub(crate) system_clipboard: Mutex<Option<Arc<SystemClipboardPort>>>,
+    pub(crate) active_drag_out: Mutex<Option<VirtualFileDragHandle>>,
     pub(crate) diagnostics_dir: PathBuf,
     pub(crate) prefer_hardware_decoder: AtomicBool,
     pub(crate) enable_audio_playback: bool,
@@ -201,6 +204,8 @@ impl LiveViewerSession {
             request: Mutex::new(init.request),
             file_transfer: init.file_transfer,
             clipboard: init.clipboard,
+            system_clipboard: Mutex::new(None),
+            active_drag_out: Mutex::new(None),
             diagnostics_dir: init.diagnostics_dir,
             prefer_hardware_decoder: AtomicBool::new(init.prefer_hardware_decoder),
             enable_audio_playback: init.enable_audio_playback,
@@ -316,5 +321,21 @@ impl LiveViewerSession {
             .on_transport_ready
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    /// 绑定具象 `SystemClipboardPort`（供 `OleSetClipboard` 虚拟文件挂载无损同步序号及 `Ctrl+V` 无竞态抢同步使用）。
+    pub fn set_system_clipboard(&self, clip: Option<Arc<SystemClipboardPort>>) {
+        *self
+            .system_clipboard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = clip;
+    }
+
+    /// 读取绑定的具象 `SystemClipboardPort`。
+    pub(crate) fn system_clipboard(&self) -> Option<Arc<SystemClipboardPort>> {
+        self.system_clipboard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }

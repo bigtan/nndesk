@@ -25,8 +25,7 @@ use std::{
 
 use nndesk_application::{
     AppError, ControlMessage, ShutdownDeadline, SystemControlKind, negotiate_stream_for_display,
-    ports::{media::EncoderConfig, transport::PeerTransport},
-    resolve_h264_profile_hint,
+    ports::media::EncoderConfig, resolve_h264_profile_hint,
 };
 use nndesk_domain::{ChromaSubsampling, ColorDepth, StreamProfile, VideoCodecKind};
 use nndesk_media::{DEFAULT_FRAME_POOL_MAX_BYTES, FrameBufferPool, HostMediaConfig};
@@ -216,11 +215,15 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
                     )
                     .await;
                 let _ = ctx
-                    .peer_ctrl
-                    .send_control(&ControlMessage::NegotiateStream(next_neg))
+                    .webrtc_slot
+                    .send_control_prefer_p2p(
+                        &ctx.peer_ctrl,
+                        &ControlMessage::NegotiateStream(next_neg),
+                    )
                     .await;
                 send_system_control_ack(
                     &ctx.peer_ctrl,
+                    &ctx.webrtc_slot,
                     SystemControlKind::HardwareCodec,
                     true,
                     None,
@@ -243,6 +246,7 @@ pub(super) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlRxContext>, enabled
                 }
                 send_system_control_ack(
                     &ctx.peer_ctrl,
+                    &ctx.webrtc_slot,
                     SystemControlKind::HardwareCodec,
                     false,
                     Some(err.to_string()),
@@ -353,8 +357,11 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
                         "被控端热切编码器完成，回发最新 NegotiateStream"
                     );
                     let _ = ctx
-                        .peer_ctrl
-                        .send_control(&ControlMessage::NegotiateStream(clamped))
+                        .webrtc_slot
+                        .send_control_prefer_p2p(
+                            &ctx.peer_ctrl,
+                            &ControlMessage::NegotiateStream(clamped),
+                        )
                         .await;
                 }
                 Err(err) => warn!(session_id = %ctx.session_id, "热切编码器失败：{err}"),
@@ -387,10 +394,9 @@ pub(super) fn spawn_hot_profile_update_op(ctx: Arc<ControlRxContext>, profile: S
                 },
             )
             .await;
-        // 无论变更的是帧率、音频开关、码率区间还是色度/位深，一律回发权威 NegotiateStream 以同步主控端状态！
         let _ = ctx
-            .peer_ctrl
-            .send_control(&ControlMessage::NegotiateStream(clamped))
+            .webrtc_slot
+            .send_control_prefer_p2p(&ctx.peer_ctrl, &ControlMessage::NegotiateStream(clamped))
             .await;
     });
 }
@@ -462,11 +468,11 @@ async fn rebuild_desktop_media_runner(
     ctx.active_hw_encode
         .store(started.hw_encode, Ordering::Release);
     let _ = ctx
-        .peer_ctrl
-        .send_control(&build_host_peer_capabilities_ext(
-            started.hw_encode,
-            started.capture_backend,
-        ))
+        .webrtc_slot
+        .send_control_prefer_p2p(
+            &ctx.peer_ctrl,
+            &build_host_peer_capabilities_ext(started.hw_encode, started.capture_backend),
+        )
         .await;
 
     *ctx.encoded_rx_slot

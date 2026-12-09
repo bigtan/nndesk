@@ -14,7 +14,8 @@ use crate::{
         control_center, fullscreen_hud,
         lifecycle::resolve_window_local_display_spec,
         overlays::{
-            self, render_phase_overlay, render_power_confirm_overlay, render_uac_warning_bar,
+            self, render_offered_files_bar, render_phase_overlay, render_power_confirm_overlay,
+            render_uac_warning_bar,
         },
         port_forward_modal,
         telemetry_hud::{self, should_render_telemetry_hud},
@@ -178,7 +179,13 @@ impl Render for RemoteSessionView {
             _ => None,
         };
         let show_uac_warning = self.should_show_uac_warning_bar();
-        let has_top_status_bars = show_uac_warning || reconnecting_attempt.is_some();
+        let offered_files = if phase_overlay.is_none() {
+            self.visible_offered_files_summary()
+        } else {
+            None
+        };
+        let has_top_status_bars =
+            show_uac_warning || reconnecting_attempt.is_some() || offered_files.is_some();
 
         div()
             .id("nndesk-session-window")
@@ -253,6 +260,9 @@ impl Render for RemoteSessionView {
                                     stack.child(overlays::render_reconnecting_bar(
                                         attempt, theme, cx,
                                     ))
+                                })
+                                .when_some(offered_files, |stack, summary| {
+                                    stack.child(render_offered_files_bar(self, summary, theme, cx))
                                 }),
                         )
                     })

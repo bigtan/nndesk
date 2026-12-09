@@ -5,7 +5,11 @@
 //!
 //! @author kongweiguang
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use chrono::Utc;
 use nndesk_application::{
@@ -26,6 +30,19 @@ impl HostRuntimeService {
             .pre_handshake_hook
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    /// 绑定当前实例的数据配置根目录（用于单会话 `HostFileAccessGuard` 精确保护 `vault`/`settings`/`devices.sqlite`）。
+    pub fn set_config_root(&self, root: std::path::PathBuf) {
+        *self.config_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(root);
+    }
+
+    /// 绑定跨进程共享视口自适应控制器（支持网络闪断 120s 宽限期与提权移交系统服务平滑续接）。
+    pub fn set_viewport_fit_controller(
+        &self,
+        ctrl: Arc<nndesk_infrastructure::HostViewportFitController>,
+    ) {
+        *self.viewport_fit.lock().unwrap_or_else(|p| p.into_inner()) = Some(ctrl);
     }
 
     /// 绑定具象 `SystemClipboardPort`，供内嵌被控端检测文件剪贴板并下发 `RemoteFilesOffered`。
@@ -52,6 +69,52 @@ impl HostRuntimeService {
             .unwrap_or_else(|p| p.into_inner()) = Some(builder);
     }
 
+    /// 注册远控画布拖放落点目录探测回调，用于将 `/@drop/...` 精准落盘至资源管理器活动目录或桌面。
+    pub fn set_drop_target_resolver(&self, resolver: crate::host_bulk::DropTargetDirResolver) {
+        *self
+            .drop_target_resolver
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(resolver);
+    }
+
+    /// 采集单会话管线启动所需的宿主回调与并发守卫快照。
+    pub(super) fn snapshot_pump_hooks(&self) -> crate::host_pumps::SessionPumpHooks {
+        crate::host_pumps::SessionPumpHooks {
+            config_root: self
+                .config_root
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            viewport_fit: self
+                .viewport_fit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            drop_target_resolver: self
+                .drop_target_resolver
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            system_clipboard: self
+                .system_clipboard
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            preferred_virtual_mic: Arc::clone(&self.preferred_virtual_mic),
+            elevation_in_progress: Arc::clone(&self.elevation_in_progress),
+            window_cmd_tx: self
+                .window_cmd_tx
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+            service_adopt_patch_builder: self
+                .service_adopt_patch_builder
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        }
+    }
+
     /// 设置本机用户在「设置 → 驱动」选定的默认首选虚拟麦克风标识（热更新免重启，全部在途与新会话即时可见）。
     pub fn set_preferred_virtual_mic(&self, preferred: Option<String>) {
         let normalized = preferred
@@ -68,15 +131,31 @@ impl HostRuntimeService {
         self.active_sessions.lock().await.len()
     }
 
-    /// 向当前所有未取消的活跃入站会话有界广播一条 `ControlMessage`，返回成功下发的会话数。
+    /// 向当前所有已通过握手且未取消的活跃入站会话（含刚完成握手正在初始化媒体管线的会话）有界广播一条 `ControlMessage`。
     pub async fn broadcast_control_to_active_sessions(&self, msg: &ControlMessage) -> usize {
         let peers: Vec<Arc<IrohPeerTransport>> = {
             let guard = self.active_sessions.lock().await;
-            guard
-                .values()
-                .filter(|sess| !sess.is_cancelled())
-                .map(|sess| Arc::clone(sess.peer()))
-                .collect()
+            let disconnecting = self
+                .disconnecting_ids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let mut by_id: HashMap<SessionId, Arc<IrohPeerTransport>> = self
+                .starting_peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|(sid, _)| !disconnecting.contains(sid))
+                .map(|(sid, peer)| (*sid, Arc::clone(peer)))
+                .collect();
+            for (sid, sess) in guard.iter() {
+                if sess.is_cancelled() || disconnecting.contains(sid) {
+                    by_id.remove(sid);
+                } else {
+                    by_id.insert(*sid, Arc::clone(sess.peer()));
+                }
+            }
+            by_id.into_values().collect()
         };
         let mut sent = 0usize;
         for peer in peers {
@@ -222,7 +301,16 @@ impl HostRuntimeService {
             .insert(session_id);
         let peer_opt: Option<Arc<IrohPeerTransport>> = {
             let guard = self.active_sessions.lock().await;
-            guard.get(&session_id).map(|s| Arc::clone(s.peer()))
+            guard
+                .get(&session_id)
+                .map(|s| Arc::clone(s.peer()))
+                .or_else(|| {
+                    self.starting_peers
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&session_id)
+                        .cloned()
+                })
         };
         if let Some(peer) = peer_opt {
             let _ = tokio::time::timeout(

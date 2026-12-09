@@ -49,8 +49,7 @@ use nndesk_infrastructure::{
     DataDirLayout, DriverHealthReport, EncryptedSecretVault, LocalSealedKeyFileProvider,
     NodeIdentityStore, SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort,
     TomlSettingsStore, UdpWakeOnLanPort, UnattendedPasswordStore, create_audio_endpoint_port,
-    create_host_power_control, create_permission_checker, create_persistent_terminal_port,
-    virtual_display_state_path,
+    create_permission_checker, create_persistent_terminal_port, virtual_display_state_path,
 };
 use nndesk_media::{CaptureFactory, CodecProbeReport, probe_local_codecs};
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint, MdnsLanDiscovery};
@@ -239,14 +238,18 @@ impl DesktopRuntime {
             .await?;
 
         let permission_checker = create_permission_checker();
-        let power_control = create_host_power_control();
+        let (power_control, viewport_fit_controller) =
+            crate::host_file_security::create_desktop_power_and_viewport_control(
+                layout.root(),
+                loopback_only,
+            );
         let clipboard = Arc::new(SystemClipboardPort::system());
         let wol = Arc::new(UdpWakeOnLanPort::new());
         let virtual_display = Arc::new(SystemVirtualDisplayPort::with_state_file(
             virtual_display_state_path(layout.root()),
         ));
         virtual_display.set_preferred_driver(ui_prefs.preferred_virtual_display_driver.clone());
-        if let Err(err) = virtual_display.restore_all() {
+        if let Err(err) = virtual_display.startup_self_heal() {
             warn!("启动自检还原历史虚拟显示器状态失败：{err}");
         }
         let audio_endpoint = create_audio_endpoint_port(layout.root());
@@ -353,6 +356,8 @@ impl DesktopRuntime {
         let allow_file_transfer = Arc::new(AtomicBool::new(ui_prefs.allow_assist_file_transfer));
         let cached_settings = Arc::new(Mutex::new(settings.clone()));
         let host_service = build_and_start_host_service(HostServiceStartParams {
+            config_root: layout.root().to_path_buf(),
+            viewport_fit_controller,
             runtime_handle: runtime_handle.clone(),
             loopback_only,
             isolated_env,

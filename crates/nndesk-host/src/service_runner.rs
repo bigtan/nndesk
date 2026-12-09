@@ -195,8 +195,13 @@ fn run_headless_until_signal(
     let layout = resolve_layout(&options)?;
     let rt = build_tokio_runtime()?;
     let vdisp_state_path = virtual_display_state_path(layout.root());
-    let virtual_display: Arc<dyn VirtualDisplayPort> =
-        Arc::new(SystemVirtualDisplayPort::with_state_file(vdisp_state_path));
+    let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_state_file(vdisp_state_path));
+    if !options.loopback_only
+        && let Err(err) = sys_vdisp.startup_self_heal()
+    {
+        warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
+    }
+    let virtual_display: Arc<dyn VirtualDisplayPort> = sys_vdisp;
     let audio_endpoint = create_audio_endpoint_port(layout.root());
     if !options.loopback_only {
         let _ = audio_endpoint.recover_stale_endpoint_on_startup();
@@ -308,8 +313,13 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
         base_worker_args,
     ));
     let vdisp_state_path = virtual_display_state_path(layout.root());
-    let virtual_display: Arc<dyn VirtualDisplayPort> =
-        Arc::new(SystemVirtualDisplayPort::with_state_file(vdisp_state_path));
+    let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_state_file(vdisp_state_path));
+    if !options.loopback_only
+        && let Err(err) = sys_vdisp.startup_self_heal()
+    {
+        warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
+    }
+    let virtual_display: Arc<dyn VirtualDisplayPort> = sys_vdisp;
     let audio_endpoint = create_audio_endpoint_port(layout.root());
     let _ = audio_endpoint.recover_stale_endpoint_on_startup();
     let helper_spawner: Arc<dyn TerminalHelperSpawner> = Arc::new(

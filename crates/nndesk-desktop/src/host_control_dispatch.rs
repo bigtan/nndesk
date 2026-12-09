@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, atomic::Ordering};
 
-use nndesk_application::{ControlMessage, SystemControlKind, ports::transport::PeerTransport};
+use nndesk_application::{ControlMessage, SystemControlKind};
 use nndesk_domain::AccessMode;
 use nndesk_transport::IrohPeerTransport;
 
@@ -23,7 +23,8 @@ use crate::{
         spawn_set_display_scale_op,
     },
     host_ext_handlers::{
-        WebRtcOfferDeps, spawn_list_apps_catalog_v2_op, spawn_mobile_viewport_fit_op,
+        WebRtcOfferDeps, WebRtcSessionSlot, spawn_list_apps_catalog_v2_op,
+        spawn_mobile_viewport_fit_op,
     },
     viewer_pumps::LatestClipboardWriter,
 };
@@ -54,34 +55,42 @@ pub(super) fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemCont
     }
 }
 
-/// 非阻塞有序入队 `ControlMessage::SystemControlAck` 至单连接唯一 FIFO 写协程，
+/// 非阻塞有序入队 `ControlMessage::SystemControlAck`（WebRTC P2P 就绪时优先走 `nndesk-ctrl`，否则走 QUIC Plane 0），
 /// 杜绝 Plane 0 接收主循环背压死锁、状态边沿乱序与并发无界任务堆积。
 pub(crate) fn enqueue_system_control_ack(
     peer: &IrohPeerTransport,
+    webrtc_slot: &WebRtcSessionSlot,
     action: SystemControlKind,
     accepted: bool,
     detail: Option<String>,
 ) {
-    let _ = peer.try_enqueue_control(ControlMessage::SystemControlAck {
-        action,
-        accepted,
-        detail,
-    });
-}
-
-/// 向主控端异步发送权威 `ControlMessage::SystemControlAck`。
-pub(crate) async fn send_system_control_ack(
-    peer: &IrohPeerTransport,
-    action: SystemControlKind,
-    accepted: bool,
-    detail: Option<String>,
-) {
-    let _ = peer
-        .send_control(&ControlMessage::SystemControlAck {
+    let _ = webrtc_slot.try_enqueue_or_p2p(
+        peer,
+        ControlMessage::SystemControlAck {
             action,
             accepted,
             detail,
-        })
+        },
+    );
+}
+
+/// 向主控端异步发送权威 `ControlMessage::SystemControlAck`（优先走活跃 WebRTC P2P `nndesk-ctrl`）。
+pub(crate) async fn send_system_control_ack(
+    peer: &IrohPeerTransport,
+    webrtc_slot: &WebRtcSessionSlot,
+    action: SystemControlKind,
+    accepted: bool,
+    detail: Option<String>,
+) {
+    let _ = webrtc_slot
+        .send_control_prefer_p2p(
+            peer,
+            &ControlMessage::SystemControlAck {
+                action,
+                accepted,
+                detail,
+            },
+        )
         .await;
 }
 
@@ -261,7 +270,9 @@ pub(super) fn dispatch_authorized_side_effects(
                 ctx.cancel_ctrl.clone(),
             );
         }
-        ControlMessage::PeerCapabilitiesExt { .. } if ctx.video_free => {
+        ControlMessage::PeerCapabilitiesExt { .. }
+            if ctx.video_free && !ctx.ext_replied.swap(true, Ordering::AcqRel) =>
+        {
             let peer = Arc::clone(&ctx.peer_ctrl);
             let slot = ctx.webrtc_slot.clone();
             let reply = crate::host_net_diag::build_host_peer_capabilities_ext(
@@ -294,6 +305,7 @@ pub(super) fn dispatch_authorized_side_effects(
                     peer: Arc::clone(&ctx.peer_ctrl),
                     host_deps: ctx.deps.clone(),
                     drop_target_resolver: ctx.drop_target_resolver.clone(),
+                    file_guard: Arc::clone(&ctx.file_guard),
                     primary_runner: Arc::clone(&ctx.runner_for_ctrl),
                     subordinate_runners: ctx.subordinate_runners.clone(),
                     granted_mode: ctx.granted_mode,
@@ -321,6 +333,7 @@ pub(super) fn dispatch_authorized_side_effects(
             } else {
                 enqueue_system_control_ack(
                     &ctx.peer_ctrl,
+                    &ctx.webrtc_slot,
                     SystemControlKind::EnableHostService,
                     false,
                     Some("观看模式会话禁止请求启用被控端高权限系统服务".to_owned()),

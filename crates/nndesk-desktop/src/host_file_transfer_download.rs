@@ -12,6 +12,7 @@ use std::{
 
 use nndesk_application::{AppError, ports::transport::BulkStream};
 use nndesk_domain::TransferId;
+use nndesk_infrastructure::{FileAccessOperation, HostFileAccessGuard};
 use nndesk_protocol::{BulkFrame, FileTransferFrame};
 use tokio::{
     fs::File,
@@ -19,9 +20,23 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{host_bulk::STREAMING_FILE_CHUNK_BYTES, host_file_transfer_io::send_file_reject};
+use crate::host_bulk::STREAMING_FILE_CHUNK_BYTES;
 
-/// 响应主控端 `DownloadRequest`：零预读下发 `Offer`、真实 `seek()` 断点续传并在尾包 `Complete` 返回全量 BLAKE3。
+/// 尽力向对端回发 `FileTransferFrame::Reject`，避免对端长时间等待。
+pub(crate) async fn send_file_reject(
+    stream: &dyn BulkStream,
+    transfer_id: TransferId,
+    reason: String,
+) {
+    let _ = stream
+        .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Reject {
+            transfer_id,
+            reason,
+        }))
+        .await;
+}
+
+/// 响应主控端 `DownloadRequest`（无显式文件守卫的兼容入口）。
 pub async fn send_file_for_download_request(
     stream: &dyn BulkStream,
     transfer_id: TransferId,
@@ -29,8 +44,28 @@ pub async fn send_file_for_download_request(
     requested_resume_offset: u64,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
+    send_file_for_download_request_with_guard(
+        stream,
+        transfer_id,
+        remote_path,
+        requested_resume_offset,
+        None,
+        cancel,
+    )
+    .await
+}
+
+/// 响应主控端 `DownloadRequest`：经 `HostFileAccessGuard` 校验路径边界与白名单后零预读下发 `Offer`、真实 `seek()` 断点续传并在尾包 `Complete` 返回全量 BLAKE3。
+pub async fn send_file_for_download_request_with_guard(
+    stream: &dyn BulkStream,
+    transfer_id: TransferId,
+    remote_path: String,
+    requested_resume_offset: u64,
+    file_guard: Option<&HostFileAccessGuard>,
+    cancel: CancellationToken,
+) -> Result<PathBuf, AppError> {
     let (source_path, file_name, mut file, total_bytes) =
-        match open_validated_download_source(&remote_path).await {
+        match open_validated_download_source(&remote_path, file_guard).await {
             Ok(opened) => opened,
             Err(err) => {
                 send_file_reject(stream, transfer_id, err.to_string()).await;
@@ -179,9 +214,10 @@ pub async fn send_file_for_download_request(
     }
 }
 
-/// 校验下载源路径无相对穿越、确为可读普通文件并返回已打开文件句柄与长度。
+/// 校验下载源路径通过 `HostFileAccessGuard` 安全边界（黑名单、符号链接与协助权限）、无相对穿越且为普通可读文件。
 async fn open_validated_download_source(
     remote_path: &str,
+    file_guard: Option<&HostFileAccessGuard>,
 ) -> Result<(PathBuf, String, File, u64), AppError> {
     let trimmed = remote_path.trim();
     if trimmed.is_empty() {
@@ -189,8 +225,8 @@ async fn open_validated_download_source(
             "下载文件路径不能为空".to_owned(),
         ));
     }
-    let source_path = PathBuf::from(trimmed);
-    if source_path
+    let raw_source = PathBuf::from(trimmed);
+    if raw_source
         .components()
         .any(|comp| matches!(comp, Component::ParentDir))
     {
@@ -198,6 +234,12 @@ async fn open_validated_download_source(
             "下载路径包含非法相对回溯组件：{trimmed}"
         )));
     }
+    let source_path = match file_guard {
+        Some(guard) => guard
+            .authorize(&raw_source, FileAccessOperation::ReadDownload)
+            .map_err(AppError::from)?,
+        None => raw_source,
+    };
     let meta = match tokio::fs::metadata(&source_path).await {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => {

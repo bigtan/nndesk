@@ -10,30 +10,49 @@
 use std::{
     cmp::Ordering as CmpOrdering,
     path::{Component, Path, PathBuf},
+    sync::Arc,
     time::UNIX_EPOCH,
 };
 
 use nndesk_application::ports::transport::BulkStream;
 use nndesk_domain::AccessMode;
+use nndesk_infrastructure::{FileAccessOperation, HostFileAccessGuard};
 use nndesk_protocol::{BulkFrame, FileBrowserFrame, RemoteFsEntry, RemoteFsEntryKind};
 use tokio_util::sync::CancellationToken;
 
 use crate::host_bulk::sanitize_safe_file_name;
 
-/// 处理单条 Plane 3 `FileBrowser` 批量流，支持单流多请求复用并在取消或对端关闭时优雅收尾。
+/// 处理单条 Plane 3 `FileBrowser` 批量流（无显式文件守卫兼容入口）。
 pub async fn handle_file_browser_stream(
     stream: Box<dyn BulkStream>,
     granted_mode: AccessMode,
     allow_file_transfer: bool,
     cancel: CancellationToken,
 ) {
-    if granted_mode != AccessMode::FullControl || !allow_file_transfer {
-        let reason = if granted_mode != AccessMode::FullControl {
-            "观看模式会话禁止浏览被控端文件系统".to_owned()
-        } else {
-            "被控端安全设置已禁用文件传输与文件浏览".to_owned()
-        };
-        reject_file_browser_request(&*stream, reason).await;
+    handle_file_browser_stream_with_guard(stream, granted_mode, allow_file_transfer, None, cancel)
+        .await;
+}
+
+/// 处理单条 Plane 3 `FileBrowser` 批量流：接入 `HostFileAccessGuard` 区分同账号免密与临时协助，并硬性隔离敏感目录。
+pub async fn handle_file_browser_stream_with_guard(
+    stream: Box<dyn BulkStream>,
+    granted_mode: AccessMode,
+    allow_file_transfer: bool,
+    file_guard: Option<Arc<HostFileAccessGuard>>,
+    cancel: CancellationToken,
+) {
+    if granted_mode != AccessMode::FullControl {
+        reject_file_browser_request(&*stream, "观看模式会话禁止浏览被控端文件系统".to_owned())
+            .await;
+        let _ = stream.close().await;
+        return;
+    }
+    if file_guard.is_none() && !allow_file_transfer {
+        reject_file_browser_request(
+            &*stream,
+            "被控端安全设置已禁用文件传输与文件浏览".to_owned(),
+        )
+        .await;
         let _ = stream.close().await;
         return;
     }
@@ -49,7 +68,12 @@ pub async fn handle_file_browser_stream(
 
         let response = match frame {
             BulkFrame::FileBrowser(FileBrowserFrame::ListRoots) => {
-                match tokio::task::spawn_blocking(list_roots_blocking).await {
+                let guard = file_guard.clone();
+                match tokio::task::spawn_blocking(move || {
+                    list_roots_with_guard_blocking(guard.as_deref())
+                })
+                .await
+                {
                     Ok(resp) => resp,
                     Err(err) => FileBrowserFrame::DirListing {
                         path: String::new(),
@@ -61,7 +85,12 @@ pub async fn handle_file_browser_stream(
             }
             BulkFrame::FileBrowser(FileBrowserFrame::ListDir { path }) => {
                 let target = path.clone();
-                match tokio::task::spawn_blocking(move || list_directory_blocking(&target)).await {
+                let guard = file_guard.clone();
+                match tokio::task::spawn_blocking(move || {
+                    list_directory_with_guard_blocking(&target, guard.as_deref())
+                })
+                .await
+                {
                     Ok(resp) => resp,
                     Err(err) => FileBrowserFrame::DirListing {
                         path,
@@ -73,8 +102,9 @@ pub async fn handle_file_browser_stream(
             }
             BulkFrame::FileBrowser(FileBrowserFrame::CreateDir { parent_path, name }) => {
                 let fallback = parent_path.clone();
+                let guard = file_guard.clone();
                 match tokio::task::spawn_blocking(move || {
-                    create_directory_blocking(&parent_path, &name)
+                    create_directory_with_guard_blocking(&parent_path, &name, guard.as_deref())
                 })
                 .await
                 {
@@ -129,8 +159,24 @@ pub(crate) async fn reject_file_browser_request(stream: &dyn BulkStream, reason:
     let _ = stream.send_frame(&BulkFrame::FileBrowser(reply)).await;
 }
 
-/// 枚举被控端“此电脑”盘符与真实存在的用户常用快捷目录（桌面、我的文档、下载、图片、视频、音乐）。
+/// 枚举被控端“此电脑”盘符与真实存在的用户常用快捷目录（兼容无显式守卫调用）。
 pub fn list_roots_blocking() -> FileBrowserFrame {
+    list_roots_with_guard_blocking(None)
+}
+
+/// 枚举被控端“此电脑”盘符与快捷目录；若当前为未开启文件权限的临时协助会话，直接拒绝枚举。
+pub fn list_roots_with_guard_blocking(guard: Option<&HostFileAccessGuard>) -> FileBrowserFrame {
+    if let Some(g) = guard {
+        let probe_root = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        if let Err(err) = g.authorize(&probe_root, FileAccessOperation::ListDir) {
+            return FileBrowserFrame::DirListing {
+                path: String::new(),
+                parent: None,
+                entries: Vec::new(),
+                error: Some(err.to_string()),
+            };
+        }
+    }
     let mut entries = Vec::new();
 
     #[cfg(windows)]
@@ -183,11 +229,19 @@ pub fn list_roots_blocking() -> FileBrowserFrame {
     }
 }
 
-/// 列出指定目录的直接子项并按“目录优先 + 名称字典序”排序；拒绝含 `..` 相对回溯组件的越权路径。
+/// 列出指定目录的直接子项（无显式文件守卫兼容入口）。
 pub fn list_directory_blocking(raw_path: &str) -> FileBrowserFrame {
+    list_directory_with_guard_blocking(raw_path, None)
+}
+
+/// 列出指定目录的直接子项并经 `HostFileAccessGuard` 校验目录访问权限（自动隐去黑名单敏感子项）。
+pub fn list_directory_with_guard_blocking(
+    raw_path: &str,
+    file_guard: Option<&HostFileAccessGuard>,
+) -> FileBrowserFrame {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
-        return list_roots_blocking();
+        return list_roots_with_guard_blocking(file_guard);
     }
 
     let target = Path::new(trimmed);
@@ -201,6 +255,16 @@ pub fn list_directory_blocking(raw_path: &str) -> FileBrowserFrame {
             parent: None,
             entries: Vec::new(),
             error: Some("目录路径不得包含相对回溯组件 `..`".to_owned()),
+        };
+    }
+    if let Some(guard) = file_guard
+        && let Err(err) = guard.authorize(target, FileAccessOperation::ListDir)
+    {
+        return FileBrowserFrame::DirListing {
+            path: trimmed.to_owned(),
+            parent: None,
+            entries: Vec::new(),
+            error: Some(err.to_string()),
         };
     }
 
@@ -231,6 +295,16 @@ pub fn list_directory_blocking(raw_path: &str) -> FileBrowserFrame {
             },
         };
         let is_dir = meta.is_dir();
+        if let Some(guard) = file_guard {
+            let check_op = if is_dir {
+                FileAccessOperation::ListDir
+            } else {
+                FileAccessOperation::ReadDownload
+            };
+            if guard.authorize(&entry_path, check_op).is_err() {
+                continue;
+            }
+        }
         let kind = if is_dir {
             RemoteFsEntryKind::Directory
         } else {
@@ -263,8 +337,17 @@ pub fn list_directory_blocking(raw_path: &str) -> FileBrowserFrame {
     }
 }
 
-/// 在指定父目录下安全新建子文件夹：严格拒绝空父路径、`..` 路径穿越与非法文件名。
+/// 在指定父目录下安全新建子文件夹（无显式文件守卫兼容入口）。
 pub fn create_directory_blocking(parent_path: &str, name: &str) -> FileBrowserFrame {
+    create_directory_with_guard_blocking(parent_path, name, None)
+}
+
+/// 在指定父目录下安全新建子文件夹：严格校验 `HostFileAccessGuard` 写入边界、拒绝 `..` 与保留设备名。
+pub fn create_directory_with_guard_blocking(
+    parent_path: &str,
+    name: &str,
+    file_guard: Option<&HostFileAccessGuard>,
+) -> FileBrowserFrame {
     let trimmed_parent = parent_path.trim();
     if trimmed_parent.is_empty() {
         return FileBrowserFrame::OpResult {
@@ -310,6 +393,15 @@ pub fn create_directory_blocking(parent_path: &str, name: &str) -> FileBrowserFr
             ok: false,
             path: trimmed_parent.to_owned(),
             error: Some(format!("新建目录路径越出父目录：{safe_name}")),
+        };
+    }
+    if let Some(guard) = file_guard
+        && let Err(err) = guard.authorize(&target, FileAccessOperation::WriteUpload)
+    {
+        return FileBrowserFrame::OpResult {
+            ok: false,
+            path: trimmed_parent.to_owned(),
+            error: Some(err.to_string()),
         };
     }
 

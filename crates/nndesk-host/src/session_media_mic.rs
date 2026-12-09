@@ -134,7 +134,14 @@ pub(crate) fn spawn_mic_passthrough_op(ctx: Arc<ControlContext>, enabled: bool) 
             if let Some(ref ep) = ctx.deps.audio_endpoint {
                 let _ = ep.restore_original_default_mic();
             }
-            send_system_control_ack(&ctx.peer, SystemControlKind::MicPassthrough, true, None).await;
+            send_system_control_ack(
+                &ctx.peer,
+                &ctx.webrtc_slot,
+                SystemControlKind::MicPassthrough,
+                true,
+                None,
+            )
+            .await;
             return;
         }
 
@@ -183,6 +190,7 @@ pub(crate) fn spawn_mic_passthrough_op(ctx: Arc<ControlContext>, enabled: bool) 
                 info!(session_id = %ctx.session_id, %detail, "无头被控端虚拟麦克风已就绪");
                 send_system_control_ack(
                     &ctx.peer,
+                    &ctx.webrtc_slot,
                     SystemControlKind::MicPassthrough,
                     true,
                     Some(detail),
@@ -193,6 +201,7 @@ pub(crate) fn spawn_mic_passthrough_op(ctx: Arc<ControlContext>, enabled: bool) 
                 ctx.mic_passthrough_enabled.store(false, Ordering::SeqCst);
                 send_system_control_ack(
                     &ctx.peer,
+                    &ctx.webrtc_slot,
                     SystemControlKind::MicPassthrough,
                     false,
                     Some(MISSING_PAIRED_VIRTUAL_MIC_DETAIL.to_owned()),
@@ -203,6 +212,7 @@ pub(crate) fn spawn_mic_passthrough_op(ctx: Arc<ControlContext>, enabled: bool) 
                 ctx.mic_passthrough_enabled.store(false, Ordering::SeqCst);
                 send_system_control_ack(
                     &ctx.peer,
+                    &ctx.webrtc_slot,
                     SystemControlKind::MicPassthrough,
                     false,
                     Some(reason),
@@ -225,7 +235,14 @@ pub(crate) fn spawn_voice_intercom_op(ctx: Arc<ControlContext>, enabled: bool) {
             if was_intercom || !ctx.mic_passthrough_enabled.load(Ordering::SeqCst) {
                 *ctx.mic_player.lock().unwrap_or_else(|p| p.into_inner()) = None;
             }
-            send_system_control_ack(&ctx.peer, SystemControlKind::VoiceIntercom, true, None).await;
+            send_system_control_ack(
+                &ctx.peer,
+                &ctx.webrtc_slot,
+                SystemControlKind::VoiceIntercom,
+                true,
+                None,
+            )
+            .await;
             return;
         }
 
@@ -273,6 +290,7 @@ pub(crate) fn spawn_voice_intercom_op(ctx: Arc<ControlContext>, enabled: bool) {
                 info!(session_id = %ctx.session_id, %detail, "无头被控端扬声器语音对讲已就绪");
                 send_system_control_ack(
                     &ctx.peer,
+                    &ctx.webrtc_slot,
                     SystemControlKind::VoiceIntercom,
                     true,
                     Some(detail),
@@ -283,6 +301,7 @@ pub(crate) fn spawn_voice_intercom_op(ctx: Arc<ControlContext>, enabled: bool) {
                 ctx.voice_intercom_enabled.store(false, Ordering::SeqCst);
                 send_system_control_ack(
                     &ctx.peer,
+                    &ctx.webrtc_slot,
                     SystemControlKind::VoiceIntercom,
                     false,
                     Some(reason),

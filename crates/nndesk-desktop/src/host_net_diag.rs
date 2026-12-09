@@ -1,15 +1,16 @@
 //! 桌面端被控能力扩展（`PeerCapabilitiesExt`）、进程级零阻塞网络环境缓存与 `DiagProbeRequest` 微秒级回执助手。
 //!
-//! 设计原因与约束：
-//! - **零阻塞双路径复用**：`DiagProbeRequest` 的首条 RTT 微探针与 GPUI 主线程展开「链路诊断」折叠区均需立即读取
-//!   `PeerNetEnvSnapshot`；若同步扫描代理 TCP 端口或等待公网 STUN，会造成首包 RTT 虚高 50~300ms 及 UI 掉帧。
-//!   因此本模块采用 `30s` TTL 进程级内存缓存：冷启动 0ms 读取操作系统网卡表（IPv6 + TUN 虚拟网卡识别），
-//!   并后台单飞拉起代理端口探测与 STUN NAT 拓扑分类。
-//! - **真实软硬编与采集后端上报**：由媒体管线启动结果如实填入 `hw_encode` 与 `capture_backend`（`DXGI`/`SCK`/`PipeWire`/`X11`）。
+//! 根因设计约束（#86 P0-1 / P0-4 / P0-6）：
+//! - **UI 渲染期零网络请求**：`read_local_net_env_fast` 与 `read_local_net_probe_fast` 仅读取/刷新本机静态网卡表
+//!   （IPv6 + TUN 虚拟网卡识别），**绝不在 GPUI `render()` 中隐式触发公网 STUN 探测**，避免冷启动离线/沙箱/DNS 受限时刷出虚假告警；
+//! - **实测态显式区分**：`CachedEnvSlot` 独立记录 `stun_probed`、探测耗时、公网反射地址与检测时间戳；仅当用户点击
+//!   「无感诊断」或被控端收到对端真实 `DiagProbeRequest` 时才执行异步公网 STUN 探测；
+//! - **WebRTC P2P 优先回包**：`reply_diag_probe_request` 优先经活跃 `WebRtcSessionSlot` 回传，使浏览器端测得真实 P2P RTT 与下行吞吐。
 //!
 //! @author kongweiguang
 
 use std::{
+    path::PathBuf,
     sync::{
         Arc, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -17,8 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chrono::Local;
 use nndesk_application::ports::transport::PeerTransport;
 use nndesk_domain::{NatTopologyKind, PeerNetEnvSnapshot};
+use nndesk_infrastructure::HostFileAccessGuard;
 use nndesk_media::CaptureBackendKind;
 use nndesk_protocol::{
     ControlMessage, FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT,
@@ -28,6 +31,9 @@ use nndesk_transport::{
     IrohPeerTransport, build_diag_probe_response, collect_os_interface_samples,
     detect_local_network_env, inspect_interface_samples, probe_stun_topology,
 };
+use nndesk_ui::LocalNetProbeSnapshot;
+
+use crate::host_ext_handlers::WebRtcSessionSlot;
 
 /// 桌面内嵌被控端对外声明支持的扩展特性位全集。
 pub const HOST_EXT_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
@@ -36,11 +42,16 @@ pub const HOST_EXT_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_APPS_CATALOG_V2
     | FEAT_WEBRTC_SIGNAL;
 
-const NET_ENV_CACHE_TTL: Duration = Duration::from_secs(30);
+const STATIC_NIC_REFRESH_TTL: Duration = Duration::from_secs(15);
+const STUN_ENV_CACHE_TTL: Duration = Duration::from_secs(30);
 
 struct CachedEnvSlot {
     snapshot: PeerNetEnvSnapshot,
-    updated_at: Option<Instant>,
+    nic_checked_at: Instant,
+    stun_updated_at: Option<Instant>,
+    last_probe_ms: Option<u32>,
+    reflexive_addr: Option<String>,
+    checked_at_label: Option<String>,
 }
 
 static LOCAL_NET_ENV_CACHE: OnceLock<RwLock<CachedEnvSlot>> = OnceLock::new();
@@ -60,7 +71,11 @@ fn env_cache() -> &'static RwLock<CachedEnvSlot> {
                 capture_backend: String::new(),
                 missing_permissions: Vec::new(),
             },
-            updated_at: None,
+            nic_checked_at: Instant::now(),
+            stun_updated_at: None,
+            last_probe_ms: None,
+            reflexive_addr: None,
+            checked_at_label: None,
         })
     })
 }
@@ -76,7 +91,7 @@ pub const fn capture_backend_short_label(kind: CaptureBackendKind) -> &'static s
     }
 }
 
-/// 返回当前宿主操作系统默认采用的屏幕采集后端短标签（显存零拷贝或自定义采集工厂路径使用）。
+/// 返回当前宿主操作系统默认采用的屏幕采集后端短标签。
 pub fn default_platform_capture_backend_label() -> &'static str {
     #[cfg(windows)]
     {
@@ -108,45 +123,68 @@ pub fn build_host_peer_capabilities_ext(hw_encode: bool, capture_backend: &str) 
     }
 }
 
-/// 0ms 读取本机网络环境缓存快照；若缓存尚未完成完整探测或已超过 30 秒 TTL，则在提供的 Tokio 运行时上后台单飞刷新。
-pub fn read_local_net_env_fast(runtime: Option<&tokio::runtime::Handle>) -> PeerNetEnvSnapshot {
-    let (snap, stale) = {
+/// 零网络开销读取本机网络环境与探测元数据快照（仅按需刷新本机静态网卡 IPv6/TUN，绝不隐式发起公网 STUN）。
+pub fn read_local_net_probe_fast() -> LocalNetProbeSnapshot {
+    let nic_stale = {
         let guard = env_cache().read().unwrap_or_else(|p| p.into_inner());
-        let is_stale = guard
-            .updated_at
-            .is_none_or(|ts| ts.elapsed() >= NET_ENV_CACHE_TTL);
-        (guard.snapshot.clone(), is_stale)
+        guard.nic_checked_at.elapsed() >= STATIC_NIC_REFRESH_TTL
     };
-    if stale {
-        if let Some(handle) = runtime {
-            warm_local_net_env_async(handle);
-        } else if let Ok(current) = tokio::runtime::Handle::try_current() {
-            warm_local_net_env_async(&current);
-        }
+    if nic_stale {
+        let samples = collect_os_interface_samples();
+        let fast = inspect_interface_samples(&samples);
+        let mut guard = env_cache().write().unwrap_or_else(|p| p.into_inner());
+        guard.snapshot.has_global_ipv6 = fast.has_global_ipv6;
+        guard.snapshot.tun_interface = fast.tun_interface;
+        guard.nic_checked_at = Instant::now();
     }
-    snap
+    let guard = env_cache().read().unwrap_or_else(|p| p.into_inner());
+    LocalNetProbeSnapshot {
+        env: guard.snapshot.clone(),
+        probed: guard.stun_updated_at.is_some(),
+        probe_elapsed_ms: guard.last_probe_ms,
+        reflexive_addr: guard.reflexive_addr.clone(),
+        checked_at_label: guard.checked_at_label.clone(),
+    }
 }
 
-/// 在后台异步单飞刷新进程级本机网络环境缓存（代理端口探测 + 双 STUN NAT 拓扑判定）。
+/// 0ms 零网络开销读取本机 `PeerNetEnvSnapshot`（保持既有签名兼容，不再隐式拉起后台公网 STUN）。
+pub fn read_local_net_env_fast(_runtime: Option<&tokio::runtime::Handle>) -> PeerNetEnvSnapshot {
+    read_local_net_probe_fast().env
+}
+
+/// 在后台异步单飞预热本机完整网络环境（仅在收到远端 `DiagProbeRequest` 等显式诊断事件且缓存过期时调用）。
 pub fn warm_local_net_env_async(runtime: &tokio::runtime::Handle) {
-    if LOCAL_NET_ENV_REFRESHING.swap(true, Ordering::AcqRel) {
+    let stale = {
+        let guard = env_cache().read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .stun_updated_at
+            .is_none_or(|ts| ts.elapsed() >= STUN_ENV_CACHE_TTL)
+    };
+    if !stale || LOCAL_NET_ENV_REFRESHING.swap(true, Ordering::AcqRel) {
         return;
     }
     runtime.spawn(async move {
-        let _ = refresh_local_net_env_full().await;
+        let _ = refresh_local_net_probe_full().await;
         LOCAL_NET_ENV_REFRESHING.store(false, Ordering::Release);
     });
 }
 
-/// 执行一次完整的本机网络环境探测（网卡 IPv6/TUN + 本地代理端口 + 公网 STUN 拓扑）并更新进程级缓存。
-pub async fn refresh_local_net_env_full() -> PeerNetEnvSnapshot {
+/// 执行一次完整的本机网络环境探测（网卡 IPv6/TUN + 本地代理端口 + 公网异源 STUN）并更新进程级缓存。
+pub async fn refresh_local_net_probe_full() -> LocalNetProbeSnapshot {
+    let started = Instant::now();
     let local_fut = tokio::task::spawn_blocking(detect_local_network_env);
     let stun_fut = probe_stun_topology();
     let (local_res, stun) = tokio::join!(local_fut, stun_fut);
+    let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
     let local = local_res.unwrap_or_else(|_| {
         let samples = collect_os_interface_samples();
         inspect_interface_samples(&samples)
     });
+    let reflexive_addr = stun
+        .external_addr
+        .or_else(|| stun.observations.first().map(|obs| obs.mapped_addr))
+        .map(|addr| addr.to_string());
+    let checked_at_label = Some(Local::now().format("%H:%M:%S").to_string());
     let fresh = PeerNetEnvSnapshot {
         nat_kind: stun.topology.into_domain(),
         has_global_ipv6: local.has_global_ipv6,
@@ -159,41 +197,91 @@ pub async fn refresh_local_net_env_full() -> PeerNetEnvSnapshot {
     {
         let mut guard = env_cache().write().unwrap_or_else(|p| p.into_inner());
         guard.snapshot = fresh.clone();
-        guard.updated_at = Some(Instant::now());
+        guard.nic_checked_at = Instant::now();
+        guard.stun_updated_at = Some(Instant::now());
+        guard.last_probe_ms = Some(elapsed_ms);
+        guard.reflexive_addr = reflexive_addr.clone();
+        guard.checked_at_label = checked_at_label.clone();
     }
-    fresh
+    LocalNetProbeSnapshot {
+        env: fresh,
+        probed: true,
+        probe_elapsed_ms: Some(elapsed_ms),
+        reflexive_addr,
+        checked_at_label,
+    }
 }
 
-/// 被控端收到 `ControlMessage::DiagProbeRequest` 时以零阻塞方式填充 `host_env` 并立即回发 `DiagProbeResponse`。
-pub fn reply_diag_probe_request(
+/// 执行完整本机网络环境探测并返回 `PeerNetEnvSnapshot`（兼容既有调用点）。
+pub async fn refresh_local_net_env_full() -> PeerNetEnvSnapshot {
+    refresh_local_net_probe_full().await.env
+}
+
+/// `DiagProbeRequest` 被控端回包参数包。
+pub(crate) struct DiagProbeReplyArgs<'a> {
+    pub probe_id: u64,
+    pub client_send_us: u64,
+    pub echo_bytes: u32,
+    pub hw_encode: bool,
+    pub capture_backend: &'a str,
+    pub missing_permissions: Vec<String>,
+}
+
+/// 被控端收到 `ControlMessage::DiagProbeRequest` 时零阻塞填充 `host_env` 并优先沿活跃 WebRTC P2P 通道回传。
+pub(crate) fn reply_diag_probe_request(
     peer: &Arc<IrohPeerTransport>,
-    probe_id: u64,
-    client_send_us: u64,
-    echo_bytes: u32,
-    hw_encode: bool,
-    capture_backend: &str,
-    missing_permissions: Vec<String>,
+    webrtc_slot: Option<&WebRtcSessionSlot>,
+    args: DiagProbeReplyArgs<'_>,
 ) {
+    if let Ok(current) = tokio::runtime::Handle::try_current() {
+        warm_local_net_env_async(&current);
+    }
     let mut host_env = read_local_net_env_fast(None);
-    host_env.hw_encode = hw_encode;
-    host_env.capture_backend = capture_backend.to_owned();
-    host_env.missing_permissions = missing_permissions;
-    let resp = build_diag_probe_response(probe_id, client_send_us, echo_bytes, host_env);
+    host_env.hw_encode = args.hw_encode;
+    host_env.capture_backend = args.capture_backend.to_owned();
+    host_env.missing_permissions = args.missing_permissions;
+    let resp = build_diag_probe_response(
+        args.probe_id,
+        args.client_send_us,
+        args.echo_bytes,
+        host_env,
+    );
+    if let Some(slot) = webrtc_slot
+        && slot.try_send_control_p2p(&resp)
+    {
+        return;
+    }
     if !peer.try_enqueue_control(resp.clone()) {
         let peer_async = Arc::clone(peer);
+        let slot_async = webrtc_slot.cloned();
         tokio::spawn(async move {
-            let _ = peer_async.send_control(&resp).await;
+            if let Some(slot) = slot_async {
+                let _ = slot.send_control_prefer_p2p(&peer_async, &resp).await;
+            } else {
+                let _ = peer_async.send_control(&resp).await;
+            }
         });
     }
 }
 
-/// 从被控端系统剪贴板增量提取可供主控端按需拉取的普通文件列表（上限 64 个，忽略目录与隐私豁免项）。
+/// 从被控端系统剪贴板增量提取可供主控端按需拉取的普通文件列表（上限 64 个，经 `HostFileAccessGuard` 登记白名单并剔除敏感路径）。
 pub fn collect_offered_clipboard_files(
     clipboard: &nndesk_infrastructure::SystemClipboardPort,
+    file_guard: Option<&HostFileAccessGuard>,
 ) -> Option<Vec<nndesk_protocol::OfferedRemoteFile>> {
-    let paths = clipboard.poll_changed_files().ok().flatten()?;
+    let raw_paths: Vec<PathBuf> = clipboard
+        .poll_changed_files()
+        .ok()
+        .flatten()?
+        .into_iter()
+        .take(64)
+        .collect();
+    let allowed_paths = match file_guard {
+        Some(guard) => guard.replace_clipboard_offered_files(&raw_paths),
+        None => raw_paths,
+    };
     let mut offered = Vec::new();
-    for path in paths.into_iter().take(64) {
+    for path in allowed_paths {
         let Some(name) = path
             .file_name()
             .and_then(|n| n.to_str())

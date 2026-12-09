@@ -326,6 +326,7 @@ impl DesktopRuntime {
             force_relay_flag,
         )?;
         session.set_iroh_transport_slot(captured_peer);
+        session.set_system_clipboard(Some(Arc::clone(&self.clipboard)));
         session.set_preferred_display_id(req.preferred_display_id);
         session.set_fallback_auth_method(fallback_auth_method);
         session.set_launch_app_on_connect(launch_app);

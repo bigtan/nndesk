@@ -51,9 +51,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
-    host_bulk::DropTargetDirResolver, host_ext_handlers::WebRtcSessionSlot,
-    host_net_diag::reply_diag_probe_request, host_pumps::subordinate::SubordinateDisplayMap,
-    host_service::HostRuntimeDeps, shared_peer::now_unix_us, viewer_pumps::LatestClipboardWriter,
+    host_bulk::DropTargetDirResolver,
+    host_ext_handlers::WebRtcSessionSlot,
+    host_net_diag::{DiagProbeReplyArgs, reply_diag_probe_request},
+    host_pumps::subordinate::SubordinateDisplayMap,
+    host_service::HostRuntimeDeps,
+    shared_peer::now_unix_us,
+    viewer_pumps::LatestClipboardWriter,
 };
 
 /// Plane 0 控制流接收泵构造参数。
@@ -63,6 +67,8 @@ pub(crate) struct ControlRxArgs {
     pub webrtc_slot: WebRtcSessionSlot,
     pub webrtc_ctrl_rx: mpsc::Receiver<ControlMessage>,
     pub drop_target_resolver: Option<DropTargetDirResolver>,
+    pub file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
+    pub ext_replied: AtomicBool,
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub clipboard: Option<Arc<dyn ClipboardPort>>,
     pub system_control: Arc<dyn HostPowerControlPort>,
@@ -104,6 +110,8 @@ pub(crate) struct ControlRxContext {
     pub peer_ctrl: Arc<IrohPeerTransport>,
     pub webrtc_slot: WebRtcSessionSlot,
     pub drop_target_resolver: Option<DropTargetDirResolver>,
+    pub file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
+    pub ext_replied: AtomicBool,
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub clipboard: Option<Arc<dyn ClipboardPort>>,
     pub system_control: Arc<dyn HostPowerControlPort>,
@@ -156,6 +164,8 @@ impl From<ControlRxArgs> for ControlRxContext {
             peer_ctrl: args.peer_ctrl,
             webrtc_slot: args.webrtc_slot,
             drop_target_resolver: args.drop_target_resolver,
+            file_guard: args.file_guard,
+            ext_replied: args.ext_replied,
             orchestrator: args.orchestrator,
             clipboard: args.clipboard,
             system_control: args.system_control,
@@ -225,11 +235,14 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             };
 
             if let ControlMessage::Ping { seq, client_ts_us } = msg {
-                let _ = ctx.peer_ctrl.try_enqueue_control(ControlMessage::Pong {
-                    seq,
-                    client_ts_us,
-                    host_rx_us: now_unix_us(),
-                });
+                let _ = ctx.webrtc_slot.try_enqueue_or_p2p(
+                    &ctx.peer_ctrl,
+                    ControlMessage::Pong {
+                        seq,
+                        client_ts_us,
+                        host_rx_us: now_unix_us(),
+                    },
+                );
                 continue;
             }
             if let ControlMessage::DiagProbeRequest {
@@ -241,12 +254,15 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             {
                 reply_diag_probe_request(
                     &ctx.peer_ctrl,
-                    probe_id,
-                    client_send_us,
-                    echo_bytes,
-                    ctx.active_hw_encode.load(Ordering::Relaxed),
-                    ctx.capture_backend,
-                    ctx.system_control.capabilities().missing_permissions,
+                    Some(&ctx.webrtc_slot),
+                    DiagProbeReplyArgs {
+                        probe_id,
+                        client_send_us,
+                        echo_bytes,
+                        hw_encode: ctx.active_hw_encode.load(Ordering::Relaxed),
+                        capture_backend: ctx.capture_backend,
+                        missing_permissions: ctx.system_control.capabilities().missing_permissions,
+                    },
                 );
                 continue;
             }
@@ -276,6 +292,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                     {
                         enqueue_system_control_ack(
                             &ctx.peer_ctrl,
+                            &ctx.webrtc_slot,
                             SystemControlKind::InputElevationRequired,
                             true,
                             None,
@@ -296,12 +313,14 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                     {
                         enqueue_system_control_ack(
                             &ctx.peer_ctrl,
+                            &ctx.webrtc_slot,
                             SystemControlKind::InputElevationRequired,
                             false,
                             Some(err.to_string()),
                         );
                     } else if matches!(msg, ControlMessage::MobileViewportFitRequest { .. }) {
-                        let _ = ctx.peer_ctrl.try_enqueue_control(
+                        let _ = ctx.webrtc_slot.try_enqueue_or_p2p(
+                            &ctx.peer_ctrl,
                             ControlMessage::MobileViewportFitAck {
                                 active: false,
                                 user_overridden: false,
@@ -311,6 +330,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                     } else if let Some(action) = system_control_kind_for(&msg) {
                         enqueue_system_control_ack(
                             &ctx.peer_ctrl,
+                            &ctx.webrtc_slot,
                             action,
                             false,
                             Some(err.to_string()),
@@ -352,6 +372,6 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 ShutdownDeadline::from_timeout(Duration::from_secs(2)),
             )
             .await;
-        restore_power_guard_bounded(ctx.power_guard.clone()).await;
+        restore_power_guard_bounded(ctx.power_guard.clone(), handled_closing).await;
     })
 }

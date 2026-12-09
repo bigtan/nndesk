@@ -14,6 +14,10 @@
 #[path = "viewer_virtual_files_sta.rs"]
 mod sta_worker;
 
+pub use sta_worker::{
+    build_virtual_descriptors, clear_offered_remote_files, mount_offered_remote_files,
+};
+
 use std::{
     sync::{
         Arc, Mutex,
@@ -29,8 +33,7 @@ use nndesk_application::{
 };
 use nndesk_domain::TransferId;
 use nndesk_infrastructure::platform::virtual_file_source::{
-    DEFAULT_VIRTUAL_FILE_CHUNK_BYTES, VirtualFileChunkSource, VirtualFileDescriptor,
-    VirtualFileError,
+    DEFAULT_VIRTUAL_FILE_CHUNK_BYTES, VirtualFileChunkSource, VirtualFileError,
 };
 use nndesk_protocol::{BulkFrame, FileTransferFrame, OfferedRemoteFile};
 
@@ -44,6 +47,9 @@ pub type TransportProviderFn = Arc<dyn Fn() -> Option<Arc<dyn PeerTransport>> + 
 struct ActiveFilePullCursor {
     stream: Box<dyn BulkStream>,
     transfer_id: TransferId,
+    declared_total_bytes: u64,
+    received_end_offset: u64,
+    inline_hasher: Option<blake3::Hasher>,
     next_offset: u64,
     pending_buf: Vec<u8>,
     pending_pos: usize,
@@ -141,7 +147,7 @@ async fn open_pull_cursor_at(
             reason: err.to_string(),
         })?;
 
-    let offer_id =
+    let (offer_id, declared_total_bytes) =
         match stream
             .recv_frame()
             .await
@@ -149,9 +155,11 @@ async fn open_pull_cursor_at(
                 file_index,
                 reason: err.to_string(),
             })? {
-            Some(BulkFrame::FileTransfer(FileTransferFrame::Offer { transfer_id, .. })) => {
-                transfer_id
-            }
+            Some(BulkFrame::FileTransfer(FileTransferFrame::Offer {
+                transfer_id,
+                total_bytes,
+                ..
+            })) => (transfer_id, total_bytes),
             Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { reason, .. })) => {
                 return Err(VirtualFileError::RemoteIo { file_index, reason });
             }
@@ -177,11 +185,95 @@ async fn open_pull_cursor_at(
     Ok(ActiveFilePullCursor {
         stream,
         transfer_id: offer_id,
+        declared_total_bytes,
+        received_end_offset: offset,
+        inline_hasher: (offset == 0).then(blake3::Hasher::new),
         next_offset: offset,
         pending_buf: Vec::new(),
         pending_pos: 0,
         eof_reached: false,
     })
+}
+
+async fn verify_complete_frame(
+    cursor: &mut ActiveFilePullCursor,
+    file_index: usize,
+    transfer_id: TransferId,
+    blake3_hash: [u8; 32],
+) -> Result<(), VirtualFileError> {
+    if cursor.received_end_offset != cursor.declared_total_bytes {
+        let _ = cursor.stream.close().await;
+        return Err(VirtualFileError::RemoteIo {
+            file_index,
+            reason: format!(
+                "远端文件字节数不完整（期望 {}，实际 {}）",
+                cursor.declared_total_bytes, cursor.received_end_offset
+            ),
+        });
+    }
+    if let Some(ref hasher) = cursor.inline_hasher {
+        let actual_hash = *hasher.finalize().as_bytes();
+        if actual_hash != blake3_hash {
+            let reason = "远端虚拟文件 BLAKE3 完整性校验不匹配，已拒绝落盘".to_owned();
+            let _ = cursor
+                .stream
+                .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Reject {
+                    transfer_id,
+                    reason: reason.clone(),
+                }))
+                .await;
+            let _ = cursor.stream.close().await;
+            return Err(VirtualFileError::RemoteIo { file_index, reason });
+        }
+    }
+    cursor.eof_reached = true;
+    let _ = cursor
+        .stream
+        .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Ack {
+            transfer_id,
+            next_offset: cursor.received_end_offset,
+        }))
+        .await;
+    let _ = cursor.stream.close().await;
+    Ok(())
+}
+
+async fn consume_expected_complete(
+    cursor: &mut ActiveFilePullCursor,
+    file_index: usize,
+) -> Result<(), VirtualFileError> {
+    match cursor
+        .stream
+        .recv_frame()
+        .await
+        .map_err(|err| VirtualFileError::Disconnected {
+            file_index,
+            reason: err.to_string(),
+        })? {
+        Some(BulkFrame::FileTransfer(FileTransferFrame::Complete {
+            transfer_id,
+            blake3_hash,
+        })) if transfer_id == cursor.transfer_id => {
+            verify_complete_frame(cursor, file_index, transfer_id, blake3_hash).await
+        }
+        Some(BulkFrame::FileTransfer(
+            FileTransferFrame::Reject { reason, .. } | FileTransferFrame::Cancel { reason, .. },
+        )) => {
+            let _ = cursor.stream.close().await;
+            Err(VirtualFileError::RemoteIo { file_index, reason })
+        }
+        None => Err(VirtualFileError::Disconnected {
+            file_index,
+            reason: "远端在尾包校验前断开了文件传输子流".to_owned(),
+        }),
+        other => {
+            let _ = cursor.stream.close().await;
+            Err(VirtualFileError::RemoteIo {
+                file_index,
+                reason: format!("下载尾包期望 Complete，收到 {other:?}"),
+            })
+        }
+    }
 }
 
 async fn pull_from_cursor(
@@ -214,20 +306,32 @@ async fn pull_from_cursor(
                         ),
                     });
                 }
+                let end = offset.checked_add(data.len() as u64).ok_or_else(|| {
+                    VirtualFileError::RemoteIo {
+                        file_index,
+                        reason: "下载分块字节偏移溢出".to_owned(),
+                    }
+                })?;
+                if end > cursor.declared_total_bytes {
+                    return Err(VirtualFileError::RemoteIo {
+                        file_index,
+                        reason: format!(
+                            "下载分块超出声明总长度（声明 {}，收到 {}）",
+                            cursor.declared_total_bytes, end
+                        ),
+                    });
+                }
+                if let Some(ref mut hasher) = cursor.inline_hasher {
+                    hasher.update(&data);
+                }
+                cursor.received_end_offset = end;
                 cursor.pending_buf = data;
             }
-            Some(BulkFrame::FileTransfer(FileTransferFrame::Complete { transfer_id, .. }))
-                if transfer_id == cursor.transfer_id =>
-            {
-                cursor.eof_reached = true;
-                let _ = cursor
-                    .stream
-                    .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Ack {
-                        transfer_id,
-                        next_offset: cursor.next_offset,
-                    }))
-                    .await;
-                let _ = cursor.stream.close().await;
+            Some(BulkFrame::FileTransfer(FileTransferFrame::Complete {
+                transfer_id,
+                blake3_hash,
+            })) if transfer_id == cursor.transfer_id => {
+                verify_complete_frame(&mut cursor, file_index, transfer_id, blake3_hash).await?;
             }
             Some(BulkFrame::FileTransfer(
                 FileTransferFrame::Reject { reason, .. } | FileTransferFrame::Cancel { reason, .. },
@@ -258,6 +362,12 @@ async fn pull_from_cursor(
     let out = cursor.pending_buf[cursor.pending_pos..cursor.pending_pos + take].to_vec();
     cursor.pending_pos += take;
     cursor.next_offset = cursor.next_offset.saturating_add(take as u64);
+
+    // 交付最后一块字节前必须消费并校验尾包 Complete.blake3_hash，杜绝 Explorer 读满即停跳过校验或泄漏子流。
+    if cursor.next_offset >= cursor.declared_total_bytes && !cursor.eof_reached {
+        consume_expected_complete(&mut cursor, file_index).await?;
+    }
+
     let keep = if cursor.eof_reached && cursor.pending_pos >= cursor.pending_buf.len() {
         None
     } else {
@@ -351,43 +461,4 @@ impl VirtualFileChunkSource for Plane3VirtualFileChunkSource {
             });
         }
     }
-}
-
-/// 净化并对齐远端供给文件元数据：剔除非法文件名条目，保持 `VirtualFileDescriptor` 与 `OfferedRemoteFile` 索引严格 1:1。
-pub fn build_virtual_descriptors(
-    files: Vec<OfferedRemoteFile>,
-) -> (Vec<VirtualFileDescriptor>, Vec<OfferedRemoteFile>) {
-    let mut descriptors = Vec::with_capacity(files.len());
-    let mut valid_offers = Vec::with_capacity(files.len());
-    for item in files {
-        if let Ok(desc) = VirtualFileDescriptor::new(&item.file_name, item.size_bytes) {
-            descriptors.push(desc);
-            valid_offers.push(item);
-        }
-    }
-    (descriptors, valid_offers)
-}
-
-/// 收到被控端 `RemoteFilesOffered` 后登记会话缓存，并异步提交至 STA 剪贴板工作线程以支持本地 Explorer 直接 `Ctrl+V`。
-pub fn mount_offered_remote_files(
-    session: &Arc<LiveViewerSession>,
-    offer_id: u64,
-    files: Vec<OfferedRemoteFile>,
-) {
-    let (descriptors, valid_offers) = build_virtual_descriptors(files);
-    if descriptors.is_empty() {
-        *session
-            .offered_remote_files
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
-        return;
-    }
-    *session
-        .offered_remote_files
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some((offer_id, valid_offers.clone()));
-    let source: Arc<dyn VirtualFileChunkSource> = Arc::new(
-        Plane3VirtualFileChunkSource::for_session(session, valid_offers),
-    );
-    sta_worker::submit_virtual_clipboard_files(descriptors, source);
 }

@@ -2,7 +2,9 @@
 //!
 //! 设计约束：
 //! - 100% 语义令牌（`ThemeTokens`），零硬编码色值；
-//! - `[无感诊断]`、`[复制代理规则]`、`[复制 AI 排障提示词]` 全部使用 `.outline().xsmall()`，加载期间零布局抖动。
+//! - 五态圆点配色（`Neutral` 中性灰 / `Probing` 主强调色 / `Good` / `Warning` / `Critical`）；
+//! - 诊断结论标题取消单行硬截断，允许在 `284px` 紧凑浮层内自然折行（最多 2 行）完整呈现；
+//! - 单机模式（`remote_env_line == None`）自动隐藏「对端：」行，复制按钮支持 1.5s `"已复制 ✓"` 瞬时态。
 //!
 //! @author kongweiguang
 
@@ -16,15 +18,26 @@ use gpui_kit::{
 };
 use nndesk_application::DiagHealthLevel;
 
-use super::LinkDiagPanelModel;
+use super::{DiagVisualTone, LinkDiagPanelModel};
 use crate::theme::ThemeTokens;
 
-/// 将诊断健康等级映射为 `ThemeTokens` 语义色（零硬编码色值）。
+/// 将三态诊断健康等级映射为 `ThemeTokens` 语义色（保留向后兼容）。
 pub const fn diag_level_color(level: DiagHealthLevel, theme: ThemeTokens) -> Hsla {
     match level {
         DiagHealthLevel::Good => theme.success,
         DiagHealthLevel::Warning => theme.warning,
         DiagHealthLevel::Critical => theme.danger,
+    }
+}
+
+/// 将五态诊断视觉语气映射为 `ThemeTokens` 语义色（`Neutral` 灰点绝不误报绿/红）。
+pub const fn diag_tone_color(tone: DiagVisualTone, theme: ThemeTokens) -> Hsla {
+    match tone {
+        DiagVisualTone::Neutral => theme.subtle,
+        DiagVisualTone::Probing => theme.accent,
+        DiagVisualTone::Good => theme.success,
+        DiagVisualTone::Warning => theme.warning,
+        DiagVisualTone::Critical => theme.danger,
     }
 }
 
@@ -67,7 +80,12 @@ where
         on_copy_rules,
         on_copy_ai_prompt,
     } = spec;
-    let level_color = diag_level_color(model.level, theme);
+    let tone_color = diag_tone_color(model.tone, theme);
+    let badge_text_color = match model.tone {
+        DiagVisualTone::Neutral => theme.subtle,
+        DiagVisualTone::Probing => theme.accent,
+        _ => theme.muted,
+    };
     let toggle_id = SharedString::from(format!("{id_prefix}-diag-toggle"));
     let probe_id = SharedString::from(format!("{id_prefix}-diag-probe"));
     let rules_id = SharedString::from(format!("{id_prefix}-diag-rules"));
@@ -119,11 +137,11 @@ where
                 .flex()
                 .items_center()
                 .gap(px(5.0))
-                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(level_color))
+                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(tone_color))
                 .child(
                     div()
                         .text_size(theme.text_xs)
-                        .text_color(theme.muted)
+                        .text_color(badge_text_color)
                         .child(model.collapsed_badge),
                 ),
         );
@@ -146,21 +164,23 @@ where
         .child(
             div()
                 .flex()
-                .items_center()
+                .items_start()
                 .gap(px(6.0))
                 .min_w_0()
                 .child(
                     div()
+                        .mt(px(5.0))
                         .w(px(7.0))
                         .h(px(7.0))
                         .flex_shrink_0()
                         .rounded(px(3.5))
-                        .bg(level_color),
+                        .bg(tone_color),
                 )
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .line_height(px(17.0))
                         .text_size(theme.text_xs)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
@@ -175,11 +195,13 @@ where
                 .child(model.detail),
         )
         .child(diag_env_row("本机：", model.local_env_line, theme))
-        .child(diag_env_row("对端：", model.remote_env_line, theme))
+        .when_some(model.remote_env_line, |b, remote_line| {
+            b.child(diag_env_row("对端：", remote_line, theme))
+        })
         .child(
             div()
                 .min_w_0()
-                .truncate()
+                .line_height(px(16.0))
                 .font_family(ThemeTokens::mono_font_family())
                 .text_size(theme.text_xs)
                 .text_color(theme.subtle)
@@ -204,14 +226,14 @@ where
                     Button::new(rules_id)
                         .outline()
                         .xsmall()
-                        .label("复制代理规则")
+                        .label(model.rules_button_label)
                         .on_click(on_copy_rules),
                 )
                 .child(
                     Button::new(ai_id)
                         .outline()
                         .xsmall()
-                        .label("复制 AI 排障提示词")
+                        .label(model.ai_button_label)
                         .on_click(on_copy_ai_prompt),
                 ),
         );
@@ -224,7 +246,7 @@ where
         .into_any_element()
 }
 
-/// 渲染诊断面板内固定高度的单端网络环境行（`本机：` / `对端：`）。
+/// 渲染诊断面板内单端网络环境行（`本机：` / `对端：`）。
 fn diag_env_row(label: &'static str, value: String, theme: ThemeTokens) -> AnyElement {
     div()
         .flex()

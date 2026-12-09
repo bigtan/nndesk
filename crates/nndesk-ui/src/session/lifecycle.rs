@@ -224,8 +224,8 @@ impl RemoteSessionView {
             self.uac_warning_dismissed = false;
             self.uipi_elevation.reset();
             self.link_diag.reset_report();
-            self.left_drag_origin = None;
-            self.edge_drag_out_triggered = false;
+            self.dismissed_file_offer_id = None;
+            self.saving_offered_files = false;
             self.last_negotiation_reasons.clear();
             self.close_topbar_popovers();
             ui_changed = true;

@@ -186,7 +186,7 @@ pub fn render(
                         .h_full()
                         .flex()
                         .items_center()
-                        .child(render_display_tabs_cluster(view, theme, cx))
+                        .child(render_display_tabs_cluster(view, compact_bar, theme, cx))
                         .child(
                             div()
                                 .id("session-topbar-drag-space")

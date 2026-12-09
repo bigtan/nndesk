@@ -15,6 +15,7 @@ use std::{
 
 use nndesk_application::{AppError, ports::transport::BulkStream};
 use nndesk_domain::TransferId;
+use nndesk_infrastructure::{FileAccessOperation, HostFileAccessGuard};
 use nndesk_protocol::{BulkFrame, FileTransferFrame};
 use tokio::{
     fs::{File, OpenOptions},
@@ -22,7 +23,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use download::send_file_for_download_request;
+pub(crate) use download::send_file_for_download_request_with_guard;
 
 use crate::{
     bulk_handler::{STREAMING_FILE_CHUNK_BYTES, sanitize_safe_file_name},
@@ -114,10 +115,20 @@ pub fn resolve_upload_target_path(
     Ok((download_dir.to_path_buf(), download_dir.join(safe_name)))
 }
 
-/// 分流单条 `BulkChannelKind::FileTransfer` 子流：首帧为 `Offer` 时走流式接收，首帧为 `DownloadRequest` 时走流式发送。
+/// 分流单条 `BulkChannelKind::FileTransfer` 子流（无显式文件守卫兼容入口）。
 pub(crate) async fn dispatch_file_transfer_stream(
     stream: &dyn BulkStream,
     download_dir: &Path,
+    cancel: CancellationToken,
+) -> Result<PathBuf, AppError> {
+    dispatch_file_transfer_stream_with_guard(stream, download_dir, None, cancel).await
+}
+
+/// 分流单条 `BulkChannelKind::FileTransfer` 子流：强制经 `HostFileAccessGuard` 校验上传/下载路径边界。
+pub(crate) async fn dispatch_file_transfer_stream_with_guard(
+    stream: &dyn BulkStream,
+    download_dir: &Path,
+    file_guard: Option<&HostFileAccessGuard>,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
     let first_frame = tokio::select! {
@@ -137,6 +148,7 @@ pub(crate) async fn dispatch_file_transfer_stream(
             receive_file_from_offer(
                 stream,
                 download_dir,
+                file_guard,
                 IncomingFileOffer {
                     transfer_id,
                     file_name,
@@ -153,8 +165,15 @@ pub(crate) async fn dispatch_file_transfer_stream(
             remote_path,
             resume_offset,
         })) => {
-            send_file_for_download_request(stream, transfer_id, remote_path, resume_offset, cancel)
-                .await
+            send_file_for_download_request_with_guard(
+                stream,
+                transfer_id,
+                remote_path,
+                resume_offset,
+                file_guard,
+                cancel,
+            )
+            .await
         }
         other => Err(AppError::Transport(format!(
             "期望 FileTransferFrame::Offer 或 DownloadRequest，收到 {other:?}"
@@ -162,10 +181,11 @@ pub(crate) async fn dispatch_file_transfer_stream(
     }
 }
 
-/// 64 KiB 分块流式接收上传文件：尊重 `Offer.remote_path`、支持 `.{transfer_id}.nndesk.part` 断点续传与增量 BLAKE3 终验。
+/// 64 KiB 分块流式接收上传文件：尊重 `Offer.remote_path`、经 `HostFileAccessGuard` 校验边界、支持断点续传与增量 BLAKE3 终验。
 pub(crate) async fn receive_file_from_offer(
     stream: &dyn BulkStream,
     download_dir: &Path,
+    file_guard: Option<&HostFileAccessGuard>,
     offer: IncomingFileOffer,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
@@ -188,6 +208,13 @@ pub(crate) async fn receive_file_from_offer(
                 return Err(err);
             }
         };
+    if let Some(guard) = file_guard
+        && let Err(err) = guard.authorize(&dest_path, FileAccessOperation::WriteUpload)
+    {
+        let app_err = AppError::from(err);
+        send_file_reject(stream, transfer_id, app_err.to_string()).await;
+        return Err(app_err);
+    }
     if let Err(err) = tokio::fs::create_dir_all(&dest_dir).await {
         let reason = format!("创建目标接收目录失败：{err}");
         send_file_reject(stream, transfer_id, reason.clone()).await;

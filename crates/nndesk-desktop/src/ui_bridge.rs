@@ -35,10 +35,10 @@ use nndesk_domain::{
     SessionId, TransferId,
 };
 use nndesk_ui::{
-    AccountSessionSnapshot, FsDirectoryListing, HostServiceStatusSnapshot,
-    IncomingControllerSession, LocalNodeStatus, PeripheralDriverSnapshot, PortForwardRuleView,
-    ServerProbeResult, SessionLaunchRequest, TransferProgressItem, UiAppBridge, UiExtraPreferences,
-    UpdateStatusSnapshot,
+    AccountSessionSnapshot, ConsoleLinkDiagOutcome, FsDirectoryListing, HostServiceStatusSnapshot,
+    IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus, PeripheralDriverSnapshot,
+    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, TransferProgressItem,
+    UiAppBridge, UiExtraPreferences, UpdateStatusSnapshot,
 };
 pub(crate) use service::{await_off_gui, is_isolated_runtime, schedule_self_relaunch_and_quit};
 pub use service::{map_host_service_state_to_snapshot, probe_host_service_snapshot};
@@ -417,80 +417,67 @@ impl UiAppBridge for DesktopUiBridge {
     fn pause_all_transfers(&self) -> Result<(), String> {
         self.runtime.transfer_manager.pause_all()
     }
-
     fn resume_all_transfers(&self) -> Result<(), String> {
         self.runtime.transfer_manager.resume_all()
     }
-
     fn cancel_all_transfers(&self) -> Result<(), String> {
         self.runtime.transfer_manager.cancel_all()
     }
-
     fn clear_finished_transfers(&self) -> Result<(), String> {
         self.runtime.transfer_manager.clear_finished()
     }
-
     fn update_status(&self) -> UpdateStatusSnapshot {
         self.runtime.update_manager.status_snapshot()
     }
-
     fn check_for_updates(&self) -> Result<(), String> {
         self.runtime.update_manager.check_for_updates()
     }
-
     fn download_update(&self) -> Result<(), String> {
         self.runtime.update_manager.download_update()
     }
-
     fn cancel_update_download(&self) -> Result<(), String> {
         self.runtime.update_manager.cancel_download()
     }
-
     fn install_update_and_restart(&self) -> Result<(), String> {
         self.runtime.update_manager.install_and_restart()
     }
-
     fn open_releases_page(&self) -> Result<(), String> {
         self.runtime.update_manager.open_releases_page()
     }
-
     fn peripheral_driver_snapshot(&self) -> PeripheralDriverSnapshot {
         self.peripheral_driver_snapshot_impl()
     }
-
     fn refresh_peripheral_drivers(&self) -> Result<PeripheralDriverSnapshot, String> {
         self.refresh_peripheral_drivers_impl()
     }
-
     fn install_virtual_display_driver(&self) -> Result<String, String> {
         self.install_virtual_display_driver_impl()
     }
-
     fn enable_steam_virtual_audio(&self) -> Result<String, String> {
         self.enable_steam_virtual_audio_impl()
     }
-
     fn open_external_driver_url(&self, url: &str) -> Result<(), String> {
         self.open_external_driver_url_impl(url)
     }
-
     fn host_service_status(&self) -> HostServiceStatusSnapshot {
         self.host_service_status_impl()
     }
-
     fn enable_host_service(&self) -> Result<String, String> {
         self.enable_host_service_impl()
     }
-
     fn disable_host_service(&self) -> Result<String, String> {
         self.disable_host_service_impl()
     }
-
     fn local_net_env_snapshot(&self) -> PeerNetEnvSnapshot {
         self.local_net_env_snapshot_impl()
     }
-
+    fn local_net_probe_snapshot(&self) -> LocalNetProbeSnapshot {
+        self.local_net_probe_snapshot_impl()
+    }
     fn run_link_diagnostics(&self) -> Result<(LinkDiagReport, bool), String> {
         self.run_link_diagnostics_impl()
+    }
+    fn run_console_link_diagnostics(&self) -> Result<ConsoleLinkDiagOutcome, String> {
+        self.run_console_link_diagnostics_impl()
     }
 }

@@ -15,6 +15,7 @@ use std::{
 
 use nndesk_application::{AppError, ports::transport::BulkStream};
 use nndesk_domain::TransferId;
+use nndesk_infrastructure::{FileAccessOperation, HostFileAccessGuard};
 use nndesk_protocol::{BulkFrame, FileTransferFrame};
 use tokio::{
     fs::{File, OpenOptions},
@@ -22,7 +23,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub use download::send_file_for_download_request;
+pub(crate) use download::send_file_reject;
+pub use download::{send_file_for_download_request, send_file_for_download_request_with_guard};
 
 use crate::host_bulk::{
     DropTargetDirResolver, STREAMING_FILE_CHUNK_BYTES, sanitize_safe_file_name,
@@ -103,13 +105,12 @@ pub fn resolve_upload_target_path(
     let candidate = Path::new(trimmed);
     if candidate
         .components()
-        .any(|comp| matches!(comp, Component::ParentDir))
+        .any(|c| matches!(c, Component::ParentDir))
     {
         return Err(AppError::PermissionDenied(format!(
             "上传目标路径包含非法相对回溯组件：{trimmed}"
         )));
     }
-
     if candidate.is_dir() {
         let dest_dir = candidate.to_path_buf();
         let dest_path = dest_dir.join(safe_name);
@@ -120,7 +121,6 @@ pub fn resolve_upload_target_path(
         }
         return Ok((dest_dir, dest_path));
     }
-
     if candidate.is_absolute()
         && let Some(parent) = candidate.parent()
         && parent.is_dir()
@@ -139,17 +139,35 @@ pub fn resolve_upload_target_path(
         }
         return Ok((dest_dir, dest_path));
     }
-
     Ok((download_dir.to_path_buf(), download_dir.join(safe_name)))
 }
 
-/// 分流处理单条 `BulkChannelKind::FileTransfer` 流：根据首帧区分上传（`Offer`）或下载（`DownloadRequest`）。
+/// 分流处理单条 `BulkChannelKind::FileTransfer` 流（无显式文件守卫兼容入口）。
 pub(crate) async fn dispatch_file_transfer_stream(
     stream: &dyn BulkStream,
     download_dir: &Path,
     drop_target_resolver: Option<DropTargetDirResolver>,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
+    dispatch_file_transfer_stream_with_guard(
+        stream,
+        download_dir,
+        drop_target_resolver,
+        None,
+        cancel,
+    )
+    .await
+}
+
+/// 分流处理单条 `BulkChannelKind::FileTransfer` 流：强制通过 `HostFileAccessGuard` 校验上传/下载路径边界。
+pub(crate) async fn dispatch_file_transfer_stream_with_guard(
+    stream: &dyn BulkStream,
+    download_dir: &Path,
+    drop_target_resolver: Option<DropTargetDirResolver>,
+    file_guard: Option<&HostFileAccessGuard>,
+    cancel: CancellationToken,
+) -> Result<PathBuf, AppError> {
+    let _ = dispatch_file_transfer_stream;
     let first_frame = tokio::select! {
         _ = cancel.cancelled() => return Err(AppError::Cancelled("会话已取消".to_owned())),
         res = stream.recv_frame() => res?,
@@ -164,17 +182,19 @@ pub(crate) async fn dispatch_file_transfer_stream(
             blake3_hash,
             ..
         })) => {
+            let offer = IncomingFileOffer {
+                transfer_id,
+                file_name,
+                remote_path,
+                total_bytes,
+                blake3_hash,
+            };
             receive_file_from_offer(
                 stream,
                 download_dir,
                 drop_target_resolver,
-                IncomingFileOffer {
-                    transfer_id,
-                    file_name,
-                    remote_path,
-                    total_bytes,
-                    blake3_hash,
-                },
+                file_guard,
+                offer,
                 cancel,
             )
             .await
@@ -184,8 +204,15 @@ pub(crate) async fn dispatch_file_transfer_stream(
             remote_path,
             resume_offset,
         })) => {
-            send_file_for_download_request(stream, transfer_id, remote_path, resume_offset, cancel)
-                .await
+            send_file_for_download_request_with_guard(
+                stream,
+                transfer_id,
+                remote_path,
+                resume_offset,
+                file_guard,
+                cancel,
+            )
+            .await
         }
         other => Err(AppError::Transport(format!(
             "期望 FileTransferFrame::Offer 或 DownloadRequest，收到 {other:?}"
@@ -193,12 +220,12 @@ pub(crate) async fn dispatch_file_transfer_stream(
     }
 }
 
-/// 64 KiB 分块流式接收上传文件：尊重 `Offer.remote_path`（含 `/@drop/...` 窗口落点探测）、
-/// 支持 `.{transfer_id}.nndesk.part` 断点续传与增量 BLAKE3 校验。
+/// 64 KiB 分块流式接收上传文件：经 `HostFileAccessGuard` 校验落盘路径不触碰密钥库/系统目录且无符号链接越界。
 pub(crate) async fn receive_file_from_offer(
     stream: &dyn BulkStream,
     download_dir: &Path,
     drop_target_resolver: Option<DropTargetDirResolver>,
+    file_guard: Option<&HostFileAccessGuard>,
     offer: IncomingFileOffer,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
@@ -213,16 +240,17 @@ pub(crate) async fn receive_file_from_offer(
             return Err(err);
         }
     };
-    let effective_download_dir = if let (Some((display_id, x_norm, y_norm)), Some(resolver)) = (
+    let effective_download_dir = match (
         parse_drop_target_remote_path(&offer.remote_path),
         drop_target_resolver,
     ) {
-        let fallback = download_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || resolver(display_id, x_norm, y_norm, &fallback))
-            .await
-            .unwrap_or_else(|_| download_dir.to_path_buf())
-    } else {
-        download_dir.to_path_buf()
+        (Some((display_id, x_norm, y_norm)), Some(resolver)) => {
+            let fallback = download_dir.to_path_buf();
+            tokio::task::spawn_blocking(move || resolver(display_id, x_norm, y_norm, &fallback))
+                .await
+                .unwrap_or_else(|_| download_dir.to_path_buf())
+        }
+        _ => download_dir.to_path_buf(),
     };
     let (dest_dir, dest_path) =
         match resolve_upload_target_path(&offer.remote_path, &safe_name, &effective_download_dir) {
@@ -232,6 +260,13 @@ pub(crate) async fn receive_file_from_offer(
                 return Err(err);
             }
         };
+    if let Some(guard) = file_guard
+        && let Err(err) = guard.authorize(&dest_path, FileAccessOperation::WriteUpload)
+    {
+        let app_err = AppError::from(err);
+        send_file_reject(stream, transfer_id, app_err.to_string()).await;
+        return Err(app_err);
+    }
     if let Err(err) = tokio::fs::create_dir_all(&dest_dir).await {
         let reason = format!("创建目标接收目录失败：{err}");
         send_file_reject(stream, transfer_id, reason.clone()).await;
@@ -447,18 +482,4 @@ async fn prepare_part_file_for_resume(
         .await
         .map_err(|err| AppError::Storage(format!("创建流式接收临时文件失败：{err}")))?;
     Ok((file, 0, hasher))
-}
-
-/// 尽力向对端回发 `FileTransferFrame::Reject`，避免对端长时间等待。
-pub(crate) async fn send_file_reject(
-    stream: &dyn BulkStream,
-    transfer_id: TransferId,
-    reason: String,
-) {
-    let _ = stream
-        .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Reject {
-            transfer_id,
-            reason,
-        }))
-        .await;
 }

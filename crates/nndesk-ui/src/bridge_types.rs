@@ -5,7 +5,7 @@
 //!
 //! @author kongweiguang
 
-use nndesk_application::{RemoteFsEntry, SystemControlKind};
+use nndesk_application::{LinkDiagReport, PeerNetEnvSnapshot, RemoteFsEntry, SystemControlKind};
 use nndesk_domain::{
     AccessMode, DeviceId, DeviceOs, EndpointIdentity, PortMappingRule, SessionId, StreamProfile,
     TransferTask, TransportPathKind,
@@ -274,6 +274,43 @@ pub struct HostServiceStatusSnapshot {
     pub running: bool,
     /// 当前桌面实例是否已成功进入后台系统服务委派模式。
     pub delegated_active: bool,
+}
+
+/// 主控台「设置 → 网络」单机网络预检快照（严格区分静态未测态与已完成公网 STUN 实测态）。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LocalNetProbeSnapshot {
+    /// 本机网络环境摘要（NAT 类型、公网 IPv6、TUN 虚拟网卡、系统代理）。
+    pub env: PeerNetEnvSnapshot,
+    /// 是否已完成至少一次公网 STUN 探测（`false` 时 UI 展示中性灰点「待检测」）。
+    pub probed: bool,
+    /// 最近一次公网 STUN 探测耗时（毫秒）。
+    pub probe_elapsed_ms: Option<u32>,
+    /// 最近一次 STUN 观测到的公网映射地址（如 `203.0.113.8:54321`）。
+    pub reflexive_addr: Option<String>,
+    /// 最近一次完成探测的可读时间标签（如 `17:58:02`）。
+    pub checked_at_label: Option<String>,
+}
+
+/// 主控台点击「无感诊断」返回的活跃双端联合诊断或本机单端预检结果。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConsoleLinkDiagOutcome {
+    /// 存在活跃远控会话，已完成 1.5 秒双端联合链路吞吐与 NAT 探测。
+    ActiveSession(LinkDiagReport),
+    /// 当前无活跃远控会话，已完成本机单端 STUN / IPv6 / TUN 真实探测（零伪造对端数据）。
+    LocalOnly(LocalNetProbeSnapshot),
+}
+
+/// 远端剪贴板显式供给文件的轻量 UI 胶囊摘要（用于会话顶缘展示非阻塞拖出与保存锚点）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OfferedRemoteFilesSummary {
+    /// 单调递增供给批次号（点击 `×` 仅收起当前批次，新复制文件自动重现）。
+    pub offer_id: u64,
+    /// 本批次有效普通文件数量。
+    pub file_count: usize,
+    /// 首个文件净化后的可读文件名。
+    pub primary_file_name: String,
+    /// 本批次全部文件总字节数。
+    pub total_bytes: u64,
 }
 
 /// 从偏好端口出发推荐一个当前未冲突的非特权本地监听端口（供 `UiAppBridge` 与 `SessionCommandBridge` 共用单一实现）。

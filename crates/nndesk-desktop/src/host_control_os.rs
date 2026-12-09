@@ -66,14 +66,21 @@ pub(crate) fn spawn_bounded_system_ack_op<F, M>(
             Ok(()) => {
                 on_success(&ctx.power_guard);
                 if ctx.cancel_ctrl.is_cancelled() {
-                    restore_power_guard_bounded(ctx.power_guard.clone()).await;
+                    restore_power_guard_bounded(ctx.power_guard.clone(), true).await;
                     return;
                 }
-                send_system_control_ack(&ctx.peer_ctrl, kind, true, None).await;
+                send_system_control_ack(&ctx.peer_ctrl, &ctx.webrtc_slot, kind, true, None).await;
             }
             Err(reason) => {
                 warn!(session_id = %ctx.session_id, action = ?kind, "{op_label}失败：{reason}");
-                send_system_control_ack(&ctx.peer_ctrl, kind, false, Some(reason)).await;
+                send_system_control_ack(
+                    &ctx.peer_ctrl,
+                    &ctx.webrtc_slot,
+                    kind,
+                    false,
+                    Some(reason),
+                )
+                .await;
             }
         }
     });
@@ -210,6 +217,7 @@ fn run_virtual_display_attach_task(
             warn!(session_id = %ctx.session_id, "挂载虚拟显示器失败：{reason}");
             send_system_control_ack(
                 &ctx.peer_ctrl,
+                &ctx.webrtc_slot,
                 SystemControlKind::VirtualDisplay,
                 false,
                 Some(reason),
@@ -243,6 +251,7 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, displa
             warn!(session_id = %sid, display_id, "卸载虚拟显示器失败：{reason}");
             send_system_control_ack(
                 &ctx.peer_ctrl,
+                &ctx.webrtc_slot,
                 SystemControlKind::VirtualDisplay,
                 false,
                 Some(reason),
@@ -305,6 +314,7 @@ pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlRxContext>) {
             warn!(session_id = %sid, "还原远端显示器失败：{reason}");
             send_system_control_ack(
                 &ctx.peer_ctrl,
+                &ctx.webrtc_slot,
                 SystemControlKind::RestoreDisplays,
                 false,
                 Some(reason),
@@ -353,7 +363,7 @@ pub(crate) fn spawn_set_display_mode_op(
             Ok(()) => {
                 ctx.power_guard.mark_display_mode_modified(true);
                 if ctx.cancel_ctrl.is_cancelled() {
-                    restore_power_guard_bounded(ctx.power_guard.clone()).await;
+                    restore_power_guard_bounded(ctx.power_guard.clone(), true).await;
                     return;
                 }
                 let refreshed = enumerate_displays_blocking().await;
@@ -376,6 +386,7 @@ pub(crate) fn spawn_set_display_mode_op(
                 if target_is_virtual {
                     send_system_control_ack(
                         &ctx.peer_ctrl,
+                        &ctx.webrtc_slot,
                         SystemControlKind::DisplayMode,
                         false,
                         Some(format!(
@@ -417,6 +428,7 @@ pub(crate) fn spawn_set_display_mode_op(
                     };
                     send_system_control_ack(
                         &ctx.peer_ctrl,
+                        &ctx.webrtc_slot,
                         SystemControlKind::DisplayMode,
                         false,
                         Some(detail),
@@ -427,6 +439,7 @@ pub(crate) fn spawn_set_display_mode_op(
             Err(reason) => {
                 send_system_control_ack(
                     &ctx.peer_ctrl,
+                    &ctx.webrtc_slot,
                     SystemControlKind::DisplayMode,
                     false,
                     Some(reason),

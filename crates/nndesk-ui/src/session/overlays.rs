@@ -18,9 +18,12 @@ use gpui_kit::{
 };
 use nndesk_domain::{AccessMode, DeviceOs, SessionPhase};
 
+#[path = "overlays_offered_files.rs"]
+mod offered_files;
 #[path = "overlays_power.rs"]
 mod power;
 
+pub use offered_files::render_offered_files_bar;
 pub use power::render_power_confirm_overlay;
 
 use crate::{session::RemoteSessionView, theme::ThemeTokens};

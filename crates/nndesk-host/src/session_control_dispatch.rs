@@ -206,7 +206,9 @@ pub(super) fn dispatch_authorized_control_side_effects(
                 ctx.cancel.clone(),
             );
         }
-        ControlMessage::PeerCapabilitiesExt { .. } if ctx.video_free => {
+        ControlMessage::PeerCapabilitiesExt { .. }
+            if ctx.video_free && !ctx.ext_replied.swap(true, Ordering::AcqRel) =>
+        {
             let peer = Arc::clone(&ctx.peer);
             let slot = ctx.webrtc_slot.clone();
             let reply = crate::host_net_diag::build_host_peer_capabilities_ext(
@@ -238,6 +240,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
                 WebRtcOfferDeps {
                     peer: Arc::clone(&ctx.peer),
                     host_deps: ctx.deps.clone(),
+                    file_guard: Arc::clone(&ctx.file_guard),
                     primary_runner: Arc::clone(&ctx.media_runner),
                     subordinate_runners: ctx.subordinate_runners.clone(),
                     granted_mode: ctx.granted_mode,
@@ -264,6 +267,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
                 ctx.input_uipi_blocked.store(false, Ordering::Release);
                 enqueue_system_control_ack(
                     &ctx.peer,
+                    &ctx.webrtc_slot,
                     SystemControlKind::EnableHostService,
                     true,
                     Some("被控端已运行于系统服务高权限模式".to_owned()),
@@ -271,6 +275,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
             } else {
                 enqueue_system_control_ack(
                     &ctx.peer,
+                    &ctx.webrtc_slot,
                     SystemControlKind::EnableHostService,
                     false,
                     Some("观看模式会话禁止请求启用被控端高权限系统服务".to_owned()),

@@ -129,8 +129,12 @@ pub struct HostRuntimeService {
     cancel: CancellationToken,
     accept_task: AsyncMutex<Option<JoinHandle<()>>>,
     pub(super) active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
+    pub(super) starting_peers: StdMutex<HashMap<SessionId, Arc<IrohPeerTransport>>>,
     pub(super) disconnecting_ids: StdMutex<HashSet<SessionId>>,
     pub(super) pre_handshake_hook: StdMutex<Option<PreHandshakeHook>>,
+    pub(super) config_root: StdMutex<Option<PathBuf>>,
+    pub(super) viewport_fit:
+        StdMutex<Option<Arc<nndesk_infrastructure::HostViewportFitController>>>,
     pub(super) drop_target_resolver: StdMutex<Option<DropTargetDirResolver>>,
     pub(super) system_clipboard: StdMutex<Option<Arc<nndesk_infrastructure::SystemClipboardPort>>>,
     pub(super) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
@@ -157,8 +161,11 @@ impl HostRuntimeService {
             cancel,
             accept_task: AsyncMutex::new(None),
             active_sessions,
+            starting_peers: StdMutex::new(HashMap::new()),
             disconnecting_ids: StdMutex::new(HashSet::new()),
             pre_handshake_hook: StdMutex::new(None),
+            config_root: StdMutex::new(None),
+            viewport_fit: StdMutex::new(None),
             drop_target_resolver: StdMutex::new(None),
             system_clipboard: StdMutex::new(None),
             preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
@@ -184,8 +191,11 @@ impl HostRuntimeService {
             cancel: CancellationToken::new(),
             accept_task: AsyncMutex::new(None),
             active_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            starting_peers: StdMutex::new(HashMap::new()),
             disconnecting_ids: StdMutex::new(HashSet::new()),
             pre_handshake_hook: StdMutex::new(None),
+            config_root: StdMutex::new(None),
+            viewport_fit: StdMutex::new(None),
             drop_target_resolver: StdMutex::new(None),
             system_clipboard: StdMutex::new(None),
             preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
@@ -247,6 +257,10 @@ impl HostRuntimeService {
                 return;
             }
         };
+        self.starting_peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(record.session_id, Arc::clone(&peer));
 
         self.reap_stale_sessions().await;
 
@@ -258,27 +272,7 @@ impl HostRuntimeService {
             "被控端入站会话握手完成，启动受管管线"
         );
 
-        let drop_target_resolver = self
-            .drop_target_resolver
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let window_cmd_tx = self
-            .window_cmd_tx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let service_adopt_patch_builder = self
-            .service_adopt_patch_builder
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let system_clipboard = self
-            .system_clipboard
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-
+        let pump_hooks = self.snapshot_pump_hooks();
         let is_video_session = !record.peer_capabilities.supported_codecs.is_empty();
         // 对桌面视频会话，在建立 DXGI 采集前提前启用防休眠并主动发送亮屏唤醒脉冲，
         // 避免显示器处于熄屏低功耗态时首帧 DuplicateOutput 直接返回 0x80070005。
@@ -299,14 +293,7 @@ impl HostRuntimeService {
             &self.cancel,
             record.clone(),
             Arc::clone(&peer),
-            crate::host_pumps::SessionPumpHooks {
-                drop_target_resolver,
-                system_clipboard,
-                preferred_virtual_mic: Arc::clone(&self.preferred_virtual_mic),
-                elevation_in_progress: Arc::clone(&self.elevation_in_progress),
-                window_cmd_tx,
-                service_adopt_patch_builder,
-            },
+            pump_hooks,
         )
         .await
         {
@@ -317,6 +304,10 @@ impl HostRuntimeService {
                 let (previous, desktop_count) = {
                     let mut guard = self.active_sessions.lock().await;
                     let prev = guard.insert(sid, running);
+                    self.starting_peers
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&sid);
                     let count = guard.values().filter(|s| !s.is_video_free()).count();
                     (prev, count)
                 };
@@ -335,6 +326,10 @@ impl HostRuntimeService {
                 });
             }
             Err(err) => {
+                self.starting_peers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&record.session_id);
                 if is_video_session {
                     let desktop_count = self
                         .active_sessions
@@ -371,6 +366,10 @@ impl HostRuntimeService {
     pub(super) async fn reclaim_session(&self, session_id: SessionId) -> bool {
         let (removed, desktop_count) = {
             let mut guard = self.active_sessions.lock().await;
+            self.starting_peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&session_id);
             let r = guard.remove(&session_id);
             let count = guard.values().filter(|s| !s.is_video_free()).count();
             (r, count)
@@ -404,14 +403,6 @@ impl HostRuntimeService {
         }
     }
 
-    /// 注册远控画布拖放落点目录探测回调，用于将 `/@drop/...` 精准落盘至资源管理器活动目录或桌面。
-    pub fn set_drop_target_resolver(&self, resolver: DropTargetDirResolver) {
-        *self
-            .drop_target_resolver
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(resolver);
-    }
-
     /// 清理已不在编排器活跃表或已触发取消令牌的历史会话句柄。
     async fn reap_stale_sessions(&self) {
         let orchestrator_ids: HashSet<SessionId> = self
@@ -423,6 +414,10 @@ impl HostRuntimeService {
             .collect();
         let (stale, desktop_count): (Vec<RunningHostSession>, usize) = {
             let mut guard = self.active_sessions.lock().await;
+            self.starting_peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|sid, _| orchestrator_ids.contains(sid));
             let stale_ids: Vec<SessionId> = guard
                 .iter()
                 .filter(|(sid, sess)| !orchestrator_ids.contains(sid) || sess.is_cancelled())
@@ -459,6 +454,10 @@ impl HostRuntimeService {
         }
         let sessions: Vec<RunningHostSession> = {
             let mut guard = self.active_sessions.lock().await;
+            self.starting_peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
             guard.drain().map(|(_, sess)| sess).collect()
         };
         self.sync_sleep_inhibition(0);

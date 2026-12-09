@@ -12,7 +12,7 @@ use nndesk_application::{
 use nndesk_domain::{PrivacyScreenMode, StreamProfile};
 use uuid::Uuid;
 
-use super::{PortForwardRuleView, SystemControlAck};
+use super::{OfferedRemoteFilesSummary, PortForwardRuleView, SystemControlAck};
 
 /// 控制中心「声音 / 外设」子菜单展示的音频输出（扬声器）或输入（麦克风）设备摘要。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -400,13 +400,28 @@ pub trait SessionCommandBridge: Send + Sync {
     /// 在向远端透传 `Ctrl+V` / `Cmd+V` 前执行 `<= 80ms` 微超时本地剪贴板抢同步（序列号未变时 0ms 立即返回）。
     fn pre_paste_clipboard_sync(&self) {}
 
-    /// 当前会话是否持有被控端通过 `RemoteFilesOffered` 通告的可按需拉取远端文件。
-    fn has_offered_remote_files(&self) -> bool {
-        false
+    /// 读取当前会话缓存的被控端 `RemoteFilesOffered` 文件供给轻量摘要（无活跃文件供给时返回 `None`）。
+    fn offered_remote_files_summary(&self) -> Option<OfferedRemoteFilesSummary> {
+        None
     }
 
-    /// 当用户在持有远端供给文件时拖拽至会话窗口边缘，启动宿主机原生虚拟文件流式 Drag-Out。
+    /// 当前会话是否持有被控端通过 `RemoteFilesOffered` 通告的可按需拉取远端文件。
+    fn has_offered_remote_files(&self) -> bool {
+        self.offered_remote_files_summary().is_some()
+    }
+
+    /// 在独立 STA 线程非阻塞启动 Windows 原生 `DoDragDrop` 虚拟文件流式拖出（绝不阻塞 GPUI 主线程）。
+    fn begin_virtual_file_drag_out(&self) -> Result<(), String> {
+        Err("当前平台暂不支持原生虚拟文件拖出，请点击「保存至下载」".to_owned())
+    }
+
+    /// 兼容旧签名的虚拟文件拖出入口。
     fn begin_edge_file_drag_out(&self) -> Result<(), String> {
-        Ok(())
+        self.begin_virtual_file_drag_out()
+    }
+
+    /// 用户显式点击「保存至下载」后，将当前远端剪贴板供给文件流式保存至本机下载目录并返回完成摘要（在后台线程调用）。
+    fn save_offered_remote_files(&self) -> Result<String, String> {
+        Err("当前会话尚未接入远端剪贴板文件流式保存".to_owned())
     }
 }

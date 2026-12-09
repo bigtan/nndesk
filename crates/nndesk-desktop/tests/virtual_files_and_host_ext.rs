@@ -12,8 +12,9 @@ use std::{
 };
 
 use nndesk_application::{
-    AppCatalogEntryV2, AppError, BulkChannelKind, ControlMessage, DisplayModeDescriptor,
-    HostPlatformCapabilities, InstalledAppDescriptor, MobileViewportFitOutcome, RemotePowerAction,
+    AppCatalogEntryV2, AppError, AuthMethod, BulkChannelKind, ControlMessage,
+    DisplayModeDescriptor, HostPlatformCapabilities, InstalledAppDescriptor,
+    MobileViewportFitOutcome, RemotePowerAction,
     ports::{
         system::HostPowerControlPort,
         transport::{BulkStream, IncomingVideoFrame, PeerConnectionStats, PeerTransport},
@@ -21,6 +22,7 @@ use nndesk_application::{
 };
 use nndesk_desktop::{
     host_control::HostPowerSessionGuard,
+    host_file_security::build_desktop_file_access_guard,
     host_net_diag::{
         HOST_EXT_FEATURE_BITS, build_host_peer_capabilities_ext,
         default_platform_capture_backend_label, read_local_net_env_fast,
@@ -28,8 +30,11 @@ use nndesk_desktop::{
     viewer_virtual_files::{Plane3VirtualFileChunkSource, build_virtual_descriptors},
 };
 use nndesk_domain::{EndpointIdentity, PrivacyScreenMode, TransferId};
-use nndesk_infrastructure::platform::virtual_file_source::{
-    DEFAULT_VIRTUAL_FILE_CHUNK_BYTES, VirtualFileChunkSource, VirtualFileError,
+use nndesk_infrastructure::{
+    FileAccessOperation,
+    platform::virtual_file_source::{
+        DEFAULT_VIRTUAL_FILE_CHUNK_BYTES, VirtualFileChunkSource, VirtualFileError,
+    },
 };
 use nndesk_protocol::{
     BulkFrame, DatagramPacket, FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT,
@@ -39,6 +44,7 @@ use nndesk_protocol::{
 
 struct MockFileBulkStream {
     remote_data: Vec<u8>,
+    corrupt_complete_hash: bool,
     sent_frames: Arc<Mutex<Vec<BulkFrame>>>,
     rx_queue: Mutex<VecDeque<BulkFrame>>,
     closed: Arc<AtomicBool>,
@@ -83,9 +89,13 @@ impl BulkStream for MockFileBulkStream {
                     }));
                     pos = end;
                 }
+                let mut hash = *blake3::hash(&self.remote_data).as_bytes();
+                if self.corrupt_complete_hash {
+                    hash[0] ^= 0xFF;
+                }
                 q.push_back(BulkFrame::FileTransfer(FileTransferFrame::Complete {
                     transfer_id: *transfer_id,
-                    blake3_hash: *blake3::hash(&self.remote_data).as_bytes(),
+                    blake3_hash: hash,
                 }));
             }
             _ => {}
@@ -109,6 +119,7 @@ impl BulkStream for MockFileBulkStream {
 
 struct MockPeerTransport {
     remote_data: Vec<u8>,
+    corrupt_complete_hash: bool,
     sent_frames: Arc<Mutex<Vec<BulkFrame>>>,
     closed: Arc<AtomicBool>,
     opened_streams: AtomicUsize,
@@ -119,35 +130,24 @@ impl PeerTransport for MockPeerTransport {
     fn remote_endpoint_id(&self) -> EndpointIdentity {
         EndpointIdentity::parse("a".repeat(64)).expect("valid endpoint")
     }
-
     async fn send_control(&self, _message: &ControlMessage) -> Result<(), AppError> {
         Ok(())
     }
-
     async fn recv_control(&self) -> Result<Option<ControlMessage>, AppError> {
         Ok(None)
     }
-
     async fn send_datagram(&self, _packet: &DatagramPacket) -> Result<(), AppError> {
         Ok(())
     }
-
     async fn recv_datagram(&self) -> Result<Option<DatagramPacket>, AppError> {
         Ok(None)
     }
-
-    async fn send_video_frame(
-        &self,
-        _header: &VideoFrameHeader,
-        _payload: &[u8],
-    ) -> Result<(), AppError> {
+    async fn send_video_frame(&self, _h: &VideoFrameHeader, _p: &[u8]) -> Result<(), AppError> {
         Ok(())
     }
-
     async fn recv_video_frame(&self) -> Result<Option<IncomingVideoFrame>, AppError> {
         Ok(None)
     }
-
     async fn open_bulk_stream(
         &self,
         kind: BulkChannelKind,
@@ -156,6 +156,7 @@ impl PeerTransport for MockPeerTransport {
         self.opened_streams.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(MockFileBulkStream {
             remote_data: self.remote_data.clone(),
+            corrupt_complete_hash: self.corrupt_complete_hash,
             sent_frames: Arc::clone(&self.sent_frames),
             rx_queue: Mutex::new(VecDeque::new()),
             closed: Arc::clone(&self.closed),
@@ -194,6 +195,7 @@ fn plane3_virtual_file_source_streams_64kib_chunks_and_propagates_cancel_without
     let closed = Arc::new(AtomicBool::new(false));
     let transport = Arc::new(MockPeerTransport {
         remote_data: payload.clone(),
+        corrupt_complete_hash: false,
         sent_frames: Arc::clone(&sent_frames),
         closed: Arc::clone(&closed),
         opened_streams: AtomicUsize::new(0),
@@ -230,6 +232,7 @@ fn plane3_virtual_file_source_streams_64kib_chunks_and_propagates_cancel_without
     let closed_cancel = Arc::new(AtomicBool::new(false));
     let transport2: Arc<dyn PeerTransport> = Arc::new(MockPeerTransport {
         remote_data: payload.clone(),
+        corrupt_complete_hash: false,
         sent_frames: Arc::clone(&sent_cancel),
         closed: Arc::clone(&closed_cancel),
         opened_streams: AtomicUsize::new(0),
@@ -388,4 +391,100 @@ fn host_power_session_guard_restores_mobile_viewport_fit_on_disconnect_when_touc
     guard.restore_safe_defaults();
     assert!(port.force_restored.load(Ordering::Acquire));
     assert!(!guard.has_pending_restore());
+}
+
+#[test]
+fn plane3_virtual_file_source_rejects_corrupted_blake3_hash_at_eof() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let payload = vec![0x42_u8; 40 * 1024];
+    let transport: Arc<dyn PeerTransport> = Arc::new(MockPeerTransport {
+        remote_data: payload.clone(),
+        corrupt_complete_hash: true,
+        sent_frames: Arc::new(Mutex::new(Vec::new())),
+        closed: Arc::new(AtomicBool::new(false)),
+        opened_streams: AtomicUsize::new(0),
+    });
+    let source = Plane3VirtualFileChunkSource::new(
+        rt.handle().clone(),
+        Arc::new(move || Some(Arc::clone(&transport))),
+        vec![OfferedRemoteFile {
+            file_name: "report.bin".to_owned(),
+            remote_path: "C:/remote/report.bin".to_owned(),
+            size_bytes: payload.len() as u64,
+        }],
+    );
+    let err = source
+        .read_chunk(0, 0, 64 * 1024)
+        .expect_err("尾包 BLAKE3 摘要不匹配必须拒绝落盘并返回 RemoteIo 错误");
+    assert!(matches!(err, VirtualFileError::RemoteIo { .. }));
+}
+
+#[test]
+fn desktop_file_access_guard_blocks_vault_and_enforces_assist_pin_clipboard_whitelist() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_root = temp.path().join("nndesk-cfg");
+    let downloads = config_root.join("downloads");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&downloads).expect("create downloads");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let vault_file = config_root.join("vault.toml");
+    let ok_download = downloads.join("ok.txt");
+    let offered_doc = workspace.join("shared.pdf");
+    std::fs::write(&vault_file, b"secret-seed").expect("write vault");
+    std::fs::write(&ok_download, b"hello").expect("write ok");
+    std::fs::write(&offered_doc, b"pdf-bytes").expect("write doc");
+
+    let owner_guard = build_desktop_file_access_guard(
+        Some(&config_root),
+        &downloads,
+        AuthMethod::TrustedPeerKey,
+        false,
+    );
+    assert!(
+        owner_guard
+            .authorize(&vault_file, FileAccessOperation::ReadDownload)
+            .is_err(),
+        "即使同账号机主也严禁通过文件通道读取 vault.toml"
+    );
+    assert!(
+        owner_guard
+            .authorize(&ok_download, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+    assert!(
+        owner_guard
+            .authorize(&offered_doc, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+
+    let assist_guard = build_desktop_file_access_guard(
+        Some(&config_root),
+        &downloads,
+        AuthMethod::TemporaryPin,
+        false,
+    );
+    assert!(
+        assist_guard
+            .authorize(&offered_doc, FileAccessOperation::ReadDownload)
+            .is_err(),
+        "临时 PIN 协助会话未经被控端主动复制 Offer 不得任意拉取宿主机文件"
+    );
+    assist_guard.replace_clipboard_offered_files(std::slice::from_ref(&offered_doc));
+    assert!(
+        assist_guard
+            .authorize(&offered_doc, FileAccessOperation::ReadDownload)
+            .is_ok(),
+        "被控端主动复制进剪贴板的文件允许临时协助主控端直粘拉取"
+    );
+    assist_guard.clear_clipboard_offered_files();
+    assert!(
+        assist_guard
+            .authorize(&offered_doc, FileAccessOperation::ReadDownload)
+            .is_err(),
+        "剪贴板切换为普通文本后旧文件白名单必须立即失效"
+    );
 }

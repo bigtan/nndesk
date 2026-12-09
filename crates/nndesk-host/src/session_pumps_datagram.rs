@@ -69,7 +69,12 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
                         let mut inj = args.injector.lock().unwrap_or_else(|p| p.into_inner());
                         inj.inject_mouse_move(display_id, x_norm, y_norm)
                     };
-                    sync_uipi_blocked_edge(&args.peer, &args.input_uipi_blocked, res);
+                    sync_uipi_blocked_edge(
+                        &args.peer,
+                        &args.webrtc_slot,
+                        &args.input_uipi_blocked,
+                        res,
+                    );
                 }
                 DatagramPacket::MouseRelative { dx, dy, .. }
                     if args.granted_mode == AccessMode::FullControl =>
@@ -78,7 +83,12 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
                         let mut inj = args.injector.lock().unwrap_or_else(|p| p.into_inner());
                         inj.inject_mouse_relative(dx, dy)
                     };
-                    sync_uipi_blocked_edge(&args.peer, &args.input_uipi_blocked, res);
+                    sync_uipi_blocked_edge(
+                        &args.peer,
+                        &args.webrtc_slot,
+                        &args.input_uipi_blocked,
+                        res,
+                    );
                 }
                 DatagramPacket::MicAudio {
                     seq,
@@ -130,28 +140,31 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
 /// 非阻塞保序同步无头被控端输入注入的 UIPI 提权拦截态。
 fn sync_uipi_blocked_edge(
     peer: &IrohPeerTransport,
+    webrtc_slot: &WebRtcSessionSlot,
     uipi_blocked: &AtomicBool,
     result: Result<(), AppError>,
 ) {
     match result {
-        Ok(()) => {
-            if uipi_blocked.swap(false, Ordering::AcqRel) {
-                let _ = peer.try_enqueue_control(ControlMessage::SystemControlAck {
+        Ok(()) if uipi_blocked.swap(false, Ordering::AcqRel) => {
+            let _ = webrtc_slot.try_enqueue_or_p2p(
+                peer,
+                ControlMessage::SystemControlAck {
                     action: SystemControlKind::InputElevationRequired,
                     accepted: true,
                     detail: None,
-                });
-            }
+                },
+            );
         }
-        Err(AppError::PermissionDenied(reason)) => {
-            if !uipi_blocked.swap(true, Ordering::AcqRel) {
-                let _ = peer.try_enqueue_control(ControlMessage::SystemControlAck {
+        Err(AppError::PermissionDenied(reason)) if !uipi_blocked.swap(true, Ordering::AcqRel) => {
+            let _ = webrtc_slot.try_enqueue_or_p2p(
+                peer,
+                ControlMessage::SystemControlAck {
                     action: SystemControlKind::InputElevationRequired,
                     accepted: false,
                     detail: Some(reason),
-                });
-            }
+                },
+            );
         }
-        Err(_) => {}
+        _ => {}
     }
 }

@@ -1,12 +1,14 @@
 //! 无头被控端扩展能力（`PeerCapabilitiesExt`）、进程级零阻塞网络环境缓存与 `DiagProbeRequest` 微秒级回执助手。
 //!
-//! 设计原因与约束：
-//! - 与桌面内嵌被控端保持 100% 对称契约：采用 `30s` TTL 内存缓存避免 `DiagProbeRequest` 首包 RTT 被本地代理扫描或
-//!   公网 STUN 探针拉高，同时如实上报硬件编码实际生效态（`hw_encode`）与采集后端（`DXGI`/`SCK`/`PipeWire`/`X11`）。
+//! 根因设计约束（#86 P0-1 / P0-4 / P0-6）：
+//! - `read_local_net_env_fast` 仅执行零网络开销静态网卡预检（IPv6/TUN），绝不隐式触发公网 STUN；
+//! - `reply_diag_probe_request` 收到真实探测请求时后台单飞预热 STUN 拓扑，并优先沿活跃 `WebRtcSessionSlot` 回传；
+//! - `collect_offered_clipboard_files` 自动经 `HostFileAccessGuard` 过滤敏感黑名单目录并登记会话显式分享白名单。
 //!
 //! @author kongweiguang
 
 use std::{
+    path::PathBuf,
     sync::{
         Arc, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -16,6 +18,7 @@ use std::{
 
 use nndesk_application::ports::transport::PeerTransport;
 use nndesk_domain::{NatTopologyKind, PeerNetEnvSnapshot};
+use nndesk_infrastructure::HostFileAccessGuard;
 use nndesk_protocol::{
     ControlMessage, FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT,
     FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL,
@@ -25,6 +28,8 @@ use nndesk_transport::{
     detect_local_network_env, inspect_interface_samples, probe_stun_topology,
 };
 
+use crate::host_ext_handlers::WebRtcSessionSlot;
+
 /// 无头被控端对外声明支持的扩展特性位全集。
 pub const HOST_EXT_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER
@@ -32,11 +37,13 @@ pub const HOST_EXT_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_APPS_CATALOG_V2
     | FEAT_WEBRTC_SIGNAL;
 
-const NET_ENV_CACHE_TTL: Duration = Duration::from_secs(30);
+const STATIC_NIC_REFRESH_TTL: Duration = Duration::from_secs(15);
+const STUN_ENV_CACHE_TTL: Duration = Duration::from_secs(30);
 
 struct CachedEnvSlot {
     snapshot: PeerNetEnvSnapshot,
-    updated_at: Option<Instant>,
+    nic_checked_at: Instant,
+    stun_updated_at: Option<Instant>,
 }
 
 static LOCAL_NET_ENV_CACHE: OnceLock<RwLock<CachedEnvSlot>> = OnceLock::new();
@@ -56,7 +63,8 @@ fn env_cache() -> &'static RwLock<CachedEnvSlot> {
                 capture_backend: String::new(),
                 missing_permissions: Vec::new(),
             },
-            updated_at: None,
+            nic_checked_at: Instant::now(),
+            stun_updated_at: None,
         })
     })
 }
@@ -93,24 +101,36 @@ pub fn build_host_peer_capabilities_ext(hw_encode: bool, capture_backend: &str) 
     }
 }
 
-/// 0ms 读取本机网络环境缓存快照，若缓存过期则后台单飞触发异步刷新。
+/// 0ms 零网络开销读取本机网络环境缓存快照（仅刷新本机静态网卡表，不隐式触发公网 STUN）。
 pub fn read_local_net_env_fast() -> PeerNetEnvSnapshot {
-    let (snap, stale) = {
+    let nic_stale = {
         let guard = env_cache().read().unwrap_or_else(|p| p.into_inner());
-        let is_stale = guard
-            .updated_at
-            .is_none_or(|ts| ts.elapsed() >= NET_ENV_CACHE_TTL);
-        (guard.snapshot.clone(), is_stale)
+        guard.nic_checked_at.elapsed() >= STATIC_NIC_REFRESH_TTL
     };
-    if stale && let Ok(current) = tokio::runtime::Handle::try_current() {
-        warm_local_net_env_async(&current);
+    if nic_stale {
+        let samples = collect_os_interface_samples();
+        let fast = inspect_interface_samples(&samples);
+        let mut guard = env_cache().write().unwrap_or_else(|p| p.into_inner());
+        guard.snapshot.has_global_ipv6 = fast.has_global_ipv6;
+        guard.snapshot.tun_interface = fast.tun_interface;
+        guard.nic_checked_at = Instant::now();
     }
-    snap
+    env_cache()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .snapshot
+        .clone()
 }
 
-/// 在后台异步单飞刷新本机网络环境缓存（代理端口探测 + 双 STUN NAT 拓扑分类）。
+/// 在后台异步单飞刷新本机网络环境缓存（代理端口探测 + 异源 STUN NAT 拓扑分类）。
 pub fn warm_local_net_env_async(runtime: &tokio::runtime::Handle) {
-    if LOCAL_NET_ENV_REFRESHING.swap(true, Ordering::AcqRel) {
+    let stale = {
+        let guard = env_cache().read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .stun_updated_at
+            .is_none_or(|ts| ts.elapsed() >= STUN_ENV_CACHE_TTL)
+    };
+    if !stale || LOCAL_NET_ENV_REFRESHING.swap(true, Ordering::AcqRel) {
         return;
     }
     runtime.spawn(async move {
@@ -132,42 +152,78 @@ pub fn warm_local_net_env_async(runtime: &tokio::runtime::Handle) {
         };
         let mut guard = env_cache().write().unwrap_or_else(|p| p.into_inner());
         guard.snapshot = fresh;
-        guard.updated_at = Some(Instant::now());
+        guard.nic_checked_at = Instant::now();
+        guard.stun_updated_at = Some(Instant::now());
         drop(guard);
         LOCAL_NET_ENV_REFRESHING.store(false, Ordering::Release);
     });
 }
 
-/// 被控端收到 `ControlMessage::DiagProbeRequest` 时零阻塞填充 `host_env` 并立即回发 `DiagProbeResponse`。
-pub fn reply_diag_probe_request(
+/// `DiagProbeRequest` 无头被控端回包参数包。
+pub(crate) struct DiagProbeReplyArgs<'a> {
+    pub probe_id: u64,
+    pub client_send_us: u64,
+    pub echo_bytes: u32,
+    pub hw_encode: bool,
+    pub capture_backend: &'a str,
+    pub missing_permissions: Vec<String>,
+}
+
+/// 被控端收到 `ControlMessage::DiagProbeRequest` 时零阻塞填充 `host_env` 并优先经活跃 WebRTC P2P 通道回传。
+pub(crate) fn reply_diag_probe_request(
     peer: &Arc<IrohPeerTransport>,
-    probe_id: u64,
-    client_send_us: u64,
-    echo_bytes: u32,
-    hw_encode: bool,
-    capture_backend: &str,
-    missing_permissions: Vec<String>,
+    webrtc_slot: Option<&WebRtcSessionSlot>,
+    args: DiagProbeReplyArgs<'_>,
 ) {
+    if let Ok(current) = tokio::runtime::Handle::try_current() {
+        warm_local_net_env_async(&current);
+    }
     let mut host_env = read_local_net_env_fast();
-    host_env.hw_encode = hw_encode;
-    host_env.capture_backend = capture_backend.to_owned();
-    host_env.missing_permissions = missing_permissions;
-    let resp = build_diag_probe_response(probe_id, client_send_us, echo_bytes, host_env);
+    host_env.hw_encode = args.hw_encode;
+    host_env.capture_backend = args.capture_backend.to_owned();
+    host_env.missing_permissions = args.missing_permissions;
+    let resp = build_diag_probe_response(
+        args.probe_id,
+        args.client_send_us,
+        args.echo_bytes,
+        host_env,
+    );
+    if let Some(slot) = webrtc_slot
+        && slot.try_send_control_p2p(&resp)
+    {
+        return;
+    }
     if !peer.try_enqueue_control(resp.clone()) {
         let peer_async = Arc::clone(peer);
+        let slot_async = webrtc_slot.cloned();
         tokio::spawn(async move {
-            let _ = peer_async.send_control(&resp).await;
+            if let Some(slot) = slot_async {
+                let _ = slot.send_control_prefer_p2p(&peer_async, &resp).await;
+            } else {
+                let _ = peer_async.send_control(&resp).await;
+            }
         });
     }
 }
 
-/// 从无头被控端系统剪贴板增量提取可供主控端按需拉取的普通文件列表（上限 64 个，忽略目录与隐私豁免项）。
+/// 从无头被控端系统剪贴板增量提取可供主控端按需拉取的普通文件列表（上限 64 个，经 `HostFileAccessGuard` 登记白名单并剔除敏感路径）。
 pub fn collect_offered_clipboard_files(
     clipboard: &nndesk_infrastructure::SystemClipboardPort,
+    file_guard: Option<&HostFileAccessGuard>,
 ) -> Option<Vec<nndesk_protocol::OfferedRemoteFile>> {
-    let paths = clipboard.poll_changed_files().ok().flatten()?;
+    let raw_paths: Vec<PathBuf> = clipboard
+        .poll_changed_files()
+        .ok()
+        .flatten()?
+        .into_iter()
+        .take(64)
+        .collect();
+    let allowed_paths = match file_guard {
+        Some(guard) => guard.replace_clipboard_offered_files(&raw_paths),
+        None => raw_paths,
+    };
     let mut offered = Vec::new();
-    for path in paths.into_iter().take(64) {
+    for path in allowed_paths {
         let Some(name) = path
             .file_name()
             .and_then(|n| n.to_str())

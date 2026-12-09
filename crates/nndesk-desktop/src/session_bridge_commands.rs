@@ -14,7 +14,8 @@ use nndesk_application::{
 };
 use nndesk_domain::{LinkDiagReport, PeerNetEnvSnapshot, PrivacyScreenMode, StreamProfile};
 use nndesk_ui::{
-    AudioDeviceItem, MacKeyMapping, PortForwardRuleView, SessionCommandBridge, SystemControlAck,
+    AudioDeviceItem, MacKeyMapping, OfferedRemoteFilesSummary, PortForwardRuleView,
+    SessionCommandBridge, SystemControlAck,
 };
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -353,15 +354,12 @@ impl SessionCommandBridge for DesktopSessionBridge {
     fn poll_system_control_acks(&self) -> Vec<SystemControlAck> {
         self.session.drain_system_control_acks()
     }
-
     fn set_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), String> {
         self.spawn_control(ControlMessage::SetPrivacyMode { mode }, "set_privacy_mode")
     }
-
     fn set_lock_on_disconnect(&self, enabled: bool) {
         self.session.set_lock_on_disconnect(enabled);
     }
-
     fn set_restore_host_audio(&self, restore_on_disconnect: bool) -> Result<(), String> {
         self.spawn_control(
             ControlMessage::SetRestoreHostAudio {
@@ -370,40 +368,31 @@ impl SessionCommandBridge for DesktopSessionBridge {
             "set_restore_host_audio",
         )
     }
-
     fn set_audio_volume(&self, volume: f32) -> Result<(), String> {
         self.session.set_audio_volume(volume);
         Ok(())
     }
-
     fn audio_volume(&self) -> f32 {
         self.session.audio_volume()
     }
-
     fn audio_output_devices(&self) -> Vec<AudioDeviceItem> {
         self.session.local_audio_output_devices()
     }
-
     fn selected_audio_output_device(&self) -> Option<String> {
         self.session.selected_local_audio_output_device()
     }
-
     fn select_audio_output_device(&self, device_id: Option<String>) -> Result<(), String> {
         self.session.select_local_audio_output_device(device_id)
     }
-
     fn audio_input_devices(&self) -> Vec<AudioDeviceItem> {
         self.session.local_audio_input_devices()
     }
-
     fn selected_audio_input_device(&self) -> Option<String> {
         self.session.selected_local_audio_input_device()
     }
-
     fn select_audio_input_device(&self, device_id: Option<String>) -> Result<(), String> {
         self.session.select_local_audio_input_device(device_id)
     }
-
     fn set_hardware_codec(&self, enabled: bool) -> Result<(), String> {
         self.session.set_prefer_hardware_decoder(enabled);
         self.spawn_control(
@@ -411,18 +400,15 @@ impl SessionCommandBridge for DesktopSessionBridge {
             "set_hardware_codec",
         )
     }
-
     fn request_display_modes(&self, display_id: u16) -> Result<(), String> {
         self.spawn_control(
             ControlMessage::ListDisplayModes { display_id },
             "request_display_modes",
         )
     }
-
     fn available_display_modes(&self, display_id: u16) -> Vec<DisplayModeDescriptor> {
         self.session.available_display_modes(display_id)
     }
-
     fn set_display_mode(
         &self,
         display_id: u16,
@@ -440,7 +426,6 @@ impl SessionCommandBridge for DesktopSessionBridge {
             "set_display_mode",
         )
     }
-
     fn set_display_scale(&self, display_id: u16, scale_percent: u16) -> Result<(), String> {
         self.spawn_control(
             ControlMessage::SetDisplayDpiScale {
@@ -450,12 +435,10 @@ impl SessionCommandBridge for DesktopSessionBridge {
             "set_display_scale",
         )
     }
-
     fn set_keyboard_hook_state(&self, canvas_active: bool, capture_system_combos: bool) {
         self.keyboard_hook
             .update_state(canvas_active, capture_system_combos);
     }
-
     /// 切换锁鼠模式：退出锁鼠时同步清空残留的相对位移累加器，防止切回绝对模式后光标被旧相对增量拉偏。
     fn set_pointer_lock_active(&self, active: bool) {
         if !active {
@@ -463,40 +446,37 @@ impl SessionCommandBridge for DesktopSessionBridge {
         }
         self.pointer_lock.set_active(active);
     }
-
     fn set_window_opacity(&self, opacity: f32) -> Result<(), String> {
         self.set_window_opacity_impl(opacity)
     }
-
     fn set_mini_window_mode(&self, enabled: bool) -> Result<(), String> {
         self.set_mini_window_mode_impl(enabled)
     }
-
     fn request_input_elevation(&self) -> Result<(), String> {
         self.request_input_elevation_impl()
     }
-
     fn local_net_env_snapshot(&self) -> PeerNetEnvSnapshot {
         self.local_net_env_snapshot_impl()
     }
-
     fn diagnostic_direct_endpoints(&self) -> Vec<String> {
         self.diagnostic_direct_endpoints_impl()
     }
-
     fn run_link_diagnostics(&self) -> Result<LinkDiagReport, String> {
         self.run_link_diagnostics_impl()
     }
-
     fn pre_paste_clipboard_sync(&self) {
         self.pre_paste_clipboard_sync_impl();
     }
-
+    fn offered_remote_files_summary(&self) -> Option<OfferedRemoteFilesSummary> {
+        self.offered_remote_files_summary_impl()
+    }
     fn has_offered_remote_files(&self) -> bool {
         self.has_offered_remote_files_impl()
     }
-
-    fn begin_edge_file_drag_out(&self) -> Result<(), String> {
-        self.begin_edge_file_drag_out_impl()
+    fn begin_virtual_file_drag_out(&self) -> Result<(), String> {
+        self.begin_virtual_file_drag_out_impl()
+    }
+    fn save_offered_remote_files(&self) -> Result<String, String> {
+        self.save_offered_remote_files_impl()
     }
 }

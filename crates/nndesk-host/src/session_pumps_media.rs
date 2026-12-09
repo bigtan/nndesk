@@ -11,7 +11,7 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError, CodecCapabilities, StreamNegotiation,
+    AppError, CodecCapabilities, ControlMessage, StreamNegotiation,
     ports::media::{CursorInfo, EncoderConfig},
     resolve_h264_profile_hint,
 };
@@ -250,9 +250,39 @@ pub(crate) fn spawn_runner_bridges(
     (video_bridge, cursor_bridge)
 }
 
+/// 生成单会话光标形状增量发送泵（优先走活跃 WebRTC P2P `nndesk-ctrl`）。
+pub(super) fn spawn_cursor_shape_tx_task(
+    peer_cursor: Arc<IrohPeerTransport>,
+    slot_cursor: WebRtcSessionSlot,
+    mut cursor_rx: mpsc::Receiver<CursorInfo>,
+    cancel_cursor: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel_cursor.cancelled() => break,
+                maybe_cursor = cursor_rx.recv() => match maybe_cursor {
+                    Some(cursor) => {
+                        if let Some(shape) = cursor.shape_update
+                            && slot_cursor
+                                .send_control_prefer_p2p(&peer_cursor, &ControlMessage::CursorShape(shape))
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    })
+}
+
 /// 生成 250ms 静止感知 ABR 调节循环。
 pub(super) fn spawn_abr_task(
     peer: Arc<IrohPeerTransport>,
+    webrtc_slot: WebRtcSessionSlot,
     media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     abr: Arc<Mutex<AbrController>>,
     active_enc_cfg: Arc<Mutex<EncoderConfig>>,
@@ -270,7 +300,7 @@ pub(super) fn spawn_abr_task(
                         .unwrap_or_else(|p| p.into_inner())
                         .as_ref()
                         .is_some_and(HostMediaRunner::is_in_keepalive);
-                    let (sample, activity) = peer.sample_abr_inputs(is_keepalive);
+                    let (sample, activity) = webrtc_slot.sample_abr_inputs(&peer, is_keepalive);
                     let decision = {
                         let mut guard = abr.lock().unwrap_or_else(|p| p.into_inner());
                         guard.observe_with_activity(&sample, activity)

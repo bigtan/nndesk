@@ -29,10 +29,11 @@ use crate::session_control_os::{
 };
 
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const CONTROL_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
+const CONTROL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 单会话系统控制副作用的原子脏标记与偏好状态。
 pub(crate) struct SessionControlState {
+    pub(crate) viewport_fit: Option<Arc<nndesk_infrastructure::HostViewportFitController>>,
     pub(crate) privacy_screen_active: Arc<AtomicBool>,
     pub(crate) host_muted_touched: Arc<AtomicBool>,
     pub(crate) host_audio_muted: Arc<AtomicBool>,
@@ -47,6 +48,7 @@ pub(crate) struct SessionControlState {
 impl SessionControlState {
     pub(crate) fn new(prefer_hardware_encoder: bool) -> Self {
         Self {
+            viewport_fit: None,
             privacy_screen_active: Arc::new(AtomicBool::new(false)),
             host_muted_touched: Arc::new(AtomicBool::new(false)),
             host_audio_muted: Arc::new(AtomicBool::new(false)),
@@ -57,6 +59,14 @@ impl SessionControlState {
             prefer_hardware_codec: Arc::new(AtomicBool::new(prefer_hardware_encoder)),
             saved_hw_format: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_viewport_fit(
+        mut self,
+        ctrl: Option<Arc<nndesk_infrastructure::HostViewportFitController>>,
+    ) -> Self {
+        self.viewport_fit = ctrl;
+        self
     }
 }
 
@@ -109,6 +119,7 @@ pub(super) fn try_intercept_blocking_display_msg(
             if ctx.granted_mode == AccessMode::ViewOnly {
                 enqueue_system_control_ack(
                     &ctx.peer,
+                    &ctx.webrtc_slot,
                     SystemControlKind::VirtualDisplay,
                     false,
                     Some("观看模式会话禁止变更远端显示器拓扑".to_owned()),
@@ -134,6 +145,7 @@ pub(super) fn try_intercept_blocking_display_msg(
             if ctx.granted_mode == AccessMode::ViewOnly {
                 enqueue_system_control_ack(
                     &ctx.peer,
+                    &ctx.webrtc_slot,
                     SystemControlKind::VirtualDisplay,
                     false,
                     Some("观看模式会话禁止挂载远端虚拟显示器".to_owned()),
@@ -154,6 +166,7 @@ pub(super) fn try_intercept_blocking_display_msg(
             if ctx.granted_mode == AccessMode::ViewOnly {
                 enqueue_system_control_ack(
                     &ctx.peer,
+                    &ctx.webrtc_slot,
                     SystemControlKind::VirtualDisplay,
                     false,
                     Some("观看模式会话禁止卸载远端虚拟显示器".to_owned()),
@@ -167,6 +180,7 @@ pub(super) fn try_intercept_blocking_display_msg(
             if ctx.granted_mode == AccessMode::ViewOnly {
                 enqueue_system_control_ack(
                     &ctx.peer,
+                    &ctx.webrtc_slot,
                     SystemControlKind::RestoreDisplays,
                     false,
                     Some("观看模式会话禁止还原远端显示器拓扑".to_owned()),
@@ -184,6 +198,7 @@ pub(super) fn try_intercept_blocking_display_msg(
 pub(crate) struct ClipboardTxArgs {
     pub peer: Arc<IrohPeerTransport>,
     pub webrtc_slot: crate::host_ext_handlers::WebRtcSessionSlot,
+    pub file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
     pub orchestrator: Arc<nndesk_application::HostSessionOrchestrator>,
     pub session_id: nndesk_domain::SessionId,
     pub allow_file_transfer: bool,
@@ -218,8 +233,9 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             .is_some_and(|ext| ext.supports(nndesk_protocol::FEAT_REMOTE_FILE_OFFER))
                     {
                         let sc = Arc::clone(&args.clipboard);
+                        let fg = Arc::clone(&args.file_guard);
                         if let Ok(Some(files)) = tokio::task::spawn_blocking(move || {
-                            crate::host_net_diag::collect_offered_clipboard_files(&sc)
+                            crate::host_net_diag::collect_offered_clipboard_files(&sc, Some(&fg))
                         }).await {
                             let offer_id = next_offer_id;
                             next_offer_id = next_offer_id.saturating_add(1);
@@ -236,6 +252,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                     }
                     match args.clipboard.read().await {
                         Ok(Some(payload)) => {
+                            args.file_guard.clear_clipboard_offered_files();
                             let mut hasher = blake3::Hasher::new();
                             match &payload {
                                 ClipboardPayload::Text(text) => {
@@ -328,6 +345,7 @@ impl HostLatestClipboardWriter {
 pub(crate) async fn restore_system_control_bounded(
     control: Arc<dyn HostPowerControlPort>,
     state: Arc<SessionControlState>,
+    active_client_exit: bool,
 ) {
     let restore_privacy = state.privacy_screen_active.swap(false, Ordering::SeqCst);
     let restore_audio = state.host_muted_touched.swap(false, Ordering::SeqCst)
@@ -360,15 +378,20 @@ pub(crate) async fn restore_system_control_bounded(
             let _ = control.restore_display_settings();
         }
         if restore_viewport {
-            let _ = control.apply_mobile_viewport_fit(nndesk_protocol::MobileViewportFitParams {
-                force_restore_all: true,
-                ..Default::default()
-            });
+            if let Some(ref vf) = state.viewport_fit {
+                let _ = vf.on_session_disconnected(active_client_exit, None);
+            } else if active_client_exit {
+                let _ =
+                    control.apply_mobile_viewport_fit(nndesk_protocol::MobileViewportFitParams {
+                        force_restore_all: true,
+                        ..Default::default()
+                    });
+            }
         }
     });
     match tokio::time::timeout(CONTROL_CLEANUP_TIMEOUT, task).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => warn!("会话退出恢复系统安全控制任务异常：{err}"),
-        Err(_) => warn!("会话退出恢复系统安全控制超时（500ms）"),
+        Err(_) => warn!("会话退出恢复系统安全控制超时（3s）"),
     }
 }

@@ -199,6 +199,7 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                             offer_id,
                             files,
                         );
+                        args.session.notify_all_session_windows();
                     }
                 }
                 ControlMessage::AppsCatalogV2 { apps } => {
@@ -213,6 +214,8 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     args.session.update_installed_apps(mapped);
                 }
                 ControlMessage::ClipboardUpdate(payload) => {
+                    crate::viewer_virtual_files::clear_offered_remote_files(&args.session);
+                    args.session.notify_all_session_windows();
                     if args.session.clipboard_sync.load(Ordering::Relaxed)
                         && let Some((ref writer, _)) = clip_writer
                     {

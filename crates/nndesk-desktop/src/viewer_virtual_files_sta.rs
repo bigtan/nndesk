@@ -1,11 +1,12 @@
-//! Windows 专用单线程套件（STA）OLE 虚拟文件剪贴板守护线程。
+//! Windows 专用单线程套件（STA）OLE 虚拟文件剪贴板守护线程与独立 STA 非阻塞拖出桥接。
 //!
-//! 设计原因与约束：
-//! - `place_virtual_files_on_clipboard` 返回的 `VirtualFileClipboardSession` 为 `!Send`，且必须由创建它的同一
-//!   STA 线程持续泵送 Win32 消息循环以服务资源管理器的跨进程 COM `IDataObject` / `IStream::Read` 列集调用；
-//! - 若直接挂载在 GPUI 主渲染线程，当资源管理器在 `Ctrl+V` 粘贴数十 GB 大文件时，频繁同步 COM 回调可能抖动 UI 帧率；
-//! - 因此本模块惰性启动唯一命名的后台 STA 线程（`nndesk-vfile-ole-sta`），平常阻塞在 `GetMessageW` 保持 `0%` CPU，
-//!   仅在收到 `PostThreadMessageW` 命令或 Explorer 粘贴请求时唤醒。
+//! 根因设计约束（#86 P0-5 / P1-3）：
+//! - `place_virtual_files_on_clipboard` 在常驻后台 STA 线程（`nndesk-vfile-ole-sta`）执行，挂载成功后通过
+//!   `clipboard_sequence_after_place()` + `SystemClipboardPort::note_external_clipboard_write` 推进轮询游标，
+//!   **绝不清空容量 32 的防回环指纹池**；
+//! - 会话顶缘胶囊点击 `[按住拖出]` 时调用 `@desktop-infra` 的 `spawn_virtual_file_drag_out` 在独立 STA 线程
+//!   （`nndesk-ole-drag-sta`）执行 `DoDragDrop`，GPUI 主线程 0ms 返回，彻底杜绝主线程冻死与消息泵重入 panic；
+//! - `[保存至下载]` 由用户显式点击触发，在后台工作线程流式拉取落盘并返回可读保存路径。
 //!
 //! @author kongweiguang
 
@@ -14,6 +15,12 @@ use std::sync::Arc;
 use nndesk_infrastructure::platform::virtual_file_source::{
     VirtualFileChunkSource, VirtualFileDescriptor,
 };
+use nndesk_protocol::OfferedRemoteFile;
+use nndesk_ui::OfferedRemoteFilesSummary;
+
+use crate::viewer_session::LiveViewerSession;
+
+pub(crate) type ClipboardPlacedSeqHook = Box<dyn FnOnce(Option<u64>) + Send + 'static>;
 
 #[cfg(windows)]
 mod imp {
@@ -36,12 +43,15 @@ mod imp {
         },
     };
 
+    use super::ClipboardPlacedSeqHook;
+
     const WM_VFILE_CLIPBOARD_CMD: u32 = WM_USER + 0x4E;
 
     enum StaClipboardCmd {
         Place {
             descriptors: Vec<VirtualFileDescriptor>,
             source: Arc<dyn VirtualFileChunkSource>,
+            on_placed: ClipboardPlacedSeqHook,
         },
     }
 
@@ -90,12 +100,17 @@ mod imp {
                     StaClipboardCmd::Place {
                         descriptors,
                         source,
+                        on_placed,
                     } => {
                         if let Some(mut prev) = active_session.take() {
                             let _ = prev.clear();
                         }
                         match place_virtual_files_on_clipboard(descriptors, source) {
-                            Ok(session) => active_session = Some(session),
+                            Ok(session) => {
+                                let seq = session.clipboard_sequence_after_place();
+                                on_placed(seq);
+                                active_session = Some(session);
+                            }
                             Err(err) => warn!("挂载远端虚拟文件至 Windows OLE 剪贴板失败：{err}"),
                         }
                     }
@@ -122,6 +137,7 @@ mod imp {
     pub(super) fn submit_to_sta_clipboard(
         descriptors: Vec<VirtualFileDescriptor>,
         source: Arc<dyn VirtualFileChunkSource>,
+        on_placed: ClipboardPlacedSeqHook,
     ) {
         let Some(worker) = ensure_sta_worker() else {
             return;
@@ -131,6 +147,7 @@ mod imp {
             .send(StaClipboardCmd::Place {
                 descriptors,
                 source,
+                on_placed,
             })
             .is_ok()
         {
@@ -142,23 +159,24 @@ mod imp {
     }
 }
 
-/// 将一批远端虚拟文件非阻塞提交给后台 STA 线程注册到系统剪贴板（非 Windows 平台安全跳过，由边缘拖出承诺文件承接）。
+/// 将一批远端虚拟文件非阻塞提交给后台 STA 线程注册到系统剪贴板，并在成功后通知推进剪贴板序列号游标。
 pub(crate) fn submit_virtual_clipboard_files(
     descriptors: Vec<VirtualFileDescriptor>,
     source: Arc<dyn VirtualFileChunkSource>,
+    on_placed: ClipboardPlacedSeqHook,
 ) {
     #[cfg(windows)]
     {
-        imp::submit_to_sta_clipboard(descriptors, source);
+        imp::submit_to_sta_clipboard(descriptors, source, on_placed);
     }
     #[cfg(not(windows))]
     {
-        let _ = (descriptors, source);
+        let _ = (descriptors, source, on_placed);
     }
 }
 
 impl crate::session_bridge::DesktopSessionBridge {
-    /// 会话内按下 `Ctrl+V` / `Cmd+V` 时的 `<=80ms` 微超时剪贴板抢同步。
+    /// 会话内按下 `Ctrl+V` / `Cmd+V` 时的 `<=80ms` 微超时无竞态剪贴板抢同步。
     pub(crate) fn pre_paste_clipboard_sync_impl(&self) {
         use nndesk_application::ControlMessage;
         use nndesk_infrastructure::platform::clipboard_privacy::PRE_PASTE_SYNC_BUDGET;
@@ -170,31 +188,51 @@ impl crate::session_bridge::DesktopSessionBridge {
         if !self.session.clipboard_sync.load(Ordering::Relaxed) {
             return;
         }
-        let Some(clip) = self.session.clipboard.clone() else {
-            return;
-        };
         let Some(transport) = self.session.active_transport() else {
             return;
         };
-        let last_synced = self
-            .session
-            .last_synced_clipboard_seq
-            .load(Ordering::Acquire);
-        let current_seq = clip.change_sequence();
-        if let Some(seq) = current_seq
-            && seq != 0
-            && seq == last_synced
+        let sys_clip = self.session.system_clipboard();
+        let last_seen = sys_clip
+            .as_ref()
+            .and_then(|sc| sc.peek_last_polled_sequence())
+            .or_else(|| {
+                let seq = self
+                    .session
+                    .last_synced_clipboard_seq
+                    .load(Ordering::Acquire);
+                (seq != 0).then_some(seq)
+            });
+        let current_seq = sys_clip
+            .as_ref()
+            .and_then(|sc| sc.peek_change_sequence())
+            .or_else(|| self.session.clipboard.as_ref()?.change_sequence());
+        if let (Some(cur), Some(seen)) = (current_seq, last_seen)
+            && cur != 0
+            && cur == seen
         {
             return;
         }
+        let Some(trait_clip) = self.session.clipboard.clone() else {
+            return;
+        };
 
         let (tx, rx) = std_mpsc::sync_channel(1);
         let session = Arc::clone(&self.session);
         self.session.runtime.spawn(async move {
             let read_budget = PRE_PASTE_SYNC_BUDGET.saturating_sub(Duration::from_millis(5));
-            if let Ok(Ok(Some(payload))) =
-                tokio::time::timeout(read_budget, clip.poll_changed()).await
-            {
+            let maybe_payload = match sys_clip {
+                Some(sc) => sc
+                    .sync_before_paste(last_seen, read_budget)
+                    .await
+                    .ok()
+                    .flatten(),
+                None => tokio::time::timeout(read_budget, trait_clip.poll_changed())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten(),
+            };
+            if let Some(payload) = maybe_payload {
                 let msg = ControlMessage::ClipboardUpdate(payload);
                 let enqueued = session
                     .current_iroh_transport()
@@ -206,12 +244,8 @@ impl crate::session_bridge::DesktopSessionBridge {
                     )
                     .await;
                 }
-                if let Some(seq) = current_seq {
-                    session
-                        .last_synced_clipboard_seq
-                        .store(seq, Ordering::Release);
-                }
-            } else if let Some(seq) = current_seq {
+            }
+            if let Some(seq) = current_seq {
                 session
                     .last_synced_clipboard_seq
                     .store(seq, Ordering::Release);
@@ -221,18 +255,47 @@ impl crate::session_bridge::DesktopSessionBridge {
         let _ = rx.recv_timeout(PRE_PASTE_SYNC_BUDGET);
     }
 
-    /// 返回当前会话是否缓存有可供边缘拖出的远端剪贴板文件。
-    pub(crate) fn has_offered_remote_files_impl(&self) -> bool {
-        self.session
+    /// 读取当前会话缓存的远端剪贴板供给文件轻量摘要（供会话顶缘胶囊渲染）。
+    pub(crate) fn offered_remote_files_summary_impl(&self) -> Option<OfferedRemoteFilesSummary> {
+        let guard = self
+            .session
             .offered_remote_files
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .is_some_and(|(_, files)| !files.is_empty())
+            .unwrap_or_else(|p| p.into_inner());
+        let (offer_id, files) = guard.as_ref()?;
+        let (descriptors, _) = super::build_virtual_descriptors(files.clone());
+        let first = descriptors.first()?;
+        let total_bytes = descriptors
+            .iter()
+            .fold(0_u64, |acc, d| acc.saturating_add(d.size));
+        Some(OfferedRemoteFilesSummary {
+            offer_id: *offer_id,
+            file_count: descriptors.len(),
+            primary_file_name: first.name.clone(),
+            total_bytes,
+        })
     }
 
-    /// 触发窗口边缘原生文件 Drag-Out（Windows STA `DoDragDrop` 零临时文件拉流；macOS/Linux 流式承诺写入下载目录）。
-    pub(crate) fn begin_edge_file_drag_out_impl(&self) -> Result<(), String> {
+    /// 返回当前会话是否缓存有可按需拉流的远端剪贴板文件。
+    pub(crate) fn has_offered_remote_files_impl(&self) -> bool {
+        self.offered_remote_files_summary_impl().is_some()
+    }
+
+    /// 在独立 STA 线程非阻塞启动 Windows 原生 `DoDragDrop` 虚拟文件流式拖出（GPUI 主线程 0ms 返回）。
+    pub(crate) fn begin_virtual_file_drag_out_impl(&self) -> Result<(), String> {
+        {
+            let mut active = self
+                .session
+                .active_drag_out
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(ref existing) = *active
+                && !existing.is_finished()
+            {
+                return Ok(());
+            }
+            *active = None;
+        }
         let offered = self
             .session
             .offered_remote_files
@@ -243,39 +306,129 @@ impl crate::session_bridge::DesktopSessionBridge {
             .unwrap_or_default();
         let (descriptors, valid_offers) = super::build_virtual_descriptors(offered);
         if descriptors.is_empty() {
-            return Ok(());
+            return Err("当前无可供拖出的远端剪贴板文件".to_owned());
         }
         let source: Arc<dyn VirtualFileChunkSource> = Arc::new(
             super::Plane3VirtualFileChunkSource::for_session(&self.session, valid_offers),
         );
+        let owner_tid = nndesk_infrastructure::current_os_thread_id();
+        let handle = nndesk_infrastructure::spawn_virtual_file_drag_out(
+            descriptors,
+            source,
+            owner_tid,
+            None,
+        )
+        .map_err(|err| format!("启动虚拟文件流式拖出失败：{err}"))?;
+        *self
+            .session
+            .active_drag_out
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(handle);
+        Ok(())
+    }
 
-        #[cfg(windows)]
-        {
-            use nndesk_infrastructure::platform::win_virtual_file_drop::begin_virtual_file_drag_out;
-            begin_virtual_file_drag_out(descriptors, source, None)
-                .map(|_| ())
-                .map_err(|err| format!("启动虚拟文件边缘拖出失败：{err}"))
+    /// 用户显式点击「保存至下载」后（在后台线程池调用），将当前远端剪贴板文件流式落盘至本机下载目录并返回可读摘要。
+    pub(crate) fn save_offered_remote_files_impl(&self) -> Result<String, String> {
+        let offered = self
+            .session
+            .offered_remote_files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|(_, files)| files.clone())
+            .unwrap_or_default();
+        let (descriptors, valid_offers) = super::build_virtual_descriptors(offered);
+        if descriptors.is_empty() {
+            return Err("当前远端剪贴板文件已过期或被清空".to_owned());
         }
-        #[cfg(not(windows))]
+        let dest_dir = dirs::download_dir()
+            .or_else(dirs::desktop_dir)
+            .ok_or_else(|| "无法定位本机下载或桌面目录".to_owned())?;
+        let source: Arc<dyn VirtualFileChunkSource> = Arc::new(
+            super::Plane3VirtualFileChunkSource::for_session(&self.session, valid_offers),
+        );
+        let mut last_saved = None;
+        for (idx, desc) in descriptors.iter().enumerate() {
+            let path = nndesk_infrastructure::platform::mac_file_promise_drop::write_promised_file(
+                &dest_dir,
+                idx,
+                desc,
+                Arc::clone(&source),
+            )
+            .map_err(|err| format!("保存「{}」失败：{err}", desc.name))?;
+            last_saved = Some(path);
+        }
+        if descriptors.len() == 1
+            && let Some(saved_path) = last_saved
         {
-            let dest_dir = dirs::download_dir()
-                .or_else(dirs::desktop_dir)
-                .ok_or_else(|| "无法解析本机下载或桌面目录".to_owned())?;
-            std::thread::spawn(move || {
-                for (idx, desc) in descriptors.iter().enumerate() {
-                    if let Err(err) =
-                        nndesk_infrastructure::platform::mac_file_promise_drop::write_promised_file(
-                            &dest_dir,
-                            idx,
-                            desc,
-                            Arc::clone(&source),
-                        )
-                    {
-                        tracing::warn!(file = %desc.name, "流式承诺落盘远端文件失败：{err}");
-                    }
-                }
-            });
-            Ok(())
+            Ok(format!("已流式保存至 {}", saved_path.final_path.display()))
+        } else {
+            Ok(format!(
+                "已将 {} 个远端文件保存至 {}",
+                descriptors.len(),
+                dest_dir.display()
+            ))
         }
     }
+}
+
+/// 净化并对齐远端供给文件元数据：剔除非法文件名条目，保持 `VirtualFileDescriptor` 与 `OfferedRemoteFile` 索引严格 1:1。
+pub fn build_virtual_descriptors(
+    files: Vec<OfferedRemoteFile>,
+) -> (Vec<VirtualFileDescriptor>, Vec<OfferedRemoteFile>) {
+    let mut descriptors = Vec::with_capacity(files.len());
+    let mut valid_offers = Vec::with_capacity(files.len());
+    for item in files {
+        if let Ok(desc) = VirtualFileDescriptor::new(&item.file_name, item.size_bytes) {
+            descriptors.push(desc);
+            valid_offers.push(item);
+        }
+    }
+    (descriptors, valid_offers)
+}
+
+/// 清空当前会话缓存的远端供给文件（收到新的非文件 `ClipboardUpdate` 或会话断开时调用，杜绝旧文件供给残留）。
+pub fn clear_offered_remote_files(session: &Arc<LiveViewerSession>) {
+    *session
+        .offered_remote_files
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = None;
+    let prev_drag = session
+        .active_drag_out
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(handle) = prev_drag {
+        handle.cancel();
+    }
+}
+
+/// 收到被控端 `RemoteFilesOffered` 后登记会话缓存，并异步提交至 STA 剪贴板工作线程以支持本地 Explorer 直接 `Ctrl+V`。
+pub fn mount_offered_remote_files(
+    session: &Arc<LiveViewerSession>,
+    offer_id: u64,
+    files: Vec<OfferedRemoteFile>,
+) {
+    let (descriptors, valid_offers) = build_virtual_descriptors(files);
+    if descriptors.is_empty() {
+        clear_offered_remote_files(session);
+        return;
+    }
+    *session
+        .offered_remote_files
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some((offer_id, valid_offers.clone()));
+    let source: Arc<dyn VirtualFileChunkSource> = Arc::new(
+        super::Plane3VirtualFileChunkSource::for_session(session, valid_offers),
+    );
+    let sys_clip = session.system_clipboard();
+    submit_virtual_clipboard_files(
+        descriptors,
+        source,
+        Box::new(move |seq| {
+            if let Some(ref clip) = sys_clip {
+                clip.note_external_clipboard_write(seq);
+            }
+        }),
+    );
 }

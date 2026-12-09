@@ -1,32 +1,37 @@
-//! 无头被控端扩展指令执行器（`MobileViewportFitRequest`、`ListAppsCatalogV2` 与 `WebRtcSignal` 数据面升级桥）。
+//! 无头被控端 WebRTC P2P 数据面升级桥与 `nndesk-bulk` 异步背压子流分发器。
 //!
-//! 设计原因与约束：
-//! - 与桌面内嵌被控端 `host_ext_handlers` 100% 架构对称，确保 `nndesk-host` 系统服务/无头守护进程同样完整支持
-//!   移动端 Write-Ahead 窗口就地自适应、增强应用目录 V2（含 `LocalSystem` 真实活跃用户路径决策）与浏览器 WebRTC P2P 直连升级。
+//! 根因设计约束（#86 P0-3 / P0-4 / P1-1 / P0-6）：
+//! - **`nndesk-bulk` 端到端异步背压**：`WebRtcSubstreamBulkAdapter::send_frame` 直接 `.await`
+//!   `bridge.send_bulk_frame(...)`（`ChannelBufferedAmountLow` 水位挂起唤醒），严禁 `try_send` 丢块断流；
+//! - **子流隔离与零泄漏**：每条活跃子流使用独立非阻塞 `UnboundedSender`，仅合法首帧可建流，已关闭子流记入有界
+//!   Tombstone 忽略残余块，退出循环强制 `substreams.clear()` 唤醒 EOF；
+//! - **控制面与 ABR P2P 优先**：`send_control_prefer_p2p`、`try_enqueue_or_p2p` 与 `sample_abr_inputs` 全量优先走活跃 WebRTC P2P。
 //!
 //! @author kongweiguang
 
+#[path = "host_ext_ops.rs"]
+mod ext_ops;
+
+pub(crate) use ext_ops::{spawn_list_apps_catalog_v2_op, spawn_mobile_viewport_fit_op};
+
 use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
 };
 
 use nndesk_application::{
     AppError, BulkChannelKind, ControlMessage,
-    ports::{
-        system::HostPowerControlPort,
-        transport::{BulkStream, PeerTransport},
-    },
+    ports::transport::{BulkStream, PeerTransport},
 };
+use nndesk_infrastructure::HostFileAccessGuard;
 use nndesk_media::HostMediaRunner;
-use nndesk_protocol::{BulkFrame, DatagramPacket, MobileViewportFitParams, WebRtcSignalKind};
+use nndesk_protocol::{
+    BulkFrame, DatagramPacket, FileBrowserFrame, FileTransferFrame, PortForwardFrame,
+    RemoteTerminalFrame, WebRtcSignalKind,
+};
 use nndesk_transport::{
-    DisplayIdrNeededCallback, IrohPeerTransport, WebRtcHostBridge, WebRtcHostBridgeConfig,
-    WebRtcInboundEvent,
+    AbrLinkActivity, AbrSample, DisplayIdrNeededCallback, IrohPeerTransport, WebRtcHostBridge,
+    WebRtcHostBridgeConfig, WebRtcInboundEvent,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -37,14 +42,73 @@ use crate::{
     session_pumps::{SessionPumpDeps, subordinate::SubordinateDisplayMap},
 };
 
-const EXT_OS_OP_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_CLOSED_SUBSTREAM_TOMBSTONES: usize = 256;
+
+struct BoundedStreamTombstones {
+    order: VecDeque<u32>,
+}
+
+impl BoundedStreamTombstones {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::with_capacity(MAX_CLOSED_SUBSTREAM_TOMBSTONES),
+        }
+    }
+
+    fn contains(&self, stream_id: u32) -> bool {
+        self.order.contains(&stream_id)
+    }
+
+    fn insert(&mut self, stream_id: u32) {
+        if self.contains(stream_id) {
+            return;
+        }
+        if self.order.len() >= MAX_CLOSED_SUBSTREAM_TOMBSTONES {
+            self.order.pop_front();
+        }
+        self.order.push_back(stream_id);
+    }
+}
+
+fn is_valid_bulk_opening_frame(kind: BulkChannelKind, frame: &BulkFrame) -> bool {
+    matches!(
+        (kind, frame),
+        (
+            BulkChannelKind::FileTransfer,
+            BulkFrame::FileTransfer(
+                FileTransferFrame::Offer { .. } | FileTransferFrame::DownloadRequest { .. },
+            ),
+        ) | (
+            BulkChannelKind::FileBrowser,
+            BulkFrame::FileBrowser(
+                FileBrowserFrame::ListRoots
+                    | FileBrowserFrame::ListDir { .. }
+                    | FileBrowserFrame::CreateDir { .. },
+            ),
+        ) | (
+            BulkChannelKind::PortForward,
+            BulkFrame::PortForward(PortForwardFrame::Open { .. }),
+        ) | (
+            BulkChannelKind::RemoteTerminal,
+            BulkFrame::RemoteTerminal(
+                RemoteTerminalFrame::Open { .. }
+                    | RemoteTerminalFrame::Attach { .. }
+                    | RemoteTerminalFrame::ListSessions
+                    | RemoteTerminalFrame::Rename { .. }
+                    | RemoteTerminalFrame::Kill { .. },
+            ),
+        )
+    )
+}
+
+type SubstreamCloseHook = Arc<dyn Fn(u32) + Send + Sync>;
 
 struct WebRtcSubstreamBulkAdapter {
     bridge: WebRtcHostBridge,
     kind: BulkChannelKind,
     stream_id: u32,
-    rx: AsyncMutex<mpsc::Receiver<BulkFrame>>,
-    substreams: Arc<Mutex<HashMap<u32, mpsc::Sender<BulkFrame>>>>,
+    rx: AsyncMutex<mpsc::UnboundedReceiver<BulkFrame>>,
+    on_close: SubstreamCloseHook,
 }
 
 #[async_trait::async_trait]
@@ -52,7 +116,8 @@ impl BulkStream for WebRtcSubstreamBulkAdapter {
     async fn send_frame(&self, frame: &BulkFrame) -> Result<(), AppError> {
         if self
             .bridge
-            .try_send_bulk_frame(self.kind, self.stream_id, frame)?
+            .send_bulk_frame(self.kind, self.stream_id, frame)
+            .await?
         {
             Ok(())
         } else {
@@ -67,10 +132,7 @@ impl BulkStream for WebRtcSubstreamBulkAdapter {
     }
 
     async fn close(&self) -> Result<(), AppError> {
-        self.substreams
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.stream_id);
+        (self.on_close)(self.stream_id);
         Ok(())
     }
 }
@@ -113,19 +175,39 @@ impl WebRtcSessionSlot {
             .clone()
     }
 
+    /// 非阻塞尝试经已升级的 WebRTC `nndesk-ctrl` 无损发送队列投递控制帧（`WebRtcSignal` 除外）。
+    pub(crate) fn try_send_control_p2p(&self, msg: &ControlMessage) -> bool {
+        if matches!(msg, ControlMessage::WebRtcSignal { .. }) {
+            return false;
+        }
+        self.current_bridge()
+            .is_some_and(|bridge| bridge.try_send_control(msg).unwrap_or(false))
+    }
+
+    /// 非阻塞入队控制帧：WebRTC P2P 就绪时优先入队 `nndesk-ctrl`，否则入队 QUIC Plane 0 FIFO 写队列。
+    pub(crate) fn try_enqueue_or_p2p(&self, peer: &IrohPeerTransport, msg: ControlMessage) -> bool {
+        if self.try_send_control_p2p(&msg) {
+            return true;
+        }
+        peer.try_enqueue_control(msg)
+    }
+
+    /// 异步背压发送控制帧：优先经已升级的 WebRTC `nndesk-ctrl` 发送，未升级或已回退时走 QUIC Plane 0。
     pub(crate) async fn send_control_prefer_p2p(
         &self,
         peer: &IrohPeerTransport,
         msg: &ControlMessage,
     ) -> Result<(), AppError> {
-        if let Some(bridge) = self.current_bridge()
-            && bridge.try_send_control(msg).unwrap_or(false)
+        if !matches!(msg, ControlMessage::WebRtcSignal { .. })
+            && let Some(bridge) = self.current_bridge()
+            && bridge.send_control(msg).await.unwrap_or(false)
         {
             return Ok(());
         }
         peer.send_control(msg).await
     }
 
+    /// 优先经已升级的 WebRTC `nndesk-media` 发送音频或 `TelemetryPong` Datagram，否则走 QUIC Plane 1。
     pub(crate) async fn send_datagram_prefer_p2p(
         &self,
         peer: &IrohPeerTransport,
@@ -137,6 +219,22 @@ impl WebRtcSessionSlot {
             return Ok(());
         }
         peer.send_datagram(pkt).await
+    }
+
+    /// 采样 ABR 实时输入：当 WebRTC P2P 处于活跃态时采用 `bridge.stats_with_jitter()` 的真实 P2P RTT 与吞吐。
+    pub(crate) fn sample_abr_inputs(
+        &self,
+        peer: &IrohPeerTransport,
+        is_keepalive: bool,
+    ) -> (AbrSample, AbrLinkActivity) {
+        let (mut sample, mut activity) = peer.sample_abr_inputs(is_keepalive);
+        if let Some(bridge) = self.current_bridge()
+            && let Some((p2p_stats, _jitter_ms)) = bridge.stats_with_jitter()
+        {
+            activity.rtt_ms_f32 = (p2p_stats.rtt_ms > 0).then_some(p2p_stats.rtt_ms as f32);
+            sample.stats = p2p_stats;
+        }
+        (sample, activity)
     }
 
     pub(crate) fn shutdown(&self) {
@@ -232,12 +330,14 @@ impl WebRtcSessionSlot {
         *self.bridge.lock().unwrap_or_else(|p| p.into_inner()) = Some(bridge.clone());
         let ctrl_tx = self.ctrl_inject_tx.clone();
         let dgram_tx = self.dgram_inject_tx.clone();
-        let substreams: Arc<Mutex<HashMap<u32, mpsc::Sender<BulkFrame>>>> =
+        let substreams: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<BulkFrame>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let tombstones = Arc::new(Mutex::new(BoundedStreamTombstones::new()));
         let cancel_in = deps.cancel;
         let primary_fallback = deps.primary_runner;
         let sub_fallback = deps.subordinate_runners;
         let host_deps = deps.host_deps;
+        let file_guard = deps.file_guard;
         let granted_mode = deps.granted_mode;
         let peer_bulk = deps.peer;
 
@@ -262,33 +362,69 @@ impl WebRtcSessionSlot {
                         stream_id,
                         frame,
                     } => {
+                        if tombstones
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .contains(stream_id)
+                        {
+                            continue;
+                        }
                         let existing_tx = substreams
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .get(&stream_id)
                             .cloned();
-                        if let Some(tx) = existing_tx
-                            && tx.send(frame.clone()).await.is_ok()
-                        {
+                        if let Some(tx) = existing_tx {
+                            if tx.send(frame).is_err() {
+                                substreams
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .remove(&stream_id);
+                                tombstones
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .insert(stream_id);
+                            }
                             continue;
                         }
-                        let (tx, rx) = mpsc::channel(64);
-                        let _ = tx.try_send(frame);
+                        if !is_valid_bulk_opening_frame(kind, &frame) {
+                            tombstones
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(stream_id);
+                            continue;
+                        }
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        let _ = tx.send(frame);
                         substreams
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .insert(stream_id, tx);
+                        let subs_for_close = Arc::clone(&substreams);
+                        let tombs_for_close = Arc::clone(&tombstones);
+                        let close_hook: SubstreamCloseHook = Arc::new(move |sid| {
+                            subs_for_close
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&sid);
+                            tombs_for_close
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(sid);
+                        });
+                        let cleanup_hook = Arc::clone(&close_hook);
                         let adapter = Box::new(WebRtcSubstreamBulkAdapter {
                             bridge: bridge.clone(),
                             kind,
                             stream_id,
                             rx: AsyncMutex::new(rx),
-                            substreams: Arc::clone(&substreams),
+                            on_close: close_hook,
                         });
                         let bulk_deps = BulkRxDeps {
                             peer: Arc::clone(&peer_bulk),
                             file_transfer: Arc::clone(&host_deps.file_transfer),
                             download_dir: host_deps.download_dir.clone(),
+                            file_guard: Some(Arc::clone(&file_guard)),
                             terminal_backend: host_deps.terminal_backend.clone(),
                             granted_mode,
                             allow_file_transfer: host_deps.allow_file_transfer,
@@ -296,6 +432,7 @@ impl WebRtcSessionSlot {
                         };
                         tokio::spawn(async move {
                             handle_bulk_stream(kind, adapter, bulk_deps).await;
+                            (cleanup_hook)(stream_id);
                         });
                     }
                     WebRtcInboundEvent::FallbackToRelay { reason } => {
@@ -312,6 +449,7 @@ impl WebRtcSessionSlot {
                     WebRtcInboundEvent::Video(_) => {}
                 }
             }
+            substreams.lock().unwrap_or_else(|p| p.into_inner()).clear();
         });
     }
 }
@@ -319,81 +457,9 @@ impl WebRtcSessionSlot {
 pub(crate) struct WebRtcOfferDeps {
     pub peer: Arc<IrohPeerTransport>,
     pub host_deps: SessionPumpDeps,
+    pub file_guard: Arc<HostFileAccessGuard>,
     pub primary_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     pub subordinate_runners: SubordinateDisplayMap,
     pub granted_mode: nndesk_domain::AccessMode,
     pub cancel: CancellationToken,
-}
-
-/// 异步执行 `ListAppsCatalogV2` 并回发 `ControlMessage::AppsCatalogV2`。
-pub(crate) fn spawn_list_apps_catalog_v2_op(
-    peer: Arc<IrohPeerTransport>,
-    webrtc_slot: WebRtcSessionSlot,
-    system_control: Arc<dyn HostPowerControlPort>,
-    cancel: CancellationToken,
-) {
-    tokio::spawn(async move {
-        let task = tokio::task::spawn_blocking(move || system_control.list_apps_catalog_v2());
-        let apps = tokio::select! {
-            _ = cancel.cancelled() => return,
-            res = tokio::time::timeout(EXT_OS_OP_TIMEOUT, task) => match res {
-                Ok(Ok(Ok(list))) => list,
-                Ok(Ok(Err(err))) => {
-                    warn!("无头被控端枚举增强应用目录 V2 失败：{err}");
-                    Vec::new()
-                }
-                Ok(Err(err)) => {
-                    warn!("无头被控端增强应用目录 V2 任务异常：{err}");
-                    Vec::new()
-                }
-                Err(_) => {
-                    warn!("无头被控端增强应用目录 V2 枚举超时（6s）");
-                    Vec::new()
-                }
-            }
-        };
-        let _ = webrtc_slot
-            .send_control_prefer_p2p(&peer, &ControlMessage::AppsCatalogV2 { apps })
-            .await;
-    });
-}
-
-/// 异步执行 `MobileViewportFitRequest`（接入 Write-Ahead 窗口账本）并回发 `MobileViewportFitAck`。
-pub(crate) fn spawn_mobile_viewport_fit_op(
-    peer: Arc<IrohPeerTransport>,
-    webrtc_slot: WebRtcSessionSlot,
-    system_control: Arc<dyn HostPowerControlPort>,
-    viewport_fit_touched: Arc<AtomicBool>,
-    params: MobileViewportFitParams,
-    cancel: CancellationToken,
-) {
-    if params.enabled || params.font_zoom_delta != 0 {
-        viewport_fit_touched.store(true, Ordering::SeqCst);
-    }
-    tokio::spawn(async move {
-        let task =
-            tokio::task::spawn_blocking(move || system_control.apply_mobile_viewport_fit(params));
-        let ack = tokio::select! {
-            _ = cancel.cancelled() => return,
-            res = tokio::time::timeout(EXT_OS_OP_TIMEOUT, task) => match res {
-                Ok(Ok(Ok(outcome))) => outcome.into_ack_message(),
-                Ok(Ok(Err(err))) => ControlMessage::MobileViewportFitAck {
-                    active: false,
-                    user_overridden: false,
-                    detail: Some(err.to_string()),
-                },
-                Ok(Err(err)) => ControlMessage::MobileViewportFitAck {
-                    active: false,
-                    user_overridden: false,
-                    detail: Some(format!("窗口视口自适应任务异常：{err}")),
-                },
-                Err(_) => ControlMessage::MobileViewportFitAck {
-                    active: false,
-                    user_overridden: false,
-                    detail: Some("调整被控端活动窗口视口超时".to_owned()),
-                },
-            }
-        };
-        let _ = webrtc_slot.send_control_prefer_p2p(&peer, &ack).await;
-    });
 }

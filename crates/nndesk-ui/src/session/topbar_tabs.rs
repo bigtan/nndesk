@@ -6,13 +6,9 @@
 use crate::{
     session::{
         DEFERRED_PRIORITY_TOPBAR_POPOVER, RemoteSessionView, TopbarPopover,
-        capabilities::{BannerTone, SessionFeature},
-        topbar_popovers::render_display_picker_popover,
+        capabilities::SessionFeature, topbar_popovers::render_display_picker_popover,
     },
-    theme::{
-        ThemeTokens,
-        ui_popup::{menu_item_row, popup_divider, popup_surface},
-    },
+    theme::ThemeTokens,
 };
 use gpui_kit::{
     Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, anchored,
@@ -25,11 +21,18 @@ use gpui_kit::{
 
 #[path = "display_labels.rs"]
 mod labels;
+#[path = "topbar_tab_menu.rs"]
+mod tab_menu;
 pub use labels::{display_tab_label, effective_display_tabs, format_display_tab_title};
+use tab_menu::render_tab_context_menu;
 
 /// 渲染顶栏左侧贴底显示器页签栏及右侧紧跟的 `[+]` 一键新建扩展虚拟屏按钮。
+///
+/// 设计约束：`compact_bar`（`520×340` 小窗或 `< 720px` 窄窗）下，非激活页签隐藏内联「分窗 / 关闭」次级小图标
+/// （仍可通过点击激活或右键上下文菜单操作），避免多虚拟屏并存时 `min_w` 内图标互相挤压越界。
 pub fn render_display_tabs_cluster(
     view: &RemoteSessionView,
+    compact_bar: bool,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
@@ -84,6 +87,16 @@ pub fn render_display_tabs_cluster(
             IconName::Monitor
         };
         let is_virtual = display.is_virtual;
+        let show_inline_actions = !is_secondary_win && (!compact_bar || is_active);
+        let tab_min_w = if show_inline_actions && multi_display && is_virtual {
+            82.0
+        } else if show_inline_actions && (multi_display || is_virtual) {
+            64.0
+        } else if compact_bar {
+            36.0
+        } else {
+            52.0
+        };
         let split_btn_id = SharedString::from(format!("session-display-tab-split-{display_id}"));
         let close_btn_id = SharedString::from(format!("session-display-tab-close-{display_id}"));
 
@@ -91,15 +104,15 @@ pub fn render_display_tabs_cluster(
             div()
                 .relative()
                 .h(px(30.0))
-                .min_w(px(52.0))
+                .min_w(px(tab_min_w))
                 .flex_shrink(1.0)
                 .child(
                     div()
                         .id(stable_id)
-                        .min_w(px(52.0))
+                        .min_w(px(tab_min_w))
                         .max_w(px(216.0))
                         .h_full()
-                        .px(px(9.0))
+                        .px(px(if compact_bar && !is_active { 7.0 } else { 9.0 }))
                         .rounded_t(px(7.0))
                         .flex()
                         .items_center()
@@ -145,7 +158,7 @@ pub fn render_display_tabs_cluster(
                             }),
                         ))
                         .child(div().min_w_0().truncate().child(label))
-                        .when(multi_display && !is_secondary_win, |tab| {
+                        .when(multi_display && show_inline_actions, |tab| {
                             let split_tip = if is_detached {
                                 "合并回主窗口"
                             } else {
@@ -193,7 +206,7 @@ pub fn render_display_tabs_cluster(
                                     ),
                             )
                         })
-                        .when(is_virtual && !is_secondary_win, |tab| {
+                        .when(is_virtual && show_inline_actions, |tab| {
                             tab.child(
                                 div()
                                     .id(close_btn_id)
@@ -272,7 +285,7 @@ pub fn render_display_tabs_cluster(
                 .items_center()
                 .gap(px(4.0))
                 .cursor_pointer()
-                .text_size(px(11.5))
+                .text_size(theme.text_xs)
                 .text_color(theme.foreground)
                 .hover(move |s| s.bg(theme.hover))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -374,115 +387,4 @@ pub fn render_display_tabs_cluster(
     }
 
     tabs_row.into_any_element()
-}
-
-/// 渲染页签右键上下文菜单：支持拆分为独立副屏窗口、合并回主窗口及单独销毁虚拟屏。
-fn render_tab_context_menu(
-    display_id: u16,
-    multi_display: bool,
-    is_detached: bool,
-    is_virtual: bool,
-    is_super_screen: bool,
-    theme: ThemeTokens,
-    cx: &mut Context<RemoteSessionView>,
-) -> AnyElement {
-    let mut panel = popup_surface(theme, px(208.0));
-
-    if multi_display {
-        if is_detached {
-            panel = panel.child(
-                menu_item_row(
-                    "tab-ctx-merge",
-                    theme,
-                    IconName::Columns2,
-                    "合并回主窗口",
-                    None,
-                    false,
-                    false,
-                )
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.close_topbar_popovers();
-                    view.merge_display_to_main_window(display_id, cx);
-                    view.dismiss_menus_restoring_capture(window, cx);
-                })),
-            );
-        } else {
-            panel = panel.child(
-                menu_item_row(
-                    "tab-ctx-detach",
-                    theme,
-                    IconName::SquareArrowOutUpRight,
-                    "拆分为独立副屏窗口",
-                    None,
-                    false,
-                    false,
-                )
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.close_topbar_popovers();
-                    view.detach_display_to_window(display_id, cx);
-                    view.dismiss_menus_restoring_capture(window, cx);
-                })),
-            );
-        }
-    } else {
-        panel = panel.child(
-            menu_item_row(
-                "tab-ctx-single-hint",
-                theme,
-                IconName::Info,
-                "新建虚拟屏后可多屏分窗",
-                None,
-                false,
-                false,
-            )
-            .opacity(0.6)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|view, _, window, cx| {
-                view.dismiss_menus_restoring_capture(window, cx);
-                view.show_banner_with_tone(
-                    BannerTone::Info,
-                    "当前仅 1 块屏幕，点击右侧 [+] 新建扩展虚拟屏后即可拆分为独立副屏窗口",
-                    cx,
-                );
-            })),
-        );
-    }
-
-    if is_virtual {
-        panel = panel.child(popup_divider(theme)).child(
-            menu_item_row(
-                "tab-ctx-destroy-vd",
-                theme,
-                IconName::Trash,
-                if is_super_screen {
-                    "退出超级屏"
-                } else {
-                    "销毁此虚拟屏"
-                },
-                None,
-                false,
-                true,
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.dismiss_menus_restoring_capture(window, cx);
-                if is_super_screen {
-                    view.restore_physical_displays(window, cx);
-                } else {
-                    view.detach_single_virtual_display(display_id, window, cx);
-                }
-            })),
-        );
-    }
-
-    div()
-        .id("session-tab-context-popover")
-        .occlude()
-        .pt(px(4.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .child(panel)
-        .into_any_element()
 }

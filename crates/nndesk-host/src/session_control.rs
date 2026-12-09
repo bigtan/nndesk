@@ -44,7 +44,7 @@ use tracing::debug;
 
 use crate::{
     host_ext_handlers::WebRtcSessionSlot,
-    host_net_diag::reply_diag_probe_request,
+    host_net_diag::{DiagProbeReplyArgs, reply_diag_probe_request},
     session_control_os::new_async_op_lock,
     session_media_reconfig::cleanup_voice_state_on_disconnect,
     session_pumps::{SessionPumpDeps, subordinate::SubordinateDisplayMap},
@@ -57,6 +57,8 @@ pub(crate) struct ControlRxArgs {
     pub(crate) peer: Arc<IrohPeerTransport>,
     pub(crate) webrtc_slot: WebRtcSessionSlot,
     pub(crate) webrtc_ctrl_rx: mpsc::Receiver<ControlMessage>,
+    pub(crate) file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
+    pub(crate) ext_replied: AtomicBool,
     pub(crate) orchestrator: Arc<HostSessionOrchestrator>,
     pub(crate) clipboard: Option<Arc<SystemClipboardPort>>,
     pub(crate) clipboard_sync_enabled: Arc<AtomicBool>,
@@ -93,6 +95,8 @@ pub(crate) struct ControlContext {
     pub(crate) deps: SessionPumpDeps,
     pub(crate) peer: Arc<IrohPeerTransport>,
     pub(crate) webrtc_slot: WebRtcSessionSlot,
+    pub(crate) file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
+    pub(crate) ext_replied: AtomicBool,
     pub(crate) orchestrator: Arc<HostSessionOrchestrator>,
     pub(crate) clipboard: Option<Arc<SystemClipboardPort>>,
     pub(crate) clipboard_sync_enabled: Arc<AtomicBool>,
@@ -141,6 +145,8 @@ impl From<ControlRxArgs> for ControlContext {
             deps: args.deps,
             peer: args.peer,
             webrtc_slot: args.webrtc_slot,
+            file_guard: args.file_guard,
+            ext_replied: args.ext_replied,
             orchestrator: args.orchestrator,
             clipboard: args.clipboard,
             clipboard_sync_enabled: args.clipboard_sync_enabled,
@@ -204,11 +210,14 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             };
 
             if let ControlMessage::Ping { seq, client_ts_us } = msg {
-                let _ = ctx.peer.try_enqueue_control(ControlMessage::Pong {
-                    seq,
-                    client_ts_us,
-                    host_rx_us: now_unix_us(),
-                });
+                let _ = ctx.webrtc_slot.try_enqueue_or_p2p(
+                    &ctx.peer,
+                    ControlMessage::Pong {
+                        seq,
+                        client_ts_us,
+                        host_rx_us: now_unix_us(),
+                    },
+                );
                 continue;
             }
             if let ControlMessage::DiagProbeRequest {
@@ -220,12 +229,15 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             {
                 reply_diag_probe_request(
                     &ctx.peer,
-                    probe_id,
-                    client_send_us,
-                    echo_bytes,
-                    ctx.active_hw_encode.load(Ordering::Relaxed),
-                    ctx.capture_backend,
-                    ctx.system_control.capabilities().missing_permissions,
+                    Some(&ctx.webrtc_slot),
+                    DiagProbeReplyArgs {
+                        probe_id,
+                        client_send_us,
+                        echo_bytes,
+                        hw_encode: ctx.active_hw_encode.load(Ordering::Relaxed),
+                        capture_backend: ctx.capture_backend,
+                        missing_permissions: ctx.system_control.capabilities().missing_permissions,
+                    },
                 );
                 continue;
             }
@@ -254,20 +266,28 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 {
                     enqueue_system_control_ack(
                         &ctx.peer,
+                        &ctx.webrtc_slot,
                         SystemControlKind::InputElevationRequired,
                         false,
                         Some(err.to_string()),
                     );
                 } else if matches!(msg, ControlMessage::MobileViewportFitRequest { .. }) {
-                    let _ = ctx
-                        .peer
-                        .try_enqueue_control(ControlMessage::MobileViewportFitAck {
+                    let _ = ctx.webrtc_slot.try_enqueue_or_p2p(
+                        &ctx.peer,
+                        ControlMessage::MobileViewportFitAck {
                             active: false,
                             user_overridden: false,
                             detail: Some(err.to_string()),
-                        });
+                        },
+                    );
                 } else if let Some(kind) = system_control_kind_for(&msg) {
-                    enqueue_system_control_ack(&ctx.peer, kind, false, Some(err.to_string()));
+                    enqueue_system_control_ack(
+                        &ctx.peer,
+                        &ctx.webrtc_slot,
+                        kind,
+                        false,
+                        Some(err.to_string()),
+                    );
                 }
                 if closing {
                     handled_closing = true;
@@ -278,6 +298,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             if is_interactive_input_msg && ctx.input_uipi_blocked.swap(false, Ordering::AcqRel) {
                 enqueue_system_control_ack(
                     &ctx.peer,
+                    &ctx.webrtc_slot,
                     SystemControlKind::InputElevationRequired,
                     true,
                     None,
@@ -327,6 +348,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
         restore_system_control_bounded(
             Arc::clone(&ctx.system_control),
             Arc::clone(&ctx.control_state),
+            handled_closing,
         )
         .await;
     })
@@ -358,32 +380,39 @@ fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemControlKind> {
     }
 }
 
-/// 非阻塞有序入队 `ControlMessage::SystemControlAck` 至单连接唯一 FIFO 写协程，
-/// 杜绝 Plane 0 接收主循环背压死锁、状态边沿乱序与并发无界任务堆积。
+/// 非阻塞有序入队 `ControlMessage::SystemControlAck`（WebRTC P2P 就绪时优先走 `nndesk-ctrl`）。
 pub(crate) fn enqueue_system_control_ack(
     peer: &IrohPeerTransport,
+    webrtc_slot: &WebRtcSessionSlot,
     action: SystemControlKind,
     accepted: bool,
     detail: Option<String>,
 ) {
-    let _ = peer.try_enqueue_control(ControlMessage::SystemControlAck {
-        action,
-        accepted,
-        detail,
-    });
+    let _ = webrtc_slot.try_enqueue_or_p2p(
+        peer,
+        ControlMessage::SystemControlAck {
+            action,
+            accepted,
+            detail,
+        },
+    );
 }
 
 pub(crate) async fn send_system_control_ack(
     peer: &IrohPeerTransport,
+    webrtc_slot: &WebRtcSessionSlot,
     action: SystemControlKind,
     accepted: bool,
     detail: Option<String>,
 ) {
-    let _ = peer
-        .send_control(&ControlMessage::SystemControlAck {
-            action,
-            accepted,
-            detail,
-        })
+    let _ = webrtc_slot
+        .send_control_prefer_p2p(
+            peer,
+            &ControlMessage::SystemControlAck {
+                action,
+                accepted,
+                detail,
+            },
+        )
         .await;
 }

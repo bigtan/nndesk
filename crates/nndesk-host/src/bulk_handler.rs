@@ -19,6 +19,7 @@ use nndesk_application::{
     ports::transport::{BulkStream, PeerTransport},
 };
 use nndesk_domain::AccessMode;
+use nndesk_infrastructure::HostFileAccessGuard;
 use nndesk_protocol::{BulkFrame, FileTransferFrame, PortForwardFrame};
 use nndesk_transport::IrohPeerTransport;
 use tokio::task::JoinHandle;
@@ -26,8 +27,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::{
-    file_transfer_io::dispatch_file_transfer_stream,
-    fs_browser::{handle_file_browser_stream, reject_file_browser_request},
+    file_transfer_io::{dispatch_file_transfer_stream, dispatch_file_transfer_stream_with_guard},
+    fs_browser::{handle_file_browser_stream_with_guard, reject_file_browser_request},
     terminal_ipc::{
         RemoteTerminalBackend, handle_remote_terminal_bulk_stream, reject_remote_terminal_stream,
     },
@@ -48,6 +49,7 @@ pub struct BulkRxDeps {
     pub peer: Arc<IrohPeerTransport>,
     pub file_transfer: Arc<FileTransferService>,
     pub download_dir: PathBuf,
+    pub file_guard: Option<Arc<HostFileAccessGuard>>,
     pub terminal_backend: RemoteTerminalBackend,
     pub granted_mode: AccessMode,
     pub allow_file_transfer: bool,
@@ -137,23 +139,29 @@ pub(crate) async fn handle_bulk_stream(
 
     match kind {
         BulkChannelKind::FileTransfer => {
-            if !deps.allow_file_transfer {
+            if deps.file_guard.is_none() && !deps.allow_file_transfer {
                 reject_unauthorized_bulk_stream(kind, &*stream, "被控端策略已禁用文件传输").await;
                 let _ = stream.close().await;
                 return;
             }
-            if let Err(err) =
-                dispatch_file_transfer_stream(&*stream, &deps.download_dir, deps.cancel).await
+            if let Err(err) = dispatch_file_transfer_stream_with_guard(
+                &*stream,
+                &deps.download_dir,
+                deps.file_guard.as_deref(),
+                deps.cancel,
+            )
+            .await
             {
                 warn!("处理 Plane 3 流式文件传输失败：{err}");
             }
             let _ = stream.close().await;
         }
         BulkChannelKind::FileBrowser => {
-            handle_file_browser_stream(
+            handle_file_browser_stream_with_guard(
                 stream,
                 deps.granted_mode,
                 deps.allow_file_transfer,
+                deps.file_guard,
                 deps.cancel,
             )
             .await;
