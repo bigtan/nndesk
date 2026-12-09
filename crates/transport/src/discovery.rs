@@ -424,7 +424,10 @@ fn apply_discovery_event(
                     )
                 });
             let addresses: Vec<String> =
-                endpoint_info.ip_addrs().map(ToString::to_string).collect();
+                crate::net_env::sanitize_direct_socket_addrs(endpoint_info.ip_addrs().copied())
+                    .into_iter()
+                    .map(|sa| sa.to_string())
+                    .collect();
             let peer = DiscoveredLanPeer {
                 endpoint_id: peer_id.clone(),
                 device_name,

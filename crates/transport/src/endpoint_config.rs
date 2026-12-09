@@ -23,6 +23,7 @@ pub struct EndpointConfig {
     pub strict_online_check: bool,
     pub enable_domestic_stun_probe: bool,
     pub bind_loopback_only: bool,
+    pub force_relay: bool,
     pub video_queue: VideoQueueConfig,
 }
 
@@ -39,6 +40,7 @@ impl Default for EndpointConfig {
             strict_online_check: false,
             enable_domestic_stun_probe: true,
             bind_loopback_only: false,
+            force_relay: false,
             video_queue: VideoQueueConfig::default(),
         }
     }
@@ -58,6 +60,7 @@ impl EndpointConfig {
             strict_online_check: false,
             enable_domestic_stun_probe: false,
             bind_loopback_only: true,
+            force_relay: false,
             video_queue: VideoQueueConfig::default(),
         }
     }
@@ -107,6 +110,12 @@ impl EndpointConfig {
     /// 控制 `DefaultN0` 与 `Custom` 自建中继模式下是否执行国内 STUN 端口映射预探测。
     pub fn with_domestic_stun_probe(mut self, enabled: bool) -> Self {
         self.enable_domestic_stun_probe = enabled;
+        self
+    }
+
+    /// 控制默认出站拨号是否开启强制安全中转（仅走 `TransportAddr::Relay` 并禁用连接级打洞切换）。
+    pub fn with_force_relay(mut self, force_relay: bool) -> Self {
+        self.force_relay = force_relay;
         self
     }
 

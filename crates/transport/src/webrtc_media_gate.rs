@@ -1,0 +1,291 @@
+//! `webrtc-host` 视频分片丢包按屏锁死 P 帧自愈门禁与真实 ICE 候选对 RTT/吞吐统计聚合器。
+//!
+//! @author kongweiguang
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
+
+use nndesk_application::ports::transport::{IncomingVideoFrame, PeerConnectionStats};
+use nndesk_domain::TransportPathKind;
+use nndesk_protocol::{
+    DatagramPacket, FrameFlags, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader,
+    WEBRTC_CHUNK_HEADER_SIZE, WebRtcChannelKind, WebRtcChunkHeader, WebRtcReassembler,
+};
+use str0m::stats::PeerStats;
+
+use crate::{
+    stats::{
+        classify_ip_path_kind, duration_to_ceil_millis_u32, duration_to_millis_f32,
+        format_display_ip, smooth_rtt_jitter_ms,
+    },
+    video_idr_demand::IDR_CALLBACK_THROTTLE,
+};
+
+const IDR_REMINDER_INTERVAL: Duration = Duration::from_millis(350);
+
+/// 发送侧按 `display_id` 独立维护的丢片/拥塞 P 帧锁死与节流催促状态表。
+#[derive(Default)]
+pub(crate) struct DisplayPframeLockTable {
+    locked_since: HashMap<u16, Instant>,
+    last_idr_fire: HashMap<u16, Instant>,
+}
+
+impl DisplayPframeLockTable {
+    pub(crate) fn is_locked(&self, display_id: u16) -> bool {
+        self.locked_since.contains_key(&display_id)
+    }
+
+    pub(crate) fn unlock(&mut self, display_id: u16) {
+        self.locked_since.remove(&display_id);
+    }
+
+    /// 锁死指定屏幕的 P 帧发送，并按 150ms 节流判定是否应立即请求新 IDR。
+    pub(crate) fn lock_and_should_request_idr(&mut self, display_id: u16, now: Instant) -> bool {
+        self.locked_since.entry(display_id).or_insert(now);
+        let should_fire = self
+            .last_idr_fire
+            .get(&display_id)
+            .is_none_or(|prev| now.saturating_duration_since(*prev) >= IDR_CALLBACK_THROTTLE);
+        if should_fire {
+            self.last_idr_fire.insert(display_id, now);
+        }
+        should_fire
+    }
+
+    /// 在屏幕已处于锁死丢 P 帧期间检查是否到达 350ms 周期催促时刻。
+    pub(crate) fn should_remind_locked_idr(&mut self, display_id: u16, now: Instant) -> bool {
+        if !self.is_locked(display_id) {
+            return false;
+        }
+        let due = self
+            .last_idr_fire
+            .get(&display_id)
+            .is_none_or(|prev| now.saturating_duration_since(*prev) >= IDR_REMINDER_INTERVAL);
+        if due {
+            self.last_idr_fire.insert(display_id, now);
+        }
+        due
+    }
+}
+
+/// 接收侧 `nndesk-media` 15KiB 分片重组与丢片锁死 P 帧至 IDR 自愈状态机（纯内存确定性可测）。
+#[derive(Default)]
+pub struct WebRtcVideoRxGate {
+    reassembler: WebRtcReassembler,
+    msg_display_hint: HashMap<u32, u16>,
+    locked_displays: HashMap<u16, Instant>,
+    last_seq_by_display: HashMap<u16, u64>,
+    last_active_display: Option<u16>,
+}
+
+/// 接收侧喂入单个 `nndesk-media` 分片后的处理结果。
+#[derive(Debug, Eq, PartialEq)]
+pub enum VideoChunkFeedOutcome {
+    /// 分片尚在等待同帧其余分片，或已被 P 帧锁死门禁静默拦截。
+    BufferedOrLocked { request_idr_for: Option<u16> },
+    /// 完整重组并通过参考链完整性校验的视频帧（附带可选的另一屏幕缺片补救 IDR 请求）。
+    Frame {
+        frame: IncomingVideoFrame,
+        request_idr_for: Option<u16>,
+    },
+    /// 完整重组的音频/Datagram 包。
+    Datagram(DatagramPacket),
+}
+
+impl WebRtcVideoRxGate {
+    /// 创建空的接收侧媒体分片重组与参考链自愈门禁。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 查询指定屏幕当前是否因丢片处于“锁死 P 帧等待 IDR”状态。
+    pub fn is_display_locked(&self, display_id: u16) -> bool {
+        self.locked_displays.contains_key(&display_id)
+    }
+
+    /// 喂入一条 `nndesk-media` 原始分片：自动识别首片 `display_id`、检测 `WebRtcReassembler` 丢片与序号缺口。
+    pub fn feed_chunk(&mut self, chunk: &[u8]) -> Result<VideoChunkFeedOutcome, String> {
+        let header = WebRtcChunkHeader::decode(chunk).map_err(|e| e.to_string())?;
+        if header.kind == WebRtcChannelKind::Video
+            && header.index == 0
+            && chunk.len() >= WEBRTC_CHUNK_HEADER_SIZE + VIDEO_FRAME_HEADER_SIZE
+            && let Ok(vh) = VideoFrameHeader::decode(
+                &chunk
+                    [WEBRTC_CHUNK_HEADER_SIZE..WEBRTC_CHUNK_HEADER_SIZE + VIDEO_FRAME_HEADER_SIZE],
+            )
+        {
+            if self.msg_display_hint.len() >= 128 {
+                self.msg_display_hint.clear();
+            }
+            self.msg_display_hint
+                .insert(header.message_id, vh.display_id);
+            self.last_active_display = Some(vh.display_id);
+        }
+
+        let assembled = self.reassembler.push(chunk).map_err(|e| e.to_string())?;
+        let dropped_video = self.reassembler.take_dropped_for(WebRtcChannelKind::Video);
+        let mut need_idr: Option<u16> = None;
+
+        if dropped_video > 0 {
+            let hinted = self
+                .msg_display_hint
+                .get(&header.message_id)
+                .copied()
+                .or(self.last_active_display)
+                .unwrap_or(0);
+            self.locked_displays.insert(hinted, Instant::now());
+            need_idr = Some(hinted);
+        }
+
+        let Some((kind, full)) = assembled else {
+            return Ok(VideoChunkFeedOutcome::BufferedOrLocked {
+                request_idr_for: need_idr,
+            });
+        };
+
+        match kind {
+            WebRtcChannelKind::AudioDatagram => {
+                let pkt = DatagramPacket::decode(&full).map_err(|e| e.to_string())?;
+                Ok(VideoChunkFeedOutcome::Datagram(pkt))
+            }
+            WebRtcChannelKind::Video => {
+                self.msg_display_hint.remove(&header.message_id);
+                if full.len() < VIDEO_FRAME_HEADER_SIZE {
+                    return Err("重组后的 WebRTC 视频消息不足 28 字节帧头".to_owned());
+                }
+                let vh = VideoFrameHeader::decode(&full[..VIDEO_FRAME_HEADER_SIZE])
+                    .map_err(|e| e.to_string())?;
+                let payload = full[VIDEO_FRAME_HEADER_SIZE..].to_vec();
+                if payload.len() != vh.payload_len as usize {
+                    return Err("重组后的 WebRTC 视频帧载荷长度与帧头不一致".to_owned());
+                }
+                let display_id = vh.display_id;
+                self.last_active_display = Some(display_id);
+                let is_kf = (vh.flags & FrameFlags::KEY_FRAME) != 0;
+
+                if is_kf {
+                    self.locked_displays.remove(&display_id);
+                    if need_idr == Some(display_id) {
+                        need_idr = None;
+                    }
+                    self.last_seq_by_display.insert(display_id, vh.frame_seq);
+                    return Ok(VideoChunkFeedOutcome::Frame {
+                        frame: IncomingVideoFrame {
+                            header: vh,
+                            payload,
+                        },
+                        request_idr_for: need_idr,
+                    });
+                }
+
+                if self.locked_displays.contains_key(&display_id) {
+                    return Ok(VideoChunkFeedOutcome::BufferedOrLocked {
+                        request_idr_for: need_idr.or(Some(display_id)),
+                    });
+                }
+
+                if let Some(&prev_seq) = self.last_seq_by_display.get(&display_id) {
+                    if vh.frame_seq <= prev_seq {
+                        return Ok(VideoChunkFeedOutcome::BufferedOrLocked {
+                            request_idr_for: need_idr,
+                        });
+                    }
+                    if vh.frame_seq > prev_seq.saturating_add(1) {
+                        self.locked_displays.insert(display_id, Instant::now());
+                        return Ok(VideoChunkFeedOutcome::BufferedOrLocked {
+                            request_idr_for: Some(display_id),
+                        });
+                    }
+                }
+                self.last_seq_by_display.insert(display_id, vh.frame_seq);
+                Ok(VideoChunkFeedOutcome::Frame {
+                    frame: IncomingVideoFrame {
+                        header: vh,
+                        payload,
+                    },
+                    request_idr_for: need_idr,
+                })
+            }
+            _ => Err("nndesk-media 收到非媒体类型分片".to_owned()),
+        }
+    }
+}
+
+/// 聚合 `str0m::stats::PeerStats` 真实提名 ICE 候选对 STUN RTT 与通道 `Ping`/`Pong` 微秒 RTT。
+#[derive(Default)]
+pub(crate) struct SharedIceStats {
+    pub(crate) stats: PeerConnectionStats,
+    pub(crate) jitter_ms: f32,
+    last_rtt_ms_f32: f32,
+    last_tx_bytes: u64,
+    last_rx_bytes: u64,
+    last_at: Option<Instant>,
+}
+
+impl SharedIceStats {
+    pub(crate) fn observe_peer_stats(
+        &mut self,
+        ps: &PeerStats,
+        fallback_remote: Option<SocketAddr>,
+    ) {
+        let pair_remote = ps
+            .selected_candidate_pair
+            .as_ref()
+            .map(|p| p.remote.addr)
+            .or(fallback_remote);
+        if let Some(sa) = pair_remote {
+            self.stats.path_kind = classify_ip_path_kind(sa.ip());
+            self.stats.remote_addr = Some(format_display_ip(sa.ip()));
+        }
+        if let Some(rtt) = ps
+            .selected_candidate_pair
+            .as_ref()
+            .and_then(|p| p.current_round_trip_time)
+            .or(ps.rtt)
+        {
+            let rtt_f32 = duration_to_millis_f32(rtt);
+            self.jitter_ms = smooth_rtt_jitter_ms(self.jitter_ms, self.last_rtt_ms_f32, rtt_f32);
+            self.last_rtt_ms_f32 = rtt_f32;
+            self.stats.rtt_ms = duration_to_ceil_millis_u32(rtt);
+        }
+        if let Some(loss) = ps.egress_loss_fraction {
+            self.stats.packet_loss_pct = (loss * 100.0).clamp(0.0, 100.0);
+        }
+        if let Some(prev_at) = self.last_at {
+            let dt = ps
+                .timestamp
+                .saturating_duration_since(prev_at)
+                .as_secs_f64();
+            if dt >= 0.05 {
+                let dtx = ps.peer_bytes_tx.saturating_sub(self.last_tx_bytes);
+                let drx = ps.peer_bytes_rx.saturating_sub(self.last_rx_bytes);
+                self.stats.tx_bitrate_kbps = ((dtx as f64 * 8.0 / 1000.0) / dt).round() as u32;
+                self.stats.rx_bitrate_kbps = ((drx as f64 * 8.0 / 1000.0) / dt).round() as u32;
+                self.last_tx_bytes = ps.peer_bytes_tx;
+                self.last_rx_bytes = ps.peer_bytes_rx;
+                self.last_at = Some(ps.timestamp);
+            }
+        } else {
+            self.last_tx_bytes = ps.peer_bytes_tx;
+            self.last_rx_bytes = ps.peer_bytes_rx;
+            self.last_at = Some(ps.timestamp);
+        }
+    }
+
+    pub(crate) fn observe_ping_rtt(&mut self, rtt_us: u64, fallback_remote: Option<SocketAddr>) {
+        let rtt = Duration::from_micros(rtt_us.max(1));
+        let rtt_f32 = duration_to_millis_f32(rtt);
+        self.jitter_ms = smooth_rtt_jitter_ms(self.jitter_ms, self.last_rtt_ms_f32, rtt_f32);
+        self.last_rtt_ms_f32 = rtt_f32;
+        self.stats.rtt_ms = duration_to_ceil_millis_u32(rtt);
+        if self.stats.path_kind == TransportPathKind::Connecting
+            && let Some(sa) = fallback_remote
+        {
+            self.stats.path_kind = classify_ip_path_kind(sa.ip());
+            self.stats.remote_addr = Some(format_display_ip(sa.ip()));
+        }
+    }
+}

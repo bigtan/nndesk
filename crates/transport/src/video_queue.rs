@@ -72,6 +72,31 @@ impl VideoQueueMetrics {
     pub fn regular_sent_frames(&self) -> u64 {
         self.sent_frames.saturating_sub(self.sent_keepalive_frames)
     }
+
+    /// 饱和累加另一组指标：多屏分槽发送时把各屏幕（含已退役屏幕）计数聚合成连接级单调指标，
+    /// 保证 ABR 游标增量永不因槽位回收而倒退。
+    pub fn accumulate(&mut self, other: &VideoQueueMetrics) {
+        self.enqueued_frames = self.enqueued_frames.saturating_add(other.enqueued_frames);
+        self.sent_frames = self.sent_frames.saturating_add(other.sent_frames);
+        self.sent_keepalive_frames = self
+            .sent_keepalive_frames
+            .saturating_add(other.sent_keepalive_frames);
+        self.dropped_backlog_frames = self
+            .dropped_backlog_frames
+            .saturating_add(other.dropped_backlog_frames);
+        self.dropped_expired_frames = self
+            .dropped_expired_frames
+            .saturating_add(other.dropped_expired_frames);
+        self.reset_in_flight_streams = self
+            .reset_in_flight_streams
+            .saturating_add(other.reset_in_flight_streams);
+        self.superseded_by_keyframe_frames = self
+            .superseded_by_keyframe_frames
+            .saturating_add(other.superseded_by_keyframe_frames);
+        self.received_reset_streams = self
+            .received_reset_streams
+            .saturating_add(other.received_reset_streams);
+    }
 }
 
 /// 队列中等待发送的单帧编码视频数据。

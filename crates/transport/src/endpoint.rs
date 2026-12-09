@@ -15,7 +15,7 @@ use iroh::{Endpoint, SecretKey, endpoint::VarInt};
 use nndesk_application::{
     AppError,
     executor::ShutdownDeadline,
-    ports::transport::{PeerAddress, PeerTransport, RelayPolicy, TransportEndpoint},
+    ports::transport::{PeerAddress, RelayPolicy},
 };
 use nndesk_domain::EndpointIdentity;
 use nndesk_protocol::PROTOCOL_ALPN;
@@ -27,23 +27,28 @@ use crate::{
         build_peer_address_from_endpoint, peer_address_to_endpoint_addr,
         resolve_effective_dial_target,
     },
-    endpoint_builder::{POLICY_SWAP_CLOSE_BUDGET, bind_raw_endpoint, spawn_bounded_endpoint_close},
+    endpoint_builder::{POLICY_SWAP_CLOSE_BUDGET, bind_raw_endpoint},
+    force_relay::{build_force_relay_connect_options, build_force_relay_endpoint_addr},
     multiplexer::IrohPeerTransport,
+    stun::StunNatTopology,
 };
 pub use crate::{
     endpoint_builder::{
-        CustomRelayHint, RelayConnectionSnapshot, ValidatedRelayMode, diagnose_connect_failure,
-        inspect_relay_connection, parse_relay_policy_urls, validate_relay_policy,
+        CustomRelayHint, RelayConnectionSnapshot, ValidatedRelayMode, build_custom_relay_config,
+        diagnose_connect_failure, inspect_relay_connection, parse_relay_policy_urls,
+        validate_relay_policy,
     },
     endpoint_config::EndpointConfig,
+    force_relay::PeerConnectOptions,
 };
 
 const PRE_DIAL_RELAY_WAIT_CAP: Duration = Duration::from_secs(5);
 
-struct ActiveEndpointState {
-    endpoint: Endpoint,
-    relay_policy: RelayPolicy,
-    relay_hint: CustomRelayHint,
+pub(crate) struct ActiveEndpointState {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) relay_policy: RelayPolicy,
+    pub(crate) relay_hint: CustomRelayHint,
+    pub(crate) stun_topology: StunNatTopology,
 }
 
 type EndpointSwapHook = std::sync::Arc<dyn Fn(Endpoint) + Send + Sync>;
@@ -51,12 +56,13 @@ type EndpointSwapHook = std::sync::Arc<dyn Fn(Endpoint) + Send + Sync>;
 /// 基于 Iroh 1.5 的生产级 P2P 传输端点，实现 `application::ports::transport::TransportEndpoint`。
 pub struct IrohTransportEndpoint {
     secret_key: SecretKey,
-    local_id: EndpointIdentity,
+    pub(crate) local_id: EndpointIdentity,
     config: EndpointConfig,
-    state: StdRwLock<ActiveEndpointState>,
+    pub(crate) state: StdRwLock<ActiveEndpointState>,
     endpoint_swap_hook: std::sync::Mutex<Option<EndpointSwapHook>>,
     policy_swap_lock: AsyncMutex<()>,
-    closed: AtomicBool,
+    force_relay: AtomicBool,
+    pub(crate) closed: AtomicBool,
 }
 
 impl IrohTransportEndpoint {
@@ -68,7 +74,7 @@ impl IrohTransportEndpoint {
             None => SecretKey::generate(),
         };
         let local_id = EndpointIdentity::parse(secret_key.public().to_string())?;
-        let endpoint = bind_raw_endpoint(
+        let (endpoint, stun_topology) = bind_raw_endpoint(
             &secret_key,
             &config,
             &validated_mode,
@@ -80,9 +86,11 @@ impl IrohTransportEndpoint {
             endpoint_id = %local_id.short_label(),
             relay_policy = ?config.relay_policy,
             mdns = config.enable_mdns,
+            stun_topology = stun_topology.as_code(),
             "NNDesk Iroh 传输端点已启动"
         );
 
+        let initial_force_relay = config.force_relay;
         Ok(Self {
             secret_key,
             local_id,
@@ -91,9 +99,11 @@ impl IrohTransportEndpoint {
                 endpoint,
                 relay_policy: config.relay_policy,
                 relay_hint: config.custom_relay_hint,
+                stun_topology,
             }),
             endpoint_swap_hook: std::sync::Mutex::new(None),
             policy_swap_lock: AsyncMutex::new(()),
+            force_relay: AtomicBool::new(initial_force_relay),
             closed: AtomicBool::new(false),
         })
     }
@@ -129,6 +139,24 @@ impl IrohTransportEndpoint {
             .clone()
     }
 
+    /// 返回最近一次端点启动/热切换时四服异源 STUN 探测缓存的 NAT 拓扑（零额外网络开销）。
+    pub fn cached_nat_topology(&self) -> StunNatTopology {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stun_topology
+    }
+
+    /// 切换单 `Endpoint` 默认出站拨号是否强制走中继（不重建第二 `Endpoint`，严防在 `iroh-relay` 自踢）。
+    pub fn set_force_relay(&self, enabled: bool) {
+        self.force_relay.store(enabled, Ordering::Release);
+    }
+
+    /// 返回当前端点默认出站拨号是否开启强制中转。
+    pub fn is_force_relay(&self) -> bool {
+        self.force_relay.load(Ordering::Acquire)
+    }
+
     /// 热更新中继策略并应用自定义 QAD 端口与服务器证书固定提示，保持本机 `EndpointIdentity` 严格不变。
     pub async fn apply_relay_policy_with_hint(
         &self,
@@ -162,7 +190,7 @@ impl IrohTransportEndpoint {
         let mut next_config = self.config.clone();
         next_config.relay_policy = policy.clone();
         next_config.custom_relay_hint = effective_hint.clone();
-        let new_endpoint = bind_raw_endpoint(
+        let (new_endpoint, new_topology) = bind_raw_endpoint(
             &self.secret_key,
             &next_config,
             &validated_mode,
@@ -183,6 +211,7 @@ impl IrohTransportEndpoint {
             }
             guard.relay_policy = policy.clone();
             guard.relay_hint = effective_hint;
+            guard.stun_topology = new_topology;
             std::mem::replace(&mut guard.endpoint, new_endpoint)
         };
 
@@ -250,10 +279,27 @@ impl IrohTransportEndpoint {
         }
     }
 
-    /// 在绝对截止时间内向目标节点建立四平面复用连接，返回具象 `IrohPeerTransport`。
+    /// 在绝对截止时间内向目标节点建立四平面复用连接（继承端点当前 `is_force_relay()` 开关）。
     pub async fn connect_peer(
         &self,
         target: PeerAddress,
+        deadline: Instant,
+    ) -> Result<IrohPeerTransport, AppError> {
+        self.connect_peer_with_options(
+            target,
+            PeerConnectOptions::new(self.is_force_relay()),
+            deadline,
+        )
+        .await
+    }
+
+    /// 按显式连接选项（支持 `force_relay`）在既有单 `Endpoint` 上发起建链：
+    /// 开启 `force_relay` 时绝不新建同密钥 `Endpoint`，仅拨号 `TransportAddr::Relay`（缺省回退本机 Home Relay）
+    /// 并通过 `Endpoint::connect_with_opts` 传入禁用多路径与远端打洞通告的连接级 `QuicTransportConfig`。
+    pub async fn connect_peer_with_options(
+        &self,
+        target: PeerAddress,
+        options: PeerConnectOptions,
         deadline: Instant,
     ) -> Result<IrohPeerTransport, AppError> {
         let budget = ShutdownDeadline::at(deadline);
@@ -263,33 +309,53 @@ impl IrohTransportEndpoint {
 
         let (endpoint, policy) = self.snapshot_endpoint_and_policy()?;
         let (effective_target, allow_relay) = resolve_effective_dial_target(&target, &policy)?;
-        let endpoint_addr = peer_address_to_endpoint_addr(&effective_target, allow_relay)?;
 
-        if allow_relay
-            && !crate::stats::has_lan_direct_addr(&effective_target.direct_addrs)
-            && !inspect_relay_connection(&endpoint).connected
-        {
+        let should_wait_relay = options.force_relay
+            || (allow_relay && !crate::stats::has_lan_direct_addr(&effective_target.direct_addrs));
+        if should_wait_relay && !inspect_relay_connection(&endpoint).connected {
             let wait_cap = (budget.remaining() / 3).min(PRE_DIAL_RELAY_WAIT_CAP);
             if !wait_cap.is_zero() {
                 let _ = tokio::time::timeout(wait_cap, endpoint.online()).await;
             }
         }
 
-        let conn = match tokio::time::timeout(
-            budget.remaining(),
-            endpoint.connect(endpoint_addr, PROTOCOL_ALPN),
-        )
-        .await
-        {
+        let conn_result = if options.force_relay {
+            let relay_snap = inspect_relay_connection(&endpoint);
+            let relay_only_addr = build_force_relay_endpoint_addr(
+                &effective_target,
+                &policy,
+                relay_snap.home_relay_url.as_deref(),
+            )?;
+            let opts = build_force_relay_connect_options();
+            tokio::time::timeout(budget.remaining(), async {
+                let connecting = endpoint
+                    .connect_with_opts(relay_only_addr, PROTOCOL_ALPN, opts)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                connecting.await.map_err(|err| err.to_string())
+            })
+            .await
+        } else {
+            let endpoint_addr = peer_address_to_endpoint_addr(&effective_target, allow_relay)?;
+            tokio::time::timeout(budget.remaining(), async {
+                endpoint
+                    .connect(endpoint_addr, PROTOCOL_ALPN)
+                    .await
+                    .map_err(|err| err.to_string())
+            })
+            .await
+        };
+
+        let conn = match conn_result {
             Ok(Ok(conn)) => conn,
-            Ok(Err(err)) => {
+            Ok(Err(err_str)) => {
                 let relay_snap = inspect_relay_connection(&endpoint);
                 let message = diagnose_connect_failure(
                     &policy,
                     &effective_target,
                     &relay_snap,
                     false,
-                    Some(&err.to_string()),
+                    Some(&err_str),
                 );
                 return Err(AppError::Transport(message));
             }
@@ -356,75 +422,5 @@ impl IrohTransportEndpoint {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok((guard.endpoint.clone(), guard.relay_policy.clone()))
-    }
-}
-
-#[async_trait::async_trait]
-impl TransportEndpoint for IrohTransportEndpoint {
-    fn local_endpoint_id(&self) -> EndpointIdentity {
-        self.local_id.clone()
-    }
-
-    fn local_direct_addrs(&self) -> Vec<String> {
-        let Ok(endpoint) = self.current_endpoint() else {
-            return Vec::new();
-        };
-        endpoint
-            .addr()
-            .ip_addrs()
-            .map(ToString::to_string)
-            .collect()
-    }
-
-    async fn apply_relay_policy(&self, policy: RelayPolicy) -> Result<(), AppError> {
-        self.apply_relay_policy_with_hint(policy, CustomRelayHint::default())
-            .await
-    }
-
-    async fn connect(
-        &self,
-        target: PeerAddress,
-        deadline: Instant,
-    ) -> Result<Box<dyn PeerTransport>, AppError> {
-        let transport = self.connect_peer(target, deadline).await?;
-        Ok(Box::new(transport))
-    }
-
-    async fn accept(&self) -> Result<Box<dyn PeerTransport>, AppError> {
-        let transport = self.accept_peer().await?;
-        Ok(Box::new(transport))
-    }
-
-    async fn shutdown(&self, deadline: Instant) -> Result<(), AppError> {
-        let budget = ShutdownDeadline::at(deadline);
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return Ok(());
-        }
-
-        let endpoint = self
-            .state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .endpoint
-            .clone();
-
-        let remaining = budget.remaining();
-        if remaining.is_zero() {
-            spawn_bounded_endpoint_close(endpoint);
-            return Err(AppError::Timeout(
-                "关闭本地 Iroh 端点前截止时间已耗尽".to_owned(),
-            ));
-        }
-
-        if tokio::time::timeout(remaining, endpoint.close())
-            .await
-            .is_err()
-        {
-            spawn_bounded_endpoint_close(endpoint);
-            return Err(AppError::Timeout(
-                "关闭本地 Iroh 端点超过有界截止时间".to_owned(),
-            ));
-        }
-        Ok(())
     }
 }

@@ -10,7 +10,6 @@
 
 use std::{
     collections::VecDeque,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant},
 };
 
@@ -74,129 +73,10 @@ pub fn duration_to_ceil_millis_u32(rtt: Duration) -> u32 {
     u32::try_from(ceil_ms.max(1)).unwrap_or(u32::MAX)
 }
 
-/// 判断给定候选直连地址列表是否包含至少一个可解析的局域网/环回私网地址：
-/// 存在局域网直连地址时，拨号无需先阻塞等待海外/公网中继上线，可立即并发发起毫秒级直连。
-pub fn has_lan_direct_addr(direct_addrs: &[String]) -> bool {
-    direct_addrs.iter().any(|raw| {
-        raw.trim()
-            .parse::<std::net::SocketAddr>()
-            .is_ok_and(|sock| classify_ip_path_kind(sock.ip()) == TransportPathKind::DirectLan)
-    })
-}
-
-/// 判断给定 IP 地址是否属于局域网/本机直连地址段（环回、RFC1918、链路本地、CGNAT、ULA）。
-pub fn classify_ip_path_kind(ip: IpAddr) -> TransportPathKind {
-    match ip {
-        IpAddr::V4(v4) => {
-            if is_lan_ipv4(v4) {
-                TransportPathKind::DirectLan
-            } else {
-                TransportPathKind::DirectWan
-            }
-        }
-        IpAddr::V6(v6) => {
-            if is_lan_ipv6(v6) {
-                TransportPathKind::DirectLan
-            } else {
-                TransportPathKind::DirectWan
-            }
-        }
-    }
-}
-
-/// 判定 IPv4 是否位于环回、私有内网、链路本地或运营商级内网段。
-fn is_lan_ipv4(addr: Ipv4Addr) -> bool {
-    let octets = addr.octets();
-    addr.is_loopback()
-        || addr.is_private()
-        || addr.is_link_local()
-        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000)
-}
-
-/// 判定 IPv6 是否位于环回、唯一本地地址（ULA `fc00::/7`）、链路本地或映射的局域网 IPv4。
-fn is_lan_ipv6(addr: Ipv6Addr) -> bool {
-    if let Some(mapped) = addr.to_ipv4_mapped() {
-        return is_lan_ipv4(mapped);
-    }
-    let segments = addr.segments();
-    addr.is_loopback() || (segments[0] & 0xfe00) == 0xfc00 || (segments[0] & 0xffc0) == 0xfe80
-}
-
-/// 将 `IpAddr` 归一化为面向界面展示的清晰 IP 文本：自动解包双栈套接字产生的 `::ffff:x.x.x.x` 为标准 IPv4。
-pub fn format_display_ip(ip: IpAddr) -> String {
-    match ip {
-        IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.to_string(),
-            None => v6.to_string(),
-        },
-    }
-}
-
-/// 按当前活跃传输路径类型（`DirectLan` / `DirectWan` / `Relay`）从本机观测地址候选列表中选出最匹配的控制端 IP：
-/// - `DirectLan`：优先非环回局域网 IPv4，其次局域网 IPv6，再次环回地址；
-/// - `DirectWan` / `Relay`：优先 STUN/QAD 探测到的公网 IPv4，其次公网 IPv6，最后回退非环回局域网 IPv4；
-/// - `Connecting` 或候选为空：返回 `None`，绝不伪造地址。
-pub fn select_local_display_ip(
-    path_kind: TransportPathKind,
-    direct_addrs: &[String],
-) -> Option<String> {
-    if path_kind == TransportPathKind::Connecting {
-        return None;
-    }
-
-    let mut lan_v4: Option<IpAddr> = None;
-    let mut lan_v6: Option<IpAddr> = None;
-    let mut wan_v4: Option<IpAddr> = None;
-    let mut wan_v6: Option<IpAddr> = None;
-    let mut loopback: Option<IpAddr> = None;
-
-    for raw in direct_addrs {
-        let trimmed = raw.trim();
-        let ip = trimmed
-            .parse::<std::net::SocketAddr>()
-            .map(|sock| sock.ip())
-            .or_else(|_| trimmed.parse::<IpAddr>());
-        let Ok(raw_ip) = ip else {
-            continue;
-        };
-        let normalized = match raw_ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-            IpAddr::V4(v4) => IpAddr::V4(v4),
-        };
-        if normalized.is_unspecified() {
-            continue;
-        }
-        if normalized.is_loopback() {
-            loopback.get_or_insert(normalized);
-            continue;
-        }
-        match (classify_ip_path_kind(normalized), normalized) {
-            (TransportPathKind::DirectLan, IpAddr::V4(_)) => {
-                lan_v4.get_or_insert(normalized);
-            }
-            (TransportPathKind::DirectLan, IpAddr::V6(_)) => {
-                lan_v6.get_or_insert(normalized);
-            }
-            (TransportPathKind::DirectWan, IpAddr::V4(_)) => {
-                wan_v4.get_or_insert(normalized);
-            }
-            (TransportPathKind::DirectWan, IpAddr::V6(_)) => {
-                wan_v6.get_or_insert(normalized);
-            }
-            _ => {}
-        }
-    }
-
-    let chosen = match path_kind {
-        TransportPathKind::DirectLan => lan_v4.or(lan_v6).or(loopback).or(wan_v4).or(wan_v6),
-        TransportPathKind::DirectWan | TransportPathKind::Relay => {
-            wan_v4.or(wan_v6).or(lan_v4).or(lan_v6).or(loopback)
-        }
-        TransportPathKind::Connecting => None,
-    };
-    chosen.map(format_display_ip)
-}
+pub use crate::path_addr::{
+    classify_ip_path_kind, common_prefix_bits, format_display_ip, has_lan_direct_addr,
+    select_local_display_ip, select_local_display_ip_for_remote,
+};
 
 /// 从 Iroh `Connection` 采样当前选中的活跃网络路径标识、类型、对端可读地址与微秒级 RTT。
 pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
@@ -340,6 +220,17 @@ pub struct ConnectionStatsTracker {
     last_rtt_ms_f32: f32,
     last_window_sent_packets: u64,
     last_delta_sent_packets: u64,
+    last_jitter_ms: f32,
+}
+
+/// RFC 3550 风格 RTT 抖动平滑更新：`J += (|ΔRTT| - J) / 16`；任一 RTT 尚未采样（为 0）时保持原值。
+pub fn smooth_rtt_jitter_ms(prev_jitter_ms: f32, prev_rtt_ms: f32, cur_rtt_ms: f32) -> f32 {
+    if prev_rtt_ms <= 0.0 || cur_rtt_ms <= 0.0 {
+        return prev_jitter_ms.max(0.0);
+    }
+    let delta = (cur_rtt_ms - prev_rtt_ms).abs();
+    let prev = prev_jitter_ms.max(0.0);
+    (prev + (delta - prev) / 16.0).max(0.0)
 }
 
 impl ConnectionStatsTracker {
@@ -367,7 +258,18 @@ impl ConnectionStatsTracker {
             last_rtt_ms_f32: path.rtt_ms_f32,
             last_window_sent_packets: 0,
             last_delta_sent_packets: 0,
+            last_jitter_ms: 0.0,
         }
+    }
+
+    /// 返回最近一次采样平滑后的 RTT 抖动（毫秒）。
+    pub fn last_jitter_ms(&self) -> f32 {
+        self.last_jitter_ms
+    }
+
+    /// 返回最近一次采样的上行码率（kbps），供诊断与 HUD 展示。
+    pub fn last_tx_bitrate_kbps(&self) -> u32 {
+        self.last_tx_kbps
     }
 
     /// 返回最近一次采样到的微秒级浮点 RTT（毫秒）。
@@ -388,6 +290,8 @@ impl ConnectionStatsTracker {
     /// 采样当前连接最新路径、微秒级 RTT、1.5 秒滑动窗口丢包率与实时上下行码率。
     pub fn sample(&mut self, conn: &Connection) -> PeerConnectionStats {
         let path = inspect_connection_path(conn);
+        self.last_jitter_ms =
+            smooth_rtt_jitter_ms(self.last_jitter_ms, self.last_rtt_ms_f32, path.rtt_ms_f32);
         self.last_rtt_ms_f32 = path.rtt_ms_f32;
         let raw = conn.stats();
         let now = Instant::now();

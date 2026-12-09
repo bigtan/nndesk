@@ -1,0 +1,100 @@
+//! `IrohTransportEndpoint` 对 `application::ports::transport::TransportEndpoint` 端口的实现。
+//!
+//! @author kongweiguang
+
+use std::{sync::atomic::Ordering, time::Instant};
+
+use nndesk_application::{
+    AppError,
+    executor::ShutdownDeadline,
+    ports::transport::{PeerAddress, PeerTransport, RelayPolicy, TransportEndpoint},
+};
+use nndesk_domain::EndpointIdentity;
+
+use crate::{
+    endpoint::{CustomRelayHint, IrohTransportEndpoint},
+    endpoint_builder::spawn_bounded_endpoint_close,
+    net_env::sanitize_direct_socket_addrs,
+};
+
+#[async_trait::async_trait]
+impl TransportEndpoint for IrohTransportEndpoint {
+    fn local_endpoint_id(&self) -> EndpointIdentity {
+        self.local_id.clone()
+    }
+
+    fn local_direct_addrs(&self) -> Vec<String> {
+        let Ok(endpoint) = self.current_endpoint() else {
+            return Vec::new();
+        };
+        sanitize_direct_socket_addrs(endpoint.addr().ip_addrs().copied())
+            .into_iter()
+            .map(|sa| sa.to_string())
+            .collect()
+    }
+
+    fn local_net_env_snapshot(&self) -> nndesk_domain::PeerNetEnvSnapshot {
+        let env = crate::net_env::detect_local_network_env();
+        nndesk_domain::PeerNetEnvSnapshot {
+            nat_kind: self.cached_nat_topology().into_domain(),
+            has_global_ipv6: env.has_global_ipv6,
+            tun_interface: env.tun_interface,
+            proxy_detected: env.proxy_detected,
+            hw_encode: false,
+            capture_backend: String::new(),
+            missing_permissions: Vec::new(),
+        }
+    }
+
+    async fn apply_relay_policy(&self, policy: RelayPolicy) -> Result<(), AppError> {
+        self.apply_relay_policy_with_hint(policy, CustomRelayHint::default())
+            .await
+    }
+
+    async fn connect(
+        &self,
+        target: PeerAddress,
+        deadline: Instant,
+    ) -> Result<Box<dyn PeerTransport>, AppError> {
+        let transport = self.connect_peer(target, deadline).await?;
+        Ok(Box::new(transport))
+    }
+
+    async fn accept(&self) -> Result<Box<dyn PeerTransport>, AppError> {
+        let transport = self.accept_peer().await?;
+        Ok(Box::new(transport))
+    }
+
+    async fn shutdown(&self, deadline: Instant) -> Result<(), AppError> {
+        let budget = ShutdownDeadline::at(deadline);
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+
+        let endpoint = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .endpoint
+            .clone();
+
+        let remaining = budget.remaining();
+        if remaining.is_zero() {
+            spawn_bounded_endpoint_close(endpoint);
+            return Err(AppError::Timeout(
+                "关闭本地 Iroh 端点前截止时间已耗尽".to_owned(),
+            ));
+        }
+
+        if tokio::time::timeout(remaining, endpoint.close())
+            .await
+            .is_err()
+        {
+            spawn_bounded_endpoint_close(endpoint);
+            return Err(AppError::Timeout(
+                "关闭本地 Iroh 端点超过有界截止时间".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}

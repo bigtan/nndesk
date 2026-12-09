@@ -1,33 +1,25 @@
 //! 四平面 QUIC 复用器（`IrohPeerTransport`）：
-//! - Plane 0（优先级 100）：最高优可靠控制 Bi-Stream（4 字节长度前缀 + `postcard`）；
+//! - Plane 0（优先级 100）：最高优可靠控制 Bi-Stream（4 字节长度前缀 + `postcard`，未知扩展变体安全跳过）；
 //! - Plane 1（QUIC Datagrams）：高频鼠标移动 / Opus 音频 / RTT 探测，不阻塞控制流；
-//! - Plane 2（优先级 50/30）：GoP 保序 Uni-Stream + 零积压队列 + 双向断链 IDR 自愈回调；
+//! - Plane 2（优先级 50/30）：按 `display_id` 独立分槽的 GoP 保序 Uni-Stream + 零积压队列 + 按屏 IDR 自愈；
 //! - Plane 3（优先级 -10）：低优独立批量 Bi-Streams（文件传输 / 端口映射 / 远端终端）。
+//!
+//! `PeerTransport` trait 实现与关闭流程拆分在 `multiplexer_peer.rs`。
 //!
 //! @author kongweiguang
 
 use std::{
-    sync::{
-        Arc, Mutex as StdMutex, RwLock as StdRwLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
-use iroh::endpoint::{Connection, ConnectionError, VarInt};
-use nndesk_application::{
-    AppError,
-    executor::ShutdownDeadline,
-    ports::transport::{BulkStream, IncomingVideoFrame, PeerConnectionStats, PeerTransport},
-};
+use iroh::endpoint::Connection;
+use nndesk_application::{AppError, executor::ShutdownDeadline};
 use nndesk_domain::EndpointIdentity;
-use nndesk_protocol::{
-    BulkChannelKind, ControlMessage, DatagramPacket, MAX_CONTROL_FRAME_BYTES, ProtocolError,
-    VideoFrameHeader, decode_control_frame, encode_control_frame,
-};
+use nndesk_protocol::{BulkChannelKind, ControlMessage, ProtocolError, VideoFrameHeader};
 use tokio::{
-    sync::{Mutex, Notify, mpsc},
+    sync::{Mutex, mpsc},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -35,41 +27,37 @@ use tracing::debug;
 
 use crate::{
     abr::{AbrLinkActivity, AbrSample},
-    bulk_stream::{IrohBulkStream, read_length_prefixed_frame},
+    bulk_stream::IrohBulkStream,
     control_plane::{
-        AbrMetricsCursor, BULK_STREAM_PRIORITY, CONTROL_STREAM_PRIORITY, ControlPlane,
-        STREAM_TAG_CONTROL, await_or_abort_tasks, build_throttled_recv_reset_hook,
-        run_async_control_writer, run_bi_stream_router, truncate_utf8_bytes,
+        AbrMetricsCursor, CONTROL_STREAM_PRIORITY, ControlPlane, STREAM_TAG_CONTROL,
+        build_throttled_recv_reset_hook, run_async_control_writer, run_bi_stream_router,
     },
     stats::ConnectionStatsTracker,
+    video_display_hub::{DisplayIdrNeededCallback, IdrCallbackSlots, VideoSendHub},
     video_queue::{QueuedVideoFrame, VideoFrameBacklog, VideoQueueConfig, VideoQueueMetrics},
     video_receiver::{IncomingVideoQueue, VideoRecvEvent, run_video_receiver},
-    video_sender::{IdrNeededCallback, run_video_sender_with_flag},
+    video_sender::IdrNeededCallback,
 };
 
 const BULK_ACCEPT_QUEUE_CAPACITY: usize = 32;
 const CONTROL_ASYNC_TX_CAPACITY: usize = 64;
-const CONTROL_CLOSE_FLUSH_BUDGET: Duration = Duration::from_millis(250);
-const MAX_CLOSE_REASON_BYTES: usize = 512;
 
 /// 基于单条 Iroh `Connection` 的四平面 QUIC 复用传输适配器。
 pub struct IrohPeerTransport {
-    conn: Connection,
-    remote_id: EndpointIdentity,
-    control: Arc<ControlPlane>,
-    control_async_tx: mpsc::Sender<ControlMessage>,
-    video_backlog: Arc<StdMutex<VideoFrameBacklog>>,
-    video_notify: Arc<Notify>,
-    preempt_notify: Arc<Notify>,
-    incoming_video: Arc<IncomingVideoQueue>,
-    sender_idr_cb: Arc<StdRwLock<Option<IdrNeededCallback>>>,
-    sender_skip_flag: Arc<AtomicBool>,
-    receiver_reset_cb: Arc<StdRwLock<Option<IdrNeededCallback>>>,
-    bulk_rx: Mutex<mpsc::Receiver<(BulkChannelKind, IrohBulkStream)>>,
-    stats_tracker: StdMutex<ConnectionStatsTracker>,
-    abr_cursor: StdMutex<AbrMetricsCursor>,
-    shutdown: CancellationToken,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    pub(crate) conn: Connection,
+    pub(crate) remote_id: EndpointIdentity,
+    pub(crate) control: Arc<ControlPlane>,
+    pub(crate) control_async_tx: mpsc::Sender<ControlMessage>,
+    pub(crate) video_hub: Arc<VideoSendHub>,
+    pub(crate) idr_callbacks: IdrCallbackSlots,
+    pub(crate) rx_metrics: Arc<StdMutex<VideoFrameBacklog>>,
+    pub(crate) incoming_video: Arc<IncomingVideoQueue>,
+    pub(crate) receiver_reset_cb: Arc<std::sync::RwLock<Option<IdrNeededCallback>>>,
+    pub(crate) bulk_rx: Mutex<mpsc::Receiver<(BulkChannelKind, IrohBulkStream)>>,
+    pub(crate) stats_tracker: StdMutex<ConnectionStatsTracker>,
+    pub(crate) abr_cursor: StdMutex<AbrMetricsCursor>,
+    pub(crate) shutdown: CancellationToken,
+    pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl IrohPeerTransport {
@@ -111,26 +99,28 @@ impl IrohPeerTransport {
         Self::spawn_with_control(conn, control, video_config)
     }
 
-    /// 组装四平面状态并拉起后台 Bi-Stream 路由、视频零积压发送与视频接收三个协作任务。
+    /// 组装四平面状态并拉起后台 Bi-Stream 路由、按屏分槽视频发送枢纽与视频接收协作任务。
     fn spawn_with_control(
         conn: Connection,
         control: Arc<ControlPlane>,
         video_config: VideoQueueConfig,
     ) -> Result<Self, AppError> {
         let remote_id = EndpointIdentity::parse(conn.remote_id().to_string())?;
-        let video_backlog = Arc::new(StdMutex::new(VideoFrameBacklog::new(video_config)));
-        let video_notify = Arc::new(Notify::new());
-        let preempt_notify = Arc::new(Notify::new());
+        let rx_metrics = Arc::new(StdMutex::new(VideoFrameBacklog::new(video_config)));
         let incoming_video = IncomingVideoQueue::new();
-        let sender_idr_cb: Arc<StdRwLock<Option<IdrNeededCallback>>> =
-            Arc::new(StdRwLock::new(None));
-        let sender_skip_flag = Arc::new(AtomicBool::new(false));
-        let receiver_reset_cb: Arc<StdRwLock<Option<IdrNeededCallback>>> =
-            Arc::new(StdRwLock::new(None));
+        let idr_callbacks = IdrCallbackSlots::default();
+        let receiver_reset_cb: Arc<std::sync::RwLock<Option<IdrNeededCallback>>> =
+            Arc::new(std::sync::RwLock::new(None));
         let (bulk_tx, bulk_rx) = mpsc::channel(BULK_ACCEPT_QUEUE_CAPACITY);
         let (control_async_tx, control_async_rx) = mpsc::channel(CONTROL_ASYNC_TX_CAPACITY);
         let shutdown = CancellationToken::new();
 
+        let video_hub = Arc::new(VideoSendHub::new(
+            conn.clone(),
+            video_config,
+            shutdown.clone(),
+            idr_callbacks.clone(),
+        ));
         let control_write_task = tokio::spawn(run_async_control_writer(
             Arc::clone(&control),
             control_async_rx,
@@ -142,32 +132,11 @@ impl IrohPeerTransport {
             bulk_tx,
             shutdown.clone(),
         ));
-
-        let sender_cb_slot = Arc::clone(&sender_idr_cb);
-        let sender_hook: IdrNeededCallback = Arc::new(move || {
-            let maybe_cb = sender_cb_slot
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            if let Some(cb) = maybe_cb {
-                cb();
-            }
-        });
-        let video_send_task = tokio::spawn(run_video_sender_with_flag(
-            conn.clone(),
-            Arc::clone(&video_backlog),
-            Arc::clone(&video_notify),
-            Arc::clone(&preempt_notify),
-            sender_hook,
-            Arc::clone(&sender_skip_flag),
-            shutdown.clone(),
-        ));
-
         let recv_hook = build_throttled_recv_reset_hook(Arc::clone(&receiver_reset_cb));
         let video_recv_task = tokio::spawn(run_video_receiver(
             conn.clone(),
             Arc::clone(&incoming_video),
-            Arc::clone(&video_backlog),
+            Arc::clone(&rx_metrics),
             recv_hook,
             shutdown.clone(),
         ));
@@ -178,23 +147,16 @@ impl IrohPeerTransport {
             remote_id,
             control,
             control_async_tx,
-            video_backlog,
-            video_notify,
-            preempt_notify,
+            video_hub,
+            idr_callbacks,
+            rx_metrics,
             incoming_video,
-            sender_idr_cb,
-            sender_skip_flag,
             receiver_reset_cb,
             bulk_rx: Mutex::new(bulk_rx),
             stats_tracker,
             abr_cursor: StdMutex::new(AbrMetricsCursor::default()),
             shutdown,
-            tasks: Mutex::new(vec![
-                control_write_task,
-                bi_task,
-                video_send_task,
-                video_recv_task,
-            ]),
+            tasks: Mutex::new(vec![control_write_task, bi_task, video_recv_task]),
         })
     }
 
@@ -207,23 +169,43 @@ impl IrohPeerTransport {
         self.control_async_tx.try_send(message).is_ok()
     }
 
-    /// 绑定发送端 GoP 断链自愈回调：当发送循环因 P 帧或关键帧超时 Reset、建流超时或队列丢帧进入
-    /// `skip_deltas_until_idr = true` 时，按 150ms 合并节流与 500ms 持续催促自动调用该回调请求新 IDR。
-    /// 若绑定瞬间发送端已处于等待 IDR 状态，将立即触发一次回调消除建链竞态。
+    /// 绑定旧版无参发送端 GoP 断链自愈回调（任一屏幕断链即触发）。
+    ///
+    /// 兼容约束：若同时注册了 `set_on_display_idr_needed`，按屏回调优先，本回调不再被调用；
+    /// 若绑定瞬间已有屏幕处于等待 IDR 状态，将立即触发一次回调消除建链竞态。
     pub fn set_on_idr_needed(&self, callback: IdrNeededCallback) {
         let immediate = Arc::clone(&callback);
         *self
-            .sender_idr_cb
+            .idr_callbacks
+            .legacy
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(callback);
-        if self.sender_skip_flag.load(Ordering::Acquire) {
+        if !self.video_hub.skipping_displays().is_empty() {
             immediate();
-            self.video_notify.notify_one();
+            self.video_hub.wake_all();
+        }
+    }
+
+    /// 绑定按屏幕精确索要 IDR 的发送端自愈回调：仅为 GoP 断链的那块屏幕（`display_id`）请求关键帧，
+    /// 副屏断链绝不再连带强制主屏重出 IDR。绑定瞬间已在等待 IDR 的屏幕会逐个立即补发一次。
+    pub fn set_on_display_idr_needed(&self, callback: DisplayIdrNeededCallback) {
+        let immediate = Arc::clone(&callback);
+        *self
+            .idr_callbacks
+            .per_display
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(callback);
+        let skipping = self.video_hub.skipping_displays();
+        for display_id in &skipping {
+            immediate(*display_id);
+        }
+        if !skipping.is_empty() {
+            self.video_hub.wake_all();
         }
     }
 
     /// 绑定接收端入站视频流 `StreamReset` / 半截断开即时回调，供主控端 0ms 下发 `RequestIdr`；
-    /// 若绑定瞬间接收队列已因早先流重置处于等待 IDR 状态，将立即触发一次回调消除建链竞态。
+    /// 受影响屏幕通过 `recv_video_event` 的 `StreamReset { display_id }` 精确上报。
     pub fn set_on_recv_stream_reset(&self, callback: IdrNeededCallback) {
         let immediate = Arc::clone(&callback);
         *self
@@ -235,12 +217,29 @@ impl IrohPeerTransport {
         }
     }
 
+    /// 退订屏幕（`UnsubscribeDisplay`）后回收该 `display_id` 的发送槽位与接收槽位（幂等），
+    /// 防止已退订副屏的等待 IDR 状态持续催促或残留帧占用缓冲配额。
+    pub fn release_display(&self, display_id: u16) {
+        let _ = self.video_hub.release_display(display_id);
+        self.incoming_video.release_display(display_id);
+    }
+
+    /// 返回当前活跃的 Plane 2 发送屏幕槽位（升序）。
+    pub fn active_video_send_displays(&self) -> Vec<u16> {
+        self.video_hub.active_displays()
+    }
+
+    /// 返回指定屏幕发送槽位的独立指标（槽位不存在时为 `None`）。
+    pub fn display_video_queue_metrics(&self, display_id: u16) -> Option<VideoQueueMetrics> {
+        self.video_hub.display_metrics(display_id)
+    }
+
     /// 接收下一条强类型 Plane 2 视频事件（区分正常 `Frame` 与流中断 `StreamReset`）。
     pub async fn recv_video_event(&self) -> Result<Option<VideoRecvEvent>, AppError> {
         Ok(self.incoming_video.pop_event().await)
     }
 
-    /// 非阻塞读取并清除挂起的入站流 `StreamReset` 信号。
+    /// 非阻塞读取并清除最早挂起的入站流 `StreamReset` 信号。
     pub fn take_received_stream_reset(&self) -> Option<Option<u16>> {
         self.incoming_video.take_stream_reset()
     }
@@ -294,12 +293,24 @@ impl IrohPeerTransport {
         (sample, activity)
     }
 
-    /// 返回 Plane 2 视频零积压队列的实时调度与拥塞丢帧指标，供 ABR 与测试观测。
-    pub fn video_queue_metrics(&self) -> VideoQueueMetrics {
-        self.video_backlog
+    /// 返回最近采样窗口的 RTT 一阶差分平滑抖动（毫秒，RFC 3550 风格 1/16 指数平滑）。
+    pub fn rtt_jitter_ms(&self) -> f32 {
+        self.stats_tracker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .metrics()
+            .last_jitter_ms()
+    }
+
+    /// 返回 Plane 2 全部屏幕（含已退役槽位）聚合后的连接级调度与拥塞丢帧指标，供 ABR 与测试观测。
+    pub fn video_queue_metrics(&self) -> VideoQueueMetrics {
+        let mut total = self.video_hub.aggregate_metrics();
+        let rx = self
+            .rx_metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .metrics();
+        total.accumulate(&rx);
+        total
     }
 
     /// 返回底层 Iroh `Connection` 的只读引用，供上层按需观测原始路径事件或诊断信息。
@@ -307,12 +318,11 @@ impl IrohPeerTransport {
         &self.conn
     }
 
-    /// 零拷贝同步入队一帧所有权视频载荷至 Plane 2 零积压发送队列并立即唤醒发送循环。
+    /// 零拷贝同步入队一帧所有权视频载荷至其 `display_id` 专属的 Plane 2 零积压发送队列。
     ///
     /// 设计原因与约束：
-    /// - `VideoFrameBacklog` 仅需微秒级内存锁与 `Notify` 唤醒，无任何网络异步等待；
-    /// - 暴露所有权同步入口后，被控端采集/编码桥接线程可直接把 `Vec<u8>` 零拷贝移交为 `Bytes`，
-    ///   彻底消除中间 `tokio::sync::mpsc(4)` 隐藏 4 帧缓冲（最高 +67ms 排队延迟）与每帧 `copy_from_slice`。
+    /// - 每块屏幕拥有独立队列与发送协程，副屏关键帧/超时淘汰绝不波及主屏待发 P 帧；
+    /// - 仅需微秒级内存锁与 `Notify` 唤醒，无任何网络异步等待，可在编码桥接阻塞线程中直接调用。
     pub fn try_enqueue_video_frame_owned(
         &self,
         header: VideoFrameHeader,
@@ -341,198 +351,25 @@ impl IrohPeerTransport {
             payload,
             enqueued_at: Instant::now(),
         };
-        let (evicted, should_preempt) = {
-            let mut backlog = self
-                .video_backlog
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let evicted = backlog.push_with_kind(frame, is_keepalive, Instant::now());
-            let should_preempt = backlog.should_preempt_in_flight(false);
-            (evicted, should_preempt)
-        };
+        let evicted = self.video_hub.enqueue(frame, is_keepalive);
         if !evicted.is_empty() {
             debug!(
+                display_id = header.display_id,
                 dropped_count = evicted.len(),
                 dropped_seqs = ?evicted,
-                "Plane 2 视频零积压队列淘汰旧帧"
+                "Plane 2 屏幕专属零积压队列淘汰旧帧"
             );
         }
-        if should_preempt {
-            self.preempt_notify.notify_waiters();
-        }
-        self.video_notify.notify_one();
         Ok(())
     }
 
     /// 内部共享入队实现（同时服务常规视频帧与静态保活脉冲帧）。
-    fn enqueue_video_frame(
+    pub(crate) fn enqueue_video_frame(
         &self,
         header: &VideoFrameHeader,
         payload: &[u8],
         is_keepalive: bool,
     ) -> Result<(), AppError> {
         self.try_enqueue_video_frame_owned(*header, Bytes::copy_from_slice(payload), is_keepalive)
-    }
-}
-
-impl Drop for IrohPeerTransport {
-    /// 兜底释放后台任务句柄并取消令牌，防止上层直接丢弃连接对象时泄漏协程。
-    fn drop(&mut self) {
-        self.shutdown.cancel();
-        self.control.mark_closed_if_pending();
-        self.incoming_video.close();
-        self.video_notify.notify_waiters();
-        self.preempt_notify.notify_waiters();
-        if let Ok(mut guard) = self.tasks.try_lock() {
-            for handle in guard.drain(..) {
-                handle.abort();
-            }
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl PeerTransport for IrohPeerTransport {
-    fn remote_endpoint_id(&self) -> EndpointIdentity {
-        self.remote_id.clone()
-    }
-
-    fn stats(&self) -> PeerConnectionStats {
-        let mut tracker = self
-            .stats_tracker
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tracker.sample(&self.conn)
-    }
-
-    async fn send_control(&self, message: &ControlMessage) -> Result<(), AppError> {
-        if !self.control.wait_ready().await? {
-            return Err(AppError::Transport("Plane 0 控制通道已关闭".to_owned()));
-        }
-        let encoded = encode_control_frame(message)?;
-        let mut guard = self.control.send.lock().await;
-        let send = guard
-            .as_mut()
-            .ok_or_else(|| AppError::Transport("Plane 0 控制发送流不可用".to_owned()))?;
-        send.write_all(&encoded)
-            .await
-            .map_err(|err| AppError::Transport(format!("发送 Plane 0 控制消息失败：{err}")))
-    }
-
-    async fn recv_control(&self) -> Result<Option<ControlMessage>, AppError> {
-        if !self.control.wait_ready().await? {
-            return Ok(None);
-        }
-        let mut guard = self.control.recv.lock().await;
-        let Some(recv) = guard.as_mut() else {
-            return Ok(None);
-        };
-        let Some(framed) = read_length_prefixed_frame(recv, MAX_CONTROL_FRAME_BYTES).await? else {
-            return Ok(None);
-        };
-        let msg = decode_control_frame(&framed)?;
-        Ok(Some(msg))
-    }
-
-    async fn send_datagram(&self, packet: &DatagramPacket) -> Result<(), AppError> {
-        let encoded = packet.to_bytes()?;
-        if let Some(max_size) = self.conn.max_datagram_size()
-            && encoded.len() > max_size
-        {
-            return Err(AppError::Transport(format!(
-                "Datagram 长度 {} 超过当前连接 Path MTU 上限 {}",
-                encoded.len(),
-                max_size
-            )));
-        }
-        self.conn
-            .send_datagram(Bytes::from(encoded))
-            .map_err(|err| AppError::Transport(format!("发送 Plane 1 Datagram 失败：{err}")))
-    }
-
-    async fn recv_datagram(&self) -> Result<Option<DatagramPacket>, AppError> {
-        match self.conn.read_datagram().await {
-            Ok(raw) => {
-                let packet = DatagramPacket::decode(&raw)?;
-                Ok(Some(packet))
-            }
-            Err(ConnectionError::ApplicationClosed(_) | ConnectionError::LocallyClosed) => Ok(None),
-            Err(err) => Err(AppError::Transport(format!(
-                "接收 Plane 1 Datagram 失败：{err}"
-            ))),
-        }
-    }
-
-    async fn send_video_frame(
-        &self,
-        header: &VideoFrameHeader,
-        payload: &[u8],
-    ) -> Result<(), AppError> {
-        self.enqueue_video_frame(header, payload, false)
-    }
-
-    async fn recv_video_frame(&self) -> Result<Option<IncomingVideoFrame>, AppError> {
-        Ok(self.incoming_video.pop().await)
-    }
-
-    async fn open_bulk_stream(
-        &self,
-        kind: BulkChannelKind,
-    ) -> Result<Box<dyn BulkStream>, AppError> {
-        let (mut send, recv) = self
-            .conn
-            .open_bi()
-            .await
-            .map_err(|err| AppError::Transport(format!("打开 Plane 3 批量子流失败：{err}")))?;
-        let _ = send.set_priority(BULK_STREAM_PRIORITY);
-        send.write_all(&[kind as u8])
-            .await
-            .map_err(|err| AppError::Transport(format!("写入 Plane 3 子通道标识失败：{err}")))?;
-        Ok(Box::new(IrohBulkStream::new(send, recv)))
-    }
-
-    async fn accept_bulk_stream(
-        &self,
-    ) -> Result<Option<(BulkChannelKind, Box<dyn BulkStream>)>, AppError> {
-        let mut rx = self.bulk_rx.lock().await;
-        Ok(rx
-            .recv()
-            .await
-            .map(|(kind, stream)| (kind, Box::new(stream) as Box<dyn BulkStream>)))
-    }
-
-    async fn close(&self, reason: &str, deadline: Instant) -> Result<(), AppError> {
-        let budget = ShutdownDeadline::at(deadline);
-        let flush_deadline =
-            ShutdownDeadline::from_timeout(CONTROL_CLOSE_FLUSH_BUDGET).earlier(budget);
-        if !flush_deadline.is_expired()
-            && let Ok(mut send_guard) =
-                tokio::time::timeout(flush_deadline.remaining(), self.control.send.lock()).await
-            && let Some(send) = send_guard.as_mut()
-        {
-            let _ = send.finish();
-            let stopped_budget = flush_deadline.remaining();
-            if !stopped_budget.is_zero() {
-                let _ = tokio::time::timeout(stopped_budget, send.stopped()).await;
-            }
-        }
-
-        self.shutdown.cancel();
-        self.control.mark_closed_if_pending();
-        self.incoming_video.close();
-        self.video_notify.notify_waiters();
-        self.preempt_notify.notify_waiters();
-
-        let reason_bytes = truncate_utf8_bytes(reason, MAX_CLOSE_REASON_BYTES);
-        self.conn.close(VarInt::from_u32(0), reason_bytes);
-
-        let handles: Vec<JoinHandle<()>> = {
-            let mut guard = self.tasks.lock().await;
-            std::mem::take(&mut *guard)
-        };
-        if await_or_abort_tasks(handles, budget).await {
-            return Err(AppError::Timeout("关闭四平面复用后台任务超时".to_owned()));
-        }
-        Ok(())
     }
 }

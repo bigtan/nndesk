@@ -14,7 +14,10 @@ use nndesk_application::{
 };
 use nndesk_domain::{DeviceOs, EndpointIdentity};
 
-use crate::endpoint_builder::parse_relay_policy_urls;
+use crate::{
+    endpoint_builder::parse_relay_policy_urls,
+    net_env::{is_unusable_direct_ip, sanitize_direct_socket_addrs},
+};
 
 const USER_DATA_PREFIX: &str = "nnd1|";
 
@@ -69,7 +72,10 @@ pub fn decode_mdns_user_data(raw: &str) -> Option<(String, DeviceOs)> {
 pub fn build_peer_address_from_endpoint(endpoint: &Endpoint) -> Result<PeerAddress, AppError> {
     let addr = endpoint.addr();
     let endpoint_id = EndpointIdentity::parse(addr.id.to_string())?;
-    let direct_addrs: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
+    let direct_addrs: Vec<String> = sanitize_direct_socket_addrs(addr.ip_addrs().copied())
+        .into_iter()
+        .map(|sa| sa.to_string())
+        .collect();
     let statuses = endpoint.home_relay_status().get();
     let relay_url = addr
         .relay_urls()
@@ -134,6 +140,9 @@ pub fn peer_address_to_endpoint_addr(
         let socket_addr = SocketAddr::from_str(trimmed).map_err(|err| {
             AppError::InvalidState(format!("非法直连套接字地址 `{trimmed}`：{err}"))
         })?;
+        if is_unusable_direct_ip(socket_addr.ip()) {
+            continue;
+        }
         endpoint_addr = endpoint_addr.with_ip_addr(socket_addr);
     }
     if allow_relay && let Some(raw_relay) = peer.relay_url.as_deref() {
@@ -148,13 +157,17 @@ pub fn peer_address_to_endpoint_addr(
     Ok(endpoint_addr)
 }
 
-/// 构建与 `application::directory::ShareTicket` 100% 互通的 `nnd1:` 分享票据，编码前严格校验所有网络地址。
+/// 构建与 `application::directory::ShareTicket` 100% 互通的 `nnd1:` 分享票据，编码前严格校验并清洗 TUN Fake-IP。
 pub fn build_share_ticket(
-    address: PeerAddress,
+    mut address: PeerAddress,
     device_name: Option<String>,
     os: Option<DeviceOs>,
 ) -> Result<String, AppError> {
-    let _ = peer_address_to_endpoint_addr(&address, true)?;
+    let ep_addr = peer_address_to_endpoint_addr(&address, true)?;
+    address.direct_addrs = sanitize_direct_socket_addrs(ep_addr.ip_addrs().copied())
+        .into_iter()
+        .map(|sa| sa.to_string())
+        .collect();
     ShareTicket {
         address,
         device_name,
@@ -163,10 +176,10 @@ pub fn build_share_ticket(
     .encode()
 }
 
-/// 解析 `nnd1:` 分享票据或裸 `EndpointId`，并用 Iroh 原生解析器验证全部节点与地址字段合法性。
+/// 解析 `nnd1:` 分享票据或裸 `EndpointId`，并用 Iroh 原生解析器验证全部节点与地址字段合法性（自动剥离污染的 TUN Fake-IP）。
 pub fn parse_share_ticket(raw: &str) -> Result<ShareTicket, AppError> {
     let trimmed = raw.trim();
-    let ticket = if trimmed.starts_with(SHARE_TICKET_PREFIX) {
+    let mut ticket = if trimmed.starts_with(SHARE_TICKET_PREFIX) {
         ShareTicket::decode(trimmed)?
     } else {
         let endpoint_id = EndpointIdentity::parse(trimmed)?;
@@ -176,7 +189,11 @@ pub fn parse_share_ticket(raw: &str) -> Result<ShareTicket, AppError> {
             os: None,
         }
     };
-    let _ = peer_address_to_endpoint_addr(&ticket.address, true)?;
+    let ep_addr = peer_address_to_endpoint_addr(&ticket.address, true)?;
+    ticket.address.direct_addrs = sanitize_direct_socket_addrs(ep_addr.ip_addrs().copied())
+        .into_iter()
+        .map(|sa| sa.to_string())
+        .collect();
     Ok(ticket)
 }
 
