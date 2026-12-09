@@ -629,7 +629,7 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
         evaluate_signal_quality, format_bandwidth_label, telemetry_hud::FrameDelaySeverity,
     };
 
-    // 1. 连接中态：0 格灰态，延时占位 `--`
+    // 1. 连接中态：0 格灰态，动态性能数值一律诚实占位 `--`（绝不误显 `0 ms`/`0 fps`/`0.0%`）
     let connecting = TelemetrySnapshot::default();
     let q_conn = evaluate_signal_quality(&connecting);
     assert_eq!(q_conn.bars, 0);
@@ -637,6 +637,25 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
     assert_eq!(format_bandwidth_label(0), "0 Kbps");
     assert_eq!(format_bandwidth_label(342), "342 Kbps");
     assert_eq!(format_bandwidth_label(20_900), "20.9 Mbps");
+    let conn_model = NetworkPopoverModel::build(NetworkPopoverInput {
+        telemetry: &connecting,
+        negotiated: None,
+        effective_res: (0, 0),
+        remote_os: None,
+        hardware_codec_enabled: true,
+        local_os: DeviceOs::Windows,
+        local_arch: "x86_64",
+        client_version: "0.1.9",
+    });
+    assert_eq!(conn_model.rtt_label, "--");
+    assert_eq!(conn_model.frame_delay_label, "--");
+    assert_eq!(conn_model.frame_delay_severity, FrameDelaySeverity::Normal);
+    assert_eq!(conn_model.fps_label, "--");
+    assert_eq!(conn_model.bandwidth_label, "--");
+    assert_eq!(conn_model.loss_label, "--");
+    assert_eq!(conn_model.loss_severity, MetricSeverity::Normal);
+    assert_eq!(conn_model.channel_label, "正在连接…");
+    assert_eq!(conn_model.remote_addr_row_label, "被控端 IP：");
 
     // 2. 直连高延迟/高丢包必须降级为 1 格 Poor（红），绝不能继续亮绿格
     let poor_direct = TelemetrySnapshot {
@@ -649,16 +668,30 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
     assert_eq!(q_poor.bars, 1);
     assert_eq!(q_poor.tone, SignalQualityTone::Poor);
 
-    // 3. 中继路径即使低延迟也诚实降级为 2 格 Fair（琥珀色）
+    // 3. 中继路径即使低延迟也诚实降级为 2 格 Fair（琥珀色），且对端地址行诚实标注「中继节点：」
     let relay = TelemetrySnapshot {
         path_kind: TransportPathKind::Relay,
         rtt_ms: 22,
         packet_loss_pct: 0.0,
+        remote_addr: Some("relay.nndesk.example".to_owned()),
         ..TelemetrySnapshot::default()
     };
     let q_relay = evaluate_signal_quality(&relay);
     assert_eq!(q_relay.bars, 2);
     assert_eq!(q_relay.tone, SignalQualityTone::Fair);
+    let relay_model = NetworkPopoverModel::build(NetworkPopoverInput {
+        telemetry: &relay,
+        negotiated: None,
+        effective_res: (1920, 1080),
+        remote_os: Some(DeviceOs::Windows),
+        hardware_codec_enabled: true,
+        local_os: DeviceOs::Windows,
+        local_arch: "x86_64",
+        client_version: "0.1.9",
+    });
+    assert!(relay_model.channel_is_relay);
+    assert_eq!(relay_model.remote_addr_row_label, "中继节点：");
+    assert_eq!(relay_model.remote_ip_label, "relay.nndesk.example");
 
     // 4. 完整详情模型校验（macOS 被控端 SCK + H.265 4:4:4 HDR10 + 双端真实 IP）
     let snap = TelemetrySnapshot {
@@ -712,6 +745,7 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
     assert_eq!(model.loss_severity, MetricSeverity::Normal);
     assert_eq!(model.channel_label, "UDP P2P");
     assert!(!model.channel_is_relay);
+    assert_eq!(model.remote_addr_row_label, "被控端 IP：");
     assert_eq!(model.remote_ip_label, "42.228.230.99");
     assert_eq!(model.local_ip_label, "61.183.115.202");
     assert_eq!(model.client_version_label, "v0.1.9");
@@ -721,6 +755,30 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
     assert_eq!(model.codec_accel_label, "硬编 / 硬解");
     assert_eq!(model.codec_mode_label, "H.265 (HEVC) · 4:4:4 · HDR10");
     assert_eq!(model.capture_method_label, "SCK");
+
+    let summary = model.format_copy_summary();
+    for expected in [
+        "网络延时：18 ms",
+        "帧延时：27.0 ms",
+        "帧率：60 fps",
+        "带宽占用：343 Kbps",
+        "丢包率：0.0%",
+        "加密通道：UDP P2P",
+        "被控端 IP：42.228.230.99",
+        "控制端 IP：61.183.115.202",
+        "客户端版本：v0.1.9",
+        "控制端系统：Windows 64-bit",
+        "被控端系统：macOS",
+        "画面分辨率：2560×1440 (2K)",
+        "编解码器：硬编 / 硬解",
+        "编码模式：H.265 (HEVC) · 4:4:4 · HDR10",
+        "采集方式：SCK",
+    ] {
+        assert!(
+            summary.contains(expected),
+            "copy summary missing `{expected}`: {summary}"
+        );
+    }
 
     // 5. 软编软解与 Windows DXGI 场景验证
     let sw_snap = TelemetrySnapshot {

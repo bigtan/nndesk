@@ -155,7 +155,8 @@ pub fn render_mic_toggle_button(
         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |view, _, _, cx| {
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.dismiss_open_menus_with_focus(window, cx);
             match &click_action {
                 TopbarMicClickAction::ToggleMicPassthrough => view.toggle_mic_passthrough(cx),
                 TopbarMicClickAction::ToggleVoiceIntercom => view.toggle_voice_intercom(cx),

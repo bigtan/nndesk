@@ -91,7 +91,9 @@ impl RemoteSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.restore_canvas_capture_state(window, cx);
+        if !self.dismiss_open_menus_with_focus(window, cx) {
+            self.restore_canvas_capture_state(window, cx);
+        }
         let decision = self.feature_capability(SessionFeature::VirtualDisplay);
         if !decision.enabled {
             self.show_error_banner(

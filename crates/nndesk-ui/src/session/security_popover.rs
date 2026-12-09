@@ -194,7 +194,7 @@ pub fn render_security_status_trigger(
         .text_color(fg)
         .hover(move |style| {
             style
-                .bg(hover_bg)
+                .bg(if open { theme.selected } else { hover_bg })
                 .border_color(if open {
                     active_border
                 } else {
@@ -230,8 +230,11 @@ pub fn render_security_popover(
     let privacy_pending = view.control_ack.pending_privacy_screen.is_some();
     let host_muted = view.control_ack.host_muted;
     let mute_pending = view.control_ack.pending_host_mute.is_some();
+    let remote_input_locked = view.control_ack.remote_input_locked;
+    let lock_input_pending = view.control_ack.pending_remote_input_lock.is_some();
     let privacy_cap = view.feature_capability(SessionFeature::PrivacyScreen);
     let mute_cap = view.feature_capability(SessionFeature::HostMute);
+    let lock_input_cap = view.feature_capability(SessionFeature::LockRemoteInput);
 
     let privacy_reason = privacy_cap
         .disabled_reason
@@ -249,6 +252,20 @@ pub fn render_security_popover(
         }
     };
 
+    let lock_input_reason = lock_input_cap
+        .disabled_reason
+        .clone()
+        .unwrap_or_else(|| "远端暂不支持锁定本地键鼠".to_owned());
+    let lock_input_subtitle = if !lock_input_cap.enabled {
+        lock_input_reason.clone()
+    } else if lock_input_pending {
+        "正在等待被控端确认…".to_owned()
+    } else if remote_input_locked {
+        "已锁定被控端物理键鼠输入".to_owned()
+    } else {
+        "未锁定，被控端可同时操作".to_owned()
+    };
+
     let mute_reason = mute_cap
         .disabled_reason
         .clone()
@@ -264,11 +281,17 @@ pub fn render_security_popover(
     };
 
     let privacy_disabled = !privacy_cap.enabled || privacy_pending;
+    let lock_input_disabled = !lock_input_cap.enabled || lock_input_pending;
     let mute_disabled = !mute_cap.enabled || mute_pending;
     let priv_toast = if privacy_pending {
         "正在等待被控端确认防窥切换…".to_owned()
     } else {
         privacy_reason
+    };
+    let lock_input_toast = if lock_input_pending {
+        "正在等待被控端确认键鼠锁定状态…".to_owned()
+    } else {
+        lock_input_reason
     };
     let mute_toast = if mute_pending {
         "正在等待被控端确认静音切换…".to_owned()
@@ -277,127 +300,143 @@ pub fn render_security_popover(
     };
     let max_body_height = (f32::from(window.viewport_size().height) - 56.0).max(180.0);
 
+    let panel = popup_surface(theme, px(296.0))
+        .id("session-security-popover-scroll")
+        .p(px(12.0))
+        .gap(px(4.0))
+        .max_h(px(max_body_height))
+        .overflow_y_scroll()
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(4.0))
+                .pb(px(9.0))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(render_security_shield_emblem(status, theme, 24.0, 14.0))
+                        .child(
+                            div()
+                                .text_size(theme.text_sm)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("安全状态"),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(pill_border)
+                        .bg(pill_bg)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(status_color)
+                        .child(status.badge_label),
+                ),
+        )
+        .child(popup_switch_row(
+            PopupSwitchRowSpec {
+                id: "sec-pop-privacy",
+                label: SharedString::from("防窥模式"),
+                subtitle: Some(SharedString::from(privacy_subtitle)),
+                checked: privacy_enabled,
+                disabled: privacy_disabled,
+                border_bottom: true,
+            },
+            theme,
+            cx.listener(|view, _, _, cx| {
+                view.toggle_privacy_screen(cx);
+            }),
+            Some(Box::new(cx.listener(move |view, _, _, cx| {
+                view.show_banner_with_tone(BannerTone::Info, priv_toast.clone(), cx);
+            }))),
+        ))
+        .child(popup_switch_row(
+            PopupSwitchRowSpec {
+                id: "sec-pop-lock-input",
+                label: SharedString::from("锁定键鼠"),
+                subtitle: Some(SharedString::from(lock_input_subtitle)),
+                checked: remote_input_locked,
+                disabled: lock_input_disabled,
+                border_bottom: true,
+            },
+            theme,
+            cx.listener(|view, _, _, cx| {
+                view.toggle_lock_remote_input(cx);
+            }),
+            Some(Box::new(cx.listener(move |view, _, _, cx| {
+                view.show_banner_with_tone(BannerTone::Info, lock_input_toast.clone(), cx);
+            }))),
+        ))
+        .child(popup_switch_row(
+            PopupSwitchRowSpec {
+                id: "sec-pop-mute",
+                label: SharedString::from("被控静音"),
+                subtitle: Some(SharedString::from(mute_subtitle)),
+                checked: host_muted,
+                disabled: mute_disabled,
+                border_bottom: true,
+            },
+            theme,
+            cx.listener(|view, _, _, cx| {
+                view.toggle_host_muted(cx);
+            }),
+            Some(Box::new(cx.listener(move |view, _, _, cx| {
+                view.show_banner_with_tone(BannerTone::Info, mute_toast.clone(), cx);
+            }))),
+        ))
+        .child(popup_switch_row(
+            PopupSwitchRowSpec {
+                id: "sec-pop-autolock",
+                label: SharedString::from("自动锁屏"),
+                subtitle: Some(SharedString::from(if view.lock_on_disconnect {
+                    "远程结束后被控端自动锁屏"
+                } else {
+                    "未开启"
+                })),
+                checked: view.lock_on_disconnect,
+                disabled: false,
+                border_bottom: false,
+            },
+            theme,
+            cx.listener(|view, checked: &bool, _, cx| {
+                view.set_lock_on_disconnect(*checked, cx);
+            }),
+            None,
+        ))
+        .child(
+            div()
+                .flex_shrink_0()
+                .mt(px(2.0))
+                .pt(px(8.0))
+                .px(px(6.0))
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.0))
+                .text_color(theme.subtle)
+                .child(Icon::new(IconName::Lock).size(px(11.0)))
+                .child("TLS 1.3 端到端加密通道保护中"),
+        );
+
     div()
         .id("session-security-popover")
         .occlude()
         .pt(px(6.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-        .child(
-            popup_surface(theme, px(296.0)).p(px(12.0)).child(
-                div()
-                    .id("session-security-popover-scroll")
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .max_h(px(max_body_height))
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(4.0))
-                            .pb(px(9.0))
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(render_security_shield_emblem(status, theme, 24.0, 14.0))
-                                    .child(
-                                        div()
-                                            .text_size(theme.text_sm)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child("安全状态"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(pill_border)
-                                    .bg(pill_bg)
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(status_color)
-                                    .child(status.badge_label),
-                            ),
-                    )
-                    .child(popup_switch_row(
-                        PopupSwitchRowSpec {
-                            id: "sec-pop-privacy",
-                            label: SharedString::from("防窥模式"),
-                            subtitle: Some(SharedString::from(privacy_subtitle)),
-                            checked: privacy_enabled,
-                            disabled: privacy_disabled,
-                            border_bottom: true,
-                        },
-                        theme,
-                        cx.listener(|view, _, _, cx| {
-                            view.toggle_privacy_screen(cx);
-                        }),
-                        Some(Box::new(cx.listener(move |view, _, _, cx| {
-                            view.show_banner_with_tone(BannerTone::Info, priv_toast.clone(), cx);
-                        }))),
-                    ))
-                    .child(popup_switch_row(
-                        PopupSwitchRowSpec {
-                            id: "sec-pop-mute",
-                            label: SharedString::from("被控静音"),
-                            subtitle: Some(SharedString::from(mute_subtitle)),
-                            checked: host_muted,
-                            disabled: mute_disabled,
-                            border_bottom: true,
-                        },
-                        theme,
-                        cx.listener(|view, _, _, cx| {
-                            view.toggle_host_muted(cx);
-                        }),
-                        Some(Box::new(cx.listener(move |view, _, _, cx| {
-                            view.show_banner_with_tone(BannerTone::Info, mute_toast.clone(), cx);
-                        }))),
-                    ))
-                    .child(popup_switch_row(
-                        PopupSwitchRowSpec {
-                            id: "sec-pop-autolock",
-                            label: SharedString::from("自动锁屏"),
-                            subtitle: Some(SharedString::from(if view.lock_on_disconnect {
-                                "远程结束后被控端自动锁屏"
-                            } else {
-                                "未开启"
-                            })),
-                            checked: view.lock_on_disconnect,
-                            disabled: false,
-                            border_bottom: false,
-                        },
-                        theme,
-                        cx.listener(|view, checked: &bool, _, cx| {
-                            view.set_lock_on_disconnect(*checked, cx);
-                        }),
-                        None,
-                    ))
-                    .child(
-                        div()
-                            .mt(px(2.0))
-                            .pt(px(8.0))
-                            .px(px(6.0))
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(11.0))
-                            .text_color(theme.subtle)
-                            .child(Icon::new(IconName::Lock).size(px(11.0)))
-                            .child("TLS 1.3 端到端加密通道保护中"),
-                    ),
-            ),
-        )
+        .child(panel)
         .into_any_element()
 }

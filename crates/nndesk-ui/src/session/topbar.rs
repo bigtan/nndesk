@@ -344,6 +344,7 @@ pub fn render(
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |view, _, window, cx| {
+                            view.dismiss_open_menus_with_focus(window, cx);
                             if audio_supported {
                                 view.toggle_audio_mute_quick(Some(window), cx);
                             } else {

@@ -141,6 +141,28 @@ impl RemoteSessionView {
         }
     }
 
+    /// 若当前存在任意顶栏浮层或控制中心菜单，统一收起并归还画布键盘捕获与底层 OS 键鼠钩子。
+    ///
+    /// 设计原因：点击顶栏快捷动作（音量、麦克风、新建虚拟屏）或点击画布收起弹层时，
+    /// 必须把开启弹层阶段暂停的 `input_bridge` 捕获态与底层钩子原子还原，杜绝弹层收起后快捷键失效。
+    pub(crate) fn dismiss_open_menus_with_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let closed_cc = self.control_center.open;
+        if closed_cc {
+            self.control_center.close_menu();
+            self.fullscreen_hud.set_menu_open(false);
+        }
+        let closed_topbar = self.close_topbar_popovers();
+        if closed_cc || closed_topbar {
+            self.restore_canvas_capture_state(window, cx);
+            return true;
+        }
+        false
+    }
+
     /// 统一处理会话窗口 `Esc` 逐层收起逻辑（电源二次确认 → 控制中心三级/二级/一级 → 顶栏浮层/右键菜单）：
     /// 仅收起最顶层本地弹层，绝不改动 `CursorMode::GameRelativeLocked` 鼠标锁定状态，也绝不向远端误发 `Esc`。
     pub(crate) fn dismiss_top_overlay_on_escape(

@@ -232,6 +232,7 @@ pub struct NetworkPopoverModel {
     pub loss_severity: MetricSeverity,
     pub channel_label: &'static str,
     pub channel_is_relay: bool,
+    pub remote_addr_row_label: &'static str,
     pub remote_ip_label: String,
     pub local_ip_label: String,
     pub client_version_label: String,
@@ -270,15 +271,22 @@ impl NetworkPopoverModel {
             client_version,
         } = input;
         let signal = evaluate_signal_quality(telemetry);
-        let rtt_label = if telemetry.path_kind == TransportPathKind::Connecting {
+        let is_connecting = telemetry.path_kind == TransportPathKind::Connecting;
+        let rtt_label = if is_connecting {
             "--".to_owned()
         } else {
             format!("{} ms", telemetry.rtt_ms)
         };
         let frame_ms = compute_frame_delay_ms(telemetry);
-        let frame_delay_severity = classify_frame_delay_severity(frame_ms);
+        let frame_delay_severity = if is_connecting {
+            FrameDelaySeverity::Normal
+        } else {
+            classify_frame_delay_severity(frame_ms)
+        };
         let loss_pct = telemetry.packet_loss_pct.max(0.0);
-        let loss_severity = if loss_pct >= 5.0 {
+        let loss_severity = if is_connecting {
+            MetricSeverity::Normal
+        } else if loss_pct >= 5.0 {
             MetricSeverity::Critical
         } else if loss_pct >= 2.0 {
             MetricSeverity::Warning
@@ -298,18 +306,40 @@ impl NetworkPopoverModel {
         } else {
             format!("v{version_trimmed}")
         };
+        let channel_is_relay = telemetry.path_kind == TransportPathKind::Relay;
 
         Self {
             signal,
             rtt_label,
-            frame_delay_label: format!("{frame_ms:.1} ms"),
+            frame_delay_label: if is_connecting {
+                "--".to_owned()
+            } else {
+                format!("{frame_ms:.1} ms")
+            },
             frame_delay_severity,
-            fps_label: format!("{:.0} fps", telemetry.fps.max(0.0)),
-            bandwidth_label: format_bandwidth_label(telemetry.bitrate_kbps),
-            loss_label: format!("{loss_pct:.1}%"),
+            fps_label: if is_connecting {
+                "--".to_owned()
+            } else {
+                format!("{:.0} fps", telemetry.fps.max(0.0))
+            },
+            bandwidth_label: if is_connecting {
+                "--".to_owned()
+            } else {
+                format_bandwidth_label(telemetry.bitrate_kbps)
+            },
+            loss_label: if is_connecting {
+                "--".to_owned()
+            } else {
+                format!("{loss_pct:.1}%")
+            },
             loss_severity,
             channel_label: format_encrypted_channel_label(telemetry.path_kind),
-            channel_is_relay: telemetry.path_kind == TransportPathKind::Relay,
+            channel_is_relay,
+            remote_addr_row_label: if channel_is_relay {
+                "中继节点："
+            } else {
+                "被控端 IP："
+            },
             remote_ip_label: clean_ip(&telemetry.remote_addr),
             local_ip_label: clean_ip(&telemetry.local_addr),
             client_version_label,
@@ -324,5 +354,28 @@ impl NetworkPopoverModel {
             codec_mode_label: format_codec_mode_label(telemetry, negotiated),
             capture_method_label: format_capture_method_label(remote_os),
         }
+    }
+
+    /// 生成便于粘贴反馈或排查网络问题的结构化单段纯文本摘要（一键复制功能单一真值）。
+    pub fn format_copy_summary(&self) -> String {
+        format!(
+            "网络延时：{} | 帧延时：{} | 帧率：{} | 带宽占用：{} | 丢包率：{}\n加密通道：{} | {}{} | 控制端 IP：{}\n客户端版本：{} | 控制端系统：{} | 被控端系统：{}\n画面分辨率：{} | 编解码器：{} | 编码模式：{} | 采集方式：{}",
+            self.rtt_label,
+            self.frame_delay_label,
+            self.fps_label,
+            self.bandwidth_label,
+            self.loss_label,
+            self.channel_label,
+            self.remote_addr_row_label,
+            self.remote_ip_label,
+            self.local_ip_label,
+            self.client_version_label,
+            self.local_os_label,
+            self.remote_os_label,
+            self.resolution_label,
+            self.codec_accel_label,
+            self.codec_mode_label,
+            self.capture_method_label,
+        )
     }
 }

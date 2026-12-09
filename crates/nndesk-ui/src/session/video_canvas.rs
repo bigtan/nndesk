@@ -214,11 +214,7 @@ pub fn render(
                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                     // 若存在任何打开的顶栏浮层（含页签右键菜单）或控制中心菜单，首次点击画布仅收起浮层并归还焦点，
                     // 绝不把点击穿透发送给远端桌面造成误点！
-                    if view.control_center.open || view.active_topbar_popover.is_some() {
-                        view.control_center.close_menu();
-                        view.fullscreen_hud.set_menu_open(false);
-                        view.close_topbar_popovers();
-                        view.restore_canvas_capture_state(window, cx);
+                    if view.dismiss_open_menus_with_focus(window, cx) {
                         cx.stop_propagation();
                         return;
                     }

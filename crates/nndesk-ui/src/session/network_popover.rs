@@ -17,7 +17,11 @@ pub use model::{
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, MouseButton, SharedString, Window,
-    component::tooltip::Tooltip, div, prelude::*, px,
+    assets::IconName,
+    component::{Icon, tooltip::Tooltip},
+    div,
+    prelude::*,
+    px,
 };
 use nndesk_domain::TelemetrySnapshot;
 
@@ -116,8 +120,12 @@ pub fn render_signal_indicator_trigger(
         .text_color(if open { theme.foreground } else { theme.muted })
         .hover(move |style| {
             style
-                .bg(theme.hover)
-                .border_color(theme.border)
+                .bg(if open { theme.selected } else { theme.hover })
+                .border_color(if open {
+                    theme.border_strong
+                } else {
+                    theme.border
+                })
                 .text_color(theme.foreground)
         })
         .when(!open, |el| {
@@ -183,40 +191,75 @@ pub fn render_network_stats_popover(
     };
     let hud_shortcut = format_local_shortcut(LocalShortcutAction::ToggleTelemetryHud);
     let max_body_height = (f32::from(window.viewport_size().height) - 56.0).max(200.0);
+    let copy_summary = model.format_copy_summary();
 
-    let body = div()
+    let panel = popup_surface(theme, px(284.0))
         .id("session-network-popover-scroll")
-        .flex()
-        .flex_col()
+        .px(px(8.0))
+        .py(px(10.0))
         .max_h(px(max_body_height))
         .overflow_y_scroll()
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap(px(8.0))
                 .px(px(6.0))
                 .pb(px(9.0))
-                .child(render_signal_bars(model.signal.bars, signal_color, theme))
                 .child(
                     div()
-                        .text_size(theme.text_sm)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("网络延时："),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w_0()
+                        .child(render_signal_bars(model.signal.bars, signal_color, theme))
+                        .child(
+                            div()
+                                .text_size(theme.text_sm)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("网络延时："),
+                        )
+                        .child(
+                            div()
+                                .font_family(ThemeTokens::mono_font_family())
+                                .text_size(theme.text_sm)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rtt_color)
+                                .child(model.rtt_label),
+                        ),
                 )
                 .child(
                     div()
-                        .font_family(ThemeTokens::mono_font_family())
-                        .text_size(theme.text_sm)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rtt_color)
-                        .child(model.rtt_label),
+                        .id("net-pop-copy-summary")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(5.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(theme.subtle)
+                        .hover(move |s| s.bg(theme.hover).text_color(theme.foreground))
+                        .tooltip(|window, cx| Tooltip::new("复制网络与画面详情").build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            match view.bridge.copy_to_clipboard(&copy_summary) {
+                                Ok(()) => view.show_banner_note("已复制网络与画面详情", cx),
+                                Err(err) => view.show_error_banner(err, cx),
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .child(Icon::new(IconName::Copy).size(px(12.0))),
                 ),
         )
         .child(popup_divider(theme))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -240,6 +283,7 @@ pub fn render_network_stats_popover(
         .child(popup_divider(theme))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -252,7 +296,7 @@ pub fn render_network_stats_popover(
                     theme,
                 ))
                 .child(stat_row(
-                    "被控端 IP：",
+                    model.remote_addr_row_label,
                     model.remote_ip_label,
                     theme.foreground,
                     theme,
@@ -285,6 +329,7 @@ pub fn render_network_stats_popover(
         .child(popup_divider(theme))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -338,12 +383,7 @@ pub fn render_network_stats_popover(
         .pt(px(6.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-        .child(
-            popup_surface(theme, px(284.0))
-                .px(px(8.0))
-                .py(px(10.0))
-                .child(body),
-        )
+        .child(panel)
         .into_any_element()
 }
 

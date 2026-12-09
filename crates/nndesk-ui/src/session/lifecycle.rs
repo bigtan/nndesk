@@ -223,6 +223,9 @@ impl RemoteSessionView {
             self.close_topbar_popovers();
             ui_changed = true;
         } else if next.phase.is_terminal() {
+            if self.close_topbar_popovers() {
+                ui_changed = true;
+            }
             if self.frozen_elapsed_secs.is_none() {
                 self.frozen_elapsed_secs = Some(self.started_at.elapsed().as_secs());
                 ui_changed = true;

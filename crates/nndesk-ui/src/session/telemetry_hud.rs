@@ -108,21 +108,48 @@ pub fn render(
         TransportPathKind::Connecting => ("CONNECTING…", theme.subtle),
     };
 
-    let fps_text = format!("{:.0} fps", telemetry.fps.max(0.0));
-    let bitrate_text = format_bandwidth_label(telemetry.bitrate_kbps);
-    let rtt_text = format!("{} ms", telemetry.rtt_ms);
+    let is_connecting = telemetry.path_kind == TransportPathKind::Connecting;
+    let fps_text = if is_connecting {
+        "-- fps".to_owned()
+    } else {
+        format!("{:.0} fps", telemetry.fps.max(0.0))
+    };
+    let bitrate_text = if is_connecting {
+        "--".to_owned()
+    } else {
+        format_bandwidth_label(telemetry.bitrate_kbps)
+    };
+    let rtt_text = if is_connecting {
+        "-- ms".to_owned()
+    } else {
+        format!("{} ms", telemetry.rtt_ms)
+    };
 
     let frame_ms = compute_frame_delay_ms(telemetry);
-    let frm_text = format!("{frame_ms:.1} ms frm.");
-    let frm_color = match classify_frame_delay_severity(frame_ms) {
-        FrameDelaySeverity::Normal => theme.hud_foreground,
-        FrameDelaySeverity::Warning => theme.hud_warning,
-        FrameDelaySeverity::Critical => theme.hud_danger,
+    let frm_text = if is_connecting {
+        "-- ms frm.".to_owned()
+    } else {
+        format!("{frame_ms:.1} ms frm.")
+    };
+    let frm_color = if is_connecting {
+        theme.hud_foreground
+    } else {
+        match classify_frame_delay_severity(frame_ms) {
+            FrameDelaySeverity::Normal => theme.hud_foreground,
+            FrameDelaySeverity::Warning => theme.hud_warning,
+            FrameDelaySeverity::Critical => theme.hud_danger,
+        }
     };
 
     let loss_pct = telemetry.packet_loss_pct.max(0.0);
-    let loss_text = format!("{loss_pct:.1}% loss");
-    let loss_color = if loss_pct >= 5.0 {
+    let loss_text = if is_connecting {
+        "-- loss".to_owned()
+    } else {
+        format!("{loss_pct:.1}% loss")
+    };
+    let loss_color = if is_connecting {
+        theme.hud_foreground
+    } else if loss_pct >= 5.0 {
         theme.hud_danger
     } else if loss_pct >= 2.0 {
         theme.hud_warning
