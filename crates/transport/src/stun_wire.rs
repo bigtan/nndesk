@@ -202,7 +202,11 @@ pub fn select_cone_external_addr(
     None
 }
 
-/// 基于异源 STUN 观测集合纯确定性判定 `Cone` / `Symmetric` / `UdpBlocked` / `Unknown`。
+/// 基于异源 STUN 观测集合纯确定性判定 `Cone` / `Symmetric` / `Unknown`。
+///
+/// 注意：纯观测切片入口在无有效公网回包（空观测或全部回包均为 `198.18.0.0/15` Fake-IP / 内网地址）时
+/// 严格返回 `StunNatTopology::Unknown`，绝不在未证实公网基础连通性的前提下误报 `UdpBlocked`；
+/// 需要结合真实公网发包数与公网 TCP 可达性判定 `UdpBlocked` 时请调用 `classify_stun_topology_with_reachability`。
 pub fn classify_stun_topology(
     local_port: u16,
     observations: &[StunServerObservation],
@@ -225,7 +229,7 @@ pub fn classify_stun_topology(
     if deduped.is_empty() {
         return StunTopologyProbe {
             local_port,
-            topology: StunNatTopology::UdpBlocked,
+            topology: StunNatTopology::Unknown,
             external_addr: None,
             confirmed_cone: false,
             port_preserved: false,
@@ -288,6 +292,36 @@ pub fn classify_stun_topology(
         confirmed_cone: false,
         port_preserved: single.port() == local_port,
         observations: deduped,
+    }
+}
+
+/// 结合「已向真实公网 IP 发出的 STUN 探测数」与「公网 TCP 基础连通性」精确区分 `Unknown` 与 `UdpBlocked`：
+/// - 离线、无公网路由、DNS 失败、全部目标/回包为 Fake-IP 或公网 TCP 亦不可达 -> `Unknown`（绝不误报红点）；
+/// - 已确认公网 TCP 可达、确实向真实公网 STUN 节点发出 UDP 包且 100% 零响应超时 -> `UdpBlocked`。
+pub fn classify_stun_topology_with_reachability(
+    local_port: u16,
+    observations: &[StunServerObservation],
+    real_public_targets_sent: usize,
+    wan_tcp_reachable: bool,
+) -> StunTopologyProbe {
+    if local_port == 0 {
+        return StunTopologyProbe::default();
+    }
+    if !observations.is_empty() {
+        return classify_stun_topology(local_port, observations);
+    }
+    let topology = if real_public_targets_sent > 0 && wan_tcp_reachable {
+        StunNatTopology::UdpBlocked
+    } else {
+        StunNatTopology::Unknown
+    };
+    StunTopologyProbe {
+        local_port,
+        topology,
+        external_addr: None,
+        confirmed_cone: false,
+        port_preserved: false,
+        observations: Vec::new(),
     }
 }
 

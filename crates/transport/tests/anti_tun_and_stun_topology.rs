@@ -15,9 +15,9 @@ use nndesk_domain::{EndpointIdentity, NatTopologyKind, TransportPathKind};
 use nndesk_transport::{
     CustomRelayHint, InterfaceAddrSample, StunNatTopology, StunServerObservation,
     build_custom_relay_config, build_share_ticket, classify_ip_path_kind, classify_stun_topology,
-    has_lan_direct_addr, inspect_interface_samples, is_cloudflare_no_qad_relay,
-    is_native_global_ipv6, is_tun_fake_ipv4, is_tun_virtual_ip, is_tun_virtual_ipv6,
-    is_unusable_direct_ip, parse_share_ticket, parse_stun_binding_response,
+    classify_stun_topology_with_reachability, has_lan_direct_addr, inspect_interface_samples,
+    is_cloudflare_no_qad_relay, is_native_global_ipv6, is_tun_fake_ipv4, is_tun_virtual_ip,
+    is_tun_virtual_ipv6, is_unusable_direct_ip, parse_share_ticket, parse_stun_binding_response,
     peer_address_to_endpoint_addr, probe_proxy_ports_with_timeout, probe_stun_on_socket,
     rank_private_ipv4_from_samples, sanitize_direct_socket_addrs, select_local_display_ip,
     select_local_display_ip_for_remote, smooth_rtt_jitter_ms,
@@ -375,7 +375,9 @@ async fn four_server_stun_classifies_cone_symmetric_udp_blocked_without_rebindin
     assert_eq!(sym.topology, StunNatTopology::Symmetric);
     assert!(sym.to_cone_probe_result().is_none());
 
-    // 3) 同一 server_ip 重复两包不可伪造 confirmed_cone；全部 Fake-IP / 无回包 -> UdpBlocked。
+    // 3) 同一 server_ip 重复两包不可伪造 confirmed_cone；
+    //    Fake-IP 回包、零发包或离线（公网 TCP 不可达）严禁误报 UdpBlocked，必须返回 Unknown；
+    //    仅当真实向公网发出 STUN 包全超时且公网 TCP 证实可达时才判 UdpBlocked。
     let dup_obs = vec![
         StunServerObservation {
             server_ip: IpAddr::from_str("110.43.1.1").expect("same"),
@@ -393,19 +395,42 @@ async fn four_server_stun_classifies_cone_symmetric_udp_blocked_without_rebindin
     }];
     assert_eq!(
         classify_stun_topology(40000, &fake_only).topology,
+        StunNatTopology::Unknown
+    );
+    assert_eq!(
+        classify_stun_topology(40000, &[]).topology,
+        StunNatTopology::Unknown
+    );
+    assert_eq!(
+        classify_stun_topology_with_reachability(40000, &[], 0, true).topology,
+        StunNatTopology::Unknown
+    );
+    assert_eq!(
+        classify_stun_topology_with_reachability(40000, &[], 3, false).topology,
+        StunNatTopology::Unknown
+    );
+    assert_eq!(
+        classify_stun_topology_with_reachability(40000, &fake_only, 3, true).topology,
+        StunNatTopology::Unknown
+    );
+    assert_eq!(
+        classify_stun_topology_with_reachability(40000, &[], 3, true).topology,
         StunNatTopology::UdpBlocked
     );
 
-    // 4) 存活套接字原位探测（无 drop 再 bind）：端口在探测前后严格保持同一 fd/local_port，零响应时返回 UdpBlocked。
+    // 4) 存活套接字原位探测（无 drop 再 bind）：端口在探测前后严格保持同一 fd/local_port；
+    //    目标为 Fake-IP 或非公网静默地址（无真实公网发包）时返回 Unknown，彻底消除离线/沙箱红点误报。
     let dead_srv = UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("bind silent stun");
     let dead_addr = dead_srv.local_addr().expect("dead addr").to_string();
     let client_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
     let port_before = client_sock.local_addr().expect("addr").port();
-    let blocked_probe = probe_stun_on_socket(&client_sock, &[dead_addr.as_str()]).await;
+    let fake_target_probe = probe_stun_on_socket(&client_sock, &["198.18.0.1:3478"]).await;
+    assert_eq!(fake_target_probe.topology, StunNatTopology::Unknown);
+    let loopback_probe = probe_stun_on_socket(&client_sock, &[dead_addr.as_str()]).await;
     let port_after = client_sock.local_addr().expect("addr").port();
     assert_eq!(port_before, port_after);
-    assert_eq!(blocked_probe.local_port, port_before);
-    assert_eq!(blocked_probe.topology, StunNatTopology::UdpBlocked);
+    assert_eq!(loopback_probe.local_port, port_before);
+    assert_eq!(loopback_probe.topology, StunNatTopology::Unknown);
 }

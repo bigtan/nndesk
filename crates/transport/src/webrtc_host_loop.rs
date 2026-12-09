@@ -1,5 +1,5 @@
 //! `webrtc-host` `str0m` Sans-IO 事件主循环：严格遵循 `poll_output -> Timeout` 单步不变量，
-//! 驱动多网卡 UDP 收发、DataChannel 生命周期、2.5s 软回退与真实 ICE RTT 采样。
+//! 驱动多网卡 UDP 收发、`ChannelBufferedAmountLow` 无损异步背压、2.5s 无脑裂软回退与真实 ICE RTT 采样。
 //!
 //! @author kongweiguang
 
@@ -29,27 +29,40 @@ use crate::{
     video_display_hub::DisplayIdrNeededCallback,
     webrtc_host_bridge::WebRtcInboundEvent,
     webrtc_host_channel_io::{
-        emit_soft_fallback, handle_bridge_cmd, handle_bulk_chunk, handle_ctrl_chunk,
-        handle_media_chunk, send_dc_ping,
+        emit_soft_fallback, handle_bulk_chunk, handle_ctrl_chunk, handle_media_chunk,
+        handle_media_cmd, handle_reliable_cmd, send_dc_ping,
     },
     webrtc_host_ice::BoundIceSocket,
     webrtc_media_gate::{DisplayPframeLockTable, SharedIceStats, WebRtcVideoRxGate},
+    webrtc_reliable_queue::{LosslessMpscOutbox, ReliableChannelTxQueue, ReliableWriteAck},
 };
 
 const PING_SAMPLE_INTERVAL: Duration = Duration::from_millis(900);
+const EXIT_DRAIN_BUDGET: Duration = Duration::from_millis(250);
 
-pub(crate) enum BridgeCmd {
+/// 可靠控制/批量与生命周期命令（独立于高频媒体队列，杜绝 60fps 视频帧挤占控制与文件流）。
+pub(crate) enum ReliableBridgeCmd {
     RemoteIceCandidate(String),
-    SendControl(Vec<u8>),
+    SendControl {
+        framed: Vec<u8>,
+        ack: Option<ReliableWriteAck>,
+    },
+    SendBulk {
+        mux_bytes: Vec<u8>,
+        ack: Option<ReliableWriteAck>,
+    },
+    FallbackRelay(String),
+    Shutdown,
+}
+
+/// 不可靠实时音视频发送命令。
+pub(crate) enum MediaBridgeCmd {
     SendVideo {
         display_id: u16,
         is_keyframe: bool,
         wire: Vec<u8>,
     },
     SendAudioDatagram(Vec<u8>),
-    SendBulk(Vec<u8>),
-    FallbackRelay(String),
-    Shutdown,
 }
 
 pub(crate) struct LoopSharedState {
@@ -72,17 +85,20 @@ struct UdpDatagram {
     data: Vec<u8>,
 }
 
-/// 运行 `str0m` Sans-IO 宿主事件循环：排空全部 `Output` 直至 `Output::Timeout`，再以 `tokio::select!`
-/// 并发等待多网卡 UDP 收包、上层发送命令与精确协议定时器。
+/// 运行 `str0m` Sans-IO 宿主事件循环：排空全部 `Output` 直至 `Output::Timeout`，响应 `ChannelBufferedAmountLow`
+/// 驱动无损背压续写，并在 `2.5s` 软超时到期未打通时单调终止升级、彻底杜绝双端状态脑裂。
 pub(crate) async fn run_webrtc_host_loop(
     mut rtc: Rtc,
     sockets: Vec<BoundIceSocket>,
-    mut cmd_rx: mpsc::Receiver<BridgeCmd>,
+    (mut reliable_cmd_rx, mut media_cmd_rx): (
+        mpsc::Receiver<ReliableBridgeCmd>,
+        mpsc::Receiver<MediaBridgeCmd>,
+    ),
     signal_out_tx: mpsc::Sender<ControlMessage>,
     inbound_tx: mpsc::Sender<WebRtcInboundEvent>,
     shared: LoopSharedState,
 ) {
-    let (udp_tx, mut udp_rx) = mpsc::channel::<UdpDatagram>(256);
+    let (udp_tx, mut udp_rx) = mpsc::channel::<UdpDatagram>(512);
     let mut readers = Vec::with_capacity(sockets.len());
     let mut sock_map: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::with_capacity(sockets.len());
     let mut fallback_v4: Option<Arc<UdpSocket>> = None;
@@ -124,7 +140,6 @@ pub(crate) async fn run_webrtc_host_loop(
 
     let started_at = Instant::now();
     let soft_deadline = started_at + shared.soft_fallback_timeout;
-    let mut soft_fallback_emitted = false;
     let mut upgrade_announced = false;
     let mut last_remote_addr: Option<SocketAddr> = None;
     let mut last_ping_at = started_at;
@@ -133,6 +148,10 @@ pub(crate) async fn run_webrtc_host_loop(
     let mut ctrl_cid: Option<ChannelId> = None;
     let mut media_cid: Option<ChannelId> = None;
     let mut bulk_cid: Option<ChannelId> = None;
+    let mut ctrl_tx_queue = ReliableChannelTxQueue::default();
+    let mut bulk_tx_queue = ReliableChannelTxQueue::default();
+    let mut signal_outbox = LosslessMpscOutbox::new(signal_out_tx);
+    let mut inbound_outbox = LosslessMpscOutbox::new(inbound_tx);
     let mut ctrl_reasm = WebRtcReassembler::default();
     let mut bulk_reasm = WebRtcReassembler::default();
     let mut media_gate = WebRtcVideoRxGate::new();
@@ -150,8 +169,14 @@ pub(crate) async fn run_webrtc_host_loop(
                     .or_else(|| sockets.first().map(|s| &s.socket))
             }
         });
-        if let Some(s) = sock {
-            let _ = s.try_send_to(bytes, dest);
+        if let Some(s) = sock
+            && s.try_send_to(bytes, dest).is_ok()
+        {
+            shared
+                .ice_stats
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .record_udp_tx(bytes.len());
         }
     };
 
@@ -161,22 +186,28 @@ pub(crate) async fn run_webrtc_host_loop(
                 Ok(Output::Timeout(t)) => break t,
                 Ok(Output::Transmit(tx)) => send_udp(tx.source, tx.destination, &tx.contents),
                 Ok(Output::Event(evt)) => match evt {
-                    Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                        info!("WebRTC 被控端 ICE 连接断开，无感热回退至 iroh-relay");
+                    Event::IceConnectionStateChange(IceConnectionState::Disconnected)
+                    | Event::Closed => {
+                        info!("WebRTC 被控端 ICE/DTLS 连接断开，无感热回退至 iroh-relay");
                         emit_soft_fallback(
                             &shared,
-                            &signal_out_tx,
-                            &inbound_tx,
+                            &mut signal_outbox,
+                            &mut inbound_outbox,
                             "ice_disconnected",
                         );
                         break 'outer;
                     }
                     Event::ChannelOpen(cid, label) => {
+                        if shared.soft_fallback.load(Ordering::Acquire) {
+                            rtc.disconnect();
+                            break 'outer;
+                        }
                         info!(%label, ?cid, "WebRTC 被控端 DataChannel 已打开");
                         match label.as_str() {
                             WEBRTC_DC_CTRL => {
                                 ctrl_cid = Some(cid);
                                 shared.ctrl_ready.store(true, Ordering::Release);
+                                ctrl_tx_queue.on_channel_open(&mut rtc, cid);
                             }
                             WEBRTC_DC_MEDIA => {
                                 media_cid = Some(cid);
@@ -185,26 +216,40 @@ pub(crate) async fn run_webrtc_host_loop(
                             WEBRTC_DC_BULK => {
                                 bulk_cid = Some(cid);
                                 shared.bulk_ready.store(true, Ordering::Release);
+                                bulk_tx_queue.on_channel_open(&mut rtc, cid);
                             }
                             _ => {}
                         }
                         if !upgrade_announced && ctrl_cid.is_some() && media_cid.is_some() {
                             upgrade_announced = true;
-                            shared.soft_fallback.store(false, Ordering::Release);
-                            let _ = signal_out_tx.try_send(ControlMessage::WebRtcSignal {
+                            let _ = signal_outbox.push_lossless(ControlMessage::WebRtcSignal {
                                 kind: WebRtcSignalKind::UpgradeReady,
                                 payload: "p2p_ready".to_owned(),
                                 mid: None,
                                 mline_index: None,
                             });
-                            send_dc_ping(&mut rtc, ctrl_cid, &mut ping_seq, &mut next_msg_id);
+                            send_dc_ping(
+                                &mut rtc,
+                                ctrl_cid,
+                                &mut ctrl_tx_queue,
+                                &mut ping_seq,
+                                &mut next_msg_id,
+                            );
                             last_ping_at = Instant::now();
+                        }
+                    }
+                    Event::ChannelBufferedAmountLow(cid) => {
+                        if Some(cid) == ctrl_cid {
+                            ctrl_tx_queue.on_buffered_amount_low(&mut rtc, ctrl_cid);
+                        } else if Some(cid) == bulk_cid {
+                            bulk_tx_queue.on_buffered_amount_low(&mut rtc, bulk_cid);
                         }
                     }
                     Event::ChannelClose(cid) => {
                         if ctrl_cid == Some(cid) {
                             ctrl_cid = None;
                             shared.ctrl_ready.store(false, Ordering::Release);
+                            ctrl_tx_queue.fail_all("WebRTC nndesk-ctrl 通道已关闭");
                         }
                         if media_cid == Some(cid) {
                             media_cid = None;
@@ -213,12 +258,13 @@ pub(crate) async fn run_webrtc_host_loop(
                         if bulk_cid == Some(cid) {
                             bulk_cid = None;
                             shared.bulk_ready.store(false, Ordering::Release);
+                            bulk_tx_queue.fail_all("WebRTC nndesk-bulk 通道已关闭");
                         }
                         if ctrl_cid.is_none() && media_cid.is_none() {
                             emit_soft_fallback(
                                 &shared,
-                                &signal_out_tx,
-                                &inbound_tx,
+                                &mut signal_outbox,
+                                &mut inbound_outbox,
                                 "datachannel_closed",
                             );
                             break 'outer;
@@ -230,19 +276,18 @@ pub(crate) async fn run_webrtc_host_loop(
                                 &mut rtc,
                                 cd.id,
                                 &cd.data,
-                                &mut ctrl_reasm,
-                                &mut next_msg_id,
-                                (&inbound_tx, &shared, last_remote_addr),
+                                (&mut ctrl_reasm, &mut ctrl_tx_queue, &mut next_msg_id),
+                                (&mut inbound_outbox, &shared, last_remote_addr),
                             );
                         } else if Some(cd.id) == media_cid {
                             handle_media_chunk(
                                 &cd.data,
                                 &mut media_gate,
-                                &signal_out_tx,
-                                &inbound_tx,
+                                &mut signal_outbox,
+                                &mut inbound_outbox,
                             );
                         } else if Some(cd.id) == bulk_cid {
-                            handle_bulk_chunk(&cd.data, &mut bulk_reasm, &inbound_tx);
+                            handle_bulk_chunk(&cd.data, &mut bulk_reasm, &mut inbound_outbox);
                         }
                     }
                     Event::PeerStats(ps) => {
@@ -259,7 +304,12 @@ pub(crate) async fn run_webrtc_host_loop(
                 },
                 Err(err) => {
                     debug!(error = %err, "str0m poll_output 错误，回退至 iroh-relay");
-                    emit_soft_fallback(&shared, &signal_out_tx, &inbound_tx, "rtc_error");
+                    emit_soft_fallback(
+                        &shared,
+                        &mut signal_outbox,
+                        &mut inbound_outbox,
+                        "rtc_error",
+                    );
                     break 'outer;
                 }
             }
@@ -269,23 +319,39 @@ pub(crate) async fn run_webrtc_host_loop(
             break 'outer;
         }
         let now = Instant::now();
-        if !upgrade_announced && !soft_fallback_emitted && now >= soft_deadline {
-            soft_fallback_emitted = true;
-            emit_soft_fallback(&shared, &signal_out_tx, &inbound_tx, "soft_fallback_2500ms");
+        // 2.5s 软回退单调终态不变量：一旦 2.5s 内未能打开核心通道并发出 FallbackRelay，
+        // 必须立即断开本次 Rtc 停止后台抢占，彻底根治浏览器收到 FallbackRelay 关停后被控端迟到激活造成的双端黑屏脑裂。
+        if !upgrade_announced && now >= soft_deadline {
+            info!("WebRTC 被控端 2.5s 软超时未完成通道握手，终止本次升级并保持 iroh-relay");
+            emit_soft_fallback(
+                &shared,
+                &mut signal_outbox,
+                &mut inbound_outbox,
+                "soft_fallback_2500ms",
+            );
+            rtc.disconnect();
+            break 'outer;
         }
         if !upgrade_announced && now.saturating_duration_since(started_at) >= shared.hard_timeout {
+            rtc.disconnect();
             break 'outer;
         }
         if upgrade_announced && now.saturating_duration_since(last_ping_at) >= PING_SAMPLE_INTERVAL
         {
-            send_dc_ping(&mut rtc, ctrl_cid, &mut ping_seq, &mut next_msg_id);
+            send_dc_ping(
+                &mut rtc,
+                ctrl_cid,
+                &mut ctrl_tx_queue,
+                &mut ping_seq,
+                &mut next_msg_id,
+            );
             last_ping_at = now;
         }
 
         let mut wait_dur = next_timeout
             .saturating_duration_since(now)
             .clamp(Duration::from_millis(1), Duration::from_millis(250));
-        if !upgrade_announced && !soft_fallback_emitted {
+        if !upgrade_announced {
             wait_dur = wait_dur.min(
                 soft_deadline
                     .saturating_duration_since(now)
@@ -295,34 +361,61 @@ pub(crate) async fn run_webrtc_host_loop(
 
         tokio::select! {
             biased;
+            Ok(permit) = signal_outbox.reserve_owned(), if signal_outbox.has_pending() => {
+                signal_outbox.commit_permit(permit);
+            }
+            Ok(permit) = inbound_outbox.reserve_owned(), if inbound_outbox.has_pending() => {
+                inbound_outbox.commit_permit(permit);
+            }
             pkt = udp_rx.recv() => {
                 let Some(pkt) = pkt else { break 'outer; };
                 if let Ok(recv) = Receive::new(Protocol::Udp, pkt.source, pkt.destination, &pkt.data) {
                     let input = Input::Receive(Instant::now(), recv);
                     if rtc.accepts(&input) {
                         last_remote_addr = Some(pkt.source);
+                        shared
+                            .ice_stats
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .record_udp_rx(pkt.data.len(), pkt.source);
                         if rtc.handle_input(input).is_err() {
                             break 'outer;
+                        }
+                        if ctrl_tx_queue.has_pending() {
+                            ctrl_tx_queue.flush(&mut rtc, ctrl_cid);
+                        }
+                        if bulk_tx_queue.has_pending() {
+                            bulk_tx_queue.flush(&mut rtc, bulk_cid);
                         }
                     }
                 }
             }
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else { break 'outer; };
-                if !handle_bridge_cmd(
-                    cmd,
+            rcmd = reliable_cmd_rx.recv() => {
+                let Some(rcmd) = rcmd else { break 'outer; };
+                if !handle_reliable_cmd(
+                    rcmd,
                     &mut rtc,
-                    (ctrl_cid, media_cid, bulk_cid),
+                    (ctrl_cid, bulk_cid),
+                    (&mut ctrl_tx_queue, &mut bulk_tx_queue),
                     &mut next_msg_id,
                     &shared,
-                    (&signal_out_tx, &inbound_tx),
+                    (&mut signal_outbox, &mut inbound_outbox),
                 ) {
                     break 'outer;
                 }
             }
+            Some(mcmd) = media_cmd_rx.recv() => {
+                handle_media_cmd(mcmd, &mut rtc, media_cid, &mut next_msg_id, &shared);
+            }
             _ = tokio::time::sleep(wait_dur) => {
                 if rtc.handle_input(Input::Timeout(Instant::now())).is_err() {
                     break 'outer;
+                }
+                if ctrl_tx_queue.has_pending() {
+                    ctrl_tx_queue.flush(&mut rtc, ctrl_cid);
+                }
+                if bulk_tx_queue.has_pending() {
+                    bulk_tx_queue.flush(&mut rtc, bulk_cid);
                 }
             }
         }
@@ -332,7 +425,11 @@ pub(crate) async fn run_webrtc_host_loop(
     shared.ctrl_ready.store(false, Ordering::Release);
     shared.media_ready.store(false, Ordering::Release);
     shared.bulk_ready.store(false, Ordering::Release);
+    ctrl_tx_queue.fail_all("WebRTC 会话已关闭或回退至 iroh-relay");
+    bulk_tx_queue.fail_all("WebRTC 会话已关闭或回退至 iroh-relay");
     for task in readers {
         task.abort();
     }
+    signal_outbox.drain_bounded(EXIT_DRAIN_BUDGET).await;
+    inbound_outbox.drain_bounded(EXIT_DRAIN_BUDGET).await;
 }

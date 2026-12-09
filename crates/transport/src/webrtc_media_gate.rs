@@ -106,6 +106,11 @@ impl WebRtcVideoRxGate {
         self.locked_displays.contains_key(&display_id)
     }
 
+    /// 显式将指定屏幕置入等待全新 IDR 的 P 帧锁死状态（如下游消费通道瞬时满载丢帧时保证参考链不花屏）。
+    pub fn lock_display(&mut self, display_id: u16) {
+        self.locked_displays.insert(display_id, Instant::now());
+    }
+
     /// 喂入一条 `nndesk-media` 原始分片：自动识别首片 `display_id`、检测 `WebRtcReassembler` 丢片与序号缺口。
     pub fn feed_chunk(&mut self, chunk: &[u8]) -> Result<VideoChunkFeedOutcome, String> {
         let header = WebRtcChunkHeader::decode(chunk).map_err(|e| e.to_string())?;
@@ -214,18 +219,56 @@ impl WebRtcVideoRxGate {
     }
 }
 
-/// 聚合 `str0m::stats::PeerStats` 真实提名 ICE 候选对 STUN RTT 与通道 `Ping`/`Pong` 微秒 RTT。
+/// 聚合 `str0m::stats::PeerStats` 真实提名 ICE 候选对 STUN RTT、通道 `Ping`/`Pong` 微秒 RTT 与实时 UDP 字节吞吐。
 #[derive(Default)]
 pub(crate) struct SharedIceStats {
     pub(crate) stats: PeerConnectionStats,
     pub(crate) jitter_ms: f32,
     last_rtt_ms_f32: f32,
+    total_udp_tx_bytes: u64,
+    total_udp_rx_bytes: u64,
     last_tx_bytes: u64,
     last_rx_bytes: u64,
     last_at: Option<Instant>,
 }
 
 impl SharedIceStats {
+    /// 记录底层 ICE UDP 套接字真实发出的加密包字节数（覆盖 DataChannel / SCTP / DTLS 全流量）。
+    pub(crate) fn record_udp_tx(&mut self, bytes: usize) {
+        self.total_udp_tx_bytes = self.total_udp_tx_bytes.saturating_add(bytes as u64);
+    }
+
+    /// 记录底层 ICE UDP 套接字真实收到的加密包字节数并补填远端路径分类。
+    pub(crate) fn record_udp_rx(&mut self, bytes: usize, source: SocketAddr) {
+        self.total_udp_rx_bytes = self.total_udp_rx_bytes.saturating_add(bytes as u64);
+        if self.stats.path_kind == TransportPathKind::Connecting {
+            self.stats.path_kind = classify_ip_path_kind(source.ip());
+            self.stats.remote_addr = Some(format_display_ip(source.ip()));
+        }
+    }
+
+    /// 按当前时间窗口刷新上下行码率（kbps），供 `stats_with_jitter()` 按需读取与 `PeerStats` 定时刷新共用。
+    pub(crate) fn refresh_bitrates(&mut self, now: Instant) {
+        if let Some(prev_at) = self.last_at {
+            let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+            if dt >= 0.05 {
+                let dtx = self.total_udp_tx_bytes.saturating_sub(self.last_tx_bytes);
+                let drx = self.total_udp_rx_bytes.saturating_sub(self.last_rx_bytes);
+                self.stats.tx_bitrate_kbps = ((dtx as f64 * 8.0 / 1000.0) / dt).round() as u32;
+                self.stats.rx_bitrate_kbps = ((drx as f64 * 8.0 / 1000.0) / dt).round() as u32;
+                self.last_tx_bytes = self.total_udp_tx_bytes;
+                self.last_rx_bytes = self.total_udp_rx_bytes;
+                self.last_at = Some(now);
+            }
+        } else {
+            self.last_tx_bytes = self.total_udp_tx_bytes;
+            self.last_rx_bytes = self.total_udp_rx_bytes;
+            self.last_at = Some(now);
+        }
+    }
+
+    /// 吸收 `str0m` `Event::PeerStats` 提名 ICE 候选对统计：本机 `<1ms` 环回/局域网 STUN RTT
+    /// 在 `responses_received > 0` 时保底映射为 `1ms`，绝不用 `Duration::ZERO` 覆盖已测得的 `Pong` RTT。
     pub(crate) fn observe_peer_stats(
         &mut self,
         ps: &PeerStats,
@@ -240,52 +283,45 @@ impl SharedIceStats {
             self.stats.path_kind = classify_ip_path_kind(sa.ip());
             self.stats.remote_addr = Some(format_display_ip(sa.ip()));
         }
-        if let Some(rtt) = ps
+        let measured_rtt = ps
             .selected_candidate_pair
             .as_ref()
-            .and_then(|p| p.current_round_trip_time)
-            .or(ps.rtt)
-        {
+            .and_then(|p| {
+                if p.responses_received > 0 {
+                    p.current_round_trip_time
+                        .map(|d| d.max(Duration::from_micros(1)))
+                } else {
+                    p.current_round_trip_time.filter(|d| !d.is_zero())
+                }
+            })
+            .or_else(|| ps.rtt.filter(|d| !d.is_zero()));
+        if let Some(rtt) = measured_rtt {
             let rtt_f32 = duration_to_millis_f32(rtt);
             self.jitter_ms = smooth_rtt_jitter_ms(self.jitter_ms, self.last_rtt_ms_f32, rtt_f32);
             self.last_rtt_ms_f32 = rtt_f32;
-            self.stats.rtt_ms = duration_to_ceil_millis_u32(rtt);
+            self.stats.rtt_ms = duration_to_ceil_millis_u32(rtt).max(1);
         }
         if let Some(loss) = ps.egress_loss_fraction {
             self.stats.packet_loss_pct = (loss * 100.0).clamp(0.0, 100.0);
         }
-        if let Some(prev_at) = self.last_at {
-            let dt = ps
-                .timestamp
-                .saturating_duration_since(prev_at)
-                .as_secs_f64();
-            if dt >= 0.05 {
-                let dtx = ps.peer_bytes_tx.saturating_sub(self.last_tx_bytes);
-                let drx = ps.peer_bytes_rx.saturating_sub(self.last_rx_bytes);
-                self.stats.tx_bitrate_kbps = ((dtx as f64 * 8.0 / 1000.0) / dt).round() as u32;
-                self.stats.rx_bitrate_kbps = ((drx as f64 * 8.0 / 1000.0) / dt).round() as u32;
-                self.last_tx_bytes = ps.peer_bytes_tx;
-                self.last_rx_bytes = ps.peer_bytes_rx;
-                self.last_at = Some(ps.timestamp);
-            }
-        } else {
-            self.last_tx_bytes = ps.peer_bytes_tx;
-            self.last_rx_bytes = ps.peer_bytes_rx;
-            self.last_at = Some(ps.timestamp);
-        }
+        self.total_udp_tx_bytes = self.total_udp_tx_bytes.max(ps.peer_bytes_tx);
+        self.total_udp_rx_bytes = self.total_udp_rx_bytes.max(ps.peer_bytes_rx);
+        self.refresh_bitrates(ps.timestamp);
     }
 
+    /// 吸收 `nndesk-ctrl` DataChannel `Ping`/`Pong` 微秒级往返样本，实时刷新 `stats.rtt_ms` 与平滑抖动。
     pub(crate) fn observe_ping_rtt(&mut self, rtt_us: u64, fallback_remote: Option<SocketAddr>) {
         let rtt = Duration::from_micros(rtt_us.max(1));
         let rtt_f32 = duration_to_millis_f32(rtt);
         self.jitter_ms = smooth_rtt_jitter_ms(self.jitter_ms, self.last_rtt_ms_f32, rtt_f32);
         self.last_rtt_ms_f32 = rtt_f32;
-        self.stats.rtt_ms = duration_to_ceil_millis_u32(rtt);
-        if self.stats.path_kind == TransportPathKind::Connecting
-            && let Some(sa) = fallback_remote
-        {
+        self.stats.rtt_ms = duration_to_ceil_millis_u32(rtt).max(1);
+        if let Some(sa) = fallback_remote {
             self.stats.path_kind = classify_ip_path_kind(sa.ip());
-            self.stats.remote_addr = Some(format_display_ip(sa.ip()));
+            if self.stats.remote_addr.is_none() {
+                self.stats.remote_addr = Some(format_display_ip(sa.ip()));
+            }
         }
+        self.refresh_bitrates(Instant::now());
     }
 }

@@ -7,10 +7,11 @@
 //!    立即回传 `Answer`；
 //! 3. **1.8 秒初始憋帧（`WEBRTC_INITIAL_VIDEO_HOLD`）**：收到 `Offer` 后的前 `1.8s` 内若 P2P 仍在连通中，
 //!    `should_hold_relay_video()` 返回 `true` 暂缓向中继灌入巨型首帧 IDR，一旦 `nndesk-media` 就绪即 0 中继流量直出；
-//! 4. **2.5 秒软回退（`WEBRTC_SOFT_FALLBACK_TIMEOUT`）**：`2.5s` 仍未完成 P2P 建道或运行期 ICE 断开时，
-//!    自动发出 `FallbackRelay` 无感热回退至 `iroh-relay` QUIC 四平面，绝不断会话；
-//! 5. **RFC 3758 PR-SCTP + 15KiB 分片与按屏丢片锁死自愈**：控制/批量走有序可靠通道，视频走
-//!    `ordered = false, maxRetransmits = 0`，任一分片丢失或背压丢弃即按 `display_id` 锁死 P 帧并请求全新 IDR。
+//! 4. **2.5 秒单调无脑裂软回退（`WEBRTC_SOFT_FALLBACK_TIMEOUT`）**：`2.5s` 内未打通核心通道时立即发出 `FallbackRelay`
+//!    并彻底终止本次 `Rtc` 升级会话，严防迟到 `ChannelOpen` 导致双端状态脑裂黑屏；
+//! 5. **有序可靠 `ChannelBufferedAmountLow` 端到端异步背压 + 视频 PR-SCTP 15KiB 分片自愈**：
+//!    `nndesk-ctrl` / `nndesk-bulk` 通过 `send_control` / `send_bulk_frame` 提供真正 `.await` 流控背压（零静默丢块），
+//!    `nndesk-media` 走 `ordered = false, maxRetransmits = 0`，丢片即按 `display_id` 锁死 P 帧直至新 IDR 自愈。
 //!
 //! @author kongweiguang
 
@@ -33,12 +34,12 @@ use nndesk_protocol::{
     encode_webrtc_bulk_mux,
 };
 use str0m::change::SdpOffer;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     video_display_hub::DisplayIdrNeededCallback,
     webrtc_host_ice::{bind_host_ice_sockets, new_str0m_rtc},
-    webrtc_host_loop::{BridgeCmd, LoopSharedState, run_webrtc_host_loop},
+    webrtc_host_loop::{LoopSharedState, MediaBridgeCmd, ReliableBridgeCmd, run_webrtc_host_loop},
     webrtc_media_gate::{DisplayPframeLockTable, SharedIceStats},
 };
 
@@ -48,16 +49,21 @@ pub use crate::{
         ordered_reliable_channel_config,
     },
     webrtc_media_gate::{VideoChunkFeedOutcome, WebRtcVideoRxGate},
+    webrtc_reliable_queue::{
+        WEBRTC_RELIABLE_HIGH_WATER_BYTES, WEBRTC_RELIABLE_LOW_WATER_BYTES,
+        WEBRTC_RELIABLE_QUEUE_MAX_BYTES,
+    },
 };
 
-/// 收到浏览器 WebRTC `Offer` 后的初始视频憋帧窗口（1.8 秒），避免 P2P 即将打通前向中继重复灌入大体积首帧 IDR。
+/// 收到浏览器 WebRTC `Offer` 后的初始视频憋帧窗口（1.8 秒）。
 pub const WEBRTC_INITIAL_VIDEO_HOLD: Duration = Duration::from_millis(1_800);
-/// WebRTC P2P 升级软回退阈值（2.5 秒）：超时未就绪自动发出 `FallbackRelay` 保持 `iroh-relay` 流畅出画。
+/// WebRTC P2P 升级软回退阈值（2.5 秒）：超时未就绪立即发出 `FallbackRelay` 并终止本次升级保持 `iroh-relay`。
 pub const WEBRTC_SOFT_FALLBACK_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// `nndesk-media` 部分可靠通道开始主动丢弃增量 P 帧的 SCTP 缓冲水位（1 MiB，允许 2K/4K 完整 IDR 通过）。
 pub const WEBRTC_MEDIA_BACKPRESSURE_BYTES: usize = 1024 * 1024;
-/// 后台 ICE 协商硬清理超时（15 秒），到期释放本地候选 UDP 套接字防止泄漏。
+/// 后台 ICE 协商硬清理上限（15 秒）。
 pub const WEBRTC_HARD_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(15);
+const RELIABLE_COMMAND_CHANNEL_CAPACITY: usize = 512;
 
 /// `WebRtcHostBridge` 启动参数。
 #[derive(Clone, Debug)]
@@ -77,7 +83,7 @@ impl Default for WebRtcHostBridgeConfig {
             initial_hold_duration: WEBRTC_INITIAL_VIDEO_HOLD,
             soft_fallback_timeout: WEBRTC_SOFT_FALLBACK_TIMEOUT,
             hard_negotiation_timeout: WEBRTC_HARD_NEGOTIATION_TIMEOUT,
-            command_queue_capacity: 96,
+            command_queue_capacity: 128,
         }
     }
 }
@@ -91,7 +97,7 @@ pub enum WebRtcInboundEvent {
     Datagram(DatagramPacket),
     /// `nndesk-media` 重组并校验通过的一帧完整视频包。
     Video(IncomingVideoFrame),
-    /// `nndesk-bulk` 收到一条带子流 ID 的 Plane 3 批量帧（文件传输/终端/端口转发）。
+    /// `nndesk-bulk` 收到一条带子流 ID 的 Plane 3 批量帧（文件传输/目录/终端/端口转发）。
     Bulk {
         kind: BulkChannelKind,
         stream_id: u32,
@@ -104,7 +110,8 @@ pub enum WebRtcInboundEvent {
 /// 桌面被控端持有的 WebRTC P2P 数据面桥接句柄（轻量 `Clone`，线程安全）。
 #[derive(Clone)]
 pub struct WebRtcHostBridge {
-    cmd_tx: mpsc::Sender<BridgeCmd>,
+    reliable_cmd_tx: mpsc::Sender<ReliableBridgeCmd>,
+    media_cmd_tx: mpsc::Sender<MediaBridgeCmd>,
     started_at: Instant,
     initial_hold_duration: Duration,
     srflx_candidate: Option<SocketAddr>,
@@ -153,7 +160,8 @@ impl WebRtcHostBridge {
             })
             .await;
 
-        let (cmd_tx, cmd_rx) = mpsc::channel(config.command_queue_capacity.max(8));
+        let (reliable_cmd_tx, reliable_cmd_rx) = mpsc::channel(RELIABLE_COMMAND_CHANNEL_CAPACITY);
+        let (media_cmd_tx, media_cmd_rx) = mpsc::channel(config.command_queue_capacity.max(32));
         let alive = Arc::new(AtomicBool::new(true));
         let ctrl_ready = Arc::new(AtomicBool::new(false));
         let media_ready = Arc::new(AtomicBool::new(false));
@@ -179,29 +187,32 @@ impl WebRtcHostBridge {
         tokio::spawn(run_webrtc_host_loop(
             rtc,
             sockets,
-            cmd_rx,
+            (reliable_cmd_rx, media_cmd_rx),
             signal_out_tx,
             inbound_tx,
             loop_shared,
         ));
 
-        let bridge = Self {
-            cmd_tx,
-            started_at,
-            initial_hold_duration: config.initial_hold_duration,
-            srflx_candidate,
-            alive,
-            ctrl_ready,
-            media_ready,
-            bulk_ready,
-            soft_fallback,
-            rtt_ms,
-            next_even_bulk_stream_id: Arc::new(AtomicU32::new(2)),
-            pframe_locks,
-            ice_stats,
-            on_idr_needed: on_display_idr_needed,
-        };
-        Ok((bridge, answer_sdp))
+        Ok((
+            Self {
+                reliable_cmd_tx,
+                media_cmd_tx,
+                started_at,
+                initial_hold_duration: config.initial_hold_duration,
+                srflx_candidate,
+                alive,
+                ctrl_ready,
+                media_ready,
+                bulk_ready,
+                soft_fallback,
+                rtt_ms,
+                next_even_bulk_stream_id: Arc::new(AtomicU32::new(2)),
+                pframe_locks,
+                ice_stats,
+                on_idr_needed: on_display_idr_needed,
+            },
+            answer_sdp,
+        ))
     }
 
     /// 处理后续经 Plane 0 到达的 Trickle ICE 候选或对端主动发起的 `FallbackRelay` 信令。
@@ -209,14 +220,14 @@ impl WebRtcHostBridge {
         match kind {
             WebRtcSignalKind::IceCandidate => {
                 let _ = self
-                    .cmd_tx
-                    .try_send(BridgeCmd::RemoteIceCandidate(payload.to_owned()));
+                    .reliable_cmd_tx
+                    .try_send(ReliableBridgeCmd::RemoteIceCandidate(payload.to_owned()));
             }
             WebRtcSignalKind::FallbackRelay => {
                 self.soft_fallback.store(true, Ordering::Release);
                 let _ = self
-                    .cmd_tx
-                    .try_send(BridgeCmd::FallbackRelay(payload.to_owned()));
+                    .reliable_cmd_tx
+                    .try_send(ReliableBridgeCmd::FallbackRelay(payload.to_owned()));
             }
             _ => {}
         }
@@ -284,20 +295,21 @@ impl WebRtcHostBridge {
             .is_locked(display_id)
     }
 
-    /// 返回最近采样到的真实 ICE P2P 往返延迟（毫秒）。
+    /// 返回最近采样到的真实 ICE / DataChannel `Ping`/`Pong` 往返延迟（毫秒）。
     pub fn rtt_ms(&self) -> u32 {
         self.rtt_ms.load(Ordering::Relaxed)
     }
 
-    /// 返回当前 WebRTC P2P 链路的完整连接统计与平滑抖动 `(PeerConnectionStats, jitter_ms)`。
+    /// 返回当前 WebRTC P2P 链路实时更新的完整连接统计与平滑抖动 `(PeerConnectionStats, jitter_ms)`。
     pub fn stats_with_jitter(&self) -> Option<(PeerConnectionStats, f32)> {
         if !self.is_control_ready() && !self.is_media_ready() {
             return None;
         }
-        let guard = self
+        let mut guard = self
             .ice_stats
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.refresh_bitrates(Instant::now());
         Some((guard.stats.clone(), guard.jitter_ms))
     }
 
@@ -307,26 +319,76 @@ impl WebRtcHostBridge {
             .fetch_add(2, Ordering::Relaxed)
     }
 
-    /// 尝试通过 `nndesk-ctrl` 发送控制消息（15KiB 自动分片）；未就绪时返回 `Ok(false)` 交由 QUIC Plane 0 发送。
+    /// 经 `nndesk-ctrl` 异步发送控制消息并等待 `ChannelBufferedAmountLow` 端到端背压放行（零丢块）；
+    /// 通道尚未就绪或已回退时返回 `Ok(false)` 供调用方无缝回退 QUIC Plane 0。
+    pub async fn send_control(&self, message: &ControlMessage) -> Result<bool, AppError> {
+        if !self.is_control_ready() {
+            return Ok(false);
+        }
+        let framed = encode_control_frame(message)?;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .reliable_cmd_tx
+            .send(ReliableBridgeCmd::SendControl {
+                framed,
+                ack: Some(ack_tx),
+            })
+            .await
+            .is_err()
+        {
+            return Ok(false);
+        }
+        match ack_rx.await {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// 非阻塞入队 `nndesk-ctrl` 控制消息（内部进入无损 `ReliableChannelTxQueue` 分片续写，绝不半截丢片）。
     pub fn try_send_control(&self, message: &ControlMessage) -> Result<bool, AppError> {
         if !self.is_control_ready() {
             return Ok(false);
         }
         let framed = encode_control_frame(message)?;
-        Ok(self.cmd_tx.try_send(BridgeCmd::SendControl(framed)).is_ok())
+        Ok(self
+            .reliable_cmd_tx
+            .try_send(ReliableBridgeCmd::SendControl { framed, ack: None })
+            .is_ok())
     }
 
-    /// 尝试通过 `nndesk-media` 发送音频或输入 Datagram（15KiB 自动分片）；未就绪返回 `Ok(false)`。
-    pub fn try_send_datagram(&self, packet: &DatagramPacket) -> Result<bool, AppError> {
-        if !self.is_media_ready() {
+    /// 经 `nndesk-bulk` 异步发送多路复用批量帧并等待 `ChannelBufferedAmountLow` 端到端背压放行：
+    /// 即使连续发送数十 MiB/GiB 大文件也严格保序无损且内存恒定有界；通道未就绪时返回 `Ok(false)`。
+    pub async fn send_bulk_frame(
+        &self,
+        kind: BulkChannelKind,
+        stream_id: u32,
+        frame: &BulkFrame,
+    ) -> Result<bool, AppError> {
+        if !self.is_bulk_ready() {
             return Ok(false);
         }
-        let encoded = packet.to_bytes()?;
-        let _ = self.cmd_tx.try_send(BridgeCmd::SendAudioDatagram(encoded));
-        Ok(true)
+        let mux_bytes = encode_webrtc_bulk_mux(kind, stream_id, frame)?;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .reliable_cmd_tx
+            .send(ReliableBridgeCmd::SendBulk {
+                mux_bytes,
+                ack: Some(ack_tx),
+            })
+            .await
+            .is_err()
+        {
+            return Ok(false);
+        }
+        match ack_rx.await {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Ok(false),
+        }
     }
 
-    /// 尝试通过 `nndesk-bulk` 发送多路复用批量帧（`5B 头 + encode_bulk_frame` + 15KiB 分片）；未就绪返回 `Ok(false)`。
+    /// 非阻塞入队 `nndesk-bulk` 批量帧（保留同步调用兼容，内部进入无损 `ReliableChannelTxQueue` 分片续写）。
     pub fn try_send_bulk_frame(
         &self,
         kind: BulkChannelKind,
@@ -336,14 +398,30 @@ impl WebRtcHostBridge {
         if !self.is_bulk_ready() {
             return Ok(false);
         }
-        let mux = encode_webrtc_bulk_mux(kind, stream_id, frame)?;
-        Ok(self.cmd_tx.try_send(BridgeCmd::SendBulk(mux)).is_ok())
+        let mux_bytes = encode_webrtc_bulk_mux(kind, stream_id, frame)?;
+        Ok(self
+            .reliable_cmd_tx
+            .try_send(ReliableBridgeCmd::SendBulk {
+                mux_bytes,
+                ack: None,
+            })
+            .is_ok())
+    }
+
+    /// 尝试通过 `nndesk-media` 发送音频或输入 Datagram（15KiB 自动分片）；未就绪返回 `Ok(false)`。
+    pub fn try_send_datagram(&self, packet: &DatagramPacket) -> Result<bool, AppError> {
+        if !self.is_media_ready() {
+            return Ok(false);
+        }
+        let encoded = packet.to_bytes()?;
+        let _ = self
+            .media_cmd_tx
+            .try_send(MediaBridgeCmd::SendAudioDatagram(encoded));
+        Ok(true)
     }
 
     /// 尝试通过 `nndesk-media`（`ordered=false, maxRetransmits=0`）发送视频帧：
-    /// - 未就绪时返回 `Ok(false)`（调用方结合 `should_hold_relay_video()` 决定憋帧或走 QUIC Plane 2）；
-    /// - 若该 `display_id` 因先前丢片或队列满载处于锁死态，所有增量 P 帧在入口 0 拷贝直接丢弃并按节流催促新 IDR；
-    /// - 新 IDR 完整写出全部 `<= 15KiB` 分片后自动解锁该 `display_id` 的后续 P 帧。
+    /// 锁死态屏幕增量 P 帧在入口零拷贝丢弃并按节流催促新 IDR，完整写出新 IDR 后自动解锁。
     pub fn try_send_video_frame(
         &self,
         header: &VideoFrameHeader,
@@ -378,8 +456,8 @@ impl WebRtcHostBridge {
         wire.extend_from_slice(payload);
 
         if self
-            .cmd_tx
-            .try_send(BridgeCmd::SendVideo {
+            .media_cmd_tx
+            .try_send(MediaBridgeCmd::SendVideo {
                 display_id,
                 is_keyframe,
                 wire,
@@ -398,12 +476,12 @@ impl WebRtcHostBridge {
         Ok(true)
     }
 
-    /// 主动关闭 WebRTC P2P 桥并释放全部本地 ICE UDP 套接字。
+    /// 主动关闭 WebRTC P2P 桥并释放全部本地 ICE UDP 套接字与挂起背压任务。
     pub fn shutdown(&self) {
         self.alive.store(false, Ordering::Release);
         self.ctrl_ready.store(false, Ordering::Release);
         self.media_ready.store(false, Ordering::Release);
         self.bulk_ready.store(false, Ordering::Release);
-        let _ = self.cmd_tx.try_send(BridgeCmd::Shutdown);
+        let _ = self.reliable_cmd_tx.try_send(ReliableBridgeCmd::Shutdown);
     }
 }

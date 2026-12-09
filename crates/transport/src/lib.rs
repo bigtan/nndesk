@@ -45,6 +45,8 @@ pub(crate) mod webrtc_host_ice;
 pub(crate) mod webrtc_host_loop;
 #[cfg(feature = "webrtc-host")]
 pub(crate) mod webrtc_media_gate;
+#[cfg(feature = "webrtc-host")]
+pub(crate) mod webrtc_reliable_queue;
 
 pub use abr::{
     AbrAdjustmentReason, AbrConfig, AbrController, AbrDecision, AbrLinkActivity, AbrSample,
@@ -105,7 +107,8 @@ pub use stats::{
 pub use stun::{
     DEFAULT_DOMESTIC_STUN_SERVERS, StunNatProbeResult, StunNatTopology, StunServerObservation,
     StunTopologyProbe, build_stun_binding_request, classify_stun_topology,
-    parse_stun_binding_response, probe_domestic_stun_mapping, probe_stun_on_socket,
+    classify_stun_topology_with_reachability, parse_stun_binding_response,
+    probe_domestic_stun_mapping, probe_stun_on_socket, probe_stun_on_socket_with_tcp_targets,
     probe_stun_topology, probe_stun_topology_with_servers, select_cone_external_addr,
 };
 pub use video_display_hub::{
@@ -128,9 +131,11 @@ pub use video_sender::{
 #[cfg(feature = "webrtc-host")]
 pub use webrtc_host_bridge::{
     VideoChunkFeedOutcome, WEBRTC_HARD_NEGOTIATION_TIMEOUT, WEBRTC_INITIAL_VIDEO_HOLD,
-    WEBRTC_MEDIA_BACKPRESSURE_BYTES, WEBRTC_SCTP_MAX_BUFFERED_BYTES, WEBRTC_SOFT_FALLBACK_TIMEOUT,
-    WebRtcHostBridge, WebRtcHostBridgeConfig, WebRtcInboundEvent, WebRtcVideoRxGate,
-    add_standard_offer_channels, media_pr_sctp_channel_config, ordered_reliable_channel_config,
+    WEBRTC_MEDIA_BACKPRESSURE_BYTES, WEBRTC_RELIABLE_HIGH_WATER_BYTES,
+    WEBRTC_RELIABLE_LOW_WATER_BYTES, WEBRTC_RELIABLE_QUEUE_MAX_BYTES,
+    WEBRTC_SCTP_MAX_BUFFERED_BYTES, WEBRTC_SOFT_FALLBACK_TIMEOUT, WebRtcHostBridge,
+    WebRtcHostBridgeConfig, WebRtcInboundEvent, WebRtcVideoRxGate, add_standard_offer_channels,
+    media_pr_sctp_channel_config, ordered_reliable_channel_config,
 };
 
 /// 返回传输层冻结的协议 ALPN 标识，供组合根与测试确认线缆契约版本。

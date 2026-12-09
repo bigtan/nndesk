@@ -197,6 +197,16 @@ async fn webrtc_host_bridge_enforces_1800ms_initial_hold_and_emits_soft_fallback
     ));
     assert!(bridge.is_soft_fallback_active());
     assert!(!bridge.should_hold_relay_video());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !bridge.is_alive(),
+        "2.5s soft fallback must monotonically terminate Rtc loop to prevent late ChannelOpen split-brain"
+    );
+    bridge.handle_signal(
+        WebRtcSignalKind::IceCandidate,
+        "candidate:1 1 UDP 2130706431 127.0.0.1 9999 typ host",
+    );
+    assert!(bridge.is_soft_fallback_active() && !bridge.is_p2p_upgraded());
     bridge.shutdown();
 }
 
@@ -416,37 +426,62 @@ async fn webrtc_host_bridge_end_to_end_ctrl_pr_sctp_chunked_video_and_bulk_round
     );
     let host_sid = bridge.allocate_host_bulk_stream_id();
     assert_eq!(host_sid, 2);
-    assert!(
-        bridge
-            .try_send_bulk_frame(
-                BulkChannelKind::FileTransfer,
-                host_sid,
-                &BulkFrame::FileTransfer(FileTransferFrame::Chunk {
-                    transfer_id: TransferId(Uuid::nil()),
-                    offset: 0,
-                    data: vec![0x33; 64 * 1024],
-                }),
-            )
-            .expect("send bulk")
-    );
+    // 连续通过 send_bulk_frame().await 推送 96 × 64 KiB = 6.144 MiB（超过 4 MiB SCTP 缓冲上限），
+    // 验证 ChannelBufferedAmountLow 端到端异步背压无损传输零丢块、零乱序！
+    let total_bulk_chunks: usize = 96;
+    for idx in 0..total_bulk_chunks {
+        let offset = (idx * 64 * 1024) as u64;
+        let fill = (idx & 0xff) as u8;
+        assert!(
+            bridge
+                .send_bulk_frame(
+                    BulkChannelKind::FileTransfer,
+                    host_sid,
+                    &BulkFrame::FileTransfer(FileTransferFrame::Chunk {
+                        transfer_id: TransferId(Uuid::nil()),
+                        offset,
+                        data: vec![fill; 64 * 1024],
+                    }),
+                )
+                .await
+                .expect("send backpressured 64KiB bulk chunk")
+        );
+    }
 
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         let v_ok = !browser_rx_frames.lock().expect("lock").is_empty();
-        let b_ok = !browser_rx_bulk.lock().expect("lock").is_empty();
+        let b_ok = browser_rx_bulk.lock().expect("lock").len() == total_bulk_chunks;
         if v_ok && b_ok && bridge.rtt_ms() >= 1 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     assert_eq!(
         *browser_rx_frames.lock().expect("lock"),
         vec![(1_u16, 68 * 1024)]
     );
-    assert_eq!(browser_rx_bulk.lock().expect("lock").len(), 1);
+    {
+        let received_bulk = browser_rx_bulk.lock().expect("lock");
+        assert_eq!(received_bulk.len(), total_bulk_chunks);
+        for (idx, (kind, sid, frame)) in received_bulk.iter().enumerate() {
+            assert_eq!((*kind, *sid), (BulkChannelKind::FileTransfer, host_sid));
+            match frame {
+                BulkFrame::FileTransfer(FileTransferFrame::Chunk { offset, data, .. }) => {
+                    assert_eq!(*offset, (idx * 64 * 1024) as u64);
+                    assert_eq!(data.len(), 64 * 1024);
+                    assert_eq!(data[0], (idx & 0xff) as u8);
+                }
+                other => panic!("unexpected bulk frame at {idx}: {other:?}"),
+            }
+        }
+    }
     assert!(bridge.rtt_ms() >= 1);
-    assert!(bridge.stats_with_jitter().is_some());
+    let (live_stats, _jitter) = bridge.stats_with_jitter().expect("live stats");
+    assert_eq!(live_stats.rtt_ms, bridge.rtt_ms());
+    assert!(live_stats.tx_bitrate_kbps > 0);
+    assert!(live_stats.remote_addr.is_some());
 
     bridge.shutdown();
     driver.abort();

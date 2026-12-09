@@ -1,4 +1,4 @@
-//! `webrtc-host` DataChannel 15KiB 分片收发、控制面 `Ping`/`Pong` 测距与出站命令执行辅助模块。
+//! `webrtc-host` DataChannel 15KiB 分片收发、可靠队列入队、控制面 `Ping`/`Pong` 测距与出站命令执行辅助模块。
 //!
 //! @author kongweiguang
 
@@ -8,44 +8,49 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+use nndesk_application::AppError;
 use nndesk_protocol::{
     ControlMessage, IdrReason, WebRtcChannelKind, WebRtcReassembler, WebRtcSignalKind,
     decode_webrtc_bulk_mux, encode_control_frame, split_webrtc_message,
 };
-use str0m::{Rtc, channel::ChannelId};
-use tokio::sync::mpsc;
+use str0m::{Candidate, Rtc, channel::ChannelId};
 use tracing::{debug, warn};
 
 use crate::{
     control_decode::{ControlFrameDecode, decode_control_frame_tolerant},
     webrtc_host_bridge::{WEBRTC_MEDIA_BACKPRESSURE_BYTES, WebRtcInboundEvent},
     webrtc_host_ice::WEBRTC_SCTP_MAX_BUFFERED_BYTES,
-    webrtc_host_loop::{BridgeCmd, LoopSharedState},
+    webrtc_host_loop::{LoopSharedState, MediaBridgeCmd, ReliableBridgeCmd},
     webrtc_media_gate::{VideoChunkFeedOutcome, WebRtcVideoRxGate},
+    webrtc_reliable_queue::{LosslessMpscOutbox, ReliableChannelTxQueue, ReliableWriteAck},
 };
 
-/// 触发 2.5s 无感软回退或 ICE 断链热降级：向既有 `iroh-relay` Plane 0 投递 `FallbackRelay` 信令并通知宿主恢复中继推流。
+/// 触发单调不可逆的无感软回退或 ICE 断链热降级：向既有 `iroh-relay` Plane 0 无损投递 `FallbackRelay` 信令并通知宿主切回中继。
 pub(crate) fn emit_soft_fallback(
     shared: &LoopSharedState,
-    signal_out_tx: &mpsc::Sender<ControlMessage>,
-    inbound_tx: &mpsc::Sender<WebRtcInboundEvent>,
+    signal_outbox: &mut LosslessMpscOutbox<ControlMessage>,
+    inbound_outbox: &mut LosslessMpscOutbox<WebRtcInboundEvent>,
     reason: &str,
 ) {
     shared.soft_fallback.store(true, Ordering::Release);
-    let _ = signal_out_tx.try_send(ControlMessage::WebRtcSignal {
+    let _ = signal_outbox.push_lossless(ControlMessage::WebRtcSignal {
         kind: WebRtcSignalKind::FallbackRelay,
         payload: reason.to_owned(),
         mid: None,
         mline_index: None,
     });
-    let _ = inbound_tx.try_send(WebRtcInboundEvent::FallbackToRelay {
+    let _ = inbound_outbox.push_lossless(WebRtcInboundEvent::FallbackToRelay {
         reason: reason.to_owned(),
     });
 }
 
-/// 将 `split_webrtc_message` 产出的 15KiB 二进制分片序列原子写入目标 `str0m` DataChannel；
+/// 将 `split_webrtc_message` 产出的 15KiB 媒体分片序列写入不可靠 PR-SCTP DataChannel；
 /// 任一分片遭 SCTP 缓冲区拒绝时立即返回 `false` 供视频通道触发按屏 P 帧锁死自愈。
-pub(crate) fn write_chunks_to_channel(rtc: &mut Rtc, cid: ChannelId, chunks: &[Vec<u8>]) -> bool {
+pub(crate) fn write_media_chunks_to_channel(
+    rtc: &mut Rtc,
+    cid: ChannelId,
+    chunks: &[Vec<u8>],
+) -> bool {
     let Some(mut ch) = rtc.channel(cid) else {
         return false;
     };
@@ -57,14 +62,38 @@ pub(crate) fn write_chunks_to_channel(rtc: &mut Rtc, cid: ChannelId, chunks: &[V
     true
 }
 
-/// 在 `nndesk-ctrl` DataChannel 上主动发送微秒级 `ControlMessage::Ping`，作为 `Event::PeerStats` STUN RTT 的双保险补充采样。
+/// 将一条可靠消息（`Control` 或 `Bulk`）拆分为 `<= 15KiB` 分片并送入对应通道的 `ReliableChannelTxQueue`，绝不静默丢片。
+pub(crate) fn enqueue_reliable_payload(
+    kind: WebRtcChannelKind,
+    payload: &[u8],
+    ack: Option<ReliableWriteAck>,
+    next_msg_id: &mut u32,
+    queue: &mut ReliableChannelTxQueue,
+    rtc: &mut Rtc,
+    cid: Option<ChannelId>,
+) {
+    match split_webrtc_message(kind, *next_msg_id, payload) {
+        Ok(chunks) => {
+            *next_msg_id = next_msg_id.wrapping_add(1);
+            queue.enqueue(chunks, ack, rtc, cid);
+        }
+        Err(err) => {
+            if let Some(tx) = ack {
+                let _ = tx.send(Err(AppError::Protocol(err)));
+            }
+        }
+    }
+}
+
+/// 在 `nndesk-ctrl` 有序队列上入队微秒级 `ControlMessage::Ping`，与业务控制帧严格整包串行不交错。
 pub(crate) fn send_dc_ping(
     rtc: &mut Rtc,
     ctrl_cid: Option<ChannelId>,
+    ctrl_queue: &mut ReliableChannelTxQueue,
     ping_seq: &mut u64,
     next_msg_id: &mut u32,
 ) {
-    let Some(cid) = ctrl_cid else {
+    if ctrl_cid.is_none() {
         return;
     };
     let ping = ControlMessage::Ping {
@@ -72,23 +101,31 @@ pub(crate) fn send_dc_ping(
         client_ts_us: now_unix_us(),
     };
     *ping_seq = ping_seq.wrapping_add(1);
-    if let Ok(framed) = encode_control_frame(&ping)
-        && let Ok(chunks) = split_webrtc_message(WebRtcChannelKind::Control, *next_msg_id, &framed)
-    {
-        *next_msg_id = next_msg_id.wrapping_add(1);
-        let _ = write_chunks_to_channel(rtc, cid, &chunks);
+    if let Ok(framed) = encode_control_frame(&ping) {
+        enqueue_reliable_payload(
+            WebRtcChannelKind::Control,
+            &framed,
+            None,
+            next_msg_id,
+            ctrl_queue,
+            rtc,
+            ctrl_cid,
+        );
     }
 }
 
-/// 重组并处理 `nndesk-ctrl` 入站分片：内建 `Ping`/`Pong` 往返 RTT 测距，并对未知新版 `ControlMessage` 变体执行容错跳过。
+/// 重组并处理 `nndesk-ctrl` 入站分片：内建 `Ping`/`Pong` 实时往返 RTT/抖动更新，并通过无损队列上送业务控制帧。
 pub(crate) fn handle_ctrl_chunk(
     rtc: &mut Rtc,
     cid: ChannelId,
     data: &[u8],
-    reasm: &mut WebRtcReassembler,
-    next_msg_id: &mut u32,
-    (inbound_tx, shared, remote_addr): (
-        &mpsc::Sender<WebRtcInboundEvent>,
+    (reasm, ctrl_queue, next_msg_id): (
+        &mut WebRtcReassembler,
+        &mut ReliableChannelTxQueue,
+        &mut u32,
+    ),
+    (inbound_outbox, shared, remote_addr): (
+        &mut LosslessMpscOutbox<WebRtcInboundEvent>,
         &LoopSharedState,
         Option<SocketAddr>,
     ),
@@ -103,28 +140,30 @@ pub(crate) fn handle_ctrl_chunk(
                 client_ts_us,
                 host_rx_us: now_unix_us(),
             };
-            if let Ok(resp) = encode_control_frame(&pong)
-                && let Ok(chunks) =
-                    split_webrtc_message(WebRtcChannelKind::Control, *next_msg_id, &resp)
-            {
-                *next_msg_id = next_msg_id.wrapping_add(1);
-                let _ = write_chunks_to_channel(rtc, cid, &chunks);
+            if let Ok(resp) = encode_control_frame(&pong) {
+                enqueue_reliable_payload(
+                    WebRtcChannelKind::Control,
+                    &resp,
+                    None,
+                    next_msg_id,
+                    ctrl_queue,
+                    rtc,
+                    Some(cid),
+                );
             }
         }
         Ok(ControlFrameDecode::Known(ControlMessage::Pong { client_ts_us, .. })) => {
             let now_us = now_unix_us();
-            if now_us >= client_ts_us {
-                let rtt_us = (now_us - client_ts_us).max(1);
-                let mut guard = shared
-                    .ice_stats
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.observe_ping_rtt(rtt_us, remote_addr);
-                shared.rtt_ms.store(guard.stats.rtt_ms, Ordering::Relaxed);
-            }
+            let rtt_us = now_us.saturating_sub(client_ts_us).max(1);
+            let mut guard = shared
+                .ice_stats
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.observe_ping_rtt(rtt_us, remote_addr);
+            shared.rtt_ms.store(guard.stats.rtt_ms, Ordering::Relaxed);
         }
         Ok(ControlFrameDecode::Known(msg)) => {
-            let _ = inbound_tx.try_send(WebRtcInboundEvent::Control(msg));
+            let _ = inbound_outbox.push_lossless(WebRtcInboundEvent::Control(msg));
         }
         Ok(ControlFrameDecode::UnknownVariant(tag)) => {
             warn!(
@@ -136,17 +175,17 @@ pub(crate) fn handle_ctrl_chunk(
     }
 }
 
-/// 处理 `nndesk-media` PR-SCTP 入站分片：一旦检测到缺片立即按 `display_id` 锁死 P 帧并通过信令通道请求精确屏幕 IDR。
+/// 处理 `nndesk-media` PR-SCTP 入站分片：缺片或下游媒体缓冲满时按 `display_id` 锁死 P 帧并无损投递 `RequestIdr`。
 pub(crate) fn handle_media_chunk(
     data: &[u8],
     gate: &mut WebRtcVideoRxGate,
-    signal_out_tx: &mpsc::Sender<ControlMessage>,
-    inbound_tx: &mpsc::Sender<WebRtcInboundEvent>,
+    signal_outbox: &mut LosslessMpscOutbox<ControlMessage>,
+    inbound_outbox: &mut LosslessMpscOutbox<WebRtcInboundEvent>,
 ) {
     match gate.feed_chunk(data) {
         Ok(VideoChunkFeedOutcome::BufferedOrLocked { request_idr_for }) => {
             if let Some(display_id) = request_idr_for {
-                let _ = signal_out_tx.try_send(ControlMessage::RequestIdr {
+                let _ = signal_outbox.push_lossless(ControlMessage::RequestIdr {
                     display_id,
                     reason: IdrReason::PacketLoss,
                 });
@@ -157,30 +196,37 @@ pub(crate) fn handle_media_chunk(
             request_idr_for,
         }) => {
             if let Some(display_id) = request_idr_for {
-                let _ = signal_out_tx.try_send(ControlMessage::RequestIdr {
+                let _ = signal_outbox.push_lossless(ControlMessage::RequestIdr {
                     display_id,
                     reason: IdrReason::PacketLoss,
                 });
             }
-            let _ = inbound_tx.try_send(WebRtcInboundEvent::Video(frame));
+            let frame_display = frame.header.display_id;
+            if !inbound_outbox.try_send_best_effort(WebRtcInboundEvent::Video(frame)) {
+                gate.lock_display(frame_display);
+                let _ = signal_outbox.push_lossless(ControlMessage::RequestIdr {
+                    display_id: frame_display,
+                    reason: IdrReason::PacketLoss,
+                });
+            }
         }
         Ok(VideoChunkFeedOutcome::Datagram(pkt)) => {
-            let _ = inbound_tx.try_send(WebRtcInboundEvent::Datagram(pkt));
+            let _ = inbound_outbox.try_send_best_effort(WebRtcInboundEvent::Datagram(pkt));
         }
         Err(err) => debug!(error = %err, "WebRTC nndesk-media 丢弃损坏媒体分片"),
     }
 }
 
-/// 重组 `nndesk-bulk` 有序可靠 DataChannel 分片并解复用出带 `(BulkChannelKind, stream_id)` 的 `BulkFrame`。
+/// 重组 `nndesk-bulk` 有序可靠 DataChannel 分片并通过无损队列上送 `BulkFrame`，严禁 `try_send` 丢块。
 pub(crate) fn handle_bulk_chunk(
     data: &[u8],
     reasm: &mut WebRtcReassembler,
-    inbound_tx: &mpsc::Sender<WebRtcInboundEvent>,
+    inbound_outbox: &mut LosslessMpscOutbox<WebRtcInboundEvent>,
 ) {
     if let Ok(Some((WebRtcChannelKind::Bulk, mux_bytes))) = reasm.push(data)
         && let Ok((kind, stream_id, frame)) = decode_webrtc_bulk_mux(&mux_bytes)
     {
-        let _ = inbound_tx.try_send(WebRtcInboundEvent::Bulk {
+        let _ = inbound_outbox.push_lossless(WebRtcInboundEvent::Bulk {
             kind,
             stream_id,
             frame,
@@ -188,58 +234,75 @@ pub(crate) fn handle_bulk_chunk(
     }
 }
 
-/// 执行宿主调用方发往 `str0m` 主循环的控制/媒体/大块发送或远端 Trickle ICE 注入命令；返回 `false` 表示应优雅退出主循环。
-pub(crate) fn handle_bridge_cmd(
-    cmd: BridgeCmd,
+/// 执行可靠控制/批量/信令命令（与高频媒体通道完全隔离）；返回 `false` 表示应优雅退出主循环。
+pub(crate) fn handle_reliable_cmd(
+    cmd: ReliableBridgeCmd,
     rtc: &mut Rtc,
-    (ctrl_cid, media_cid, bulk_cid): (Option<ChannelId>, Option<ChannelId>, Option<ChannelId>),
+    (ctrl_cid, bulk_cid): (Option<ChannelId>, Option<ChannelId>),
+    (ctrl_queue, bulk_queue): (&mut ReliableChannelTxQueue, &mut ReliableChannelTxQueue),
     next_msg_id: &mut u32,
     shared: &LoopSharedState,
-    (signal_out_tx, inbound_tx): (
-        &mpsc::Sender<ControlMessage>,
-        &mpsc::Sender<WebRtcInboundEvent>,
+    (signal_outbox, inbound_outbox): (
+        &mut LosslessMpscOutbox<ControlMessage>,
+        &mut LosslessMpscOutbox<WebRtcInboundEvent>,
     ),
 ) -> bool {
     match cmd {
-        BridgeCmd::Shutdown => {
+        ReliableBridgeCmd::Shutdown => {
             rtc.disconnect();
             false
         }
-        BridgeCmd::FallbackRelay(reason) => {
-            emit_soft_fallback(shared, signal_out_tx, inbound_tx, &reason);
+        ReliableBridgeCmd::FallbackRelay(reason) => {
+            emit_soft_fallback(shared, signal_outbox, inbound_outbox, &reason);
             rtc.disconnect();
             false
         }
-        BridgeCmd::RemoteIceCandidate(raw) => {
+        ReliableBridgeCmd::RemoteIceCandidate(raw) => {
             let cleaned = raw.trim().trim_start_matches("a=");
             if !cleaned.is_empty()
-                && let Ok(cand) = str0m::Candidate::from_sdp_string(cleaned)
+                && let Ok(cand) = Candidate::from_sdp_string(cleaned)
             {
                 rtc.add_remote_candidate(cand);
             }
             true
         }
-        BridgeCmd::SendControl(framed) => {
-            if let Some(cid) = ctrl_cid
-                && let Ok(chunks) =
-                    split_webrtc_message(WebRtcChannelKind::Control, *next_msg_id, &framed)
-            {
-                *next_msg_id = next_msg_id.wrapping_add(1);
-                let _ = write_chunks_to_channel(rtc, cid, &chunks);
-            }
+        ReliableBridgeCmd::SendControl { framed, ack } => {
+            enqueue_reliable_payload(
+                WebRtcChannelKind::Control,
+                &framed,
+                ack,
+                next_msg_id,
+                ctrl_queue,
+                rtc,
+                ctrl_cid,
+            );
             true
         }
-        BridgeCmd::SendBulk(mux_bytes) => {
-            if let Some(cid) = bulk_cid
-                && let Ok(chunks) =
-                    split_webrtc_message(WebRtcChannelKind::Bulk, *next_msg_id, &mux_bytes)
-            {
-                *next_msg_id = next_msg_id.wrapping_add(1);
-                let _ = write_chunks_to_channel(rtc, cid, &chunks);
-            }
+        ReliableBridgeCmd::SendBulk { mux_bytes, ack } => {
+            enqueue_reliable_payload(
+                WebRtcChannelKind::Bulk,
+                &mux_bytes,
+                ack,
+                next_msg_id,
+                bulk_queue,
+                rtc,
+                bulk_cid,
+            );
             true
         }
-        BridgeCmd::SendAudioDatagram(raw) => {
+    }
+}
+
+/// 执行不可靠实时媒体（视频帧 / 音频 Datagram）发送命令。
+pub(crate) fn handle_media_cmd(
+    cmd: MediaBridgeCmd,
+    rtc: &mut Rtc,
+    media_cid: Option<ChannelId>,
+    next_msg_id: &mut u32,
+    shared: &LoopSharedState,
+) {
+    match cmd {
+        MediaBridgeCmd::SendAudioDatagram(raw) => {
             if let Some(cid) = media_cid
                 && let Some(mut ch) = rtc.channel(cid)
                 && ch.buffered_amount() <= WEBRTC_MEDIA_BACKPRESSURE_BYTES
@@ -247,11 +310,10 @@ pub(crate) fn handle_bridge_cmd(
                     split_webrtc_message(WebRtcChannelKind::AudioDatagram, *next_msg_id, &raw)
             {
                 *next_msg_id = next_msg_id.wrapping_add(1);
-                let _ = write_chunks_to_channel(rtc, cid, &chunks);
+                let _ = write_media_chunks_to_channel(rtc, cid, &chunks);
             }
-            true
         }
-        BridgeCmd::SendVideo {
+        MediaBridgeCmd::SendVideo {
             display_id,
             is_keyframe,
             wire,
@@ -265,7 +327,6 @@ pub(crate) fn handle_bridge_cmd(
                 next_msg_id,
                 shared,
             );
-            true
         }
     }
 }
@@ -297,7 +358,7 @@ fn send_video_over_media_channel(
         return;
     };
     *next_msg_id = next_msg_id.wrapping_add(1);
-    if write_chunks_to_channel(rtc, cid, &chunks) {
+    if write_media_chunks_to_channel(rtc, cid, &chunks) {
         if is_keyframe {
             shared
                 .pframe_locks
@@ -322,7 +383,7 @@ fn lock_display_and_notify_idr(display_id: u16, shared: &LoopSharedState) {
     }
 }
 
-/// 读取当前 UNIX 单调墙钟微秒时间戳，供 `ControlMessage::Ping`/`Pong` 携带往返时戳。
+/// 读取当前 UNIX 墙钟微秒时间戳，供 `ControlMessage::Ping`/`Pong` 携带往返时戳。
 fn now_unix_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
