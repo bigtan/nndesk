@@ -11,14 +11,15 @@
 //!
 //! @author kongweiguang
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+#[cfg(windows)]
+use std::path::PathBuf;
+use std::{fs, path::Path};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
-use crate::{error::InfraError, updater::install::WINDOWS_INNO_UNINSTALL_SUBKEY};
+#[cfg(windows)]
+use crate::error::InfraError;
+use crate::updater::install::WINDOWS_INNO_UNINSTALL_SUBKEY;
 
 /// Windows 升级协调脚本在 UAC 取消或安装器异常退出时写出的单次失败提示文件名。
 pub const LAST_UPDATE_ERROR_FILE_NAME: &str = "last-update-error.txt";

@@ -13,11 +13,11 @@ use std::{
 use uuid::Uuid;
 
 #[cfg(not(windows))]
+use super::old_backup_path;
+#[cfg(not(windows))]
 use crate::{
     error::InfraError,
-    updater::{
-        apply_platform::old_backup_path, install::is_dir_writable, staging::ExtractedUpdatePayload,
-    },
+    updater::{install::is_dir_writable, staging::ExtractedUpdatePayload},
 };
 
 /// 校验目标父目录可写并返回父目录切片，供 Unix 原地替换统一复用。
