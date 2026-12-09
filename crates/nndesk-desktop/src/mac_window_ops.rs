@@ -76,18 +76,22 @@ unsafe extern "C" {
     fn dispatch_async_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
 }
 
-/// 投递至下一主队列 RunLoop 周期执行的 `NSWindow` 几何/层级变更任务。
+/// 投递至下一主队列 RunLoop 周期执行的 `NSWindow` 几何矩形变更任务。
 ///
 /// 设计原因：GPUI 在点击/快捷键回调执行期间持有 `App`/`Window` 借用，若在回调内同步调用
 /// `[NSWindow setFrame:display:animate:]`，AppKit 同步触发的 `windowDidResize:` 会因 GPUI 重入保护被丢弃，
-/// 导致外框缩至 `520×340` 而 GPUI 视口仍停留在旧尺寸造成右侧与画布裁切。通过 GCD 延迟一拍执行可彻底根治。
+/// 导致外框缩至 `520×340` 而 GPUI 视口仍停留在旧尺寸造成右侧与画布裁切。
+/// 约束与取舍：仅延迟几何 `setFrame:display:animate:`，`[NSWindow setLevel:]` 绝不触发 `windowDidResize:`，
+/// 必须在 `set_mini_mode` 中同步生效，避免后续紧邻的 `set_always_on_top(true)` 在下一 RunLoop 周期被旧层级覆写。
 struct DeferredMacWindowFrame {
     ns_win: *mut c_void,
-    level: isize,
-    rect: Option<NsRect>,
+    rect: NsRect,
 }
 
-/// 在干净的 AppKit 主队列周期应用 `NSWindow` 层级与窗口矩形，随后释放配对的 `retain` 引用。
+/// 在干净的 AppKit 主队列周期按可见性保护应用 `NSWindow` 矩形，随后始终释放配对的 `retain` 引用。
+///
+/// 设计原因：若窗口在异步投递到执行的间隙已被用户关闭或隐藏（`[ns_win isVisible] == 0`），
+/// 跳过 `setFrame:display:animate:` 防止对已关闭窗口触发无效重排，但仍无条件执行 `release` 避免对象泄漏。
 extern "C" fn apply_deferred_mac_window_frame(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
@@ -95,22 +99,21 @@ extern "C" fn apply_deferred_mac_window_frame(ctx: *mut c_void) {
     // SAFETY: `ctx` 来自 `set_mini_mode` 中 `Box::into_raw` 且 `ns_win` 已配对 `retain`。
     unsafe {
         let task = Box::from_raw(ctx.cast::<DeferredMacWindowFrame>());
+        type MsgBool = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u8;
         type MsgSetFrame = unsafe extern "C" fn(*mut c_void, *mut c_void, NsRect, u8, u8);
-        type MsgSetLevel = unsafe extern "C" fn(*mut c_void, *mut c_void, isize);
         type MsgVoid = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
         let send_ptr = objc_msg_send as *const ();
+        let msg_bool = mem::transmute::<*const (), MsgBool>(send_ptr);
         let msg_set_frame = mem::transmute::<*const (), MsgSetFrame>(send_ptr);
-        let msg_set_level = mem::transmute::<*const (), MsgSetLevel>(send_ptr);
         let msg_void = mem::transmute::<*const (), MsgVoid>(send_ptr);
 
-        let sel_set_level = sel_register_name(c"setLevel:".as_ptr());
+        let sel_is_visible = sel_register_name(c"isVisible".as_ptr());
         let sel_set_frame = sel_register_name(c"setFrame:display:animate:".as_ptr());
         let sel_release = sel_register_name(c"release".as_ptr());
 
-        msg_set_level(task.ns_win, sel_set_level, task.level);
-        if let Some(rect) = task.rect {
-            msg_set_frame(task.ns_win, sel_set_frame, rect, 1, 0);
+        if msg_bool(task.ns_win, sel_is_visible) != 0 {
+            msg_set_frame(task.ns_win, sel_set_frame, task.rect, 1, 0);
         }
         msg_void(task.ns_win, sel_release);
     }
@@ -207,6 +210,11 @@ pub(crate) fn set_opacity(ns_view: Option<usize>, opacity: f32) -> Result<(), St
 }
 
 /// 在 macOS 上切换会话窗口紧凑小窗模式（520×340 贴屏幕右上角置顶，退出时还原原矩形与层级）。
+///
+/// 设计原因与约束：
+/// - `[ns_win setLevel:]` 同步立即执行（不触发 `windowDidResize:`），保证退出小窗后紧随其后的
+///   `set_always_on_top(true)` 绝不会被下一主队列周期的延迟回调覆写回普通层级；
+/// - 仅将 `setFrame:display:animate:0` 投递至下一主队列周期，规避 GPUI 回调持锁期间 `windowDidResize:` 重入丢弃。
 pub(crate) fn set_mini_mode(
     session_id: SessionId,
     secondary_display_id: Option<u16>,
@@ -223,10 +231,13 @@ pub(crate) fn set_mini_mode(
             return Err("当前 macOS 会话窗口已关闭".to_owned());
         };
         type Msg0Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        type MsgSetLevel = unsafe extern "C" fn(*mut c_void, *mut c_void, isize);
 
         let send_ptr = objc_msg_send as *const ();
         let msg_ptr = mem::transmute::<*const (), Msg0Ptr>(send_ptr);
+        let msg_set_level = mem::transmute::<*const (), MsgSetLevel>(send_ptr);
         let sel_screen = sel_register_name(c"screen".as_ptr());
+        let sel_set_level = sel_register_name(c"setLevel:".as_ptr());
         let sel_retain = sel_register_name(c"retain".as_ptr());
 
         let (target_level, target_rect) = if enabled {
@@ -273,18 +284,19 @@ pub(crate) fn set_mini_mode(
             (NS_NORMAL_WINDOW_LEVEL, restored)
         };
 
-        // 投递到下一主队列 RunLoop 周期执行，避免在 GPUI 点击/快捷键回调持锁期间同步触发 `windowDidResize:` 被重入丢弃。
-        let _ = msg_ptr(ns_win, sel_retain);
-        let task = Box::into_raw(Box::new(DeferredMacWindowFrame {
-            ns_win,
-            level: target_level,
-            rect: target_rect,
-        }));
-        dispatch_async_f(
-            &raw mut _dispatch_main_q,
-            task.cast(),
-            apply_deferred_mac_window_frame,
-        );
+        // 窗口层级变更不会触发 `windowDidResize:` 重入，必须同步生效以保证后续置顶还原顺序严格有序。
+        msg_set_level(ns_win, sel_set_level, target_level);
+
+        // 仅将窗口矩形变更投递到下一主队列 RunLoop 周期执行，避免在 GPUI 回调持锁期间同步触发 `windowDidResize:` 被重入丢弃。
+        if let Some(rect) = target_rect {
+            let _ = msg_ptr(ns_win, sel_retain);
+            let task = Box::into_raw(Box::new(DeferredMacWindowFrame { ns_win, rect }));
+            dispatch_async_f(
+                &raw mut _dispatch_main_q,
+                task.cast(),
+                apply_deferred_mac_window_frame,
+            );
+        }
     }
     Ok(())
 }

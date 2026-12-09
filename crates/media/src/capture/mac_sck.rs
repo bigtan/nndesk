@@ -331,12 +331,15 @@ impl MacSckScreenCapturer {
 
     /// 收到 `SCStream` 错误停止或句柄失效时按指数退避重新枚举显示器并重建采集流，
     /// 彻底修复休眠唤醒、锁屏切会话或显示器热插拔后的永久 `AccessLost` 黑屏死循环。
-    fn try_recover_stream(&mut self) {
+    ///
+    /// 约束：若重建命中 `AppError::PermissionDenied`（屏幕录制 TCC 权限被拒绝或撤销），
+    /// 必须立即向上传播该错误而非每 2 秒无限退避重试。
+    fn try_recover_stream(&mut self) -> Result<(), AppError> {
         let now = Instant::now();
         if let Some(prev) = self.last_rebuild_attempt
             && now.saturating_duration_since(prev) < Duration::from_millis(self.rebuild_backoff_ms)
         {
-            return;
+            return Ok(());
         }
         self.last_rebuild_attempt = Some(now);
         self.stop_stream();
@@ -359,7 +362,7 @@ impl MacSckScreenCapturer {
                 backoff_ms = self.rebuild_backoff_ms,
                 "SCK 自动重建暂未发现活跃显示器，稍后退避重试"
             );
-            return;
+            return Ok(());
         };
 
         let next_display_id = target.info.id;
@@ -373,6 +376,15 @@ impl MacSckScreenCapturer {
                     cg_display_id = next_cg_id,
                     "ScreenCaptureKit 采集流已从 AccessLost 自动重建恢复"
                 );
+                Ok(())
+            }
+            Err(err @ AppError::PermissionDenied(_)) => {
+                warn!(
+                    display_id = next_display_id,
+                    cg_display_id = next_cg_id,
+                    "ScreenCaptureKit 自动重建命中屏幕录制权限拒绝，停止退避重试并立即上报：{err}"
+                );
+                Err(err)
             }
             Err(err) => {
                 self.rebuild_backoff_ms =
@@ -383,6 +395,7 @@ impl MacSckScreenCapturer {
                     backoff_ms = self.rebuild_backoff_ms,
                     "ScreenCaptureKit 自动重建失败，将按退避重试：{err}"
                 );
+                Ok(())
             }
         }
     }
@@ -572,7 +585,7 @@ impl ScreenCapturer for MacSckScreenCapturer {
 
     fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         if self.handle.is_null() {
-            self.try_recover_stream();
+            self.try_recover_stream()?;
             return Ok(CaptureOutcome::AccessLost);
         }
         let mut res = NativeSckFrameResult::default();
@@ -599,11 +612,11 @@ impl ScreenCapturer for MacSckScreenCapturer {
                 warn!(
                     "ScreenCaptureKit 采集流异常停止，立即触发自动重建并通知管线补发 IDR（AccessLost）"
                 );
-                self.try_recover_stream();
+                self.try_recover_stream()?;
                 Ok(CaptureOutcome::AccessLost)
             }
             _ => {
-                self.try_recover_stream();
+                self.try_recover_stream()?;
                 Ok(CaptureOutcome::AccessLost)
             }
         }

@@ -16,7 +16,7 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use nndesk_domain::SessionPhase;
+use nndesk_domain::{AccessMode, DeviceOs, SessionPhase};
 
 #[path = "overlays_power.rs"]
 mod power;
@@ -32,6 +32,22 @@ pub const UIPI_WARNING_BANNER_COPY: &str =
 /// UIPI 高权限提示横幅的一键提权动作按钮文案。
 pub const UIPI_ELEVATION_ACTION_LABEL: &str = "启用高权限控制";
 
+/// 已建链等待首帧过渡卡片的说明文案，向用户明确解释锁屏/息屏/受保护桌面解锁后将自动出画。
+pub const WAITING_FIRST_FRAME_COPY: &str =
+    "已建立加密连接，正在等待远端画面… 若远端处于锁屏、息屏或受保护桌面，解锁后将自动出画";
+
+/// 判定等待首帧过渡卡片是否应展示「启用高权限控制」快捷按钮：
+/// 仅当远端为 Windows、处于完全控制权限且尚未发起在途提权请求时展示。
+pub const fn should_show_waiting_frame_elevation_button(
+    remote_os: Option<DeviceOs>,
+    access_mode: AccessMode,
+    elevation_pending: bool,
+) -> bool {
+    matches!(remote_os, Some(DeviceOs::Windows))
+        && matches!(access_mode, AccessMode::FullControl)
+        && !elevation_pending
+}
+
 /// 根据当前会话阶段与首帧到达态渲染连接中、等待首帧、断线重连或失败恢复覆盖层。
 ///
 /// 彻底杜绝 `Streaming` 无首帧或 `Closed` 携带异常原因时留下无解释纯黑画布。
@@ -46,7 +62,7 @@ pub fn render_phase_overlay(
         | SessionPhase::Authenticating
         | SessionPhase::NegotiatingStream => Some(render_connecting_card(view, theme, cx)),
         SessionPhase::Streaming if view.frame_store.current_image().is_none() => {
-            Some(render_waiting_first_frame_card(view, theme))
+            Some(render_waiting_first_frame_card(view, theme, cx))
         }
         SessionPhase::Failed => Some(render_failed_card(view, "连接失败", theme, cx)),
         SessionPhase::Closed if view.snapshot.last_error.is_some() => {
@@ -56,20 +72,35 @@ pub fn render_phase_overlay(
     }
 }
 
-/// 渲染已建立加密连接但尚未收到首帧解码画面时的轻量过渡提示，首帧到达立即自动消失。
-fn render_waiting_first_frame_card(view: &RemoteSessionView, theme: ThemeTokens) -> AnyElement {
+/// 渲染已建立加密连接但尚未收到首帧解码画面时的可操作过渡卡片，首帧到达立即自动消失。
+///
+/// 设计原因：当远端处于锁屏、息屏或 Windows 安全桌面导致采集器以延迟恢复态保活会话时，
+/// 避免仅展示无出口提示造成死胡同感；明确解释解锁后自动出画，并提供 Windows 提权与断开连接快捷操作。
+fn render_waiting_first_frame_card(
+    view: &RemoteSessionView,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    let show_elevation_btn = should_show_waiting_frame_elevation_button(
+        view.snapshot.remote_os,
+        view.snapshot.access_mode,
+        view.uipi_elevation.is_pending(),
+    );
+
     div()
         .id("session-waiting-first-frame-overlay")
         .occlude()
         .absolute()
         .inset_0()
+        .p(px(16.0))
         .flex()
         .items_center()
         .justify_center()
         .child(
             div()
+                .max_w(px(440.0))
                 .px(px(20.0))
-                .py(px(14.0))
+                .py(px(16.0))
                 .rounded(theme.radius_panel)
                 .border_1()
                 .border_color(theme.popup_border)
@@ -78,22 +109,47 @@ fn render_waiting_first_frame_card(view: &RemoteSessionView, theme: ThemeTokens)
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .text_size(theme.text_sm)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("已建立加密连接，正在等待远端首帧画面…"),
+                        .child(WAITING_FIRST_FRAME_COPY),
                 )
                 .child(
                     div()
                         .text_size(theme.text_xs)
                         .text_color(theme.muted)
-                        .child(format!(
-                            "目标主机：{} · 首帧到达后将自动呈现",
-                            view.device_name
-                        )),
+                        .child(format!("目标主机：{}", view.device_name)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .when(show_elevation_btn, |row| {
+                            row.child(
+                                Button::new("session-waiting-request-elevation")
+                                    .xsmall()
+                                    .primary()
+                                    .label(UIPI_ELEVATION_ACTION_LABEL)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.request_remote_input_elevation(window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("session-waiting-disconnect")
+                                .xsmall()
+                                .ghost()
+                                .label("断开连接")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.disconnect_session("用户在等待首帧期间主动断开", cx);
+                                })),
+                        ),
                 ),
         )
         .into_any_element()

@@ -58,6 +58,7 @@ mod topbar_tabs;
 pub mod uipi_elevation_model;
 pub mod video_canvas;
 
+pub use actions_controls::close_blocking_popovers_for_mini_mode;
 pub use control_center_display::{
     ControlCenterCascadeGeometry, OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX,
     compute_control_center_cascade_geometry, compute_control_center_horizontal_positions,
@@ -76,7 +77,10 @@ pub use display_resolution_model::{
     resolve_virtual_display_footer_actions, rollback_resolution_transition,
     rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
 };
-pub use overlays::{UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY};
+pub use overlays::{
+    UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY, WAITING_FIRST_FRAME_COPY,
+    should_show_waiting_frame_elevation_button,
+};
 pub use render::resolve_escape_disconnect_reason;
 pub use topbar::{TopbarLayoutPolicy, compute_topbar_layout_policy};
 pub use uipi_elevation_model::{
@@ -107,6 +111,20 @@ pub enum ResolutionPreset {
     P1080,
     P1440,
     P2160,
+}
+
+/// 远程会话顶栏单一互斥弹出层状态：在类型层面保证任意时刻至多一个顶栏浮层展开，
+/// 彻底根治多布尔字段分散维护导致的漏清、浮层重叠及切换页签/进入全屏后画布输入锁死缺陷。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TopbarPopover {
+    /// 显示器切换与超级屏/扩展虚拟屏选择器。
+    DisplayPicker,
+    /// 顶栏安全盾牌「安全状态」快捷防护卡片。
+    Security,
+    /// 顶栏信号格「网络与画面详情」诊断浮层。
+    NetworkStats,
+    /// 指定 `display_id` 的多屏页签右键上下文菜单。
+    TabContext(u16),
 }
 
 /// 独立远程桌面会话根视图，面向 `SessionCommandBridge` 解耦且不持有传输或编解码句柄。
@@ -160,9 +178,7 @@ pub struct RemoteSessionView {
     pub(crate) canvas_bounds: Option<Bounds<Pixels>>,
     pub(crate) control_center: ControlCenterState,
     pub(crate) cc_hover_generation: u64,
-    pub(crate) display_picker_open: bool,
-    pub(crate) security_popover_open: bool,
-    pub(crate) tab_context_menu_for: Option<u16>,
+    pub(crate) active_topbar_popover: Option<TopbarPopover>,
     pub(crate) fullscreen_hud: FullscreenHudState,
     pub(crate) hud_visible: bool,
     pub(crate) control_ack: SystemControlAckTracker,
@@ -409,9 +425,7 @@ impl RemoteSessionView {
             canvas_bounds: None,
             control_center: ControlCenterState::default(),
             cc_hover_generation: 0,
-            display_picker_open: false,
-            security_popover_open: false,
-            tab_context_menu_for: None,
+            active_topbar_popover: None,
             fullscreen_hud: FullscreenHudState::default(),
             hud_visible: true,
             control_ack: SystemControlAckTracker::default(),

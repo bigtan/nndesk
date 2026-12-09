@@ -482,6 +482,11 @@ impl SystemClipboardPort {
         }
     }
 
+    /// 返回底层操作系统剪贴板单调变更序列号，供各并发会话轮询泵独立维护 `last_polled_seq` 游标。
+    pub fn change_sequence(&self) -> Option<u64> {
+        self.backend.change_sequence()
+    }
+
     /// 面向定时轮询的增量读取：当系统剪贴板序列号自上次轮询/写入以来未发生变化时，
     /// 直接 O(1) 返回 `Ok(None)`，彻底避免 250ms 周期反复唤醒 `spawn_blocking`、`arboard` 与 PNG 编解码。
     pub async fn poll_changed(&self) -> Result<Option<ClipboardPayload>, AppError> {
@@ -605,6 +610,10 @@ impl SystemClipboardPort {
 
 #[async_trait::async_trait]
 impl ClipboardPort for SystemClipboardPort {
+    fn change_sequence(&self) -> Option<u64> {
+        self.backend.change_sequence()
+    }
+
     async fn read(&self) -> Result<Option<ClipboardPayload>, AppError> {
         let port = self.clone();
         task::spawn_blocking(move || port.read_inner(false))

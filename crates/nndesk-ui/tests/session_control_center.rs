@@ -557,3 +557,74 @@ fn mini_mode_topbar_layout_exposes_restore_and_prevents_520px_overflow() {
     assert!(regular.show_security_trigger);
     assert!(regular.show_control_center_label);
 }
+
+/// 回归测试（Finding 3B）：切换小窗模式成功后必须立即关闭控制中心、安全卡片、显示器选择器与页签菜单，
+/// 防止进入 `520×340` 小窗后原打开的弹层遮盖绝大部分远端桌面画布。
+#[test]
+fn mini_mode_toggle_clears_control_center_and_topbar_popovers() {
+    use nndesk_ui::session::{
+        close_blocking_popovers_for_mini_mode,
+        control_center::{ControlCenterEntry, ControlCenterFlyout, ControlCenterState},
+    };
+
+    let mut control_center = ControlCenterState::default();
+    control_center.open_menu();
+    control_center.set_open_submenu(Some(ControlCenterEntry::Window));
+    control_center.open_flyout = Some(ControlCenterFlyout::MiniOpacity);
+    let mut security_popover_open = true;
+    let mut display_picker_open = true;
+    let mut tab_context_menu_for = Some(1u16);
+
+    close_blocking_popovers_for_mini_mode(
+        &mut control_center,
+        &mut security_popover_open,
+        &mut display_picker_open,
+        &mut tab_context_menu_for,
+    );
+
+    assert!(!control_center.open);
+    assert_eq!(control_center.open_submenu, None);
+    assert_eq!(control_center.open_flyout, None);
+    assert!(!security_popover_open);
+    assert!(!display_picker_open);
+    assert_eq!(tab_context_menu_for, None);
+}
+
+/// 回归测试（Finding 2B）：等待首帧过渡卡片明确提示锁屏/息屏解锁后自动出画，
+/// 且仅在 Windows + FullControl + 未发起提权请求时展示「启用高权限控制」快捷按钮。
+#[test]
+fn waiting_first_frame_card_shows_elevation_button_only_for_eligible_windows_sessions() {
+    use nndesk_domain::AccessMode;
+    use nndesk_ui::session::{
+        WAITING_FIRST_FRAME_COPY, should_show_waiting_frame_elevation_button,
+    };
+
+    assert!(WAITING_FIRST_FRAME_COPY.contains("锁屏"));
+    assert!(WAITING_FIRST_FRAME_COPY.contains("解锁后将自动出画"));
+
+    assert!(should_show_waiting_frame_elevation_button(
+        Some(DeviceOs::Windows),
+        AccessMode::FullControl,
+        false,
+    ));
+    assert!(!should_show_waiting_frame_elevation_button(
+        Some(DeviceOs::Windows),
+        AccessMode::FullControl,
+        true,
+    ));
+    assert!(!should_show_waiting_frame_elevation_button(
+        Some(DeviceOs::Windows),
+        AccessMode::ViewOnly,
+        false,
+    ));
+    assert!(!should_show_waiting_frame_elevation_button(
+        Some(DeviceOs::MacOs),
+        AccessMode::FullControl,
+        false,
+    ));
+    assert!(!should_show_waiting_frame_elevation_button(
+        None,
+        AccessMode::FullControl,
+        false,
+    ));
+}

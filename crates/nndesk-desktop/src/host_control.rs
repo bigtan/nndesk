@@ -89,6 +89,7 @@ pub(crate) struct ControlRxArgs {
     pub input_uipi_blocked: Arc<AtomicBool>,
     pub elevation_in_progress: Arc<AtomicBool>,
     pub window_cmd_tx: Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>,
+    pub service_adopt_patch_builder: Option<crate::host_service::ServiceAdoptPatchBuilder>,
 }
 
 /// 供非阻塞 Plane 0 循环与独立有界 OS/媒体后台任务共享的控制上下文。
@@ -129,6 +130,7 @@ pub(crate) struct ControlRxContext {
     pub input_uipi_blocked: Arc<AtomicBool>,
     pub elevation_in_progress: Arc<AtomicBool>,
     pub window_cmd_tx: Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>,
+    pub service_adopt_patch_builder: Option<crate::host_service::ServiceAdoptPatchBuilder>,
 }
 
 impl From<ControlRxArgs> for ControlRxContext {
@@ -176,6 +178,7 @@ impl From<ControlRxArgs> for ControlRxContext {
             input_uipi_blocked: args.input_uipi_blocked,
             elevation_in_progress: args.elevation_in_progress,
             window_cmd_tx: args.window_cmd_tx,
+            service_adopt_patch_builder: args.service_adopt_patch_builder,
         }
     }
 }

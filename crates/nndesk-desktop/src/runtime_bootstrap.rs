@@ -5,7 +5,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -38,8 +41,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
-use super::{PIN_WATCHDOG_INTERVAL, VIEWER_IDENTITY_SEED_VAULT_KEY, WindowCommand};
+use super::{
+    PIN_WATCHDOG_INTERVAL, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY, VIEWER_IDENTITY_SEED_VAULT_KEY,
+    WindowCommand,
+};
 use crate::{
+    account_sync::ACCOUNT_SESSION_VAULT_KEY,
     desktop_prefs::DesktopPrefsManager,
     host_service::{HostRuntimeDeps, HostRuntimeService},
     port_forward_runtime::PortForwardRuntime,
@@ -196,6 +203,8 @@ pub(super) struct HostServiceStartParams {
     pub(super) audio_endpoint: Arc<dyn AudioEndpointPort>,
     pub(super) terminal_port: Arc<dyn PersistentTerminalPort>,
     pub(super) prefs: Arc<DesktopPrefsManager>,
+    pub(super) vault: Arc<EncryptedSecretVault>,
+    pub(super) cached_settings: Arc<Mutex<AppSettings>>,
     pub(super) displays: Vec<DisplayInfo>,
     pub(super) allow_file_transfer: Arc<AtomicBool>,
     pub(super) window_cmd_tx: Sender<WindowCommand>,
@@ -206,6 +215,13 @@ pub(super) fn build_and_start_host_service(
     params: HostServiceStartParams,
 ) -> Arc<HostRuntimeService> {
     let clip_port: Option<Arc<dyn ClipboardPort>> = Some(params.clipboard);
+    let endpoint_for_adopt = Arc::clone(&params.endpoint);
+    let orchestrator_for_adopt = Arc::clone(&params.host_orchestrator);
+    let prefs_for_adopt = Arc::clone(&params.prefs);
+    let vault_for_adopt = Arc::clone(&params.vault);
+    let settings_for_adopt = Arc::clone(&params.cached_settings);
+    let allow_ft_for_adopt = Arc::clone(&params.allow_file_transfer);
+
     let mut host_deps = HostRuntimeDeps::production(
         params.endpoint,
         params.host_orchestrator,
@@ -236,6 +252,53 @@ pub(super) fn build_and_start_host_service(
         svc
     };
     host_service.set_window_command_sender(tx_for_service);
+    host_service.set_service_adopt_patch_builder(Arc::new(move || {
+        let endpoint = Arc::clone(&endpoint_for_adopt);
+        let orchestrator = Arc::clone(&orchestrator_for_adopt);
+        let prefs = Arc::clone(&prefs_for_adopt);
+        let vault = Arc::clone(&vault_for_adopt);
+        let cached_settings = Arc::clone(&settings_for_adopt);
+        let allow_ft = Arc::clone(&allow_ft_for_adopt);
+        Box::pin(async move {
+            let ui_prefs = prefs.ui_preferences();
+            let enable_lan_discovery = cached_settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .enable_lan_discovery;
+            let saved_unattended_secret = vault
+                .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
+                .await
+                .ok()
+                .flatten()
+                .map(zeroize::Zeroizing::new)
+                .filter(|secret| !secret.is_empty());
+            let saved_account_session_json = vault
+                .load_secret(ACCOUNT_SESSION_VAULT_KEY)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|raw| String::from_utf8(raw).ok())
+                .filter(|s| !s.trim().is_empty());
+
+            HostServiceConfigPatch {
+                device_name: Some(orchestrator.host_name()),
+                relay_policy: Some(endpoint.relay_policy()),
+                access_policy: Some(orchestrator.access_policy()),
+                enable_lan_discovery: Some(enable_lan_discovery),
+                assist_auth_mode: Some(map_ui_auth_mode_to_dto(ui_prefs.assist_auth_mode)),
+                allow_file_transfer: Some(allow_ft.load(Ordering::Relaxed)),
+                allow_same_account: Some(ui_prefs.allow_same_account_control),
+                unattended_secret_b64: Some(
+                    saved_unattended_secret
+                        .as_ref()
+                        .map(|sec| encode_host_secret_b64(sec.as_slice())),
+                ),
+                account_session_json: Some(saved_account_session_json),
+                preferred_virtual_display: Some(ui_prefs.preferred_virtual_display_driver.clone()),
+                preferred_virtual_audio: Some(ui_prefs.preferred_virtual_audio_driver.clone()),
+            }
+        })
+    }));
 
     if !params.isolated_env && !params.is_service_delegated {
         let fallback_displays = params.displays;

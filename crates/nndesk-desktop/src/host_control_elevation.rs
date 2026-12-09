@@ -147,11 +147,30 @@ impl Drop for ElevationInProgressGuard {
     }
 }
 
+/// 采集当前内嵌被控端用于 `AdoptAndSync` / `UpdateConfig` 移交给 `NNDeskHostService` 的完整配置补丁。
+///
+/// 设计原因：与 `runtime_bootstrap::connect_service_host_and_select_seed` 保持 100% 字段对齐，
+/// 必须同步携带 `unattended_secret_b64`、`account_session_json`、`allow_same_account` 与 `enable_lan_discovery`，
+/// 确保主控端在 `HostServiceTakeover` 后立即自动重连时，系统服务不会因缺失无人值守密钥或同账号会话而返回 `AuthFailed`。
+async fn build_pre_takeover_service_config_patch(ctx: &ControlRxContext) -> HostServiceConfigPatch {
+    if let Some(builder) = &ctx.service_adopt_patch_builder {
+        builder().await
+    } else {
+        HostServiceConfigPatch {
+            device_name: Some(ctx.deps.orchestrator.host_name()),
+            relay_policy: Some(ctx.deps.endpoint.relay_policy()),
+            access_policy: Some(ctx.deps.orchestrator.access_policy()),
+            allow_file_transfer: Some(ctx.deps.allow_file_transfer.load(Ordering::Relaxed)),
+            ..HostServiceConfigPatch::default()
+        }
+    }
+}
+
 /// 在向主控端发出 `HostServiceTakeover` 并退出旧 `nnDesk.exe` 之前，提前通过控制管道将当前宿主 32 字节 `host_seed`
-/// 与核心配置移交（`AdoptAndSync`）给刚启动的 `NNDeskHostService` 并等待服务以同一 `EndpointId` 重启就绪。
+/// 与全量安全/鉴权配置移交（`AdoptAndSync`）给刚启动的 `NNDeskHostService` 并等待服务以同一 `EndpointId` 重启就绪。
 ///
 /// 设计原因：避免主控端在收到 `HostServiceTakeover` 后按旧 `EndpointId` 自动重连时，新安装的系统服务尚持有随机临时种子
-/// 或仍在等待新版桌面进程二次冷启动才完成身份移交，从而大幅缩短切换黑屏窗口并消除重连超时。
+/// 或缺少 `unattended_secret_b64` / `account_session_json` / `allow_same_account` 导致 `AuthFailed` 拒连或重连超时。
 async fn adopt_host_seed_into_service_before_takeover(ctx: &ControlRxContext) {
     let host_seed = ctx.deps.endpoint.secret_key_bytes();
     let Ok(expected_ep) = endpoint_id_from_ed25519_seed(&host_seed) else {
@@ -179,19 +198,20 @@ async fn adopt_host_seed_into_service_before_takeover(ctx: &ControlRxContext) {
         );
         return;
     };
+    let config = build_pre_takeover_service_config_patch(ctx).await;
     if snap.identity_adopted && snap.endpoint_id == expected_ep {
+        let _ = send_host_control_request(
+            pipe_name,
+            &HostServiceRequest::UpdateConfig(config),
+            PRE_TAKEOVER_IPC_TIMEOUT,
+        )
+        .await;
         return;
     }
 
     let adopt_payload = HostServiceAdoptPayload {
         node_seed_b64: encode_host_secret_b64(&host_seed),
-        config: HostServiceConfigPatch {
-            device_name: Some(ctx.deps.orchestrator.host_name()),
-            relay_policy: Some(ctx.deps.endpoint.relay_policy()),
-            access_policy: Some(ctx.deps.orchestrator.access_policy()),
-            allow_file_transfer: Some(ctx.deps.allow_file_transfer.load(Ordering::Relaxed)),
-            ..HostServiceConfigPatch::default()
-        },
+        config,
     };
     match send_host_control_request(
         pipe_name,

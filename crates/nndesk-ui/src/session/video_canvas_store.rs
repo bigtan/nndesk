@@ -155,6 +155,10 @@ impl VideoFrameStore {
     /// 以所有权零拷贝方式接收一帧解码后的 BGRA8 画面：
     /// 当 `stride == width * 4` 且字节长度精确匹配时直接接管 `frame.data` 构造 `RenderImage`（零整帧 memcpy），
     /// 并返回共享 `Arc<RenderImage>` 供宿主层按需截屏复用，彻底消除 4K60/144Hz 渲染热路径每帧 33~66 MiB 堆拷贝。
+    ///
+    /// 内存归属约束：`gpui::RenderImage` 将内部 `SmallVec<[image::Frame; 1]>` 保持为私有且不提供取回 `Vec<u8>` 的公共方法，
+    /// 因此已进入渲染层的稳态帧内存由 `RenderImage` 持有并在 `window.drop_image(...)` 后直接释放；
+    /// `FrameBufferPool` 的回收主要服务于 `AtomicLatestFrameSlot` 在帧突发或窗口后台期间被覆写/冲刷的未消费帧。
     pub fn push_decoded_frame_owned(
         &mut self,
         mut frame: DecodedFrame,

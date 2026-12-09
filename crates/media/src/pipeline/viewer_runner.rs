@@ -404,6 +404,9 @@ fn run_viewer_loop(ctx: ViewerLoopContext) {
                 }
 
                 let mut trigger_rebuild_reason: Option<&'static str> = None;
+                // 优先从 `recycle_pool` 复用先前在 `AtomicLatestFrameSlot` 被覆写或 `Flush` 冲刷归还的缓冲；
+                // 注：稳态已提交至 UI 渲染的帧缓冲由 `gpui::RenderImage` 独占持有（其内部 `SmallVec<[Frame; 1]>` 为私有字段无法抽回），
+                // 该池仍有效消除帧突发与窗口最小化后台推帧期间的反复大块分配。
                 let decode_result = if let Some(pool) = &recycle_pool {
                     let mut pooled = pool.acquire_reusable_len(0);
                     decoder.decode_into(&packet, pooled.as_vec_mut())

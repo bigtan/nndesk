@@ -150,12 +150,21 @@ pub trait SleepInhibitPort: Send + Sync {
 /// 系统剪贴板读写端口（由 `nndesk-infrastructure` 通过 `arboard` 实现）。
 #[async_trait::async_trait]
 pub trait ClipboardPort: Send + Sync {
-    /// 读取本机当前剪贴板文本或 PNG 图像，无支持内容时返回 `Ok(None)`。
+    /// 查询底层操作系统剪贴板单调变更序列号（Windows `GetClipboardSequenceNumber` /
+    /// macOS `NSPasteboard.changeCount`）；返回 `None` 表示当前平台或测试后端不支持序列号快路径。
+    ///
+    /// 设计原因：由每个并发会话轮询泵各自持有 `last_polled_seq`，避免在共享单实例 `ClipboardPort` 内
+    /// 全局消费序列号导致先触发的会话饿死其余并发会话的剪贴板同步。
+    fn change_sequence(&self) -> Option<u64> {
+        None
+    }
+
+    /// 读取本机当前剪贴板文本或 PNG 图像（仅执行共享远端回环抑制，不做共享本地去重以免饿死多会话），
+    /// 无支持内容或命中远端回环时返回 `Ok(None)`。
     async fn read(&self) -> Result<Option<ClipboardPayload>, AppError>;
 
-    /// 面向高频轮询的增量读取：优先依据操作系统剪贴板序列号（Windows `GetClipboardSequenceNumber` /
-    /// macOS `NSPasteboard.changeCount`）在无变更时直接返回 `Ok(None)`，避免每 250ms 触发 `arboard` 与 PNG 编解码；
-    /// 默认实现回退 `read()` 以兼容简单测试替身。
+    /// 面向单消费者轮询的增量读取：优先依据操作系统剪贴板序列号在无变更时直接返回 `Ok(None)`；
+    /// 多会话并发共享同一实例时应结合 `change_sequence()` 与 `read()` 在各会话循环内独立维护游标。
     async fn poll_changed(&self) -> Result<Option<ClipboardPayload>, AppError> {
         self.read().await
     }

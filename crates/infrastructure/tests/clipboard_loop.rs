@@ -431,3 +431,83 @@ async fn clipboard_poll_changed_skips_backend_read_when_os_sequence_unchanged() 
     assert_eq!(backend.read_calls.load(Ordering::SeqCst), 2);
     Ok(())
 }
+
+/// 回归测试（Finding 4A）：两个并发会话共享同一个 `SystemClipboardPort` 单例时，
+/// 各自维护独立的 `last_polled_seq` + `change_sequence()` + `read()`：
+/// 1) 一次本地复制使 `change_sequence` 递增后，两个并发消费者都能完整观测到该变更，互不饿死；
+/// 2) 序列号未变时双方重复轮询均走 O(1) 快路径，触发零次底层 `read_raw`；
+/// 3) 远端 `write()` 写入的内容仍由共享 `SystemClipboardPort` 统一抑制回环，双方均返回 `None`。
+#[tokio::test]
+async fn clipboard_per_session_sequence_allows_two_consumers_without_starvation_and_skips_unchanged()
+-> TestResult {
+    async fn poll_session(
+        port: &dyn ClipboardPort,
+        last_polled_seq: &mut Option<u64>,
+    ) -> Result<Option<ClipboardPayload>, nndesk_application::AppError> {
+        let seq_before = port.change_sequence();
+        if seq_before.is_some() && seq_before == *last_polled_seq {
+            return Ok(None);
+        }
+        let result = port.read().await?;
+        *last_polled_seq = seq_before;
+        Ok(result)
+    }
+
+    let backend = Arc::new(SequencedMockClipboardBackend::new());
+    let port: Arc<dyn ClipboardPort> = Arc::new(SystemClipboardPort::with_backend(backend.clone()));
+    let mut session_a_seq = None;
+    let mut session_b_seq = None;
+
+    // 1. 本地复制一次：两个并发会话均能观测到新内容，不再因共享序列号被先到者消费而饿死。
+    backend.set_local(Some(ClipboardPayload::Text("shared-local-v1".to_owned())));
+    assert_eq!(
+        poll_session(port.as_ref(), &mut session_a_seq).await?,
+        Some(ClipboardPayload::Text("shared-local-v1".to_owned()))
+    );
+    assert_eq!(
+        poll_session(port.as_ref(), &mut session_b_seq).await?,
+        Some(ClipboardPayload::Text("shared-local-v1".to_owned()))
+    );
+    let reads_after_first_change = backend.read_calls.load(Ordering::SeqCst);
+    assert_eq!(reads_after_first_change, 2);
+
+    // 2. 序列号未变化时，双方继续高频轮询必须零次触发底层 `read_raw`。
+    for _ in 0..5 {
+        assert_eq!(poll_session(port.as_ref(), &mut session_a_seq).await?, None);
+        assert_eq!(poll_session(port.as_ref(), &mut session_b_seq).await?, None);
+    }
+    assert_eq!(
+        backend.read_calls.load(Ordering::SeqCst),
+        reads_after_first_change
+    );
+
+    // 3. 远端写入后，双方均受共享防回环保护返回 `None`，且序列号未再变时同样零次底层读取。
+    port.write(&ClipboardPayload::Text("remote-echo-v1".to_owned()))
+        .await?;
+    assert_eq!(poll_session(port.as_ref(), &mut session_a_seq).await?, None);
+    assert_eq!(poll_session(port.as_ref(), &mut session_b_seq).await?, None);
+    let reads_after_remote_echo = backend.read_calls.load(Ordering::SeqCst);
+    assert_eq!(reads_after_remote_echo, reads_after_first_change + 2);
+    assert_eq!(poll_session(port.as_ref(), &mut session_a_seq).await?, None);
+    assert_eq!(poll_session(port.as_ref(), &mut session_b_seq).await?, None);
+    assert_eq!(
+        backend.read_calls.load(Ordering::SeqCst),
+        reads_after_remote_echo
+    );
+
+    // 4. 本地再次复制新内容后，两个会话再次同时观测到新值。
+    backend.set_local(Some(ClipboardPayload::Text("shared-local-v2".to_owned())));
+    assert_eq!(
+        poll_session(port.as_ref(), &mut session_b_seq).await?,
+        Some(ClipboardPayload::Text("shared-local-v2".to_owned()))
+    );
+    assert_eq!(
+        poll_session(port.as_ref(), &mut session_a_seq).await?,
+        Some(ClipboardPayload::Text("shared-local-v2".to_owned()))
+    );
+    assert_eq!(
+        backend.read_calls.load(Ordering::SeqCst),
+        reads_after_remote_echo + 2
+    );
+    Ok(())
+}

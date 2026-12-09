@@ -157,6 +157,7 @@ pub struct SessionPumpHooks {
     pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
     pub elevation_in_progress: Arc<AtomicBool>,
     pub window_cmd_tx: Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>,
+    pub service_adopt_patch_builder: Option<crate::host_service::ServiceAdoptPatchBuilder>,
 }
 
 /// 为通过鉴权的单个入站会话拉起受管任务（自动识别免视频流轻量 Plane 0+3 会话与全量多屏桌面会话）。
@@ -172,6 +173,7 @@ pub async fn spawn_session_pumps(
         preferred_virtual_mic,
         elevation_in_progress,
         window_cmd_tx,
+        service_adopt_patch_builder,
     } = hooks;
     let session_cancel = parent_cancel.child_token();
     let video_free = record.peer_capabilities.supported_codecs.is_empty();
@@ -389,6 +391,7 @@ pub async fn spawn_session_pumps(
         input_uipi_blocked: Arc::clone(&input_uipi_blocked),
         elevation_in_progress,
         window_cmd_tx,
+        service_adopt_patch_builder,
         peer_capabilities: record.peer_capabilities,
         session_id: record.session_id,
         granted_mode: record.granted_mode,

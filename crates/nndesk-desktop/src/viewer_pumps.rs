@@ -369,6 +369,7 @@ pub(crate) async fn start_viewer_pipelines(
         let sess_clip = Arc::clone(session);
         tasks.push(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(250));
+            let mut last_polled_seq: Option<u64> = None;
             let mut last_sent_digest: Option<blake3::Hash> = None;
             loop {
                 tokio::select! {
@@ -377,20 +378,29 @@ pub(crate) async fn start_viewer_pipelines(
                         if !sess_clip.clipboard_sync.load(Ordering::Relaxed) {
                             continue;
                         }
-                        // 使用 `poll_changed()` 复用操作系统剪贴板序列号快路径与内部防回环去重，
-                        // 并仅以原始载荷字节哈希做轻量二次去重，彻底消除每 250ms 重复 PNG 解码开销。
-                        match clipboard.poll_changed().await {
+                        // 按会话独立维护 `last_polled_seq` 与 `last_sent_digest`：
+                        // 序列号未变时零开销跳过读取，同时避免共享单实例 `ClipboardPort` 提前消费序列号饿死其他并发会话；
+                        // 远端回环抑制仍由共享 `SystemClipboardPort::read()` 统一把关。
+                        let seq_before = clipboard.change_sequence();
+                        if seq_before.is_some() && seq_before == last_polled_seq {
+                            continue;
+                        }
+                        match clipboard.read().await {
                             Ok(Some(payload)) => {
                                 let digest = fast_clipboard_payload_hash(&payload);
                                 if Some(digest) == last_sent_digest {
+                                    last_polled_seq = seq_before;
                                     continue;
                                 }
                                 if t_clip.send_control(&ControlMessage::ClipboardUpdate(payload)).await.is_err() {
                                     break;
                                 }
                                 last_sent_digest = Some(digest);
+                                last_polled_seq = seq_before;
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                last_polled_seq = seq_before;
+                            }
                             Err(_) => {}
                         }
                     }

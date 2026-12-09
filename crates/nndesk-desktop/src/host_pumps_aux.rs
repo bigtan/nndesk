@@ -148,7 +148,7 @@ fn sync_uipi_blocked_edge(
     }
 }
 
-/// 生成 250ms 被控端剪贴板变化轮询发送泵。
+/// 生成 250ms 被控端剪贴板变化轮询发送泵（按会话独立维护 OS 序列号与摘要游标，避免多会话并发互相饿死）。
 pub(crate) fn spawn_clipboard_tx_task(
     clipboard: Arc<dyn ClipboardPort>,
     peer_clip: Arc<IrohPeerTransport>,
@@ -157,6 +157,7 @@ pub(crate) fn spawn_clipboard_tx_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(250));
+        let mut last_polled_seq: Option<u64> = None;
         let mut last_sent_digest: Option<blake3::Hash> = None;
         loop {
             tokio::select! {
@@ -165,7 +166,11 @@ pub(crate) fn spawn_clipboard_tx_task(
                     if !clip_enabled.load(Ordering::Relaxed) {
                         continue;
                     }
-                    match clipboard.poll_changed().await {
+                    let seq_before = clipboard.change_sequence();
+                    if seq_before.is_some() && seq_before == last_polled_seq {
+                        continue;
+                    }
+                    match clipboard.read().await {
                         Ok(Some(payload)) => {
                             let mut hasher = blake3::Hasher::new();
                             match &payload {
@@ -182,6 +187,7 @@ pub(crate) fn spawn_clipboard_tx_task(
                             }
                             let digest = Some(hasher.finalize());
                             if digest == last_sent_digest {
+                                last_polled_seq = seq_before;
                                 continue;
                             }
                             if peer_clip
@@ -192,8 +198,11 @@ pub(crate) fn spawn_clipboard_tx_task(
                                 break;
                             }
                             last_sent_digest = digest;
+                            last_polled_seq = seq_before;
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            last_polled_seq = seq_before;
+                        }
                         Err(_) => {
                             debug!("读取被控端剪贴板失败，等待下一轮重试");
                         }

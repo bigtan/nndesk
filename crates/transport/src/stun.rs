@@ -37,6 +37,7 @@ pub const DEFAULT_DOMESTIC_STUN_SERVERS: [&str; 3] = [
     "stun.miwifi.com:3478",
 ];
 
+const DEFAULT_STUN_DNS_BUDGET: Duration = Duration::from_millis(350);
 const DEFAULT_STUN_PROBE_BUDGET: Duration = Duration::from_millis(700);
 
 /// 国内 STUN 并发探测确认的真实公网映射结果。
@@ -153,21 +154,39 @@ pub async fn probe_domestic_stun_mapping() -> Option<StunNatProbeResult> {
         return None;
     }
 
-    // 并发解析国内 STUN 域名，总解析预算控制在 350ms 内避免拖慢启动。
-    let mut resolved_targets: Vec<(SocketAddr, [u8; 12])> = Vec::new();
+    // 并发解析国内 STUN 域名，总解析预算严格控制在单次 350ms 窗口内，
+    // 任一节点解析成功即立刻发出探测包，离线/私有内网环境下绝不串行阻塞 3×250ms。
+    let mut dns_tasks = tokio::task::JoinSet::new();
     for host in DEFAULT_DOMESTIC_STUN_SERVERS {
-        if let Ok(Ok(addrs)) =
-            tokio::time::timeout(Duration::from_millis(250), lookup_host(host)).await
-            && let Some(v4) = addrs.into_iter().find(SocketAddr::is_ipv4)
-        {
-            let mut tx_id = [0u8; 12];
-            tx_id.copy_from_slice(&Uuid::new_v4().as_bytes()[..12]);
-            let req = build_stun_binding_request(tx_id);
-            if socket.send_to(&req, v4).await.is_ok() {
-                resolved_targets.push((v4, tx_id));
+        dns_tasks.spawn(async move {
+            lookup_host(host)
+                .await
+                .ok()
+                .and_then(|addrs| addrs.into_iter().find(SocketAddr::is_ipv4))
+        });
+    }
+    let dns_deadline = tokio::time::Instant::now() + DEFAULT_STUN_DNS_BUDGET;
+    let mut resolved_targets: Vec<(SocketAddr, [u8; 12])> =
+        Vec::with_capacity(DEFAULT_DOMESTIC_STUN_SERVERS.len());
+    while !dns_tasks.is_empty() {
+        let remaining = dns_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, dns_tasks.join_next()).await {
+            Ok(Some(Ok(Some(v4)))) => {
+                let mut tx_id = [0u8; 12];
+                tx_id.copy_from_slice(&Uuid::new_v4().as_bytes()[..12]);
+                let req = build_stun_binding_request(tx_id);
+                if socket.send_to(&req, v4).await.is_ok() {
+                    resolved_targets.push((v4, tx_id));
+                }
             }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
         }
     }
+    dns_tasks.abort_all();
     if resolved_targets.is_empty() {
         return None;
     }

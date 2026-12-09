@@ -10,10 +10,23 @@ use gpui_kit::{Context, Window};
 use nndesk_domain::{ChromaSubsampling, ColorDepth, StreamProfile, VideoCodecKind};
 
 use crate::session::{
-    RemoteSessionView,
+    RemoteSessionView, TopbarPopover,
     capabilities::{BannerTone, SYSTEM_CONTROL_ACK_TIMEOUT, SessionFeature},
+    control_center::ControlCenterState,
     control_center_quality::BitrateChoice,
 };
+
+/// 切换紧凑小窗模式成功后统一关闭会遮挡 `520×340` 画布的弹层状态（控制中心与全部顶栏互斥弹层）。
+///
+/// 设计原因：进入 `520×340` 小窗模式若保留打开中的控制中心或顶栏弹层，浮层会覆盖近 90% 画面；
+/// 抽离为无 GPUI `Context` 依赖的纯状态辅助函数，既由 `toggle_mini_window_mode` 调用，又便于外置回归测试确定性验证。
+pub fn close_blocking_popovers_for_mini_mode(
+    control_center: &mut ControlCenterState,
+    active_topbar_popover: &mut Option<TopbarPopover>,
+) {
+    control_center.close_menu();
+    *active_topbar_popover = None;
+}
 
 impl RemoteSessionView {
     /// 启动一次 8 秒后触发的挂起 Ack 超时巡检，确保静态画面无帧刷新时超时告警仍可按期弹出。
@@ -410,7 +423,7 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换小窗悬浮模式（`Ctrl+Alt+U` / `⌃⌥U`）。
+    /// 切换小窗悬浮模式（`Ctrl+Alt+U` / `⌃⌥U`），成功后立即收起控制中心及顶栏阻挡弹层以露出完整远端画面。
     pub(crate) fn toggle_mini_window_mode(&mut self, cx: &mut Context<Self>) {
         let next = !self.mini_window_mode;
         match self.bridge.set_mini_window_mode(next) {
@@ -423,6 +436,11 @@ impl RemoteSessionView {
                     let restore_top = self.pre_mini_always_on_top.take().unwrap_or(false);
                     self.always_on_top = restore_top && self.bridge.set_always_on_top(true).is_ok();
                 }
+                close_blocking_popovers_for_mini_mode(
+                    &mut self.control_center,
+                    &mut self.active_topbar_popover,
+                );
+                self.close_control_center(cx);
                 self.show_banner_note(
                     if next {
                         "已切换至小窗模式"

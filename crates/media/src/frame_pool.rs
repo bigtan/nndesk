@@ -21,7 +21,13 @@ const DEFAULT_MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 /// 彻底避免 4K 画面在宿主采集与主控解码路径因 16/32 MiB 过小上限被每帧丢弃并反复堆分配。
 pub const DEFAULT_FRAME_POOL_MAX_BYTES: usize = 40 * 1024 * 1024;
 
-/// 复用帧缓冲池，通过有界无锁队列循环回收 `Vec<u8>`，稳态推流阶段实现零每帧堆分配。
+/// 复用帧缓冲池，通过有界无锁队列循环回收 `Vec<u8>`。
+///
+/// 适用范围说明：
+/// - 被控端采屏路径（`HostMediaRunner`）与编码侧在稳态推流阶段可持续零分配复用池内 `Vec<u8>`；
+/// - 主控端解码路径（`ViewerMediaRunner`）因 `gpui::RenderImage` 内部私有持有 `SmallVec<[image::Frame; 1]>`
+///   且未公开回吐底层 `Vec<u8>` 的 API，已进入渲染层的稳态画面缓冲归 `RenderImage` 持有并随 `drop_image` 释放，
+///   缓冲池重点负责回收突发推帧/窗口后台化期间在 `AtomicLatestFrameSlot` 被覆写或 `Flush` 冲刷淘汰的中间帧缓冲。
 #[derive(Clone, Debug)]
 pub struct FrameBufferPool {
     inner: Arc<FrameBufferPoolInner>,

@@ -33,7 +33,7 @@ use nndesk_application::{
     },
 };
 use nndesk_domain::{EndpointIdentity, SessionId};
-use nndesk_infrastructure::create_host_power_control;
+use nndesk_infrastructure::{HostServiceConfigPatch, create_host_power_control};
 use nndesk_media::{
     CaptureFactory, FrameBufferPool, InputInjectorFactory, has_audio_playback_endpoint,
     has_paired_virtual_mic_endpoint,
@@ -60,6 +60,9 @@ pub type InjectorBuilder =
 /// 入站连接进入 `HostSessionOrchestrator` 鉴权握手前的可选异步预检钩子（如按需刷新同账号免密白名单）。
 pub type PreHandshakeHook =
     Arc<dyn Fn(EndpointIdentity) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+/// 远程一键提权移交 `NNDeskHostService` 前采集最新全量宿主配置（含无人值守密钥、账号会话、同账号控制与局域网发现）的异步构造器。
+pub type ServiceAdoptPatchBuilder =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = HostServiceConfigPatch> + Send>> + Send + Sync>;
 
 /// 被控端宿主运行服务依赖装配参数。
 #[derive(Clone)]
@@ -135,6 +138,7 @@ pub struct HostRuntimeService {
     pub(super) elevation_in_progress: Arc<AtomicBool>,
     pub(super) window_cmd_tx:
         StdMutex<Option<crossbeam_channel::Sender<crate::runtime::WindowCommand>>>,
+    pub(super) service_adopt_patch_builder: StdMutex<Option<ServiceAdoptPatchBuilder>>,
 }
 
 impl HostRuntimeService {
@@ -160,6 +164,7 @@ impl HostRuntimeService {
             preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
             elevation_in_progress: Arc::new(AtomicBool::new(false)),
             window_cmd_tx: StdMutex::new(None),
+            service_adopt_patch_builder: StdMutex::new(None),
         });
 
         let svc_for_loop = Arc::clone(&service);
@@ -185,6 +190,7 @@ impl HostRuntimeService {
             preferred_virtual_mic: Arc::new(StdRwLock::new(None)),
             elevation_in_progress: Arc::new(AtomicBool::new(false)),
             window_cmd_tx: StdMutex::new(None),
+            service_adopt_patch_builder: StdMutex::new(None),
         })
     }
 
@@ -194,6 +200,14 @@ impl HostRuntimeService {
         tx: crossbeam_channel::Sender<crate::runtime::WindowCommand>,
     ) {
         *self.window_cmd_tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    }
+
+    /// 绑定远程提权切换托管前的完整 `HostServiceConfigPatch` 异步采集器（同步无人值守密钥、账号会话、同账号控制与局域网发现）。
+    pub fn set_service_adopt_patch_builder(&self, builder: ServiceAdoptPatchBuilder) {
+        *self
+            .service_adopt_patch_builder
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(builder);
     }
 
     /// 设置本机用户在「设置 → 驱动」选定的默认首选虚拟麦克风标识（热更新免重启，全部在途与新会话即时可见）。
@@ -280,6 +294,11 @@ impl HostRuntimeService {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        let service_adopt_patch_builder = self
+            .service_adopt_patch_builder
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
 
         let is_video_session = !record.peer_capabilities.supported_codecs.is_empty();
         // 对桌面视频会话，在建立 DXGI 采集前提前启用防休眠并主动发送亮屏唤醒脉冲，
@@ -306,6 +325,7 @@ impl HostRuntimeService {
                 preferred_virtual_mic: Arc::clone(&self.preferred_virtual_mic),
                 elevation_in_progress: Arc::clone(&self.elevation_in_progress),
                 window_cmd_tx,
+                service_adopt_patch_builder,
             },
         )
         .await

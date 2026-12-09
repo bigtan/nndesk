@@ -349,6 +349,7 @@ impl DesktopRuntime {
             .rotate_temporary_pin_with_policy(generate_pin_entropy()?, Utc::now())?;
 
         let allow_file_transfer = Arc::new(AtomicBool::new(ui_prefs.allow_assist_file_transfer));
+        let cached_settings = Arc::new(Mutex::new(settings.clone()));
         let host_service = build_and_start_host_service(HostServiceStartParams {
             runtime_handle: runtime_handle.clone(),
             loopback_only,
@@ -364,12 +365,13 @@ impl DesktopRuntime {
             audio_endpoint: Arc::clone(&audio_endpoint),
             terminal_port: Arc::clone(&terminal_port),
             prefs: Arc::clone(&prefs),
+            vault: Arc::clone(&vault),
+            cached_settings: Arc::clone(&cached_settings),
             displays: displays.clone(),
             allow_file_transfer: Arc::clone(&allow_file_transfer),
             window_cmd_tx: window_cmd_tx.clone(),
         });
 
-        let cached_settings = Arc::new(Mutex::new(settings.clone()));
         let account_sync = AccountSyncManager::new(AccountSyncInit {
             runtime_handle: runtime_handle.clone(),
             vault: Arc::clone(&vault),

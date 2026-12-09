@@ -181,7 +181,7 @@ pub(super) fn try_intercept_blocking_display_msg(
     }
 }
 
-/// 生成 250ms 周期的被控端本地剪贴板增量轮询发送泵。
+/// 生成 250ms 周期的被控端本地剪贴板增量轮询发送泵（按会话独立维护 OS 序列号与摘要游标，避免并发多会话互相饿死）。
 pub(crate) fn spawn_clipboard_tx_task(
     peer: Arc<IrohPeerTransport>,
     clipboard: Arc<SystemClipboardPort>,
@@ -192,6 +192,8 @@ pub(crate) fn spawn_clipboard_tx_task(
         let mut interval = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
+        let mut last_polled_seq: Option<u64> = None;
+        let mut last_sent_digest: Option<blake3::Hash> = None;
 
         loop {
             tokio::select! {
@@ -200,10 +202,38 @@ pub(crate) fn spawn_clipboard_tx_task(
                     if !clipboard_sync_enabled.load(Ordering::SeqCst) {
                         continue;
                     }
-                    if let Ok(Some(payload)) = clipboard.poll_changed().await
-                        && peer.send_control(&ControlMessage::ClipboardUpdate(payload)).await.is_err()
-                    {
-                        break;
+                    let seq_before = clipboard.change_sequence();
+                    if seq_before.is_some() && seq_before == last_polled_seq {
+                        continue;
+                    }
+                    match clipboard.read().await {
+                        Ok(Some(payload)) => {
+                            let mut hasher = blake3::Hasher::new();
+                            match &payload {
+                                ClipboardPayload::Text(text) => {
+                                    hasher.update(b"T:");
+                                    hasher.update(text.as_bytes());
+                                }
+                                ClipboardPayload::ImagePng(png) => {
+                                    hasher.update(b"I:");
+                                    hasher.update(png);
+                                }
+                            }
+                            let digest = Some(hasher.finalize());
+                            if digest == last_sent_digest {
+                                last_polled_seq = seq_before;
+                                continue;
+                            }
+                            if peer.send_control(&ControlMessage::ClipboardUpdate(payload)).await.is_err() {
+                                break;
+                            }
+                            last_sent_digest = digest;
+                            last_polled_seq = seq_before;
+                        }
+                        Ok(None) => {
+                            last_polled_seq = seq_before;
+                        }
+                        Err(_) => {}
                     }
                 }
             }
