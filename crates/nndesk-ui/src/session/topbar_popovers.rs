@@ -1,12 +1,12 @@
-//! 远程桌面会话顶栏的轻量快捷弹层与麦克风按钮：虚拟屏扩展选择器、「安全状态」快捷防护卡片与顶栏麦克风透传按钮。
+//! 远程桌面会话顶栏的轻量快捷弹层与麦克风按钮：虚拟屏扩展选择器与顶栏麦克风透传按钮。
 //!
-//! 全部开关项采用整行热区可点击的 `popup_switch_row`，置灰项点击均弹出明确中文原因与引导 Toast，
-//! 彻底消灭热区死角与点击无反馈问题。
+//! 安全状态盾牌与快捷防护卡片已拆离至 `session/security_popover.rs`，
+//! 信号格与网络详情浮层拆离至 `session/network_popover.rs`，保持单文件 `<350` 行高内聚。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton, SharedString,
+    AnyElement, Context, MouseButton, SharedString,
     assets::IconName,
     component::{Icon, tooltip::Tooltip},
     div,
@@ -14,7 +14,6 @@ use gpui_kit::{
     px,
 };
 use nndesk_application::ports::media::VirtualDisplaySpec;
-use nndesk_domain::PrivacyScreenMode;
 
 use crate::{
     session::{
@@ -25,8 +24,8 @@ use crate::{
     theme::{
         ThemeTokens,
         ui_popup::{
-            PopupSwitchRowSpec, popup_divider, popup_surface, popup_switch_row,
-            submenu_group_title, submenu_option_row, submenu_option_row_disabled_with_badge,
+            popup_divider, popup_surface, submenu_group_title, submenu_option_row,
+            submenu_option_row_disabled_with_badge,
         },
     },
 };
@@ -212,7 +211,7 @@ pub fn render_display_picker_popover(
                 submenu_option_row(stable_id, theme, label, display_id == active_id, false)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.display_picker_open = false;
+                        view.close_topbar_popovers();
                         view.select_display(display_id, cx);
                         view.restore_canvas_capture_state(window, cx);
                     })),
@@ -231,7 +230,7 @@ pub fn render_display_picker_popover(
                 submenu_option_row("topbar-add-vd-local", theme, local_label, false, false)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|view, _, window, cx| {
-                        view.display_picker_open = false;
+                        view.close_topbar_popovers();
                         view.create_next_virtual_display(window, cx);
                     })),
             )
@@ -245,7 +244,7 @@ pub fn render_display_picker_popover(
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, window, cx| {
-                    view.display_picker_open = false;
+                    view.close_topbar_popovers();
                     view.request_virtual_display(
                         VirtualDisplaySpec::super_screen(3840, 2160, 120),
                         Some(ResolutionPreset::P2160),
@@ -264,7 +263,7 @@ pub fn render_display_picker_popover(
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, window, cx| {
-                    view.display_picker_open = false;
+                    view.close_topbar_popovers();
                     view.restore_physical_displays(window, cx);
                 })),
             );
@@ -305,7 +304,7 @@ pub fn render_display_picker_popover(
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.display_picker_open = false;
+                    view.close_topbar_popovers();
                     if has_virtual {
                         view.restore_physical_displays(window, cx);
                     } else {
@@ -322,176 +321,5 @@ pub fn render_display_picker_popover(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(panel)
-        .into_any_element()
-}
-
-/// 渲染点击顶栏盾牌图标弹出的「安全状态」快捷卡片：全部开关行整行可点，禁用时点击弹出明确中文原因。
-pub fn render_security_popover(
-    view: &RemoteSessionView,
-    theme: ThemeTokens,
-    cx: &mut Context<RemoteSessionView>,
-) -> AnyElement {
-    let privacy_enabled = view.control_ack.privacy_screen_enabled;
-    let privacy_mode = view.control_ack.privacy_mode;
-    let privacy_pending = view.control_ack.pending_privacy_screen.is_some();
-    let host_muted = view.control_ack.host_muted;
-    let mute_pending = view.control_ack.pending_host_mute.is_some();
-    let privacy_cap = view.feature_capability(SessionFeature::PrivacyScreen);
-    let mute_cap = view.feature_capability(SessionFeature::HostMute);
-    let protected = privacy_enabled || view.lock_on_disconnect;
-    let status_color = if protected {
-        theme.success
-    } else {
-        theme.warning
-    };
-    let status_label = if protected { "已防护" } else { "需关注" };
-
-    let privacy_reason = privacy_cap
-        .disabled_reason
-        .clone()
-        .unwrap_or_else(|| "远端暂不支持防窥黑屏".to_owned());
-    let privacy_subtitle = if !privacy_cap.enabled {
-        privacy_reason.clone()
-    } else if privacy_pending {
-        "正在等待被控端确认…".to_owned()
-    } else {
-        match privacy_mode {
-            PrivacyScreenMode::BlackoutCurtain => "已开启隐私屏保".to_owned(),
-            PrivacyScreenMode::MonitorPowerOff => "已关闭物理显示屏".to_owned(),
-            PrivacyScreenMode::Off => "未防护，旁人可见".to_owned(),
-        }
-    };
-
-    let mute_reason = mute_cap
-        .disabled_reason
-        .clone()
-        .unwrap_or_else(|| "远端暂不支持远程静音".to_owned());
-    let mute_subtitle = if !mute_cap.enabled {
-        mute_reason.clone()
-    } else if mute_pending {
-        "正在等待被控端确认…".to_owned()
-    } else if host_muted {
-        "已静音（控制端仍能听声音）".to_owned()
-    } else {
-        "已外放".to_owned()
-    };
-
-    let privacy_disabled = !privacy_cap.enabled || privacy_pending;
-    let mute_disabled = !mute_cap.enabled || mute_pending;
-    let priv_toast = if privacy_pending {
-        "正在等待被控端确认防窥切换…".to_owned()
-    } else {
-        privacy_reason
-    };
-    let mute_toast = if mute_pending {
-        "正在等待被控端确认静音切换…".to_owned()
-    } else {
-        mute_reason
-    };
-
-    div()
-        .id("session-security-popover")
-        .occlude()
-        .pt(px(6.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-        .child(
-            popup_surface(theme, px(296.0))
-                .p(px(12.0))
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px(px(6.0))
-                        .pb(px(8.0))
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    Icon::new(IconName::Shield)
-                                        .size(px(14.0))
-                                        .text_color(status_color),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme.text_sm)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
-                                        .child("安全状态"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(status_color)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(status_color)
-                                .child(status_label),
-                        ),
-                )
-                .child(popup_switch_row(
-                    PopupSwitchRowSpec {
-                        id: "sec-pop-privacy",
-                        label: SharedString::from("防窥模式"),
-                        subtitle: Some(SharedString::from(privacy_subtitle)),
-                        checked: privacy_enabled,
-                        disabled: privacy_disabled,
-                        border_bottom: true,
-                    },
-                    theme,
-                    cx.listener(|view, _, _, cx| {
-                        view.toggle_privacy_screen(cx);
-                    }),
-                    Some(Box::new(cx.listener(move |view, _, _, cx| {
-                        view.show_banner_with_tone(BannerTone::Info, priv_toast.clone(), cx);
-                    }))),
-                ))
-                .child(popup_switch_row(
-                    PopupSwitchRowSpec {
-                        id: "sec-pop-mute",
-                        label: SharedString::from("被控静音"),
-                        subtitle: Some(SharedString::from(mute_subtitle)),
-                        checked: host_muted,
-                        disabled: mute_disabled,
-                        border_bottom: true,
-                    },
-                    theme,
-                    cx.listener(|view, _, _, cx| {
-                        view.toggle_host_muted(cx);
-                    }),
-                    Some(Box::new(cx.listener(move |view, _, _, cx| {
-                        view.show_banner_with_tone(BannerTone::Info, mute_toast.clone(), cx);
-                    }))),
-                ))
-                .child(popup_switch_row(
-                    PopupSwitchRowSpec {
-                        id: "sec-pop-autolock",
-                        label: SharedString::from("自动锁屏"),
-                        subtitle: Some(SharedString::from(if view.lock_on_disconnect {
-                            "远程结束后被控端自动锁屏"
-                        } else {
-                            "未开启"
-                        })),
-                        checked: view.lock_on_disconnect,
-                        disabled: false,
-                        border_bottom: false,
-                    },
-                    theme,
-                    cx.listener(|view, checked: &bool, _, cx| {
-                        view.set_lock_on_disconnect(*checked, cx);
-                    }),
-                    None,
-                )),
-        )
         .into_any_element()
 }

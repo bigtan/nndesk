@@ -9,7 +9,10 @@
 use gpui_kit::{AnyElement, div, prelude::*, px};
 use nndesk_domain::{ChromaSubsampling, TelemetrySnapshot, TransportPathKind, VideoCodecKind};
 
-use crate::theme::ThemeTokens;
+use crate::{
+    session::network_popover::{format_bandwidth_label, format_resolution_label},
+    theme::ThemeTokens,
+};
 
 /// 单帧编码+解码处理总耗时（`ms frm.`）告警等级，用于驱动 HUD 文字语义色。
 ///
@@ -50,25 +53,12 @@ pub fn compute_frame_delay_ms(telemetry: &TelemetrySnapshot) -> f32 {
     0.0
 }
 
-/// 格式化 HUD 底行的真实分辨率与编解码摘要（如 `3840×2160 (4K) · HEVC HW`、`2560×1440 · HEVC HW 4:4:4`）。
+/// 格式化 HUD 底行的真实分辨率与编解码摘要（如 `3840×2160 (4K) · HEVC HW`、`2560×1440 (2K) · HEVC HW 4:4:4`）。
 pub fn format_hud_resolution_summary(
     effective_res: (u32, u32),
     telemetry: &TelemetrySnapshot,
 ) -> String {
-    let (w, h) = if telemetry.width > 0 && telemetry.height > 0 {
-        (telemetry.width, telemetry.height)
-    } else {
-        effective_res
-    };
-    let res_label = if w == 0 || h == 0 {
-        "--".to_owned()
-    } else if w >= 3840 && h >= 2160 {
-        format!("{w}×{h} (4K)")
-    } else if w == 2560 && h == 1440 {
-        format!("{w}×{h} (2K)")
-    } else {
-        format!("{w}×{h}")
-    };
+    let res_label = format_resolution_label(effective_res, telemetry);
 
     let codec = match telemetry.codec {
         Some(VideoCodecKind::Hevc) => "HEVC",
@@ -119,8 +109,7 @@ pub fn render(
     };
 
     let fps_text = format!("{:.0} fps", telemetry.fps.max(0.0));
-    let bitrate_mbps = f64::from(telemetry.bitrate_kbps) / 1000.0;
-    let bitrate_text = format!("{bitrate_mbps:.1} Mbps");
+    let bitrate_text = format_bandwidth_label(telemetry.bitrate_kbps);
     let rtt_text = format!("{} ms", telemetry.rtt_ms);
 
     let frame_ms = compute_frame_delay_ms(telemetry);

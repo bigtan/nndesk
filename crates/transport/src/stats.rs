@@ -31,7 +31,7 @@ const MIN_SLIDING_LOSS_PACKETS: u64 = 20;
 const FAST_BURST_MIN_SENT: u64 = 20;
 const FAST_BURST_MIN_LOST: u64 = 3;
 
-/// 活跃连接路径实时快照（保留原始微秒级 `Duration` 与浮点毫秒 RTT）。
+/// 活跃连接路径实时快照（保留原始微秒级 `Duration`、浮点毫秒 RTT 与对端可读地址）。
 #[derive(Clone, Debug)]
 pub struct ConnectionPathSnapshot {
     pub path_id: Option<PathId>,
@@ -42,6 +42,8 @@ pub struct ConnectionPathSnapshot {
     pub rtt_ms_f32: f32,
     /// 非零向上取整的整数毫秒 RTT（亚毫秒 `<1ms` 真实链路记为 `1`，未采样 `ZERO` 记为 `0`）。
     pub rtt_ms: u32,
+    /// 当前活跃路径的对端纯 IP（已去 IPv4-mapped IPv6 前缀）或中继主机名。
+    pub remote_addr: Option<String>,
     pub path_stats: Option<PathStats>,
 }
 
@@ -120,7 +122,83 @@ fn is_lan_ipv6(addr: Ipv6Addr) -> bool {
     addr.is_loopback() || (segments[0] & 0xfe00) == 0xfc00 || (segments[0] & 0xffc0) == 0xfe80
 }
 
-/// 从 Iroh `Connection` 采样当前选中的活跃网络路径标识、类型与微秒级 RTT。
+/// 将 `IpAddr` 归一化为面向界面展示的清晰 IP 文本：自动解包双栈套接字产生的 `::ffff:x.x.x.x` 为标准 IPv4。
+pub fn format_display_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => v6.to_string(),
+        },
+    }
+}
+
+/// 按当前活跃传输路径类型（`DirectLan` / `DirectWan` / `Relay`）从本机观测地址候选列表中选出最匹配的控制端 IP：
+/// - `DirectLan`：优先非环回局域网 IPv4，其次局域网 IPv6，再次环回地址；
+/// - `DirectWan` / `Relay`：优先 STUN/QAD 探测到的公网 IPv4，其次公网 IPv6，最后回退非环回局域网 IPv4；
+/// - `Connecting` 或候选为空：返回 `None`，绝不伪造地址。
+pub fn select_local_display_ip(
+    path_kind: TransportPathKind,
+    direct_addrs: &[String],
+) -> Option<String> {
+    if path_kind == TransportPathKind::Connecting {
+        return None;
+    }
+
+    let mut lan_v4: Option<IpAddr> = None;
+    let mut lan_v6: Option<IpAddr> = None;
+    let mut wan_v4: Option<IpAddr> = None;
+    let mut wan_v6: Option<IpAddr> = None;
+    let mut loopback: Option<IpAddr> = None;
+
+    for raw in direct_addrs {
+        let trimmed = raw.trim();
+        let ip = trimmed
+            .parse::<std::net::SocketAddr>()
+            .map(|sock| sock.ip())
+            .or_else(|_| trimmed.parse::<IpAddr>());
+        let Ok(raw_ip) = ip else {
+            continue;
+        };
+        let normalized = match raw_ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+        };
+        if normalized.is_unspecified() {
+            continue;
+        }
+        if normalized.is_loopback() {
+            loopback.get_or_insert(normalized);
+            continue;
+        }
+        match (classify_ip_path_kind(normalized), normalized) {
+            (TransportPathKind::DirectLan, IpAddr::V4(_)) => {
+                lan_v4.get_or_insert(normalized);
+            }
+            (TransportPathKind::DirectLan, IpAddr::V6(_)) => {
+                lan_v6.get_or_insert(normalized);
+            }
+            (TransportPathKind::DirectWan, IpAddr::V4(_)) => {
+                wan_v4.get_or_insert(normalized);
+            }
+            (TransportPathKind::DirectWan, IpAddr::V6(_)) => {
+                wan_v6.get_or_insert(normalized);
+            }
+            _ => {}
+        }
+    }
+
+    let chosen = match path_kind {
+        TransportPathKind::DirectLan => lan_v4.or(lan_v6).or(loopback).or(wan_v4).or(wan_v6),
+        TransportPathKind::DirectWan | TransportPathKind::Relay => {
+            wan_v4.or(wan_v6).or(lan_v4).or(lan_v6).or(loopback)
+        }
+        TransportPathKind::Connecting => None,
+    };
+    chosen.map(format_display_ip)
+}
+
+/// 从 Iroh `Connection` 采样当前选中的活跃网络路径标识、类型、对端可读地址与微秒级 RTT。
 pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
     let paths = conn.paths();
     let selected = paths
@@ -135,15 +213,22 @@ pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
             rtt: Duration::ZERO,
             rtt_ms_f32: 0.0,
             rtt_ms: 0,
+            remote_addr: None,
             path_stats: None,
         };
     };
 
     let path_id = Some(path.id());
-    let path_kind = match path.remote_addr() {
-        TransportAddr::Ip(socket_addr) => classify_ip_path_kind(socket_addr.ip()),
-        TransportAddr::Relay(_) => TransportPathKind::Relay,
-        _ => TransportPathKind::Connecting,
+    let (path_kind, remote_addr) = match path.remote_addr() {
+        TransportAddr::Ip(socket_addr) => (
+            classify_ip_path_kind(socket_addr.ip()),
+            Some(format_display_ip(socket_addr.ip())),
+        ),
+        TransportAddr::Relay(relay_url) => (
+            TransportPathKind::Relay,
+            relay_url.host_str().map(str::to_owned),
+        ),
+        _ => (TransportPathKind::Connecting, None),
     };
     let stats = path.stats();
     let rtt = stats.rtt;
@@ -156,6 +241,7 @@ pub fn inspect_connection_path(conn: &Connection) -> ConnectionPathSnapshot {
         rtt,
         rtt_ms_f32,
         rtt_ms,
+        remote_addr,
         path_stats: Some(stats),
     }
 }
@@ -382,6 +468,7 @@ impl ConnectionStatsTracker {
             packet_loss_pct: self.last_loss_pct,
             tx_bitrate_kbps: self.last_tx_kbps,
             rx_bitrate_kbps: self.last_rx_kbps,
+            remote_addr: path.remote_addr,
         }
     }
 }

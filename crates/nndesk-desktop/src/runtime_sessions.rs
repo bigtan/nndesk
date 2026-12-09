@@ -46,6 +46,10 @@ impl TransportEndpoint for ViewerEndpointAdapter {
         self.endpoint.local_endpoint_id()
     }
 
+    fn local_direct_addrs(&self) -> Vec<String> {
+        self.endpoint.local_direct_addrs()
+    }
+
     async fn apply_relay_policy(&self, policy: RelayPolicy) -> Result<(), AppError> {
         self.endpoint.apply_relay_policy(policy).await
     }

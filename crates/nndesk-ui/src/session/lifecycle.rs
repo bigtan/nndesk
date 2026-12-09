@@ -220,6 +220,7 @@ impl RemoteSessionView {
             self.uac_warning_dismissed = false;
             self.uipi_elevation.reset();
             self.last_negotiation_reasons.clear();
+            self.close_topbar_popovers();
             ui_changed = true;
         } else if next.phase.is_terminal() {
             if self.frozen_elapsed_secs.is_none() {
@@ -344,9 +345,7 @@ impl RemoteSessionView {
     /// 返回当前画布是否存在遮挡型本地菜单或确认弹窗。
     pub(crate) fn has_blocking_overlay(&self) -> bool {
         self.control_center.open
-            || self.display_picker_open
-            || self.security_popover_open
-            || self.tab_context_menu_for.is_some()
+            || self.active_topbar_popover.is_some()
             || self.pending_power_confirm.is_some()
             || self.port_forward_modal_open
     }
@@ -526,6 +525,8 @@ fn viewer_snapshot_visibly_equal(a: &ViewerSessionSnapshot, b: &ViewerSessionSna
         && a.telemetry.codec == b.telemetry.codec
         && a.telemetry.hw_accelerated == b.telemetry.hw_accelerated
         && a.telemetry.chroma == b.telemetry.chroma
+        && a.telemetry.remote_addr == b.telemetry.remote_addr
+        && a.telemetry.local_addr == b.telemetry.local_addr
         && (a.telemetry.encode_ms * 10.0).round() as i64
             == (b.telemetry.encode_ms * 10.0).round() as i64
         && (a.telemetry.decode_ms * 10.0).round() as i64

@@ -365,6 +365,17 @@ impl TransportEndpoint for IrohTransportEndpoint {
         self.local_id.clone()
     }
 
+    fn local_direct_addrs(&self) -> Vec<String> {
+        let Ok(endpoint) = self.current_endpoint() else {
+            return Vec::new();
+        };
+        endpoint
+            .addr()
+            .ip_addrs()
+            .map(ToString::to_string)
+            .collect()
+    }
+
     async fn apply_relay_policy(&self, policy: RelayPolicy) -> Result<(), AppError> {
         self.apply_relay_policy_with_hint(policy, CustomRelayHint::default())
             .await

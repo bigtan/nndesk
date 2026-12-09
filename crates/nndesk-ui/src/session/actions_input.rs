@@ -89,14 +89,7 @@ impl RemoteSessionView {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if state == KeyState::Pressed
-            && (self.display_picker_open
-                || self.security_popover_open
-                || self.tab_context_menu_for.is_some())
-        {
-            self.display_picker_open = false;
-            self.security_popover_open = false;
-            self.tab_context_menu_for = None;
+        if state == KeyState::Pressed && self.close_topbar_popovers() {
             self.sync_local_cursor_visibility();
             cx.notify();
             return;
@@ -172,13 +165,7 @@ impl RemoteSessionView {
             }
             return true;
         }
-        if self.display_picker_open
-            || self.security_popover_open
-            || self.tab_context_menu_for.is_some()
-        {
-            self.display_picker_open = false;
-            self.security_popover_open = false;
-            self.tab_context_menu_for = None;
+        if self.close_topbar_popovers() {
             self.restore_canvas_capture_state(window, cx);
             return true;
         }

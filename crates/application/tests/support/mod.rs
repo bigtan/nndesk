@@ -137,6 +137,7 @@ impl PeerTransport for MemoryPeerTransport {
             packet_loss_pct: 0.0,
             tx_bitrate_kbps: 20_000,
             rx_bitrate_kbps: 20_000,
+            remote_addr: None,
         }
     }
 

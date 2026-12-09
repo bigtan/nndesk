@@ -41,7 +41,7 @@ impl PeerAddress {
     }
 }
 
-/// 从底层 QUIC 连接实时采样的链路统计，供 ABR 自适应码率与 HUD 真实展示。
+/// 从底层 QUIC 连接实时采样的链路统计，供 ABR 自适应码率、顶栏信号详情浮层与 HUD 真实展示。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeerConnectionStats {
     pub path_kind: TransportPathKind,
@@ -49,6 +49,8 @@ pub struct PeerConnectionStats {
     pub packet_loss_pct: f32,
     pub tx_bitrate_kbps: u32,
     pub rx_bitrate_kbps: u32,
+    /// 当前活跃路径的对端 IP（直连时为已去映射的纯 IP，中继时为活跃中继主机名）。
+    pub remote_addr: Option<String>,
 }
 
 /// 从 Plane 2 独立 Uni-Stream 接收到的完整编码视频帧。
@@ -122,6 +124,12 @@ pub trait PeerTransport: Send + Sync {
 pub trait TransportEndpoint: Send + Sync {
     /// 返回本机节点公钥标识。
     fn local_endpoint_id(&self) -> EndpointIdentity;
+
+    /// 返回本机端点当前已观测到的直连地址候选列表（`IP:Port` 字符串，含局域网与 STUN/QAD 公网地址），
+    /// 供遥测模块按活跃传输路径类型匹配展示真实本机 IP；测试桩默认返回空列表。
+    fn local_direct_addrs(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     /// 热更新中继策略（默认 N0 / 自定义中继 / 禁用公网中继）。
     async fn apply_relay_policy(&self, policy: RelayPolicy) -> Result<(), AppError>;

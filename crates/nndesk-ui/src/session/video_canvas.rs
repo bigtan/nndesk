@@ -38,7 +38,7 @@ use crate::{
 /// 设计原因与交互约束：
 /// - 由上层传入本帧 `current_scale_factor`，在 prepaint 阶段与 `view.window_scale_factor` 比对，
 ///   确保窗口拖入不同 DPI 显示器时必定走 `update_canvas_bounds()` 触发自适应分辨率同步；
-/// - 当存在任何打开的顶栏浮层（含多屏页签右键菜单 `tab_context_menu_for`）或控制中心菜单时，
+/// - 当存在任何打开的顶栏互斥浮层（`active_topbar_popover`）或控制中心菜单时，
 ///   首次点击画布仅收起浮层并调用 `restore_canvas_capture_state` 归还焦点，绝不将点击穿透发送给远端造成误点；
 /// - 正常点击画布分支同样统一调用 `restore_canvas_capture_state`，确保 `input_bridge.capturing` 100% 恢复激活。
 pub fn render(
@@ -214,16 +214,10 @@ pub fn render(
                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                     // 若存在任何打开的顶栏浮层（含页签右键菜单）或控制中心菜单，首次点击画布仅收起浮层并归还焦点，
                     // 绝不把点击穿透发送给远端桌面造成误点！
-                    if view.control_center.open
-                        || view.display_picker_open
-                        || view.security_popover_open
-                        || view.tab_context_menu_for.is_some()
-                    {
+                    if view.control_center.open || view.active_topbar_popover.is_some() {
                         view.control_center.close_menu();
                         view.fullscreen_hud.set_menu_open(false);
-                        view.display_picker_open = false;
-                        view.security_popover_open = false;
-                        view.tab_context_menu_for = None;
+                        view.close_topbar_popovers();
                         view.restore_canvas_capture_state(window, cx);
                         cx.stop_propagation();
                         return;

@@ -58,6 +58,7 @@ impl PeerTransport for MockRejectTransferTransport {
             packet_loss_pct: 0.0,
             tx_bitrate_kbps: 0,
             rx_bitrate_kbps: 0,
+            remote_addr: None,
         }
     }
 

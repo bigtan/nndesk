@@ -225,7 +225,7 @@ impl Default for StreamProfile {
     }
 }
 
-/// 端到端实时遥测快照，直接驱动会话顶栏信号格与性能监控 HUD。
+/// 端到端实时遥测快照，直接驱动会话顶栏信号格、网络详情浮层与性能监控 HUD。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
     pub path_kind: TransportPathKind,
@@ -241,6 +241,12 @@ pub struct TelemetrySnapshot {
     pub codec: Option<VideoCodecKind>,
     pub hw_accelerated: bool,
     pub chroma: Option<ChromaSubsampling>,
+    /// 当前活跃传输路径上的对端（被控端）IP 地址或中继节点主机名（来自 QUIC 真实活跃路径）。
+    #[serde(default)]
+    pub remote_addr: Option<String>,
+    /// 与当前传输路径域（LAN / WAN）匹配的本机（控制端）出口 IP 地址（来自本机 Iroh 端点实测地址）。
+    #[serde(default)]
+    pub local_addr: Option<String>,
 }
 
 impl TelemetrySnapshot {

@@ -558,36 +558,195 @@ fn mini_mode_topbar_layout_exposes_restore_and_prevents_520px_overflow() {
     assert!(regular.show_control_center_label);
 }
 
-/// 回归测试（Finding 3B）：切换小窗模式成功后必须立即关闭控制中心、安全卡片、显示器选择器与页签菜单，
-/// 防止进入 `520×340` 小窗后原打开的弹层遮盖绝大部分远端桌面画布。
+/// 回归测试（Finding 3B）：切换小窗模式成功后必须立即关闭控制中心与全部顶栏互斥弹层
+///（安全卡片、网络详情、显示器选择器、页签菜单），防止进入 `520×340` 小窗后原打开的弹层遮盖远端画布。
 #[test]
 fn mini_mode_toggle_clears_control_center_and_topbar_popovers() {
     use nndesk_ui::session::{
-        close_blocking_popovers_for_mini_mode,
+        TopbarPopover, close_blocking_popovers_for_mini_mode,
         control_center::{ControlCenterEntry, ControlCenterFlyout, ControlCenterState},
     };
 
-    let mut control_center = ControlCenterState::default();
-    control_center.open_menu();
-    control_center.set_open_submenu(Some(ControlCenterEntry::Window));
-    control_center.open_flyout = Some(ControlCenterFlyout::MiniOpacity);
-    let mut security_popover_open = true;
-    let mut display_picker_open = true;
-    let mut tab_context_menu_for = Some(1u16);
+    for popover in [
+        TopbarPopover::Security,
+        TopbarPopover::DisplayPicker,
+        TopbarPopover::NetworkStats,
+        TopbarPopover::TabContext(1),
+    ] {
+        let mut control_center = ControlCenterState::default();
+        control_center.open_menu();
+        control_center.set_open_submenu(Some(ControlCenterEntry::Window));
+        control_center.open_flyout = Some(ControlCenterFlyout::MiniOpacity);
+        let mut active_topbar_popover = Some(popover);
 
-    close_blocking_popovers_for_mini_mode(
-        &mut control_center,
-        &mut security_popover_open,
-        &mut display_picker_open,
-        &mut tab_context_menu_for,
-    );
+        close_blocking_popovers_for_mini_mode(&mut control_center, &mut active_topbar_popover);
 
-    assert!(!control_center.open);
-    assert_eq!(control_center.open_submenu, None);
-    assert_eq!(control_center.open_flyout, None);
-    assert!(!security_popover_open);
-    assert!(!display_picker_open);
-    assert_eq!(tab_context_menu_for, None);
+        assert!(!control_center.open);
+        assert_eq!(control_center.open_submenu, None);
+        assert_eq!(control_center.open_flyout, None);
+        assert_eq!(active_topbar_popover, None);
+    }
+}
+
+/// 回归测试：安全状态单一真值模型消除顶栏与弹层状态分裂（macOS/Linux 不误报橙色「需关注」）。
+#[test]
+fn security_status_is_single_source_of_truth_across_platforms_and_protection_states() {
+    use gpui_kit::assets::IconName;
+    use nndesk_ui::session::{SecurityStatusLevel, resolve_security_status};
+
+    // Windows 支持防窥但未开启任何防护项 -> 琥珀色 ShieldAlert「建议防护」
+    let win_unprotected = resolve_security_status(false, false, false, true);
+    assert_eq!(win_unprotected.level, SecurityStatusLevel::Attention);
+    assert_eq!(win_unprotected.icon, IconName::ShieldAlert);
+    assert_eq!(win_unprotected.badge_label, "建议防护");
+
+    // macOS / Linux 原生不支持防窥且未开启自动锁屏 -> 克制中性 ShieldKeyhole「加密连接」
+    let mac_standard = resolve_security_status(false, false, false, false);
+    assert_eq!(mac_standard.level, SecurityStatusLevel::Standard);
+    assert_eq!(mac_standard.icon, IconName::ShieldKeyhole);
+    assert_eq!(mac_standard.badge_label, "加密连接");
+
+    // 任一主动防护项开启（防窥 / 断开自动锁屏 / 锁定远端键鼠）-> 翠绿 ShieldCheck「已防护」
+    for (priv_on, lock_disc, lock_in) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let protected = resolve_security_status(priv_on, lock_disc, lock_in, false);
+        assert_eq!(protected.level, SecurityStatusLevel::Protected);
+        assert_eq!(protected.icon, IconName::ShieldCheck);
+        assert_eq!(protected.badge_label, "已防护");
+    }
+}
+
+/// 回归测试：顶栏信号格语义色与网络详情浮层模型如实反映延迟、丢包、中继、带宽单位、IP、编解码与采集方式。
+#[test]
+fn network_popover_signal_quality_and_model_format_truthfully() {
+    use nndesk_application::StreamNegotiation;
+    use nndesk_domain::{TelemetrySnapshot, TransportPathKind, VideoCodecKind};
+    use nndesk_ui::session::{
+        MetricSeverity, NetworkPopoverInput, NetworkPopoverModel, SignalQualityTone,
+        evaluate_signal_quality, format_bandwidth_label, telemetry_hud::FrameDelaySeverity,
+    };
+
+    // 1. 连接中态：0 格灰态，延时占位 `--`
+    let connecting = TelemetrySnapshot::default();
+    let q_conn = evaluate_signal_quality(&connecting);
+    assert_eq!(q_conn.bars, 0);
+    assert_eq!(q_conn.tone, SignalQualityTone::Connecting);
+    assert_eq!(format_bandwidth_label(0), "0 Kbps");
+    assert_eq!(format_bandwidth_label(342), "342 Kbps");
+    assert_eq!(format_bandwidth_label(20_900), "20.9 Mbps");
+
+    // 2. 直连高延迟/高丢包必须降级为 1 格 Poor（红），绝不能继续亮绿格
+    let poor_direct = TelemetrySnapshot {
+        path_kind: TransportPathKind::DirectWan,
+        rtt_ms: 145,
+        packet_loss_pct: 4.2,
+        ..TelemetrySnapshot::default()
+    };
+    let q_poor = evaluate_signal_quality(&poor_direct);
+    assert_eq!(q_poor.bars, 1);
+    assert_eq!(q_poor.tone, SignalQualityTone::Poor);
+
+    // 3. 中继路径即使低延迟也诚实降级为 2 格 Fair（琥珀色）
+    let relay = TelemetrySnapshot {
+        path_kind: TransportPathKind::Relay,
+        rtt_ms: 22,
+        packet_loss_pct: 0.0,
+        ..TelemetrySnapshot::default()
+    };
+    let q_relay = evaluate_signal_quality(&relay);
+    assert_eq!(q_relay.bars, 2);
+    assert_eq!(q_relay.tone, SignalQualityTone::Fair);
+
+    // 4. 完整详情模型校验（macOS 被控端 SCK + H.265 4:4:4 HDR10 + 双端真实 IP）
+    let snap = TelemetrySnapshot {
+        path_kind: TransportPathKind::DirectWan,
+        rtt_ms: 18,
+        encode_ms: 14.5,
+        decode_ms: 12.5,
+        e2e_est_ms: 36,
+        fps: 60.0,
+        bitrate_kbps: 343,
+        packet_loss_pct: 0.0,
+        width: 2560,
+        height: 1440,
+        codec: Some(VideoCodecKind::Hevc),
+        hw_accelerated: true,
+        chroma: Some(ChromaSubsampling::Yuv444),
+        remote_addr: Some("42.228.230.99".to_owned()),
+        local_addr: Some("61.183.115.202".to_owned()),
+    };
+    let negotiated = StreamNegotiation {
+        selected_codec: VideoCodecKind::Hevc,
+        chroma: ChromaSubsampling::Yuv444,
+        color_depth: ColorDepth::Bit10,
+        width: 2560,
+        height: 1440,
+        target_fps: 60,
+        initial_bitrate_kbps: 16_000,
+        display_id: 0,
+        audio_enabled: true,
+        true_opus_enabled: true,
+        adjustment_reasons: Vec::new(),
+    };
+    let model = NetworkPopoverModel::build(NetworkPopoverInput {
+        telemetry: &snap,
+        negotiated: Some(&negotiated),
+        effective_res: (2560, 1440),
+        remote_os: Some(DeviceOs::MacOs),
+        hardware_codec_enabled: true,
+        local_os: DeviceOs::Windows,
+        local_arch: "x86_64",
+        client_version: "0.1.9",
+    });
+    assert_eq!(model.signal.bars, 3);
+    assert_eq!(model.signal.tone, SignalQualityTone::Good);
+    assert_eq!(model.rtt_label, "18 ms");
+    assert_eq!(model.frame_delay_label, "27.0 ms");
+    assert_eq!(model.frame_delay_severity, FrameDelaySeverity::Warning);
+    assert_eq!(model.fps_label, "60 fps");
+    assert_eq!(model.bandwidth_label, "343 Kbps");
+    assert_eq!(model.loss_label, "0.0%");
+    assert_eq!(model.loss_severity, MetricSeverity::Normal);
+    assert_eq!(model.channel_label, "UDP P2P");
+    assert!(!model.channel_is_relay);
+    assert_eq!(model.remote_ip_label, "42.228.230.99");
+    assert_eq!(model.local_ip_label, "61.183.115.202");
+    assert_eq!(model.client_version_label, "v0.1.9");
+    assert_eq!(model.local_os_label, "Windows 64-bit");
+    assert_eq!(model.remote_os_label, "macOS");
+    assert_eq!(model.resolution_label, "2560×1440 (2K)");
+    assert_eq!(model.codec_accel_label, "硬编 / 硬解");
+    assert_eq!(model.codec_mode_label, "H.265 (HEVC) · 4:4:4 · HDR10");
+    assert_eq!(model.capture_method_label, "SCK");
+
+    // 5. 软编软解与 Windows DXGI 场景验证
+    let sw_snap = TelemetrySnapshot {
+        path_kind: TransportPathKind::DirectLan,
+        rtt_ms: 2,
+        codec: Some(VideoCodecKind::H264),
+        hw_accelerated: false,
+        packet_loss_pct: 5.5,
+        ..TelemetrySnapshot::default()
+    };
+    let sw_model = NetworkPopoverModel::build(NetworkPopoverInput {
+        telemetry: &sw_snap,
+        negotiated: None,
+        effective_res: (1920, 1080),
+        remote_os: Some(DeviceOs::Windows),
+        hardware_codec_enabled: false,
+        local_os: DeviceOs::MacOs,
+        local_arch: "aarch64",
+        client_version: "0.1.9",
+    });
+    assert_eq!(sw_model.codec_accel_label, "软编 / 软解");
+    assert_eq!(sw_model.capture_method_label, "DXGI");
+    assert_eq!(sw_model.local_os_label, "macOS Apple Silicon");
+    assert_eq!(sw_model.loss_severity, MetricSeverity::Critical);
+    assert_eq!(sw_model.remote_ip_label, "--");
+    assert_eq!(sw_model.local_ip_label, "--");
 }
 
 /// 回归测试（Finding 2B）：等待首帧过渡卡片明确提示锁屏/息屏解锁后自动出画，

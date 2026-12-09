@@ -10,7 +10,7 @@ use nndesk_application::RemotePowerAction;
 use nndesk_domain::AccessMode;
 
 use crate::session::{
-    RemoteSessionView,
+    RemoteSessionView, TopbarPopover,
     capabilities::{BannerTone, SessionFeature},
     control_center::ControlCenterEntry,
     input_bridge::LocalShortcutAction,
@@ -31,9 +31,7 @@ impl RemoteSessionView {
                 self.close_control_center(cx);
             }
         } else {
-            self.display_picker_open = false;
-            self.security_popover_open = false;
-            self.tab_context_menu_for = None;
+            self.close_topbar_popovers();
             self.release_input_guard(cx);
             self.refresh_cached_audio_devices();
             self.control_center.open_menu();
@@ -100,6 +98,32 @@ impl RemoteSessionView {
         cx.notify();
     }
 
+    /// 原子关闭当前展开的任意顶栏弹出层，返回本次是否确实收起了弹层。
+    pub(crate) fn close_topbar_popovers(&mut self) -> bool {
+        self.active_topbar_popover.take().is_some()
+    }
+
+    /// 统一互斥切换任意顶栏弹出层（安全状态 / 网络详情 / 显示器选择器 / 页签右键菜单）：
+    /// - 再次点击同一触发器时收起并完整归还画布焦点与键鼠钩子；
+    /// - 切换到其他弹层时自动互斥替换旧顶栏弹层与控制中心，并安全释放远端修饰键防止卡键。
+    pub(crate) fn toggle_topbar_popover(
+        &mut self,
+        target: TopbarPopover,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_topbar_popover == Some(target) {
+            self.active_topbar_popover = None;
+            self.restore_canvas_capture_state(window, cx);
+        } else {
+            self.active_topbar_popover = Some(target);
+            self.close_control_center(cx);
+            self.release_input_guard(cx);
+            self.sync_os_input_hooks(window);
+            cx.notify();
+        }
+    }
+
     /// 开关顶栏多屏页签右键上下文菜单。
     pub(crate) fn open_tab_context_menu(
         &mut self,
@@ -107,18 +131,7 @@ impl RemoteSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tab_context_menu_for == Some(display_id) {
-            self.tab_context_menu_for = None;
-            self.restore_canvas_capture_state(window, cx);
-        } else {
-            self.tab_context_menu_for = Some(display_id);
-            self.display_picker_open = false;
-            self.security_popover_open = false;
-            self.close_control_center(cx);
-            self.release_input_guard(cx);
-            self.sync_os_input_hooks(window);
-            cx.notify();
-        }
+        self.toggle_topbar_popover(TopbarPopover::TabContext(display_id), window, cx);
     }
 
     /// 统一开关顶栏显示器选择器浮层。
@@ -127,34 +140,17 @@ impl RemoteSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next = !self.display_picker_open;
-        self.display_picker_open = next;
-        self.tab_context_menu_for = None;
-        if next {
-            self.security_popover_open = false;
-            self.close_control_center(cx);
-            self.release_input_guard(cx);
-            self.sync_os_input_hooks(window);
-            cx.notify();
-        } else {
-            self.restore_canvas_capture_state(window, cx);
-        }
+        self.toggle_topbar_popover(TopbarPopover::DisplayPicker, window, cx);
     }
 
     /// 统一开关顶栏安全状态浮层。
     pub(crate) fn toggle_security_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = !self.security_popover_open;
-        self.security_popover_open = next;
-        self.tab_context_menu_for = None;
-        if next {
-            self.display_picker_open = false;
-            self.close_control_center(cx);
-            self.release_input_guard(cx);
-            self.sync_os_input_hooks(window);
-            cx.notify();
-        } else {
-            self.restore_canvas_capture_state(window, cx);
-        }
+        self.toggle_topbar_popover(TopbarPopover::Security, window, cx);
+    }
+
+    /// 统一开关顶栏信号格「网络与画面详情」浮层。
+    pub(crate) fn toggle_network_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_topbar_popover(TopbarPopover::NetworkStats, window, cx);
     }
 
     /// 从失败/中断覆盖层触发单次防重入重连请求。
@@ -170,13 +166,19 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换独占全屏模式并启动 `2500ms` 顶部悬浮栏自动淡出计时器。
+    /// 切换独占全屏模式并启动 `2500ms` 顶部悬浮栏自动淡出计时器；
+    /// 进入全屏前统一收起顶栏弹出层，防止顶栏卸载后残留的 `active_topbar_popover` 永久锁死画布键鼠捕获。
     pub(crate) fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_active = !window.is_fullscreen();
+        if next_active {
+            self.close_topbar_popovers();
+            self.close_control_center(cx);
+        }
         window.toggle_fullscreen();
         let generation = self.fullscreen_hud.set_active(next_active);
         if next_active {
             self.schedule_fullscreen_auto_hide(generation, cx);
+            self.restore_canvas_capture_state(window, cx);
         }
         cx.notify();
     }
@@ -309,13 +311,14 @@ impl RemoteSessionView {
         cx.notify();
     }
 
-    /// 打开危险电源动作（重启 / 关机）二次确认弹层并立即暂停远端输入钩子。
+    /// 打开危险电源动作（重启 / 关机）二次确认弹层并立即收起顶栏/控制中心弹层、暂停远端输入钩子。
     pub(crate) fn open_power_confirm(
         &mut self,
         action: RemotePowerAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_topbar_popovers();
         self.close_control_center(cx);
         self.release_input_guard(cx);
         self.pending_power_confirm = Some(action);
@@ -390,8 +393,9 @@ impl RemoteSessionView {
         }
     }
 
-    /// 原子触发断开会话并可选执行断开前自动锁屏，同时彻底释放 OS 键鼠钩子与本地光标隐藏状态。
+    /// 原子触发断开会话并可选执行断开前自动锁屏，同时彻底释放顶栏弹层、OS 键鼠钩子与本地光标隐藏状态。
     pub(crate) fn disconnect_session(&mut self, _reason: &str, cx: &mut Context<Self>) {
+        self.close_topbar_popovers();
         self.local_pointer_canvas = None;
         self.sync_local_cursor_visibility();
         self.reset_os_input_hooks();

@@ -1,0 +1,328 @@
+//! 远程会话顶栏信号格、网络详情浮层与右下角性能 HUD 共享的纯数据模型与格式化函数。
+//!
+//! 拆离自 `session/network_popover.rs` 以保持单文件 `<500` 行高内聚，零 GPUI 渲染依赖。
+//!
+//! @author kongweiguang
+
+use nndesk_application::StreamNegotiation;
+use nndesk_domain::{
+    ChromaSubsampling, ColorDepth, DeviceOs, TelemetrySnapshot, TransportPathKind, VideoCodecKind,
+};
+
+use crate::session::telemetry_hud::{
+    FrameDelaySeverity, classify_frame_delay_severity, compute_frame_delay_ms,
+};
+
+/// 顶栏信号强度语义等级（按真实路径、RTT 与丢包率统一判定）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignalQualityTone {
+    /// 正在建立传输路径。
+    Connecting,
+    /// 直连低延迟且无明显丢包（3 格）。
+    Good,
+    /// 中继路径、延迟偏高（`>= 45ms`）或轻度丢包（`>= 0.5%`）（2 格）。
+    Fair,
+    /// 高延迟（`>= 120ms`）或明显丢包（`>= 3.0%`）（1 格）。
+    Poor,
+}
+
+/// 顶栏三格信号条与弹层头部共用的质量评估结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SignalQualitySummary {
+    /// 点亮的信号格数（`0..=3`）。
+    pub bars: u8,
+    pub tone: SignalQualityTone,
+}
+
+/// 实时数值告警级别（用于丢包率等单指标着色）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MetricSeverity {
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// 按真实传输路径、RTT 与丢包率计算信号格数（`0..=3`）与对应语义色调：
+/// 杜绝直连高延迟或高丢包时格数降为 1 格却仍显示绿色健康态的误导现象。
+pub fn evaluate_signal_quality(telemetry: &TelemetrySnapshot) -> SignalQualitySummary {
+    if telemetry.path_kind == TransportPathKind::Connecting {
+        return SignalQualitySummary {
+            bars: 0,
+            tone: SignalQualityTone::Connecting,
+        };
+    }
+    if telemetry.packet_loss_pct >= 3.0 || telemetry.rtt_ms >= 120 {
+        SignalQualitySummary {
+            bars: 1,
+            tone: SignalQualityTone::Poor,
+        }
+    } else if telemetry.path_kind == TransportPathKind::Relay
+        || telemetry.packet_loss_pct >= 0.5
+        || telemetry.rtt_ms >= 45
+    {
+        SignalQualitySummary {
+            bars: 2,
+            tone: SignalQualityTone::Fair,
+        }
+    } else {
+        SignalQualitySummary {
+            bars: 3,
+            tone: SignalQualityTone::Good,
+        }
+    }
+}
+
+/// 智能格式化实时带宽占用：`< 1000 kbps` 展示 `Kbps`，`>= 1000 kbps` 展示 `Mbps`，
+/// 避免静屏低码率被粗糙四舍五入为 `0.0 Mbps` 误导用户以为断流。
+pub fn format_bandwidth_label(bitrate_kbps: u32) -> String {
+    if bitrate_kbps < 1_000 {
+        format!("{bitrate_kbps} Kbps")
+    } else {
+        format!("{:.1} Mbps", f64::from(bitrate_kbps) / 1_000.0)
+    }
+}
+
+/// 格式化加密传输通道可读标签，诚实区分局域网直连、公网直连与加密中继。
+pub const fn format_encrypted_channel_label(path_kind: TransportPathKind) -> &'static str {
+    match path_kind {
+        TransportPathKind::DirectLan => "UDP P2P (局域网)",
+        TransportPathKind::DirectWan => "UDP P2P",
+        TransportPathKind::Relay => "加密中继 (Relay)",
+        TransportPathKind::Connecting => "正在连接…",
+    }
+}
+
+/// 格式化单帧画面的真实分辨率标签（如 `3840×2160 (4K)` / `2560×1440 (2K)` / `1920×1080`）。
+pub fn format_resolution_label(effective_res: (u32, u32), telemetry: &TelemetrySnapshot) -> String {
+    let (w, h) = if telemetry.width > 0 && telemetry.height > 0 {
+        (telemetry.width, telemetry.height)
+    } else {
+        effective_res
+    };
+    if w == 0 || h == 0 {
+        "--".to_owned()
+    } else if w >= 3840 && h >= 2160 {
+        format!("{w}×{h} (4K)")
+    } else if w == 2560 && h == 1440 {
+        format!("{w}×{h} (2K)")
+    } else {
+        format!("{w}×{h}")
+    }
+}
+
+/// 综合协商编码标准、用户软硬编开关与本地解码器真实运行态推导「编解码器」标签（如 `硬编 / 硬解`）。
+///
+/// 设计依据：NNDesk 仅对 H.264 提供 OpenH264 软编兜底，HEVC 与 AV1 在启用态恒为硬件编码；
+/// 若用户主动关闭硬件编解码或在协商降级说明中明确记录软编回退，则如实显示 `软编`。
+pub fn format_codec_accel_label(
+    telemetry: &TelemetrySnapshot,
+    negotiated: Option<&StreamNegotiation>,
+    hardware_codec_enabled: bool,
+) -> &'static str {
+    let codec = telemetry
+        .codec
+        .or_else(|| negotiated.map(|n| n.selected_codec));
+    let negotiated_sw_fallback = negotiated.is_some_and(|n| {
+        n.adjustment_reasons
+            .iter()
+            .any(|r| r.contains("软编") || r.contains("软件编码") || r.contains("OpenH264"))
+    });
+    let encoder_hw = match codec {
+        Some(VideoCodecKind::Hevc | VideoCodecKind::Av1) => true,
+        Some(VideoCodecKind::H264) => hardware_codec_enabled && !negotiated_sw_fallback,
+        None => hardware_codec_enabled,
+    };
+    let decoder_hw = telemetry.hw_accelerated;
+    match (encoder_hw, decoder_hw) {
+        (true, true) => "硬编 / 硬解",
+        (true, false) => "硬编 / 软解",
+        (false, true) => "软编 / 硬解",
+        (false, false) => "软编 / 软解",
+    }
+}
+
+/// 格式化编码模式与色彩深度摘要（如 `H.265 (HEVC) · 4:4:4`、`H.265 (HEVC) · HDR10`、`H.264`、`AV1`）。
+pub fn format_codec_mode_label(
+    telemetry: &TelemetrySnapshot,
+    negotiated: Option<&StreamNegotiation>,
+) -> String {
+    let base = match telemetry
+        .codec
+        .or_else(|| negotiated.map(|n| n.selected_codec))
+    {
+        Some(VideoCodecKind::Hevc) => "H.265 (HEVC)",
+        Some(VideoCodecKind::H264) => "H.264",
+        Some(VideoCodecKind::Av1) => "AV1",
+        None => "自动协商",
+    };
+    let chroma = telemetry.chroma.or_else(|| negotiated.map(|n| n.chroma));
+    let is_hdr10 = negotiated.is_some_and(|n| n.color_depth == ColorDepth::Bit10);
+    match (chroma == Some(ChromaSubsampling::Yuv444), is_hdr10) {
+        (true, true) => format!("{base} · 4:4:4 · HDR10"),
+        (true, false) => format!("{base} · 4:4:4"),
+        (false, true) => format!("{base} · HDR10"),
+        (false, false) => base.to_owned(),
+    }
+}
+
+/// 按被控端平台返回真实采集管线简称（Windows `DXGI` / macOS `SCK` / Linux `PipeWire / X11`）。
+pub const fn format_capture_method_label(remote_os: Option<DeviceOs>) -> &'static str {
+    match remote_os {
+        Some(DeviceOs::Windows) => "DXGI",
+        Some(DeviceOs::MacOs) => "SCK",
+        Some(DeviceOs::Linux) => "PipeWire / X11",
+        Some(DeviceOs::Unknown) | None => "--",
+    }
+}
+
+/// 格式化本机（控制端）操作系统与架构标签（纯编译期常量组合，零不安全 FFI 与平台耦合）。
+pub fn format_local_os_label_for(os: DeviceOs, arch: &str) -> String {
+    let arch_suffix = match arch {
+        "x86_64" => "64-bit",
+        "aarch64" => match os {
+            DeviceOs::MacOs => "Apple Silicon",
+            _ => "ARM64",
+        },
+        "x86" => "32-bit",
+        other => other,
+    };
+    let os_name = match os {
+        DeviceOs::Windows => "Windows",
+        DeviceOs::MacOs => "macOS",
+        DeviceOs::Linux => "Linux",
+        DeviceOs::Unknown => "Desktop",
+    };
+    format!("{os_name} {arch_suffix}")
+}
+
+/// 格式化被控端系统可读标签。
+pub const fn format_remote_os_label(remote_os: Option<DeviceOs>) -> &'static str {
+    match remote_os {
+        Some(DeviceOs::Windows) => "Windows",
+        Some(DeviceOs::MacOs) => "macOS",
+        Some(DeviceOs::Linux) => "Linux",
+        Some(DeviceOs::Unknown) | None => "--",
+    }
+}
+
+/// 构造顶栏信号格悬停精炼提示文本（弹层收起时显示）。
+pub fn build_signal_trigger_tooltip(telemetry: &TelemetrySnapshot) -> String {
+    let channel = format_encrypted_channel_label(telemetry.path_kind);
+    if telemetry.path_kind == TransportPathKind::Connecting {
+        format!("{channel} · 点击查看网络与画面详情")
+    } else {
+        format!(
+            "{channel} · 延时 {} ms · 丢包 {:.1}%（点击查看详情）",
+            telemetry.rtt_ms,
+            telemetry.packet_loss_pct.max(0.0)
+        )
+    }
+}
+
+/// 顶栏「网络与画面详情」浮层的纯只读展示模型，无 GPUI 依赖以便外置回归测试完整验证。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetworkPopoverModel {
+    pub signal: SignalQualitySummary,
+    pub rtt_label: String,
+    pub frame_delay_label: String,
+    pub frame_delay_severity: FrameDelaySeverity,
+    pub fps_label: String,
+    pub bandwidth_label: String,
+    pub loss_label: String,
+    pub loss_severity: MetricSeverity,
+    pub channel_label: &'static str,
+    pub channel_is_relay: bool,
+    pub remote_ip_label: String,
+    pub local_ip_label: String,
+    pub client_version_label: String,
+    pub local_os_label: String,
+    pub remote_os_label: &'static str,
+    pub resolution_label: String,
+    pub codec_accel_label: &'static str,
+    pub codec_mode_label: String,
+    pub capture_method_label: &'static str,
+}
+
+/// 构造 `NetworkPopoverModel` 的结构化只读输入包，避免长参数列表并保持调用点自解释。
+#[derive(Clone, Copy, Debug)]
+pub struct NetworkPopoverInput<'a> {
+    pub telemetry: &'a TelemetrySnapshot,
+    pub negotiated: Option<&'a StreamNegotiation>,
+    pub effective_res: (u32, u32),
+    pub remote_os: Option<DeviceOs>,
+    pub hardware_codec_enabled: bool,
+    pub local_os: DeviceOs,
+    pub local_arch: &'a str,
+    pub client_version: &'a str,
+}
+
+impl NetworkPopoverModel {
+    /// 从结构化会话遥测输入构造完整的网络与画面详情展示模型。
+    pub fn build(input: NetworkPopoverInput<'_>) -> Self {
+        let NetworkPopoverInput {
+            telemetry,
+            negotiated,
+            effective_res,
+            remote_os,
+            hardware_codec_enabled,
+            local_os,
+            local_arch,
+            client_version,
+        } = input;
+        let signal = evaluate_signal_quality(telemetry);
+        let rtt_label = if telemetry.path_kind == TransportPathKind::Connecting {
+            "--".to_owned()
+        } else {
+            format!("{} ms", telemetry.rtt_ms)
+        };
+        let frame_ms = compute_frame_delay_ms(telemetry);
+        let frame_delay_severity = classify_frame_delay_severity(frame_ms);
+        let loss_pct = telemetry.packet_loss_pct.max(0.0);
+        let loss_severity = if loss_pct >= 5.0 {
+            MetricSeverity::Critical
+        } else if loss_pct >= 2.0 {
+            MetricSeverity::Warning
+        } else {
+            MetricSeverity::Normal
+        };
+        let clean_ip = |opt: &Option<String>| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "--".to_owned())
+        };
+        let version_trimmed = client_version.trim().trim_start_matches('v');
+        let client_version_label = if version_trimmed.is_empty() {
+            "--".to_owned()
+        } else {
+            format!("v{version_trimmed}")
+        };
+
+        Self {
+            signal,
+            rtt_label,
+            frame_delay_label: format!("{frame_ms:.1} ms"),
+            frame_delay_severity,
+            fps_label: format!("{:.0} fps", telemetry.fps.max(0.0)),
+            bandwidth_label: format_bandwidth_label(telemetry.bitrate_kbps),
+            loss_label: format!("{loss_pct:.1}%"),
+            loss_severity,
+            channel_label: format_encrypted_channel_label(telemetry.path_kind),
+            channel_is_relay: telemetry.path_kind == TransportPathKind::Relay,
+            remote_ip_label: clean_ip(&telemetry.remote_addr),
+            local_ip_label: clean_ip(&telemetry.local_addr),
+            client_version_label,
+            local_os_label: format_local_os_label_for(local_os, local_arch),
+            remote_os_label: format_remote_os_label(remote_os),
+            resolution_label: format_resolution_label(effective_res, telemetry),
+            codec_accel_label: format_codec_accel_label(
+                telemetry,
+                negotiated,
+                hardware_codec_enabled,
+            ),
+            codec_mode_label: format_codec_mode_label(telemetry, negotiated),
+            capture_method_label: format_capture_method_label(remote_os),
+        }
+    }
+}

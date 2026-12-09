@@ -126,6 +126,11 @@ impl ViewerSessionOrchestrator {
             .clone()
     }
 
+    /// 采样底层本机端点当前已观测到的直连地址列表，供遥测按活跃路径域提取本机（控制端）真实 IP。
+    pub fn local_direct_addrs(&self) -> Vec<String> {
+        self.endpoint.local_direct_addrs()
+    }
+
     /// 执行完整建链生命周期：先脱离终态并推进代次，再更新画质档位、建链、鉴权、流协商并进入 `Streaming`。
     pub async fn connect(
         &self,

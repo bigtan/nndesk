@@ -108,6 +108,8 @@ fn generation_advances_on_reconnect_and_disconnect_and_rejects_stale_telemetry()
         codec: Some(VideoCodecKind::Hevc),
         hw_accelerated: true,
         chroma: Some(ChromaSubsampling::Yuv444),
+        remote_addr: None,
+        local_addr: None,
     };
     session
         .record_telemetry(gen1, snapshot.clone(), now)

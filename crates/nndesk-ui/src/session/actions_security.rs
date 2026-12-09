@@ -208,9 +208,7 @@ impl RemoteSessionView {
         cx: &mut Context<Self>,
     ) {
         self.close_control_center(cx);
-        self.display_picker_open = false;
-        self.security_popover_open = false;
-        self.tab_context_menu_for = None;
+        self.close_topbar_popovers();
         self.release_input_guard(cx);
         self.port_forward_modal_open = true;
         self.port_forward_error = None;

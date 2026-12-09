@@ -48,9 +48,11 @@ pub mod display_resolution_model;
 pub mod fullscreen_hud;
 pub mod input_bridge;
 mod lifecycle;
+pub mod network_popover;
 mod overlays;
 mod port_forward_modal;
 mod render;
+pub mod security_popover;
 pub mod telemetry_hud;
 pub mod topbar;
 mod topbar_popovers;
@@ -77,11 +79,18 @@ pub use display_resolution_model::{
     resolve_virtual_display_footer_actions, rollback_resolution_transition,
     rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
 };
+pub use network_popover::{
+    MetricSeverity, NetworkPopoverInput, NetworkPopoverModel, SignalQualitySummary,
+    SignalQualityTone, evaluate_signal_quality, format_bandwidth_label,
+    format_capture_method_label, format_codec_accel_label, format_codec_mode_label,
+    format_encrypted_channel_label, format_local_os_label_for,
+};
 pub use overlays::{
     UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY, WAITING_FIRST_FRAME_COPY,
     should_show_waiting_frame_elevation_button,
 };
 pub use render::resolve_escape_disconnect_reason;
+pub use security_popover::{SecurityStatusLevel, SecurityStatusSummary, resolve_security_status};
 pub use topbar::{TopbarLayoutPolicy, compute_topbar_layout_policy};
 pub use uipi_elevation_model::{
     INPUT_ELEVATION_REQUEST_TIMEOUT, InputElevationRequestTracker,

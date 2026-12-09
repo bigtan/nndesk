@@ -26,6 +26,7 @@ fn sample(
             packet_loss_pct,
             tx_bitrate_kbps: 0,
             rx_bitrate_kbps: 0,
+            remote_addr: None,
         },
         dropped_video_frames,
         sampled_at,

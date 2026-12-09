@@ -20,7 +20,7 @@ use nndesk_media::{
     DEFAULT_FRAME_POOL_MAX_BYTES, DecoderFactory, FrameBufferPool, ViewerMediaRunner,
 };
 use nndesk_protocol::{DatagramPacket, FrameFlags};
-use nndesk_transport::VideoRecvEvent;
+use nndesk_transport::{VideoRecvEvent, select_local_display_ip};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -539,6 +539,9 @@ pub(super) fn spawn_telemetry_and_watchdog_task(
                     } else {
                         (neg_now.width, neg_now.height)
                     };
+                    let local_direct_addrs = args.session.orchestrator.local_direct_addrs();
+                    let local_addr =
+                        select_local_display_ip(peer_stats.path_kind, &local_direct_addrs);
                     let snapshot = TelemetrySnapshot {
                         path_kind: peer_stats.path_kind,
                         rtt_ms: measured_rtt,
@@ -553,6 +556,8 @@ pub(super) fn spawn_telemetry_and_watchdog_task(
                         codec: Some(neg_now.selected_codec),
                         hw_accelerated: args.hw_decoder.load(Ordering::Relaxed),
                         chroma: Some(neg_now.chroma),
+                        remote_addr: peer_stats.remote_addr,
+                        local_addr,
                     };
                     if let Err(err) = args.session.orchestrator.record_telemetry(args.generation, snapshot) {
                         debug!("遥测写入因会话代次变化终止：{err}");

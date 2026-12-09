@@ -119,13 +119,14 @@ impl RemoteSessionView {
         .detach();
     }
 
-    /// 与操作系统原生窗口全屏态保持单一真值同步。
+    /// 与操作系统原生窗口全屏态保持单一真值同步；原生触发进入全屏时一并清理顶栏浮层防输入锁死。
     fn sync_window_fullscreen(&mut self, window_fullscreen: bool, cx: &mut Context<Self>) {
         if let Some(generation) = self
             .fullscreen_hud
             .sync_with_window_fullscreen(window_fullscreen)
             && window_fullscreen
         {
+            self.close_topbar_popovers();
             self.schedule_fullscreen_auto_hide(generation, cx);
         }
     }

@@ -5,7 +5,7 @@
 
 use crate::{
     session::{
-        DEFERRED_PRIORITY_TOPBAR_POPOVER, RemoteSessionView,
+        DEFERRED_PRIORITY_TOPBAR_POPOVER, RemoteSessionView, TopbarPopover,
         capabilities::{BannerTone, SessionFeature},
         topbar_popovers::render_display_picker_popover,
     },
@@ -38,7 +38,7 @@ pub fn render_display_tabs_cluster(
     let is_secondary_win = view.bridge.is_secondary_display_window();
     let detached_ids = view.bridge.detached_display_ids();
     let multi_display = displays.len() > 1;
-    let picker_open = view.display_picker_open;
+    let picker_open = view.active_topbar_popover == Some(TopbarPopover::DisplayPicker);
 
     let mut tabs_row = div()
         .id("session-topbar-tabs-row")
@@ -63,7 +63,8 @@ pub fn render_display_tabs_cluster(
         let is_active = display.id == active_display_id;
         let display_id = display.id;
         let is_detached = detached_ids.contains(&display_id);
-        let context_open = view.tab_context_menu_for == Some(display_id);
+        let context_open =
+            view.active_topbar_popover == Some(TopbarPopover::TabContext(display_id));
         let label = format_display_tab_title(display, idx, virtual_ordinal, is_super_screen);
         let scale_pct = if display.dpi_scale_percent > 0 {
             display.dpi_scale_percent
@@ -132,8 +133,7 @@ pub fn render_display_tabs_cluster(
                             }),
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.display_picker_open = false;
-                            view.tab_context_menu_for = None;
+                            view.close_topbar_popovers();
                             view.select_display(display_id, cx);
                             view.restore_canvas_capture_state(window, cx);
                         }))
@@ -174,7 +174,7 @@ pub fn render_display_tabs_cluster(
                                         cx.stop_propagation()
                                     })
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.tab_context_menu_for = None;
+                                        view.close_topbar_popovers();
                                         if is_detached {
                                             view.merge_display_to_main_window(display_id, cx);
                                         } else {
@@ -217,8 +217,7 @@ pub fn render_display_tabs_cluster(
                                         cx.stop_propagation()
                                     })
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.display_picker_open = false;
-                                        view.tab_context_menu_for = None;
+                                        view.close_topbar_popovers();
                                         if is_super_screen {
                                             view.restore_physical_displays(window, cx);
                                         } else {
@@ -401,7 +400,7 @@ fn render_tab_context_menu(
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.tab_context_menu_for = None;
+                    view.close_topbar_popovers();
                     view.merge_display_to_main_window(display_id, cx);
                     view.restore_canvas_capture_state(window, cx);
                 })),
@@ -419,7 +418,7 @@ fn render_tab_context_menu(
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.tab_context_menu_for = None;
+                    view.close_topbar_popovers();
                     view.detach_display_to_window(display_id, cx);
                     view.restore_canvas_capture_state(window, cx);
                 })),
@@ -439,7 +438,7 @@ fn render_tab_context_menu(
             .opacity(0.6)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|view, _, window, cx| {
-                view.tab_context_menu_for = None;
+                view.close_topbar_popovers();
                 view.restore_canvas_capture_state(window, cx);
                 view.show_banner_with_tone(
                     BannerTone::Info,
@@ -467,7 +466,7 @@ fn render_tab_context_menu(
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |view, _, window, cx| {
-                view.tab_context_menu_for = None;
+                view.close_topbar_popovers();
                 if is_super_screen {
                     view.restore_physical_displays(window, cx);
                 } else {

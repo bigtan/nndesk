@@ -13,13 +13,15 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use nndesk_domain::{AccessMode, TransportPathKind};
+use nndesk_domain::AccessMode;
 
 use crate::{
     session::{
-        DEFERRED_PRIORITY_TOPBAR_POPOVER, RemoteSessionView,
+        DEFERRED_PRIORITY_TOPBAR_POPOVER, RemoteSessionView, TopbarPopover,
         capabilities::{BannerTone, SessionFeature},
         input_bridge::current_local_os,
+        network_popover::{render_network_stats_popover, render_signal_indicator_trigger},
+        security_popover::{render_security_popover, render_security_status_trigger},
         topbar_tabs::render_display_tabs_cluster,
     },
     theme::{
@@ -34,7 +36,7 @@ use crate::{
 pub use crate::session::{
     topbar_popovers::{
         TopbarMicButtonState, TopbarMicClickAction, render_display_picker_popover,
-        render_mic_toggle_button, render_security_popover, resolve_topbar_mic_button_state,
+        render_mic_toggle_button, resolve_topbar_mic_button_state,
     },
     topbar_tabs::{display_tab_label, effective_display_tabs, format_display_tab_title},
 };
@@ -82,13 +84,6 @@ pub fn render(
         visible_window_control_count(window),
     );
     let elapsed_text = view.formatted_elapsed();
-    let net_tooltip = SharedString::from(network_tooltip(&view.snapshot.telemetry));
-    let signal_level = compute_signal_bars(&view.snapshot.telemetry);
-    let signal_color = match view.snapshot.telemetry.path_kind {
-        TransportPathKind::DirectLan | TransportPathKind::DirectWan => theme.success_dot,
-        TransportPathKind::Relay => theme.warning,
-        TransportPathKind::Connecting => theme.subtle,
-    };
     let active_pf_count = view.bridge.active_port_forward_count();
     let audio_enabled = view.snapshot.profile.audio_enabled && view.audio_volume > 0.0;
     let audio_cap = view.feature_capability(SessionFeature::SystemAudio);
@@ -108,19 +103,8 @@ pub fn render(
         mic_pending,
     );
     let cc_open = view.control_center.open;
-    let security_open = view.security_popover_open;
-    let privacy_supported = view
-        .feature_capability(SessionFeature::PrivacyScreen)
-        .enabled;
-    let security_protected = view.control_ack.privacy_screen_enabled || view.lock_on_disconnect;
-    let security_icon_color = if security_protected {
-        theme.success
-    } else if privacy_supported {
-        theme.warning
-    } else {
-        // 被控端（如 macOS/Linux）原生不支持硬件防窥模式时保持克制中性灰，避免无故常亮橙色告警。
-        theme.muted
-    };
+    let security_open = view.active_topbar_popover == Some(TopbarPopover::Security);
+    let network_open = view.active_topbar_popover == Some(TopbarPopover::NetworkStats);
     let view_only = view.snapshot.access_mode == AccessMode::ViewOnly;
     let layout_policy = compute_topbar_layout_policy(
         f32::from(window.viewport_size().width),
@@ -170,33 +154,12 @@ pub fn render(
                             .relative()
                             .mr(px(2.0))
                             .flex_shrink_0()
-                            .child(
-                                div()
-                                    .id("session-security-status-trigger")
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(theme.radius_ctrl)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_color(security_icon_color)
-                                    .when(security_open, |btn| btn.bg(theme.selected))
-                                    .hover(move |style| style.bg(theme.hover))
-                                    .when(!security_open, |btn| {
-                                        btn.tooltip(|window, cx| {
-                                            Tooltip::new("安全状态").build(window, cx)
-                                        })
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.toggle_security_popover(window, cx);
-                                        cx.stop_propagation();
-                                    }))
-                                    .child(Icon::new(IconName::Shield).size(px(14.0))),
-                            )
+                            .child(render_security_status_trigger(
+                                view,
+                                security_open,
+                                theme,
+                                cx,
+                            ))
                             .when(security_open, |anchor_host| {
                                 anchor_host.child(
                                     div().absolute().top_full().left_0().child(
@@ -204,7 +167,9 @@ pub fn render(
                                             anchored()
                                                 .anchor(Anchor::TopLeft)
                                                 .snap_to_window_with_margin(px(8.0))
-                                                .child(render_security_popover(view, theme, cx)),
+                                                .child(render_security_popover(
+                                                    view, theme, window, cx,
+                                                )),
                                         )
                                         .with_priority(DEFERRED_PRIORITY_TOPBAR_POPOVER),
                                     ),
@@ -233,21 +198,31 @@ pub fn render(
                 )
                 .child(
                     div()
-                        .id("session-net-indicator")
+                        .relative()
                         .ml(px(if compact_bar { 2.0 } else { 6.0 }))
                         .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .font_family(ThemeTokens::mono_font_family())
-                        .text_size(theme.text_xs)
-                        .text_color(theme.muted)
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(net_tooltip.clone()).build(window, cx)
-                        })
-                        .child(render_signal_bars(signal_level, signal_color, theme))
-                        .when(layout_policy.show_elapsed_timer, |el| {
-                            el.child(elapsed_text)
+                        .child(render_signal_indicator_trigger(
+                            &view.snapshot.telemetry,
+                            elapsed_text,
+                            layout_policy.show_elapsed_timer,
+                            network_open,
+                            theme,
+                            cx,
+                        ))
+                        .when(network_open, |anchor_host| {
+                            anchor_host.child(
+                                div().absolute().top_full().right_0().child(
+                                    deferred(
+                                        anchored()
+                                            .anchor(Anchor::TopRight)
+                                            .snap_to_window_with_margin(px(8.0))
+                                            .child(render_network_stats_popover(
+                                                view, theme, window, cx,
+                                            )),
+                                    )
+                                    .with_priority(DEFERRED_PRIORITY_TOPBAR_POPOVER),
+                                ),
+                            )
                         }),
                 )
                 .when(active_pf_count > 0 && !view.mini_window_mode, |left| {
@@ -438,67 +413,4 @@ pub fn render(
                 }),
         )
         .into_any_element()
-}
-
-/// 渲染三格信号强度条，低于当前质量等级的格以弱灰显式呈现，禁止恒满格假象。
-fn render_signal_bars(level: u8, active_color: gpui_kit::Hsla, theme: ThemeTokens) -> AnyElement {
-    let inactive = theme.border_strong;
-    div()
-        .flex()
-        .items_end()
-        .gap(px(2.0))
-        .h(px(11.0))
-        .child(
-            div()
-                .w(px(2.5))
-                .h(px(4.0))
-                .rounded(px(1.0))
-                .bg(if level >= 1 { active_color } else { inactive }),
-        )
-        .child(
-            div()
-                .w(px(2.5))
-                .h(px(7.0))
-                .rounded(px(1.0))
-                .bg(if level >= 2 { active_color } else { inactive }),
-        )
-        .child(
-            div()
-                .w(px(2.5))
-                .h(px(10.0))
-                .rounded(px(1.0))
-                .bg(if level >= 3 { active_color } else { inactive }),
-        )
-        .into_any_element()
-}
-
-/// 按真实延迟、丢包与直连/中继状态计算 1..=3 格信号强度。
-fn compute_signal_bars(telemetry: &nndesk_domain::TelemetrySnapshot) -> u8 {
-    if telemetry.path_kind == TransportPathKind::Connecting {
-        return 0;
-    }
-    if telemetry.packet_loss_pct >= 3.0 || telemetry.rtt_ms >= 120 {
-        1
-    } else if telemetry.path_kind == TransportPathKind::Relay
-        || telemetry.packet_loss_pct >= 0.5
-        || telemetry.rtt_ms >= 45
-    {
-        2
-    } else {
-        3
-    }
-}
-
-/// 构造信号格悬停提示文本，如实反映传输路径、RTT 与丢包率。
-fn network_tooltip(telemetry: &nndesk_domain::TelemetrySnapshot) -> String {
-    let path = match telemetry.path_kind {
-        TransportPathKind::DirectLan => "UDP P2P Direct (LAN)",
-        TransportPathKind::DirectWan => "UDP P2P Direct (WAN)",
-        TransportPathKind::Relay => "Relay (端到端加密中继)",
-        TransportPathKind::Connecting => "正在建立传输路径",
-    };
-    format!(
-        "传输路径：{path} · RTT {} ms · 丢包 {:.1}%",
-        telemetry.rtt_ms, telemetry.packet_loss_pct
-    )
 }
