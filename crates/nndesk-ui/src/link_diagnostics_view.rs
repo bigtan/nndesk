@@ -204,7 +204,7 @@ where
                 .line_height(px(16.0))
                 .font_family(ThemeTokens::mono_font_family())
                 .text_size(theme.text_xs)
-                .text_color(theme.subtle)
+                .text_color(theme.muted)
                 .child(model.metrics_line),
         )
         .child(
@@ -226,6 +226,7 @@ where
                     Button::new(rules_id)
                         .outline()
                         .xsmall()
+                        .min_w(px(88.0))
                         .label(model.rules_button_label)
                         .on_click(on_copy_rules),
                 )
@@ -233,6 +234,7 @@ where
                     Button::new(ai_id)
                         .outline()
                         .xsmall()
+                        .min_w(px(124.0))
                         .label(model.ai_button_label)
                         .on_click(on_copy_ai_prompt),
                 ),
@@ -246,11 +248,11 @@ where
         .into_any_element()
 }
 
-/// 渲染诊断面板内单端网络环境行（`本机：` / `对端：`）。
+/// 渲染诊断面板内单端网络环境行（`本机：` / `对端：`），自然折行保证 284px 弹层内 TUN 与 IPv6 永不截断。
 fn diag_env_row(label: &'static str, value: String, theme: ThemeTokens) -> AnyElement {
     div()
         .flex()
-        .items_center()
+        .items_start()
         .gap(px(4.0))
         .min_w_0()
         .line_height(px(16.0))
@@ -266,7 +268,6 @@ fn diag_env_row(label: &'static str, value: String, theme: ThemeTokens) -> AnyEl
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
                 .font_family(ThemeTokens::mono_font_family())
                 .text_size(theme.text_xs)
                 .text_color(theme.foreground)

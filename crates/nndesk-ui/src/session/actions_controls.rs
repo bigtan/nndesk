@@ -423,8 +423,8 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换小窗悬浮模式（`Ctrl+Alt+U` / `⌃⌥U`），成功后立即收起控制中心及顶栏阻挡弹层以露出完整远端画面。
-    pub(crate) fn toggle_mini_window_mode(&mut self, cx: &mut Context<Self>) {
+    /// 切换小窗悬浮模式（`Ctrl+Alt+U` / `⌃⌥U`），成功后立即收起控制中心及顶栏阻挡弹层并恢复画布键鼠捕获态。
+    pub(crate) fn toggle_mini_window_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = !self.mini_window_mode;
         match self.bridge.set_mini_window_mode(next) {
             Ok(()) => {
@@ -441,6 +441,7 @@ impl RemoteSessionView {
                     &mut self.active_topbar_popover,
                 );
                 self.close_control_center(cx);
+                self.restore_canvas_capture_state(window, cx);
                 self.show_banner_note(
                     if next {
                         "已切换至小窗模式"

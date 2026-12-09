@@ -11,11 +11,12 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton,
+    AnyElement, Context, FontWeight, MouseButton, SharedString,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
+        tooltip::Tooltip,
     },
     div,
     prelude::*,
@@ -72,32 +73,62 @@ impl RemoteSessionView {
     }
 }
 
+/// 格式化字节数为人类可读文本（如 `1.2 KB` / `14.5 MB`）。
+fn format_offered_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// 渲染远端剪贴板文件供给顶缘轻量胶囊锚点（100% 消费 `ThemeTokens`，挂载 `.occlude()` 隔离画布点击）。
 pub fn render_offered_files_bar(
     view: &RemoteSessionView,
     summary: OfferedRemoteFilesSummary,
+    max_bar_width: gpui_kit::Pixels,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let is_windows = current_local_os() == DeviceOs::Windows;
     let offer_id = summary.offer_id;
     let saving = view.saving_offered_files;
+    let size_suffix = if summary.total_bytes > 0 {
+        format!("（{}）", format_offered_bytes(summary.total_bytes))
+    } else {
+        String::new()
+    };
     let title_text = if summary.file_count == 1 {
         if is_windows {
-            format!("远端已复制「{}」· 可本地 Ctrl+V", summary.primary_file_name)
+            format!(
+                "远端已复制「{}」{size_suffix} · 可本地 Ctrl+V",
+                summary.primary_file_name
+            )
         } else {
-            format!("远端已复制「{}」", summary.primary_file_name)
+            format!("远端已复制「{}」{size_suffix}", summary.primary_file_name)
         }
     } else if is_windows {
-        format!("远端已复制 {} 个文件 · 可本地 Ctrl+V", summary.file_count)
+        format!(
+            "远端已复制 {} 个文件{size_suffix} · 可本地 Ctrl+V",
+            summary.file_count
+        )
     } else {
-        format!("远端已复制 {} 个文件", summary.file_count)
+        format!("远端已复制 {} 个文件{size_suffix}", summary.file_count)
     };
+    let full_tooltip = SharedString::from(title_text.clone());
 
     div()
         .id("session-offered-files-bar")
         .occlude()
-        .max_w(px(720.0))
+        .max_w(max_bar_width)
         .pl(px(12.0))
         .pr(px(6.0))
         .py(px(5.0))
@@ -113,10 +144,12 @@ pub fn render_offered_files_bar(
         .gap(px(8.0))
         .child(
             div()
+                .id("session-offered-files-title")
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .min_w_0()
+                .tooltip(move |window, cx| Tooltip::new(full_tooltip.clone()).build(window, cx))
                 .child(
                     Icon::new(IconName::Folder)
                         .size(px(14.0))
@@ -155,10 +188,11 @@ pub fn render_offered_files_bar(
                             .hover(move |s| s.bg(theme.hover).border_color(theme.accent))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|view, _, _, cx| {
+                                cx.listener(|view, _, window, cx| {
                                     view.release_input_guard(cx);
                                     if let Err(err) = view.bridge.begin_virtual_file_drag_out() {
                                         view.show_error_banner(err, cx);
+                                        view.restore_canvas_capture_state(window, cx);
                                     }
                                     cx.stop_propagation();
                                 }),
@@ -176,8 +210,9 @@ pub fn render_offered_files_bar(
                         } else {
                             "保存至下载"
                         })
-                        .on_click(cx.listener(move |view, _, _, cx| {
+                        .on_click(cx.listener(move |view, _, window, cx| {
                             view.trigger_save_offered_remote_files(offer_id, cx);
+                            view.restore_canvas_capture_state(window, cx);
                         })),
                 )
                 .child(
@@ -186,8 +221,9 @@ pub fn render_offered_files_bar(
                         .xsmall()
                         .icon(IconName::X)
                         .tooltip("收起提示")
-                        .on_click(cx.listener(move |view, _, _, cx| {
+                        .on_click(cx.listener(move |view, _, window, cx| {
                             view.dismissed_file_offer_id = Some(offer_id);
+                            view.restore_canvas_capture_state(window, cx);
                             cx.notify();
                         })),
                 ),

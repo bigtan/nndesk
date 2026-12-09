@@ -488,7 +488,7 @@ impl RemoteSessionView {
             LocalShortcutAction::ToggleHideFullscreenStrip => self.toggle_hide_fullscreen_strip(cx),
             LocalShortcutAction::ToggleTelemetryHud => self.toggle_telemetry_hud(cx),
             LocalShortcutAction::SendCtrlAltDel => self.send_ctrl_alt_del(Some(window), cx),
-            LocalShortcutAction::ToggleMiniWindow => self.toggle_mini_window_mode(cx),
+            LocalShortcutAction::ToggleMiniWindow => self.toggle_mini_window_mode(window, cx),
             LocalShortcutAction::OpenRemoteTerminal => {
                 self.open_remote_terminal_window(Some(window), cx)
             }

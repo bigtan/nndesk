@@ -92,7 +92,7 @@ pub(crate) fn render_network_tab(
                 )
                 .child(
                     Button::new("settings-test-server")
-                        .primary()
+                        .outline()
                         .small()
                         .disabled(probe_busy)
                         .label(if probe_busy {

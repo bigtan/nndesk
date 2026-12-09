@@ -167,6 +167,7 @@ fn render_waiting_first_frame_card(
 ///   与 `×` 关闭按钮（仅在当前高权限拦截周期内收起，离开高权限窗口再进入时重新触发）。
 pub fn render_uac_warning_bar(
     view: &RemoteSessionView,
+    max_bar_width: gpui_kit::Pixels,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
@@ -175,7 +176,7 @@ pub fn render_uac_warning_bar(
     div()
         .id("session-uac-warning-bar")
         .occlude()
-        .max_w(px(720.0))
+        .max_w(max_bar_width)
         .pl(px(12.0))
         .pr(px(6.0))
         .py(px(5.0))

@@ -20,6 +20,7 @@ use crate::{
     session::{
         RemoteSessionView,
         capabilities::{BannerTone, SessionFeature},
+        input_bridge::{LocalShortcutAction, format_local_shortcut},
     },
 };
 
@@ -191,9 +192,12 @@ impl RemoteSessionView {
         let mut next = self.snapshot.profile.clone();
         next.cursor_mode = next_mode;
         let note = if next_mode == CursorMode::GameRelativeLocked {
-            "已锁定游戏鼠标（按 Ctrl+Alt+Enter 解锁）"
+            format!(
+                "已锁定游戏鼠标（按 {} 解锁）",
+                format_local_shortcut(LocalShortcutAction::ToggleCursorMode)
+            )
         } else {
-            "已解锁游戏鼠标，恢复桌面光标"
+            "已解锁游戏鼠标，恢复桌面光标".to_owned()
         };
         self.apply_profile_with_note(next, note, cx);
         if let Some(window) = window {

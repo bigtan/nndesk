@@ -205,7 +205,7 @@ pub fn synthesize_passive_link_report(
         TransportPathKind::DirectWan => {
             if t.remote_addr
                 .as_deref()
-                .is_some_and(|addr| addr.contains(':'))
+                .is_some_and(|addr| addr.matches(':').count() > 1)
             {
                 LinkPathMode::DirectIpv6
             } else {

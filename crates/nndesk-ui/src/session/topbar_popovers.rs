@@ -19,7 +19,6 @@ use crate::{
     session::{
         RemoteSessionView, ResolutionPreset,
         capabilities::{BannerTone, SessionFeature},
-        topbar::display_tab_label,
     },
     theme::{
         ThemeTokens,
@@ -199,14 +198,9 @@ pub fn render_display_picker_popover(
 
     if !view.snapshot.displays.is_empty() {
         panel = panel.child(submenu_group_title(theme, "切换显示器"));
-        for display in &view.snapshot.displays {
-            let display_id = display.id;
-            let label = format!(
-                "{}（{}×{}）",
-                display_tab_label(display),
-                display.width,
-                display.height
-            );
+        let switcher_labels =
+            super::display_resolution_model::build_display_switcher_labels(&view.snapshot.displays);
+        for (display_id, label) in switcher_labels {
             let stable_id = SharedString::from(format!("topbar-add-disp-{display_id}"));
             panel = panel.child(
                 submenu_option_row(stable_id, theme, label, display_id == active_id, false)

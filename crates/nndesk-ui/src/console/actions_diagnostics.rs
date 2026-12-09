@@ -188,8 +188,9 @@ impl MainConsoleView {
     pub(crate) fn copy_console_proxy_rules(&mut self, cx: &mut Context<Self>) {
         let endpoints = self.collect_console_diag_endpoints(cx);
         let text = build_proxy_rules_clipboard_text(&endpoints);
-        self.copy_text(&text, "已复制代理软件 DIRECT + fake-ip-filter 直连规则", cx);
-        self.record_console_diag_copy_feedback(DiagCopyTarget::ProxyRules, cx);
+        if self.copy_text(&text, "已复制代理软件 DIRECT + fake-ip-filter 直连规则", cx) {
+            self.record_console_diag_copy_feedback(DiagCopyTarget::ProxyRules, cx);
+        }
     }
 
     /// 复制与当前面板诊断结论 100% 同源的本机单端或双端 AI 排障提示词到系统剪贴板。
@@ -204,7 +205,9 @@ impl MainConsoleView {
                 build_local_ai_prompt_clipboard_text(&probe, &endpoints, &os_label)
             }
         };
-        self.copy_text(&prompt, "已复制 AI 排障提示词，可直接粘贴至 AI 助手", cx);
-        self.record_console_diag_copy_feedback(DiagCopyTarget::AiPrompt, cx);
+        if self.copy_text(&prompt, "已复制 AI 排障提示词，可直接粘贴至 AI 助手", cx)
+        {
+            self.record_console_diag_copy_feedback(DiagCopyTarget::AiPrompt, cx);
+        }
     }
 }

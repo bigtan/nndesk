@@ -264,8 +264,8 @@ fn render_window_submenu(
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.toggle_mini_window_mode(cx);
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.toggle_mini_window_mode(window, cx);
             })),
         )
         .child(

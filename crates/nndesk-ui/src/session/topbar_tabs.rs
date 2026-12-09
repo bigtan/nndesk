@@ -55,12 +55,18 @@ pub fn render_display_tabs_cluster(
         .pt(px(5.0));
 
     let physical_count = displays.iter().filter(|d| !d.is_virtual).count();
+    let mut physical_ordinal = 0usize;
     let mut virtual_ordinal = 0usize;
 
-    for (idx, display) in displays.iter().enumerate() {
-        if display.is_virtual {
+    for display in &displays {
+        let label_index = if display.is_virtual {
             virtual_ordinal += 1;
-        }
+            0
+        } else {
+            let idx = physical_ordinal;
+            physical_ordinal += 1;
+            idx
+        };
         let is_super_screen =
             display.is_virtual && (physical_count == 0 || display.name.contains("超级屏"));
         let is_active = display.id == active_display_id;
@@ -68,7 +74,8 @@ pub fn render_display_tabs_cluster(
         let is_detached = detached_ids.contains(&display_id);
         let context_open =
             view.active_topbar_popover == Some(TopbarPopover::TabContext(display_id));
-        let label = format_display_tab_title(display, idx, virtual_ordinal, is_super_screen);
+        let label =
+            format_display_tab_title(display, label_index, virtual_ordinal, is_super_screen);
         let scale_pct = if display.dpi_scale_percent > 0 {
             display.dpi_scale_percent
         } else {
@@ -269,8 +276,20 @@ pub fn render_display_tabs_cluster(
         );
     }
 
+    // 将 `[合并回主窗口]` 与 `[+][v]` 置于 `overflow_hidden()` 页签条外部作为 `flex_shrink_0()` 尾随兄弟节点，
+    // 保证在 `520×340` 小窗或多屏窄窗下永不被裁切，始终可点开多显示器菜单。
+    let mut wrapper = div()
+        .id("session-topbar-tabs-wrapper")
+        .flex()
+        .items_end()
+        .h_full()
+        .min_w_0()
+        .flex_shrink(1.0)
+        .gap(px(4.0))
+        .child(tabs_row);
+
     if is_secondary_win {
-        tabs_row = tabs_row.child(
+        wrapper = wrapper.child(
             div()
                 .id("session-secondary-merge-btn")
                 .mb(px(3.0))
@@ -302,7 +321,7 @@ pub fn render_display_tabs_cluster(
         .enabled
         || displays.iter().any(|d| d.is_virtual)
     {
-        tabs_row = tabs_row.child(
+        wrapper = wrapper.child(
             div()
                 .relative()
                 .mb(px(2.0))
@@ -386,5 +405,5 @@ pub fn render_display_tabs_cluster(
         );
     }
 
-    tabs_row.into_any_element()
+    wrapper.into_any_element()
 }

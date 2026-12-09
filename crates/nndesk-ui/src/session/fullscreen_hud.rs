@@ -148,8 +148,9 @@ pub fn render(
         .items_center()
         .justify_center()
         .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
-            view.fullscreen_hud.set_hovered(*hovered);
-            cx.notify();
+            if view.fullscreen_hud.set_hovered(*hovered) {
+                cx.notify();
+            }
         }))
         .on_mouse_move(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()));

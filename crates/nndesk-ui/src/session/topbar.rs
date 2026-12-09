@@ -295,8 +295,8 @@ pub fn render(
                                 Tooltip::new("退出小窗模式并还原窗口大小").build(window, cx)
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.toggle_mini_window_mode(cx);
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.toggle_mini_window_mode(window, cx);
                                 cx.stop_propagation();
                             }))
                             .child(Icon::new(IconName::Maximize2).size(px(13.0)))

@@ -375,16 +375,22 @@ impl MainConsoleView {
         cx.notify();
     }
 
-    /// 复制文本到剪贴板并反馈结果，不伪造复制成功态。
+    /// 复制文本到剪贴板并反馈结果，返回是否复制成功（严禁伪造成功态）。
     pub(crate) fn copy_text(
         &mut self,
         text: &str,
         success_message: impl Into<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         match self.bridge.copy_to_clipboard(text) {
-            Ok(()) => self.show_notice(NoticeKind::Success, success_message, cx),
-            Err(err) => self.show_notice(NoticeKind::Error, format!("复制失败：{err}"), cx),
+            Ok(()) => {
+                self.show_notice(NoticeKind::Success, success_message, cx);
+                true
+            }
+            Err(err) => {
+                self.show_notice(NoticeKind::Error, format!("复制失败：{err}"), cx);
+                false
+            }
         }
     }
 }

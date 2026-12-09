@@ -140,6 +140,7 @@ impl Render for RemoteSessionView {
         self.cursor_overlay.flush_retired(window);
         let current_scale_factor = window.scale_factor();
         if should_refresh_local_display_spec(self.window_scale_factor, current_scale_factor) {
+            self.window_scale_factor = current_scale_factor;
             self.local_display_spec =
                 resolve_window_local_display_spec(self.bridge.as_ref(), window, cx);
             if let Some(bounds) = self.canvas_bounds {
@@ -243,18 +244,26 @@ impl Render for RemoteSessionView {
                         ))
                     })
                     .when(has_top_status_bars, |vp| {
+                        let max_bar_width =
+                            px(720.0).min((viewport.width - px(24.0)).max(px(220.0)));
                         vp.child(
                             div()
                                 .absolute()
                                 .top(if fullscreen { px(48.0) } else { px(10.0) })
                                 .left_0()
                                 .right_0()
+                                .px(px(12.0))
                                 .flex()
                                 .flex_col()
                                 .items_center()
                                 .gap(px(6.0))
                                 .when(show_uac_warning, |stack| {
-                                    stack.child(render_uac_warning_bar(self, theme, cx))
+                                    stack.child(render_uac_warning_bar(
+                                        self,
+                                        max_bar_width,
+                                        theme,
+                                        cx,
+                                    ))
                                 })
                                 .when_some(reconnecting_attempt, |stack, attempt| {
                                     stack.child(overlays::render_reconnecting_bar(
@@ -262,7 +271,13 @@ impl Render for RemoteSessionView {
                                     ))
                                 })
                                 .when_some(offered_files, |stack, summary| {
-                                    stack.child(render_offered_files_bar(self, summary, theme, cx))
+                                    stack.child(render_offered_files_bar(
+                                        self,
+                                        summary,
+                                        max_bar_width,
+                                        theme,
+                                        cx,
+                                    ))
                                 }),
                         )
                     })

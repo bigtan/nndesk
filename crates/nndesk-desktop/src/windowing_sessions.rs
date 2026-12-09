@@ -332,6 +332,9 @@ pub(super) fn open_remote_session_window(
                             view.apply_snapshot(snap, cx);
                             view.set_uac_secure_desktop_warning(uac_warning, cx);
                         }
+                        if force_refresh {
+                            cx.notify();
+                        }
                     })
                     .is_ok();
                 if !alive {
