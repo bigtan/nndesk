@@ -127,6 +127,13 @@ impl MacVtZeroCopyEncoder {
         guard.force_key_gen = guard.force_key_gen.wrapping_add(1).max(1);
     }
 
+    /// 返回当前是否存在尚未提交硬件编码的待满足强制 IDR 关键帧请求（用于背压期间豁免 IDR 绝不死锁）。
+    pub fn has_pending_keyframe_request(&self) -> bool {
+        let guard = self.shared.mutex.lock().unwrap_or_else(|p| p.into_inner());
+        guard.force_key_gen != guard.satisfied_key_gen
+            && guard.force_key_gen != guard.in_flight_key_gen
+    }
+
     /// 动态热重配码率、帧率或分辨率：仅码率/帧率变化时零中断原地更新，形状变化时先拆旧再建新。
     pub fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
         validate_vt_encoder_config(self.codec, cfg)?;

@@ -104,6 +104,7 @@ const _: () = assert!(size_of::<DxvaQmatrixHevc>() == 1000);
 const _: () = assert!(size_of::<DxvaSliceHevcShort>() == 10);
 
 /// 将任意 POD DXVA 结构体零拷贝映射为只读字节切片以提交至 `GetDecoderBuffer`。
+#[cfg(all(feature = "desktop", windows))]
 pub(crate) fn dxva_struct_bytes<T: Copy>(value: &T) -> &[u8] {
     // SAFETY: 本模块所有 DXVA 结构体均为 `#[repr(C, packed(1))]` 无填充字节 POD。
     unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }

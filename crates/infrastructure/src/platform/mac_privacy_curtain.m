@@ -386,7 +386,7 @@ int32_t nndesk_mac_privacy_reveal(bool hide_cursor, bool enable_black_gamma) {
                 );
                 dispatch_source_set_timer(
                     g_gamma_timer,
-                    dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC),
                     NSEC_PER_SEC,
                     100 * NSEC_PER_MSEC
                 );

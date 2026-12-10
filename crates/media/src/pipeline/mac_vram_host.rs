@@ -140,6 +140,11 @@ impl HostMediaRunner {
                     let _ = encoder.reconfigure(&encoder_config);
                 }
 
+                let effective_backpressure = backpressure.or_else(|| {
+                    config.backpressure_hook.clone().map(|hook| {
+                        Arc::new(move || hook.is_backpressured()) as MacEncodeBackpressureProbe
+                    })
+                });
                 let downstream_needs_idr = Arc::new(AtomicBool::new(false));
                 let encode_disconnected = Arc::new(AtomicBool::new(false));
                 let enc_ctx = MacJitEncodeThreadCtx {
@@ -150,7 +155,7 @@ impl HostMediaRunner {
                     counters: Arc::clone(&counters_for_cap),
                     downstream_needs_idr: Arc::clone(&downstream_needs_idr),
                     encode_disconnected: Arc::clone(&encode_disconnected),
-                    backpressure,
+                    backpressure: effective_backpressure,
                     initial_frame_seq: config.initial_frame_seq.max(1),
                 };
 

@@ -141,6 +141,42 @@ pub enum JitSubmitDecision {
     EngineFull,
 }
 
+/// macOS 零拷贝编码线程综合背压与紧急 IDR 后的最终投递动作。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MacZeroCopySubmitAction {
+    /// 立即从单槽邮箱取出最新帧提交硬件编码。
+    SubmitNow,
+    /// 暂缓提交并在条件变量上等待指定微秒（可被新帧/完成回调/强制 IDR 即时唤醒）。
+    WaitUs(u64),
+}
+
+/// 裁决 macOS 零拷贝编码线程在存在待编帧时的提交时机：
+/// - 紧急 IDR（显式 `RequestIdr`、会话重置或编码器仍有未满足关键帧请求）**绝不受下游背压阻塞**，
+///   只要硬件引擎未满（`in_flight < 2`）立即提交，防止丢包断链求 IDR 时与背压互锁；
+/// - 仅普通 P 帧在 `is_backpressured == true` 时等待 `2_000us`，让单槽邮箱持续原地覆写最新帧并立即 `CFRelease` 旧帧。
+pub const fn decide_mac_zero_copy_submit(
+    is_backpressured: bool,
+    urgent_idr: bool,
+    jit: JitSubmitDecision,
+) -> MacZeroCopySubmitAction {
+    if urgent_idr {
+        return match jit {
+            JitSubmitDecision::EngineFull => MacZeroCopySubmitAction::WaitUs(25_000),
+            JitSubmitDecision::SubmitNow | JitSubmitDecision::Hold { .. } => {
+                MacZeroCopySubmitAction::SubmitNow
+            }
+        };
+    }
+    if is_backpressured {
+        return MacZeroCopySubmitAction::WaitUs(2_000);
+    }
+    match jit {
+        JitSubmitDecision::SubmitNow => MacZeroCopySubmitAction::SubmitNow,
+        JitSubmitDecision::Hold { wait_us } => MacZeroCopySubmitAction::WaitUs(wait_us),
+        JitSubmitDecision::EngineFull => MacZeroCopySubmitAction::WaitUs(25_000),
+    }
+}
+
 /// VideoToolbox 硬件媒体引擎服务耗时 EWMA 估算与 JIT 2ms 第二帧延迟投递调度器。
 ///
 /// 设计原因：Apple Silicon 媒体引擎每次串行编码一帧；若在首帧刚提交时立刻将第二帧塞入 VT 内部队列，

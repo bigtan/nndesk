@@ -363,3 +363,133 @@ fn d3d11va_hevc_420_444_loopback_device_lost_recovery_and_encoder_teardown_order
         }
     }
 }
+
+/// 构造非 128 对齐分辨率的上下色块图（上半纯红、下半纯蓝），验证 NV12 `aligned_h * RowPitch` UV 偏移无垂直错位。
+fn make_red_top_blue_bottom_bgra(width: u32, height: u32) -> Vec<u8> {
+    let mut bgra = vec![0u8; (width * height * 4) as usize];
+    let split_y = height / 2;
+    for y in 0..height {
+        for x in 0..width {
+            let off = ((y * width + x) * 4) as usize;
+            if y < split_y {
+                bgra[off] = 20;
+                bgra[off + 1] = 20;
+                bgra[off + 2] = 235;
+            } else {
+                bgra[off] = 235;
+                bgra[off + 1] = 20;
+                bgra[off + 2] = 20;
+            }
+            bgra[off + 3] = 255;
+        }
+    }
+    bgra
+}
+
+/// 验证非 128 对齐分辨率（`320x180`，`coded_h=184`、`aligned=384x256`）下原生 D3D11VA HEVC
+/// 4:2:0（`NV12` UV 步长偏移与裁剪）与 4:4:4（`AYUV` 裁剪与 1px 红蓝细线保真）真机闭环零错位。
+#[test]
+fn gpu_d3d11va_hevc_non_128_aligned_resolution_420_and_444_loopback() {
+    let va_probe = probe_d3d11va_hevc_support();
+    let Some(nv_caps) = probe_native_nvenc_capabilities() else {
+        return;
+    };
+    if !(va_probe.main_nv12 && nv_caps.supports_hevc) {
+        return;
+    }
+
+    let (w, h) = (320u32, 180u32);
+    let cfg_420 = EncoderConfig {
+        width: w,
+        height: h,
+        target_fps: 60,
+        bitrate_kbps: 8_000,
+        color_depth: ColorDepth::Bit8,
+        chroma: ChromaSubsampling::Yuv420,
+        intra_refresh: false,
+    };
+    let mut nv_enc = NvencNativeEncoder::new(VideoCodecKind::Hevc, cfg_420.clone()).unwrap();
+    let frame_420 = CapturedFrame {
+        display_id: 0,
+        width: w,
+        height: h,
+        stride: w * 4,
+        pixel_format: PixelFormat::Bgra8,
+        capture_timestamp_us: 1_000,
+        dirty_rects: vec![],
+        data: make_red_top_blue_bottom_bgra(w, h),
+        cursor: None,
+    };
+    let mut pkt_420 = Vec::new();
+    assert!(nv_enc.encode(&frame_420, &mut pkt_420).unwrap().is_keyframe);
+
+    let mut va_420 = WinD3d11vaHevcDecoder::new().unwrap();
+    let dec_420 = va_420
+        .decode(&make_hevc_packet(1, true, pkt_420))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (dec_420.width, dec_420.height, dec_420.stride),
+        (w, h, w * 4)
+    );
+    let top_off = ((30 * w + w / 2) * 4) as usize;
+    let bot_off = ((150 * w + w / 2) * 4) as usize;
+    assert!(
+        i32::from(dec_420.data[top_off + 2]) - i32::from(dec_420.data[top_off]) > 140,
+        "320x180 HEVC 4:2:0 上半区必须保持纯红（验证 NV12 UV 偏移未错位）"
+    );
+    assert!(
+        i32::from(dec_420.data[bot_off]) - i32::from(dec_420.data[bot_off + 2]) > 140,
+        "320x180 HEVC 4:2:0 下半区必须保持纯蓝（验证 aligned_h=256 的 UV 平面偏移精准）"
+    );
+
+    if nv_caps.hevc_yuv444 && va_probe.main_444_ayuv {
+        let mut cfg_444 = cfg_420;
+        cfg_444.bitrate_kbps = 35_000;
+        cfg_444.chroma = ChromaSubsampling::Yuv444;
+        nv_enc.reconfigure(&cfg_444).unwrap();
+        let frame_444 = CapturedFrame {
+            display_id: 0,
+            width: w,
+            height: h,
+            stride: w * 4,
+            pixel_format: PixelFormat::Bgra8,
+            capture_timestamp_us: 17_000,
+            dirty_rects: vec![],
+            data: make_1px_stripes_bgra(w, h),
+            cursor: None,
+        };
+        let mut pkt_444 = Vec::new();
+        assert!(
+            nv_enc
+                .encode(&frame_444, &mut pkt_444)
+                .unwrap()
+                .is_chroma_444
+        );
+
+        let mut va_444 = WinD3d11vaHevcDecoder::new_444().unwrap();
+        let dec_444 = va_444
+            .decode(&make_hevc_packet(2, true, pkt_444))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (dec_444.width, dec_444.height, dec_444.stride),
+            (w, h, w * 4)
+        );
+        for sample_y in [30usize, 150usize] {
+            let off = (sample_y * (w as usize) + 64) * 4;
+            let (eb, er) = (
+                i32::from(dec_444.data[off]),
+                i32::from(dec_444.data[off + 2]),
+            );
+            let (ob, or_) = (
+                i32::from(dec_444.data[off + 4]),
+                i32::from(dec_444.data[off + 6]),
+            );
+            assert!(
+                er - eb > 140 && ob - or_ > 140,
+                "320x180 HEVC 4:4:4 AYUV 裁剪与 HLSL 转换在 y={sample_y} 必须保持 1px 红蓝锐利"
+            );
+        }
+    }
+}

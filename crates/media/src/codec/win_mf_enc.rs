@@ -300,8 +300,9 @@ impl MfHardwareEncoder {
             self.next_sample_time_100ns,
             self.config.clone(),
         );
-        self.d3d11 = None;
+        // 先借助旧 D3D11 上下文显式清空并冲刷 MFT/GPU 管线，再释放旧设备重建全新会话。
         self.teardown_session_before_rebuild(true);
+        self.d3d11 = None;
         let rebuilt = Self::new_internal(self.codec, cfg, hint, None)?;
         self.apply_rebuilt_caps(rebuilt, cap_w, cap_h, explicit_cap, preserved_time);
         Ok(())

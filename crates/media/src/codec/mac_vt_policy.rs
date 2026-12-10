@@ -14,9 +14,9 @@ use nndesk_domain::{ColorDepth, VideoCodecKind};
 
 pub use mac_vt_pacing::{
     FRACTIONAL_PACER_JITTER_TOLERANCE_US, FractionalFramePacer, JitEncodeScheduler,
-    JitSubmitDecision, METAL_AREA_SCALE_MAX_GRID_TAPS, VT_JIT_MAX_HOLD_US,
+    JitSubmitDecision, METAL_AREA_SCALE_MAX_GRID_TAPS, MacZeroCopySubmitAction, VT_JIT_MAX_HOLD_US,
     VT_JIT_SECOND_FRAME_LEAD_US, VT_SVC_SAMPLE_MAX_US, compute_metal_area_grid_taps,
-    needs_fractional_capture_pacing, resolve_downscale_dimensions,
+    decide_mac_zero_copy_submit, needs_fractional_capture_pacing, resolve_downscale_dimensions,
     resolve_effective_frame_dimensions, scale_cursor_info_for_frame, scale_cursor_position,
     should_use_metal_area_downscaler,
 };

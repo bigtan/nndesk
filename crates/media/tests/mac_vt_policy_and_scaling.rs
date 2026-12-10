@@ -9,13 +9,13 @@ use nndesk_application::ports::media::CursorInfo;
 use nndesk_domain::VideoCodecKind;
 use nndesk_media::codec::mac_vt_policy::{
     FRACTIONAL_PACER_JITTER_TOLERANCE_US, FractionalFramePacer, JitEncodeScheduler,
-    JitSubmitDecision, METAL_AREA_SCALE_MAX_GRID_TAPS, VT_DATA_RATE_WINDOW_SECONDS,
-    VT_JIT_MAX_HOLD_US, VT_JIT_SECOND_FRAME_LEAD_US, VT_LOW_LATENCY_MAX_PIXELS,
-    compute_data_rate_limit, compute_metal_area_grid_taps, data_rate_limit_bytes_per_sec,
-    needs_fractional_capture_pacing, resolve_downscale_dimensions,
-    resolve_effective_frame_dimensions, scale_cursor_info_for_frame, scale_cursor_position,
-    should_apply_data_rate_limits, should_flush_each_frame, should_try_low_latency,
-    should_use_metal_area_downscaler,
+    JitSubmitDecision, METAL_AREA_SCALE_MAX_GRID_TAPS, MacZeroCopySubmitAction,
+    VT_DATA_RATE_WINDOW_SECONDS, VT_JIT_MAX_HOLD_US, VT_JIT_SECOND_FRAME_LEAD_US,
+    VT_LOW_LATENCY_MAX_PIXELS, compute_data_rate_limit, compute_metal_area_grid_taps,
+    data_rate_limit_bytes_per_sec, decide_mac_zero_copy_submit, needs_fractional_capture_pacing,
+    resolve_downscale_dimensions, resolve_effective_frame_dimensions, scale_cursor_info_for_frame,
+    scale_cursor_position, should_apply_data_rate_limits, should_flush_each_frame,
+    should_try_low_latency, should_use_metal_area_downscaler,
 };
 use nndesk_protocol::CursorShapeUpdate;
 
@@ -325,5 +325,50 @@ fn aspect_preserving_downscale_and_144hz_cursor_frame_alignment() {
     assert_eq!(
         resolve_effective_frame_dimensions(3456, 2234, Some((3456, 2160)), false),
         (3456, 2234)
+    );
+}
+
+/// 验证 macOS 零拷贝编码背压裁决：
+/// - 下游拥塞背压开启时仅暂缓普通 P 帧（等待 2ms 允许单槽最新帧原地覆写）；
+/// - 紧急 IDR（显式 `RequestIdr`、重置会话或未满足关键帧请求）绝不被背压阻塞或卡在 JIT 延迟里，
+///   只要硬件引擎未满（`SubmitNow` / `Hold`）一律立即放行，仅在引擎满载（`EngineFull`）时短等释放槽位。
+#[test]
+fn backpressure_defers_p_frames_without_blocking_urgent_idr_requests() {
+    // 1. 无背压：普通 P 帧严格遵循 JIT 调度
+    assert_eq!(
+        decide_mac_zero_copy_submit(false, false, JitSubmitDecision::SubmitNow),
+        MacZeroCopySubmitAction::SubmitNow
+    );
+    assert_eq!(
+        decide_mac_zero_copy_submit(false, false, JitSubmitDecision::Hold { wait_us: 3_500 }),
+        MacZeroCopySubmitAction::WaitUs(3_500)
+    );
+    assert_eq!(
+        decide_mac_zero_copy_submit(false, false, JitSubmitDecision::EngineFull),
+        MacZeroCopySubmitAction::WaitUs(25_000)
+    );
+
+    // 2. 开启背压 + 普通 P 帧：延后 2ms 让单槽持续覆写最新帧，抑制在途堆积
+    assert_eq!(
+        decide_mac_zero_copy_submit(true, false, JitSubmitDecision::SubmitNow),
+        MacZeroCopySubmitAction::WaitUs(2_000)
+    );
+    assert_eq!(
+        decide_mac_zero_copy_submit(true, false, JitSubmitDecision::Hold { wait_us: 5_000 }),
+        MacZeroCopySubmitAction::WaitUs(2_000)
+    );
+
+    // 3. 开启背压 + 紧急 IDR：绝不能被背压或 2ms JIT 阻塞（防丢包断链求 IDR 死锁）
+    assert_eq!(
+        decide_mac_zero_copy_submit(true, true, JitSubmitDecision::SubmitNow),
+        MacZeroCopySubmitAction::SubmitNow
+    );
+    assert_eq!(
+        decide_mac_zero_copy_submit(true, true, JitSubmitDecision::Hold { wait_us: 5_000 }),
+        MacZeroCopySubmitAction::SubmitNow
+    );
+    assert_eq!(
+        decide_mac_zero_copy_submit(true, true, JitSubmitDecision::EngineFull),
+        MacZeroCopySubmitAction::WaitUs(25_000)
     );
 }

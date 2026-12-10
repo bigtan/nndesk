@@ -245,7 +245,6 @@ API_AVAILABLE(macos(12.3))
     NSInteger err = 0;
     SCShareableContent *content = nndesk_copy_shareable_content(&err);
     if (content) {
-      _shareableContent = content;
       for (SCDisplay *d in content.displays) {
         if (d.displayID == _displayID) {
           NSUInteger matched = 0;

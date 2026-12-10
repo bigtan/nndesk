@@ -197,9 +197,9 @@ static NSPasteboardType const kNNDeskOriginType = @"NNDeskVirtualClipboardOrigin
 
 @end
 
-/// 在主线程执行同步闭包（已在主线程则直接执行，避免 `dispatch_sync` 自死锁）。
+/// 在主线程执行同步闭包（已在主线程或无 AppKit 主循环的无头守护/测试进程中直接执行，避免 `dispatch_sync` 死锁）。
 static void nndesk_mac_pb_run_on_main(dispatch_block_t block) {
-  if ([NSThread isMainThread]) {
+  if ([NSThread isMainThread] || NSApp == nil) {
     @autoreleasepool {
       block();
     }

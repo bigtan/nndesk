@@ -19,7 +19,7 @@ use crate::{
     codec::{
         mac_vt_enc::MacVtZeroCopyEncoder,
         mac_vt_ffi::{SendCvPixelBuffer, create_pixel_buffer_from_frame},
-        mac_vt_policy::JitSubmitDecision,
+        mac_vt_policy::{MacZeroCopySubmitAction, decide_mac_zero_copy_submit},
     },
     pipeline::still_keepalive::{
         PacketDispatchInput, PacketDispatchOutcome, SharedHostCounters, dispatch_encoded_packet,
@@ -244,17 +244,17 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
         let force_idr = std::mem::replace(&mut guard.force_idr, false);
         let reconfig = guard.pending_reconfig.take();
 
+        let urgent_idr = force_idr || reset || ctx.encoder.has_pending_keyframe_request();
         let mut job: Option<PendingZeroCopySlot> = None;
         let mut wait_us: Option<u64> = None;
         if guard.pending.is_some() {
-            if is_backpressured {
-                wait_us = Some(2_000);
-            } else {
-                match ctx.encoder.poll_jit_submission() {
-                    JitSubmitDecision::SubmitNow => job = guard.pending.take(),
-                    JitSubmitDecision::Hold { wait_us: hold_us } => wait_us = Some(hold_us),
-                    JitSubmitDecision::EngineFull => wait_us = Some(25_000),
-                }
+            match decide_mac_zero_copy_submit(
+                is_backpressured,
+                urgent_idr,
+                ctx.encoder.poll_jit_submission(),
+            ) {
+                MacZeroCopySubmitAction::SubmitNow => job = guard.pending.take(),
+                MacZeroCopySubmitAction::WaitUs(us) => wait_us = Some(us),
             }
         }
 
