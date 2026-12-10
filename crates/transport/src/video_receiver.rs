@@ -1,13 +1,14 @@
-//! Plane 2 视频 GoP 保序 Uni-Stream 接收引擎：监管入站子流读取任务，把完整帧送入按屏分槽的
-//! `IncomingVideoQueue`，并驱动各屏幕独立的 `StreamReset` 500ms 周期催促自愈。
+//! Plane 2 视频 GoP 保序 Uni-Stream 接收引擎：监管入站子流读取任务，把完整帧按单调 `stream_id` 送入
+//! 按屏分槽的 `IncomingVideoQueue`，在首帧半截 Reset 时抢救已到达字节中的 `display_id` 归因，
+//! 并自动过滤已被新一代 GoP 关键帧接替的 `draining_gop` 陈旧流重置信号。
 //!
 //! @author kongweiguang
 
 use std::sync::{Arc, Mutex as StdMutex};
 
-use iroh::endpoint::{Connection, RecvStream, VarInt};
+use iroh::endpoint::{Connection, ReadError, RecvStream, VarInt};
 use nndesk_application::ports::transport::IncomingVideoFrame;
-use nndesk_protocol::{VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader};
+use nndesk_protocol::{FrameFlags, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, WireVideoCodec};
 use tokio::{sync::Semaphore, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
@@ -29,7 +30,7 @@ const MAX_CONCURRENT_VIDEO_RECEIVERS: usize = 16;
 pub enum VideoGopStreamOutcome {
     /// 对端在完整帧边界正常结束流（EOF）。
     Completed,
-    /// 对端发送 `RESET_STREAM` 或在帧头/帧载荷读取中途半截断开，主控端需立即发送 `RequestIdr`。
+    /// 对端发送 `RESET_STREAM` 或在帧头/帧载荷读取中途半截断开，主控端需按需发送 `RequestIdr`。
     StreamReset {
         display_id: Option<u16>,
         partial_frame_seq: Option<u64>,
@@ -38,8 +39,33 @@ pub enum VideoGopStreamOutcome {
     InvalidHeader,
 }
 
+/// 从首帧半截被 `RESET_STREAM` 截断的帧头前缀字节中抢救 `display_id` 与 `frame_seq` 归因：
+/// - `VideoFrameHeader` 大端布局中 `[0..8]` 为 `frame_seq`、`[16..18]` 为 `display_id`、`[18]` 为 `codec`、`[19]` 为 `flags`；
+/// - 已读满 `>= 20` 字节且 `codec`/`flags` 合法，或已读满 `>= 18` 字节且 `display_id < MAX_TRACKED_DISPLAYS` 时，
+///   可精确还原所属屏幕，彻底消除多屏会话下新订阅副屏首帧 Reset 丢失 `display_id` 的盲区。
+pub fn salvage_partial_header_attribution(header_prefix: &[u8]) -> (Option<u16>, Option<u64>) {
+    if header_prefix.len() < 18 {
+        return (None, None);
+    }
+    let seq = u64::from_be_bytes(header_prefix[0..8].try_into().expect("8-byte seq"));
+    let display_id = u16::from_be_bytes(header_prefix[16..18].try_into().expect("2-byte display"));
+    if header_prefix.len() >= 20 {
+        let valid_meta = WireVideoCodec::from_byte(header_prefix[18]).is_ok()
+            && FrameFlags::from_bits(header_prefix[19]).is_ok();
+        if valid_meta {
+            return (Some(display_id), Some(seq));
+        }
+        return (None, None);
+    }
+    if usize::from(display_id) < MAX_TRACKED_DISPLAYS {
+        (Some(display_id), Some(seq))
+    } else {
+        (None, None)
+    }
+}
+
 /// 后台 Plane 2 视频帧接收循环：通过 `JoinSet` 监管所有入站 Uni-Stream 读取任务，
-/// 在检测到 `StreamReset` 时即时通知，并在受影响屏幕未收到关键帧期间按 `500ms` 周期催促 `on_stream_reset` 自愈。
+/// 在检测到未被新关键帧覆盖的有效 `StreamReset` 时即时通知，并按 `500ms` 周期催促自愈。
 pub async fn run_video_receiver(
     conn: Connection,
     incoming_video: Arc<IncomingVideoQueue>,
@@ -85,6 +111,7 @@ pub async fn run_video_receiver(
             },
         };
 
+        let stream_seq = recv.id().index();
         let queue = Arc::clone(&incoming_video);
         let metrics_backlog = Arc::clone(&backlog);
         let reset_cb = Arc::clone(&on_stream_reset);
@@ -95,8 +122,16 @@ pub async fn run_video_receiver(
                 biased;
                 _ = cancel.cancelled() => {}
                 outcome = read_video_gop_stream(recv, Arc::clone(&queue), metrics_backlog) => {
-                    if let VideoGopStreamOutcome::StreamReset { display_id, .. } = outcome {
-                        queue.record_stream_reset(display_id);
+                    if let VideoGopStreamOutcome::StreamReset {
+                        display_id,
+                        partial_frame_seq,
+                    } = outcome
+                        && queue.record_stream_reset_from_stream(
+                            Some(stream_seq),
+                            display_id,
+                            partial_frame_seq,
+                        )
+                    {
                         reset_cb();
                     }
                 }
@@ -109,31 +144,82 @@ pub async fn run_video_receiver(
     incoming_video.close();
 }
 
-/// 读取单条入站视频 GoP Uni-Stream：循环解码 `[28B 帧头][载荷]` 直至对端正常结束（EOF），
-/// 遇到 `ReadError::Reset` 或半截流断开时明确返回 `VideoGopStreamOutcome::StreamReset`！
+enum HeaderReadResult {
+    Complete([u8; VIDEO_FRAME_HEADER_SIZE]),
+    CleanEof,
+    ConnectionLost,
+    ResetOrTruncated {
+        salvaged_display_id: Option<u16>,
+        salvaged_seq: Option<u64>,
+    },
+}
+
+/// 分段读取 28 字节视频帧头：保留已到达前缀字节，使流在帧头中途被 `Reset` 时仍能抢救 `display_id` 归因。
+async fn read_header_preserving_prefix(recv: &mut RecvStream) -> HeaderReadResult {
+    let mut buf = [0u8; VIDEO_FRAME_HEADER_SIZE];
+    let mut filled = 0usize;
+    while filled < VIDEO_FRAME_HEADER_SIZE {
+        match recv.read(&mut buf[filled..]).await {
+            Ok(Some(0)) | Ok(None) => {
+                if filled == 0 {
+                    return HeaderReadResult::CleanEof;
+                }
+                let (salvaged_display_id, salvaged_seq) =
+                    salvage_partial_header_attribution(&buf[..filled]);
+                return HeaderReadResult::ResetOrTruncated {
+                    salvaged_display_id,
+                    salvaged_seq,
+                };
+            }
+            Ok(Some(n)) => {
+                filled = filled.saturating_add(n);
+            }
+            Err(ReadError::ConnectionLost(_)) => return HeaderReadResult::ConnectionLost,
+            Err(_) => {
+                let (salvaged_display_id, salvaged_seq) =
+                    salvage_partial_header_attribution(&buf[..filled]);
+                return HeaderReadResult::ResetOrTruncated {
+                    salvaged_display_id,
+                    salvaged_seq,
+                };
+            }
+        }
+    }
+    HeaderReadResult::Complete(buf)
+}
+
+/// 读取单条入站视频 GoP Uni-Stream：按 QUIC 单调流序号送入 `IncomingVideoQueue`，
+/// 确保 `draining_gop` 晚于新 IDR 到达的迟到旧帧被严密丢弃，并在 `Reset` 时精确回传屏幕与序号上下文。
 pub async fn read_video_gop_stream(
     mut recv: RecvStream,
     incoming_video: Arc<IncomingVideoQueue>,
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
 ) -> VideoGopStreamOutcome {
+    let stream_seq = recv.id().index();
     let mut last_display_id: Option<u16> = None;
+    let mut last_frame_seq: Option<u64> = None;
     loop {
-        let mut header_buf = [0u8; VIDEO_FRAME_HEADER_SIZE];
-        if let Err(err) = recv.read_exact(&mut header_buf).await {
-            if is_read_exact_stream_reset(&err, true) {
+        let header_buf = match read_header_preserving_prefix(&mut recv).await {
+            HeaderReadResult::Complete(buf) => buf,
+            HeaderReadResult::CleanEof | HeaderReadResult::ConnectionLost => {
+                trace!("入站视频 GoP Uni-Stream 正常结束");
+                return VideoGopStreamOutcome::Completed;
+            }
+            HeaderReadResult::ResetOrTruncated {
+                salvaged_display_id,
+                salvaged_seq,
+            } => {
                 backlog
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .record_received_reset();
-                trace!(error = ?err, "入站视频 GoP Uni-Stream 在帧头阶段被 reset 或半截中断");
+                trace!("入站视频 GoP Uni-Stream 在帧头阶段被 reset 或半截中断");
                 return VideoGopStreamOutcome::StreamReset {
-                    display_id: last_display_id,
-                    partial_frame_seq: None,
+                    display_id: salvaged_display_id.or(last_display_id),
+                    partial_frame_seq: salvaged_seq.or(last_frame_seq),
                 };
             }
-            trace!(error = ?err, "入站视频 GoP Uni-Stream 正常结束");
-            return VideoGopStreamOutcome::Completed;
-        }
+        };
 
         let header = match VideoFrameHeader::decode(&header_buf) {
             Ok(header) => header,
@@ -144,6 +230,7 @@ pub async fn read_video_gop_stream(
             }
         };
         last_display_id = Some(header.display_id);
+        last_frame_seq = Some(header.frame_seq);
 
         let mut payload = vec![0u8; header.payload_len as usize];
         if header.payload_len > 0
@@ -167,6 +254,6 @@ pub async fn read_video_gop_stream(
             return VideoGopStreamOutcome::Completed;
         }
 
-        incoming_video.push(IncomingVideoFrame { header, payload });
+        incoming_video.push_from_stream(Some(stream_seq), IncomingVideoFrame { header, payload });
     }
 }

@@ -1,14 +1,18 @@
-//! `AbrController` 的拥塞等级分类、`IdleHold` 空闲冻结、QUIC BBRv3 唤醒预热、
-//! 指数震荡退避与阶梯帧率评估内部实现模块。
+//! `AbrController` 的抗 AWDL 短窗排队延迟信号更新、拥塞等级分类、`IdleHold` 空闲冻结、
+//! 唤醒预热、指数震荡退避与阶梯帧率评估内部实现模块。
 //!
 //! @author kongweiguang
 
 use std::time::{Duration, Instant};
 
+use nndesk_application::ports::transport::PeerConnectionStats;
 use nndesk_domain::TransportPathKind;
 
 use crate::{
-    abr::{AbrAdjustmentReason, AbrController, BitrateEvalCtx, CongestionLevel, CongestionSignals},
+    abr::{
+        AbrAdjustmentReason, AbrController, AbrLinkActivity, BitrateEvalCtx, CongestionLevel,
+        CongestionSignals,
+    },
     abr_config::{
         LAN_MIN_INSTANT_SEVERE_QUEUE_DELAY_MS, LAN_MIN_MILD_QUEUE_DELAY_MS,
         LAN_MIN_SEVERE_QUEUE_DELAY_MS, RELAY_EMERGENCY_MIN_FPS, step_down_fps, step_up_fps,
@@ -20,13 +24,91 @@ const OSCILLATION_WINDOW: Duration = Duration::from_secs(15);
 const MAX_OSCILLATION_STREAK: u8 = 3;
 const OSCILLATION_RESET_HEALTHY_TICKS: u8 = 24;
 const MAX_BACKOFF_COOLDOWN_TICKS: u8 = 24;
-/// 连续静止达到该拍数（约 1s）后视为 QUIC BBRv3 拥塞窗口发生空闲衰减，触发安全上限收敛与唤醒预热。
+/// 连续静止达到该拍数（约 1s）后视为拥塞窗口空闲，触发安全上限收敛与唤醒预热。
 const BBR_IDLE_DECAY_TICKS: u8 = 4;
-/// 从静止恢复运动后平滑预热 QUIC BBRv3 的窗口拍数。
+/// 从静止恢复运动后平滑预热的窗口拍数。
 const BBR_WARMUP_WINDOW_TICKS: u8 = 3;
 
 impl AbrController {
-    /// 结合平滑与瞬时突发丢包、路径自适应排队延迟梯度及真实拥塞丢帧/流重置判定当前拥塞等级。
+    /// 更新平滑丢包率、RTT 一阶差分抖动及 `1s window_min_rtt_ms / 20s baseline_min_rtt_ms`，
+    /// 返回滤除周期性 AWDL 离信道脉冲后的持续排队延迟 `standing_queue_delay_ms`。
+    pub(crate) fn update_rtt_jitter_and_loss(
+        &mut self,
+        sampled_at: Instant,
+        stats: &PeerConnectionStats,
+        activity: Option<AbrLinkActivity>,
+    ) -> f32 {
+        let slow_alpha = self.config.ema_alpha.clamp(0.05, 0.95);
+        let fast_alpha = self.config.fast_degrade_alpha.clamp(slow_alpha, 0.95);
+
+        let raw_loss = stats.packet_loss_pct.clamp(0.0, 100.0);
+        let loss_alpha = if raw_loss > self.smoothed_loss_pct {
+            fast_alpha
+        } else {
+            slow_alpha
+        };
+        self.smoothed_loss_pct = if self.smoothed_rtt_ms.is_none() {
+            raw_loss
+        } else {
+            self.smoothed_loss_pct * (1.0 - loss_alpha) + raw_loss * loss_alpha
+        };
+
+        let rtt_override_ms = activity.and_then(|act| act.rtt_ms_f32);
+        let rtt = rtt_override_ms.unwrap_or(stats.rtt_ms as f32).max(0.0);
+        if let Some(prev_raw) = self.last_raw_rtt_ms {
+            let delta_rtt = (rtt - prev_raw).abs();
+            let jitter_alpha = if delta_rtt > self.smoothed_jitter_ms {
+                fast_alpha
+            } else {
+                slow_alpha
+            };
+            self.smoothed_jitter_ms =
+                self.smoothed_jitter_ms * (1.0 - jitter_alpha) + delta_rtt * jitter_alpha;
+        }
+        self.last_raw_rtt_ms = Some(rtt);
+
+        let smoothed_rtt = match self.smoothed_rtt_ms {
+            Some(prev) => {
+                let rtt_alpha = if rtt > prev { fast_alpha } else { slow_alpha };
+                prev * (1.0 - rtt_alpha) + rtt * rtt_alpha
+            }
+            None => rtt,
+        };
+        self.smoothed_rtt_ms = Some(smoothed_rtt);
+
+        let (own_win_min, own_base_min) = self.rtt_window.observe(sampled_at, rtt);
+        let source_matches = activity
+            .and_then(|act| act.windows_source_rtt_ms)
+            .is_some_and(|src_rtt| (src_rtt - rtt).abs() <= 0.005);
+        let ext_windows =
+            activity.and_then(|act| act.window_min_rtt_ms.zip(act.baseline_min_rtt_ms));
+        let (win_min, base_min) = match ext_windows {
+            Some((ext_win, ext_base))
+                if source_matches
+                    && rtt > 0.0
+                    && ext_win > 0.0
+                    && ext_base > 0.0
+                    && ext_win <= rtt + 0.05
+                    && ext_base <= ext_win + 0.05 =>
+            {
+                let merged_win = own_win_min.map_or(ext_win, |own| own.min(ext_win));
+                let merged_base = own_base_min.map_or(ext_base, |own| own.min(ext_base));
+                (merged_win, merged_base)
+            }
+            _ => (own_win_min.unwrap_or(rtt), own_base_min.unwrap_or(rtt)),
+        };
+
+        self.baseline_rtt_ms = if rtt > 0.0 {
+            Some(base_min)
+        } else {
+            self.baseline_rtt_ms.or(Some(0.0))
+        };
+
+        (win_min - base_min).max(0.0)
+    }
+
+    /// 结合突发重度丢包止血快通道、短滑动窗口持续排队延迟（`window_min_rtt - baseline_min_rtt`）
+    /// 与真实队列丢帧/流重置判定当前拥塞等级。
     pub(crate) fn classify_congestion(&self, signals: &CongestionSignals) -> CongestionLevel {
         let is_lan = self.last_path == TransportPathKind::DirectLan;
         let mild_qd = if is_lan {
@@ -53,20 +135,20 @@ impl AbrController {
 
         let any_drop_or_reset = signals.delta_dropped >= 1 || signals.delta_stream_resets >= 1;
         let raw_clean = signals.instant_loss_pct < self.config.mild_loss_pct
-            && signals.instant_queue_delay_ms < mild_qd
+            && signals.standing_queue_delay_ms < mild_qd
             && !any_drop_or_reset;
 
         if signals.instant_loss_pct >= self.config.instant_severe_loss_pct
-            || signals.instant_queue_delay_ms >= instant_severe_qd
+            || signals.standing_queue_delay_ms >= instant_severe_qd
             || signals.delta_dropped >= 3
             || signals.delta_stream_resets >= 2
             || (!raw_clean
                 && (self.smoothed_loss_pct >= self.config.severe_loss_pct
-                    || signals.smoothed_queue_delay_ms >= severe_qd))
+                    || signals.standing_queue_delay_ms >= severe_qd))
         {
             CongestionLevel::Severe
         } else if self.smoothed_loss_pct >= self.config.mild_loss_pct
-            || signals.smoothed_queue_delay_ms >= mild_qd
+            || signals.standing_queue_delay_ms >= mild_qd
             || any_drop_or_reset
         {
             CongestionLevel::Mild
@@ -104,7 +186,7 @@ impl AbrController {
         self.cooldown_ticks = self.cooldown_ticks.max(scaled);
     }
 
-    /// 按非对称 AIMD、`IdleHold` 静帧冻结、BBRv3 唤醒预热与单次流丢弃即刻 IDR 规则计算目标码率。
+    /// 按非对称 AIMD、`IdleHold` 静帧冻结与“仅重度丢包或真实断链才请求 IDR”规则计算目标码率。
     pub(crate) fn compute_target_bitrate(
         &mut self,
         ctx: BitrateEvalCtx<'_>,
@@ -141,8 +223,11 @@ impl AbrController {
                     self.config.severe_decrease_factor
                 };
                 let target = self.current_bitrate_kbps * factor;
+                // 根因修复：当无重度丢包（instant_loss_pct < severe_loss_pct）且 !gop_broken 时，
+                // 严禁因纯排队延迟拥塞主动置 should_request_idr = true（消除拥塞期自残式大帧注入）。
+                let heavy_loss = signals.instant_loss_pct >= self.config.severe_loss_pct;
                 let should_request_idr =
-                    self.prev_congestion != CongestionLevel::Severe || gop_broken;
+                    gop_broken || (heavy_loss && self.prev_congestion != CongestionLevel::Severe);
                 (target, reason, should_request_idr)
             }
             CongestionLevel::Mild => {
@@ -157,7 +242,7 @@ impl AbrController {
                     self.config.mild_queue_delay_ms
                 };
                 let ema_recovery_tail = signals.instant_loss_pct < self.config.mild_loss_pct
-                    && signals.instant_queue_delay_ms < mild_qd
+                    && signals.standing_queue_delay_ms < mild_qd
                     && !gop_broken;
                 if ema_recovery_tail {
                     self.mild_streak = 0;
@@ -286,7 +371,7 @@ impl AbrController {
         }
     }
 
-    /// 对目标码率施加单步最大变化比例限制：极端丢包允许快降止血，BBRv3 唤醒预热期限制突升斜率。
+    /// 对目标码率施加单步最大变化比例限制：极端丢包允许快降止血，唤醒预热期限制突升斜率。
     pub(crate) fn apply_smoothing_and_slew_limit(
         &self,
         target: f32,

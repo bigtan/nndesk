@@ -30,6 +30,10 @@ const MIN_SLIDING_LOSS_PACKETS: u64 = 20;
 const FAST_BURST_MIN_SENT: u64 = 20;
 const FAST_BURST_MIN_LOST: u64 = 3;
 
+pub use crate::stats_rtt_window::{
+    BASELINE_MIN_RTT_WINDOW, SHORT_MIN_RTT_WINDOW, SlidingMinRttTracker,
+};
+
 /// 活跃连接路径实时快照（保留原始微秒级 `Duration`、浮点毫秒 RTT 与对端可读地址）。
 #[derive(Clone, Debug)]
 pub struct ConnectionPathSnapshot {
@@ -221,6 +225,7 @@ pub struct ConnectionStatsTracker {
     last_window_sent_packets: u64,
     last_delta_sent_packets: u64,
     last_jitter_ms: f32,
+    rtt_min_tracker: SlidingMinRttTracker,
 }
 
 /// RFC 3550 风格 RTT 抖动平滑更新：`J += (|ΔRTT| - J) / 16`；任一 RTT 尚未采样（为 0）时保持原值。
@@ -243,8 +248,11 @@ impl ConnectionStatsTracker {
             .as_ref()
             .map(effective_path_packet_counters)
             .unwrap_or((raw.sent_packets, raw.lost_packets));
+        let now = Instant::now();
+        let mut rtt_min_tracker = SlidingMinRttTracker::new();
+        let _ = rtt_min_tracker.observe(now, path.rtt_ms_f32);
         Self {
-            last_sample_at: Instant::now(),
+            last_sample_at: now,
             last_path_id: path.path_id,
             last_path_kind: path.path_kind,
             last_tx_bytes: raw.udp_tx.bytes,
@@ -259,6 +267,7 @@ impl ConnectionStatsTracker {
             last_window_sent_packets: 0,
             last_delta_sent_packets: 0,
             last_jitter_ms: 0.0,
+            rtt_min_tracker,
         }
     }
 
@@ -287,6 +296,21 @@ impl ConnectionStatsTracker {
         self.last_delta_sent_packets
     }
 
+    /// 返回当前选中活跃 QUIC 路径的 `PathId`（供 ABR 感知同 `DirectLan` 下有线切 Wi-Fi 的物理接口切换）。
+    pub fn active_path_id(&self) -> Option<PathId> {
+        self.last_path_id
+    }
+
+    /// 返回最近 `1s` 短滑动窗口内的最小 RTT（毫秒）。
+    pub fn window_min_rtt_ms(&self) -> Option<f32> {
+        self.rtt_min_tracker.window_min_rtt_ms()
+    }
+
+    /// 返回最近 `20s` 基线滑动窗口内的最小 RTT（毫秒）。
+    pub fn baseline_min_rtt_ms(&self) -> Option<f32> {
+        self.rtt_min_tracker.baseline_min_rtt_ms()
+    }
+
     /// 采样当前连接最新路径、微秒级 RTT、1.5 秒滑动窗口丢包率与实时上下行码率。
     pub fn sample(&mut self, conn: &Connection) -> PeerConnectionStats {
         let path = inspect_connection_path(conn);
@@ -301,7 +325,8 @@ impl ConnectionStatsTracker {
             .map(effective_path_packet_counters)
             .unwrap_or((raw.sent_packets, raw.lost_packets));
 
-        // 活跃路径切换（如 Relay -> DirectLan）时立即重置滑动丢包桶，避免旧路径历史丢包污染新路径。
+        // 活跃路径切换（含同为 DirectLan 的有线切 Wi-Fi path_id 变更）时立即重置滑动丢包桶与 RTT 基线，
+        // 避免旧路径历史丢包或旧有线亚毫秒基线污染新路径。
         if path.path_id != self.last_path_id || path.path_kind != self.last_path_kind {
             self.last_path_id = path.path_id;
             self.last_path_kind = path.path_kind;
@@ -311,7 +336,10 @@ impl ConnectionStatsTracker {
             self.last_loss_pct = 0.0;
             self.last_window_sent_packets = 0;
             self.last_delta_sent_packets = 0;
+            self.last_jitter_ms = 0.0;
+            self.rtt_min_tracker.reset();
         }
+        let _ = self.rtt_min_tracker.observe(now, path.rtt_ms_f32);
 
         let elapsed_secs = now
             .saturating_duration_since(self.last_sample_at)

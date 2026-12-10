@@ -15,7 +15,9 @@ use std::{
 
 use bytes::Bytes;
 use iroh::endpoint::Connection;
-use nndesk_application::{AppError, executor::ShutdownDeadline};
+use nndesk_application::{
+    AppError, executor::ShutdownDeadline, ports::transport::VideoSendBackpressureToken,
+};
 use nndesk_domain::EndpointIdentity;
 use nndesk_protocol::{BulkChannelKind, ControlMessage, ProtocolError, VideoFrameHeader};
 use tokio::{
@@ -33,7 +35,9 @@ use crate::{
         build_throttled_recv_reset_hook, run_async_control_writer, run_bi_stream_router,
     },
     stats::ConnectionStatsTracker,
-    video_display_hub::{DisplayIdrNeededCallback, IdrCallbackSlots, VideoSendHub},
+    video_display_hub::{
+        DisplayIdrNeededCallback, IdrCallbackSlots, VideoDisplayBackpressureHub, VideoSendHub,
+    },
     video_queue::{QueuedVideoFrame, VideoFrameBacklog, VideoQueueConfig, VideoQueueMetrics},
     video_receiver::{IncomingVideoQueue, VideoRecvEvent, run_video_receiver},
     video_sender::IdrNeededCallback,
@@ -217,6 +221,11 @@ impl IrohPeerTransport {
         }
     }
 
+    /// 预注册主控端刚发起订阅的屏幕 `display_id`，使该屏首包丢失并被 `RESET_STREAM` 时仍能精确归因自愈。
+    pub fn register_expected_video_display(&self, display_id: u16) {
+        self.incoming_video.register_display(display_id);
+    }
+
     /// 退订屏幕（`UnsubscribeDisplay`）后回收该 `display_id` 的发送槽位与接收槽位（幂等），
     /// 防止已退订副屏的等待 IDR 状态持续催促或残留帧占用缓冲配额。
     pub fn release_display(&self, display_id: u16) {
@@ -227,6 +236,42 @@ impl IrohPeerTransport {
     /// 返回当前活跃的 Plane 2 发送屏幕槽位（升序）。
     pub fn active_video_send_displays(&self) -> Vec<u16> {
         self.video_hub.active_displays()
+    }
+
+    /// 获取指定屏幕 `display_id` 的跨层无锁编码背压采样令牌（默认按本连接该屏幕槽位状态刷新；
+    /// 若通过 `set_video_backpressure_hub` 绑定了跨会话共享中心，则自动反映全部活跃订阅者的聚合状态）。
+    pub fn video_send_backpressure_token(&self, display_id: u16) -> VideoSendBackpressureToken {
+        self.video_hub.backpressure_token(display_id)
+    }
+
+    /// 返回当前关联的多订阅者屏幕背压聚合中心句柄。
+    pub fn video_backpressure_hub(&self) -> Arc<VideoDisplayBackpressureHub> {
+        self.video_hub.backpressure_hub()
+    }
+
+    /// 将本连接全部屏幕发送槽位绑定至跨会话共享的 `VideoDisplayBackpressureHub`，
+    /// 实现“仅当同一 `display_id` 的全部活跃订阅会话均积压 > 25ms 时才触发上游编码背压”。
+    pub fn set_video_backpressure_hub(&self, hub: Arc<VideoDisplayBackpressureHub>) {
+        self.video_hub.set_backpressure_hub(hub);
+    }
+
+    /// 同步更新本连接视频目标码率（kbps）：立即作用于现有及后续新建屏幕发送槽位的大体积 4K IDR 动态预算缩放。
+    pub fn set_video_target_bitrate_kbps(&self, bitrate_kbps: u32) {
+        self.video_hub.set_target_bitrate_kbps(bitrate_kbps);
+    }
+
+    /// 返回当前已同步的视频目标码率（kbps，未显式设置时为 `0`，由发送协程按实时 QUIC `cwnd/srtt` 自动驱动）。
+    pub fn video_target_bitrate_kbps(&self) -> u32 {
+        self.video_hub.target_bitrate_kbps()
+    }
+
+    /// 查询指定活跃屏幕发送槽位针对给定待发帧计算出的实时传输预算（槽位尚未创建时返回 `None`）。
+    pub fn display_video_frame_budget(
+        &self,
+        display_id: u16,
+        frame: &QueuedVideoFrame,
+    ) -> Option<Duration> {
+        self.video_hub.display_frame_budget(display_id, frame)
     }
 
     /// 返回指定屏幕发送槽位的独立指标（槽位不存在时为 `None`）。
@@ -255,7 +300,7 @@ impl IrohPeerTransport {
 
     /// 原子采样供 `AbrController::observe_with_activity` 使用的完整网络与视频队列活动指标。
     pub fn sample_abr_inputs(&self, host_in_keepalive_mode: bool) -> (AbrSample, AbrLinkActivity) {
-        let (stats, rtt_ms_f32, delta_sent_packets) = {
+        let (stats, rtt_ms_f32, delta_sent_packets, win_min, base_min, quic_path_id) = {
             let mut tracker = self
                 .stats_tracker
                 .lock()
@@ -265,6 +310,9 @@ impl IrohPeerTransport {
                 stats,
                 tracker.last_rtt_ms_f32(),
                 tracker.last_delta_sent_packets(),
+                tracker.window_min_rtt_ms(),
+                tracker.baseline_min_rtt_ms(),
+                tracker.active_path_id(),
             )
         };
         let qm = self.video_queue_metrics();
@@ -285,6 +333,10 @@ impl IrohPeerTransport {
         };
         let activity = AbrLinkActivity {
             rtt_ms_f32: Some(rtt_ms_f32),
+            window_min_rtt_ms: win_min,
+            baseline_min_rtt_ms: base_min,
+            windows_source_rtt_ms: Some(rtt_ms_f32),
+            quic_path_id,
             window_sent_packets: Some(delta_sent_packets),
             regular_video_frames_sent: effective_regular,
             keepalive_frames_sent: effective_keepalive,

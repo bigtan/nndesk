@@ -60,13 +60,7 @@ fn abr_idle_hold_freezes_bitrate_on_keepalive_and_warms_up_smoothly_on_motion_re
     for _ in 0..8 {
         let _ = abr.observe_with_activity(
             &make_sample(TransportPathKind::DirectLan, 1, now),
-            AbrLinkActivity {
-                regular_video_frames_sent: 18,
-                keepalive_frames_sent: 0,
-                window_sent_packets: Some(120),
-                rtt_ms_f32: Some(0.45),
-                delta_stream_resets: 0,
-            },
+            AbrLinkActivity::active_motion(0.45, 120, 18),
         );
         now += Duration::from_millis(300);
     }
@@ -80,13 +74,7 @@ fn abr_idle_hold_freezes_bitrate_on_keepalive_and_warms_up_smoothly_on_motion_re
         let ka_frames = u64::from(tick.is_multiple_of(3));
         let decision = abr.observe_with_activity(
             &make_sample(TransportPathKind::DirectLan, 1, now),
-            AbrLinkActivity {
-                regular_video_frames_sent: 0,
-                keepalive_frames_sent: ka_frames,
-                window_sent_packets: Some(ka_frames),
-                rtt_ms_f32: Some(0.42),
-                delta_stream_resets: 0,
-            },
+            AbrLinkActivity::idle_or_keepalive(0.42, ka_frames, ka_frames),
         );
         assert_eq!(
             decision.reason,
@@ -108,13 +96,7 @@ fn abr_idle_hold_freezes_bitrate_on_keepalive_and_warms_up_smoothly_on_motion_re
 
     let resume_first = abr.observe_with_activity(
         &make_sample(TransportPathKind::DirectLan, 1, now),
-        AbrLinkActivity {
-            regular_video_frames_sent: 12,
-            keepalive_frames_sent: 0,
-            window_sent_packets: Some(80),
-            rtt_ms_f32: Some(0.50),
-            delta_stream_resets: 0,
-        },
+        AbrLinkActivity::active_motion(0.50, 80, 12),
     );
     assert!(
         resume_first.recommended_bitrate_kbps <= active_peak,
@@ -123,13 +105,7 @@ fn abr_idle_hold_freezes_bitrate_on_keepalive_and_warms_up_smoothly_on_motion_re
     now += Duration::from_millis(300);
     let resume_second = abr.observe_with_activity(
         &make_sample(TransportPathKind::DirectLan, 1, now),
-        AbrLinkActivity {
-            regular_video_frames_sent: 15,
-            keepalive_frames_sent: 0,
-            window_sent_packets: Some(90),
-            rtt_ms_f32: Some(0.50),
-            delta_stream_resets: 0,
-        },
+        AbrLinkActivity::active_motion(0.50, 90, 15),
     );
     let warmup_cap = ((resume_first.recommended_bitrate_kbps as f32) * 1.16) as u32 + 10;
     assert!(
@@ -223,6 +199,7 @@ fn single_frame_drop_or_reset_immediately_requests_idr_and_backlog_separates_kee
             window_sent_packets: Some(60),
             delta_stream_resets: 0,
             rtt_ms_f32: Some(25.0),
+            ..AbrLinkActivity::default()
         },
     );
     assert!(
@@ -250,6 +227,7 @@ fn single_frame_drop_or_reset_immediately_requests_idr_and_backlog_separates_kee
             window_sent_packets: Some(60),
             delta_stream_resets: 1,
             rtt_ms_f32: Some(25.0),
+            ..AbrLinkActivity::default()
         },
     );
     assert!(

@@ -25,12 +25,16 @@ pub(crate) mod path_addr;
 pub mod proxy;
 pub(crate) mod relay_policy_utils;
 pub mod stats;
+pub mod stats_rtt_window;
 pub mod stun;
 pub(crate) mod stun_wire;
 pub(crate) mod ticket_addr;
-pub(crate) mod video_display_hub;
+pub mod video_backpressure_hub;
+pub mod video_display_hub;
+pub mod video_gop_stream;
 pub mod video_idr_demand;
 pub mod video_incoming_queue;
+pub(crate) mod video_incoming_slot;
 pub mod video_plane;
 pub mod video_queue;
 pub mod video_receiver;
@@ -93,16 +97,17 @@ pub use net_env::{
     rank_private_ipv4_from_samples, sanitize_direct_socket_addrs, shares_ipv4_lan_subnet,
 };
 pub use nndesk_application::ports::transport::{
-    BulkStream, DiscoveredLanPeer, IncomingVideoFrame, LanDiscovery, PeerAddress,
-    PeerConnectionStats, PeerTransport, RelayPolicy, TransportEndpoint,
+    BulkStream, DEFAULT_VIDEO_BACKPRESSURE_LAG_THRESHOLD, DiscoveredLanPeer, IncomingVideoFrame,
+    LanDiscovery, PeerAddress, PeerConnectionStats, PeerTransport, RelayPolicy, TransportEndpoint,
+    VideoSendBackpressureToken,
 };
 pub use proxy::{normalize_http_proxy_url, parse_windows_proxy_server, resolve_system_http_proxy};
 pub use stats::{
-    ConnectionPathSnapshot, aggregate_sliding_loss_pct, classify_ip_path_kind, common_prefix_bits,
-    compute_window_loss_pct, duration_to_ceil_millis_u32, duration_to_millis_f32,
-    effective_path_packet_counters, format_display_ip, has_lan_direct_addr,
-    inspect_connection_path, select_local_display_ip, select_local_display_ip_for_remote,
-    smooth_rtt_jitter_ms,
+    BASELINE_MIN_RTT_WINDOW, ConnectionPathSnapshot, SHORT_MIN_RTT_WINDOW, SlidingMinRttTracker,
+    aggregate_sliding_loss_pct, classify_ip_path_kind, common_prefix_bits, compute_window_loss_pct,
+    duration_to_ceil_millis_u32, duration_to_millis_f32, effective_path_packet_counters,
+    format_display_ip, has_lan_direct_addr, inspect_connection_path, select_local_display_ip,
+    select_local_display_ip_for_remote, smooth_rtt_jitter_ms,
 };
 pub use stun::{
     DEFAULT_DOMESTIC_STUN_SERVERS, StunNatProbeResult, StunNatTopology, StunServerObservation,
@@ -112,7 +117,12 @@ pub use stun::{
     probe_stun_topology, probe_stun_topology_with_servers, select_cone_external_addr,
 };
 pub use video_display_hub::{
-    DISPLAY_SLOT_IDLE_RETIRE, DisplayIdrNeededCallback, MAX_SEND_DISPLAY_SLOTS,
+    DISPLAY_SLOT_IDLE_RETIRE, DisplayIdrNeededCallback, DisplaySlotBackpressureHandle,
+    MAX_SEND_DISPLAY_SLOTS, VideoDisplayBackpressureHub,
+};
+pub use video_gop_stream::{
+    DrainingGopAdjudication, GopStreamEstimator, MIN_GOP_DRAIN_RATE_BYTES_PER_SEC,
+    decide_gop_termination, estimate_gop_drain_rate_bps,
 };
 pub use video_queue::{
     DEFAULT_MAX_PENDING_VIDEO_FRAMES, DEFAULT_VIDEO_FRAME_TIMEOUT, QueuedVideoFrame,
@@ -121,7 +131,7 @@ pub use video_queue::{
 pub use video_receiver::{
     IncomingVideoQueue, MAX_BUFFERED_FRAMES_PER_DISPLAY, MAX_TRACKED_DISPLAYS,
     VideoGopStreamOutcome, VideoRecvEvent, is_read_exact_stream_reset, read_video_gop_stream,
-    run_video_receiver,
+    run_video_receiver, salvage_partial_header_attribution,
 };
 pub use video_sender::{
     IDR_CALLBACK_THROTTLE, IDR_STALL_REMINDER_INTERVAL, IdrNeededCallback, SenderIdrDemandState,

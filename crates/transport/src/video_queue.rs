@@ -23,6 +23,12 @@ const RELAY_MIN_KEYFRAME_BUDGET: Duration = Duration::from_millis(2_500);
 const FIRST_FRAME_SLOW_LINK_MIN_BUDGET: Duration = Duration::from_millis(6_000);
 const MAX_KEYFRAME_BUDGET: Duration = Duration::from_secs(8);
 const SLOW_LINK_RTT_THRESHOLD: Duration = Duration::from_millis(40);
+/// 触发按帧字节体积动态放宽传输预算的大关键帧门槛（64 KiB），保护 4K / 高纹理 IDR 不被窄预算腰斩。
+const LARGE_KEYFRAME_THRESHOLD_BYTES: usize = 64 * 1024;
+const LAN_CONSERVATIVE_IDR_KBPS: u64 = 8_000;
+const WAN_CONSERVATIVE_IDR_KBPS: u64 = 4_000;
+const RELAY_CONSERVATIVE_IDR_KBPS: u64 = 1_500;
+const LAN_AWDL_KEYFRAME_MARGIN: Duration = Duration::from_millis(180);
 
 /// Plane 2 视频零积压队列配置。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,6 +139,7 @@ pub struct VideoFrameBacklog {
     metrics: VideoQueueMetrics,
     current_rtt: Duration,
     current_path: TransportPathKind,
+    target_bitrate_kbps: Option<u32>,
     /// 当队列因满队或超时主动丢弃了帧（且尚无新关键帧补位）时置 `true`，驱动发送循环立即请求 IDR。
     drop_broke_reference_chain: bool,
 }
@@ -148,6 +155,7 @@ impl VideoFrameBacklog {
             metrics: VideoQueueMetrics::default(),
             current_rtt: Duration::ZERO,
             current_path: TransportPathKind::DirectLan,
+            target_bitrate_kbps: None,
             drop_broke_reference_chain: false,
         }
     }
@@ -156,6 +164,18 @@ impl VideoFrameBacklog {
     pub fn update_link_state(&mut self, rtt: Duration, path: TransportPathKind) {
         self.current_rtt = rtt;
         self.current_path = path;
+    }
+
+    /// 刷新当前目标编码码率（kbps），用于在大体积 4K IDR 遭遇低码率链路时按真实序列化耗时动态放宽传输预算。
+    pub fn update_target_bitrate(&mut self, bitrate_kbps: u32) {
+        self.target_bitrate_kbps = (bitrate_kbps > 0).then_some(bitrate_kbps);
+    }
+
+    /// 返回队首最旧待发帧的当前排队滞留时长（队列为空时返回 `Duration::ZERO`），供多订阅者编码背压聚合采样。
+    pub fn oldest_pending_lag(&self, now: Instant) -> Duration {
+        self.pending.front().map_or(Duration::ZERO, |entry| {
+            now.saturating_duration_since(entry.frame.enqueued_at)
+        })
     }
 
     /// 返回是否已成功送达至少一帧视频画面（用于首帧 IDR 慢启动保护）。
@@ -205,6 +225,11 @@ impl VideoFrameBacklog {
             self.metrics.sent_keepalive_frames =
                 self.metrics.sent_keepalive_frames.saturating_add(1);
         }
+    }
+
+    /// 记录一次已出队但尚未写入流的帧因超过时效预算被丢弃的事件（不误计为在途流 `RESET_STREAM`）。
+    pub fn record_dropped_expired(&mut self) {
+        self.metrics.dropped_expired_frames = self.metrics.dropped_expired_frames.saturating_add(1);
     }
 
     /// 记录一次在途慢流因拥塞超时被 `reset()` 强行中止的事件（计入 ABR 拥塞反馈）。
@@ -345,17 +370,22 @@ impl VideoFrameBacklog {
         self.has_pending_keyframe()
     }
 
-    /// 计算单帧允许的最大滞留与传输时长预算（按微秒级实时 RTT、路径类型与首帧保护动态伸缩）。
+    /// 计算单帧允许的最大滞留与传输时长预算（按微秒级实时 RTT、路径类型、帧字节体积与首帧保护动态伸缩）。
     pub fn frame_budget(&self, frame: &QueuedVideoFrame) -> Duration {
         let base_delta = self.config.frame_timeout;
         let base_kf = self
             .config
             .frame_timeout
             .saturating_mul(self.config.keyframe_timeout_multiplier);
+        let size_kf_budget = if frame.is_keyframe() {
+            self.large_keyframe_size_budget(frame)
+        } else {
+            Duration::ZERO
+        };
 
         if self.current_rtt.is_zero() && self.current_path == TransportPathKind::DirectLan {
             return if frame.is_keyframe() {
-                base_kf
+                base_kf.max(size_kf_budget).min(MAX_KEYFRAME_BUDGET)
             } else {
                 base_delta
             };
@@ -371,7 +401,7 @@ impl VideoFrameBacklog {
                 .current_rtt
                 .saturating_mul(6)
                 .saturating_add(Duration::from_millis(600));
-            let mut budget = base_kf.max(rtt_budget);
+            let mut budget = base_kf.max(rtt_budget).max(size_kf_budget);
             if is_relay_like {
                 budget = budget.max(RELAY_MIN_KEYFRAME_BUDGET);
             }
@@ -390,6 +420,38 @@ impl VideoFrameBacklog {
             }
             budget.min(MAX_DELTA_BUDGET)
         }
+    }
+
+    /// 按大体积关键帧字节数与保守链路吞吐下限估算序列化 + Wi-Fi AWDL 重传宽限预算，
+    /// 防止 4K / Retina 高细节 IDR（数百 KiB 至数 MiB）在首拍无线离信道期间被固定短预算腰斩。
+    fn large_keyframe_size_budget(&self, frame: &QueuedVideoFrame) -> Duration {
+        let frame_bytes = (frame.header.payload_len as usize).max(frame.payload.len());
+        if frame_bytes < LARGE_KEYFRAME_THRESHOLD_BYTES {
+            return Duration::ZERO;
+        }
+        let (conservative_kbps, margin) = match self.current_path {
+            TransportPathKind::DirectLan => (LAN_CONSERVATIVE_IDR_KBPS, LAN_AWDL_KEYFRAME_MARGIN),
+            TransportPathKind::DirectWan => (
+                WAN_CONSERVATIVE_IDR_KBPS,
+                self.current_rtt
+                    .saturating_mul(4)
+                    .saturating_add(Duration::from_millis(300)),
+            ),
+            TransportPathKind::Relay | TransportPathKind::Connecting => (
+                RELAY_CONSERVATIVE_IDR_KBPS,
+                self.current_rtt
+                    .saturating_mul(6)
+                    .saturating_add(Duration::from_millis(600)),
+            ),
+        };
+        let effective_kbps = self
+            .target_bitrate_kbps
+            .map_or(conservative_kbps, |kbps| {
+                u64::from(kbps).min(conservative_kbps)
+            })
+            .max(350);
+        let serialization_ms = ((frame_bytes as u64).saturating_mul(8)) / effective_kbps;
+        Duration::from_millis(serialization_ms).saturating_add(margin)
     }
 
     /// 判断当前链路是否处于中继、建链中或较高跨网 RTT（`>= 40ms`）状态。

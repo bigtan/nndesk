@@ -1,21 +1,24 @@
-//! AIMD / GCC-Lite 自适应码率（ABR）与拥塞反馈控制器。
+//! AIMD / GCC-Lite 自适应码率（ABR）与抗 Wi-Fi AWDL 抖动拥塞反馈控制器。
 //!
 //! 核心机制：
-//! - 新增 `IdleHold` 空闲冻结态：当采样窗口无常规运动帧（`window_sent == 0` 或仅发 1~2fps 静态保活脉冲帧）时，
-//!   严禁执行 `AdditiveRecovery` 将码率盲目推满至 45~120 Mbps；连续静置后平缓收敛至热启动安全水位，
-//!   并在恢复运动的首批窗口平滑起步预热 QUIC BBRv3 拥塞窗口；
-//! - 支持微秒级浮点 RTT 梯度追踪，消除 `<1ms` 局域网整数截断造成的排队延迟失真；
-//! - 单次视频流丢弃/重置（`delta_dropped >= 1` 或 `delta_stream_resets >= 1`）立即置 `should_request_idr = true`。
+//! - **抗 AWDL 短窗最小 RTT 排队延迟**：基于 `1s window_min_rtt_ms - 20s baseline_min_rtt_ms` 衡量真实持续排队延迟，
+//!   免疫 macOS Wi-Fi 每 `524ms` 离信道 `~90ms` 的周期脉冲，同时精准捕捉持续 `> 1s` 的真实 Bufferbloat；
+//! - **QUIC `path_id` 切换即时重置基线**：解决同为 `DirectLan`（有线切 Wi-Fi）时旧亚毫秒基线残留导致的虚假拥塞锁死；
+//! - **`IdleHold` 空闲冻结与唤醒预热**：无常规运动帧或仅发送 `1~2fps` 静态保活脉冲帧时严禁盲目爬升码率。
 //!
 //! @author kongweiguang
 
 use std::time::Instant;
 
+use iroh::endpoint::PathId;
 use nndesk_application::ports::transport::PeerConnectionStats;
 use nndesk_domain::{StreamProfile, TransportPathKind};
 
 pub use crate::abr_config::{AbrConfig, initial_bitrate_for_path};
-use crate::abr_config::{RELAY_EMERGENCY_MIN_BITRATE_KBPS, path_tier};
+use crate::{
+    abr_config::{RELAY_EMERGENCY_MIN_BITRATE_KBPS, path_tier},
+    stats::SlidingMinRttTracker,
+};
 
 /// 采样到的实时链路拥塞等级。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,10 +51,15 @@ pub struct AbrSample {
     pub sampled_at: Instant,
 }
 
-/// 喂给 ABR 控制器的高精度微秒浮点 RTT 与媒体发送活跃度上下文。
+/// 喂给 ABR 控制器的高精度微秒浮点 RTT、滑动最小 RTT 窗口、QUIC `PathId` 与媒体发送活跃度上下文。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AbrLinkActivity {
     pub rtt_ms_f32: Option<f32>,
+    pub window_min_rtt_ms: Option<f32>,
+    pub baseline_min_rtt_ms: Option<f32>,
+    /// 产生 `window_min_rtt_ms` / `baseline_min_rtt_ms` 时的原始采样 RTT（用于识别 WebRTC P2P 外部覆写 `rtt_ms_f32`）。
+    pub windows_source_rtt_ms: Option<f32>,
+    pub quic_path_id: Option<PathId>,
     pub window_sent_packets: Option<u64>,
     pub regular_video_frames_sent: u64,
     pub keepalive_frames_sent: u64,
@@ -67,6 +75,10 @@ impl AbrLinkActivity {
     ) -> Self {
         Self {
             rtt_ms_f32: Some(rtt_ms_f32),
+            window_min_rtt_ms: None,
+            baseline_min_rtt_ms: None,
+            windows_source_rtt_ms: None,
+            quic_path_id: None,
             window_sent_packets: Some(window_sent_packets),
             regular_video_frames_sent,
             keepalive_frames_sent: 0,
@@ -82,11 +94,33 @@ impl AbrLinkActivity {
     ) -> Self {
         Self {
             rtt_ms_f32: Some(rtt_ms_f32),
+            window_min_rtt_ms: None,
+            baseline_min_rtt_ms: None,
+            windows_source_rtt_ms: None,
+            quic_path_id: None,
             window_sent_packets: Some(window_sent_packets),
             regular_video_frames_sent: 0,
             keepalive_frames_sent,
             delta_stream_resets: 0,
         }
+    }
+
+    /// 链式附加当前活跃 QUIC 路径标识（用于在同 `TransportPathKind` 物理网卡切换时立即重置 RTT 基线）。
+    pub const fn with_quic_path_id(mut self, path_id: PathId) -> Self {
+        self.quic_path_id = Some(path_id);
+        self
+    }
+
+    /// 链式附加高频采样器计算的 `1s` 短窗最小 RTT 与 `20s` 基线最小 RTT，并锚定采样源 RTT。
+    pub const fn with_rtt_windows(
+        mut self,
+        window_min_rtt_ms: f32,
+        baseline_min_rtt_ms: f32,
+    ) -> Self {
+        self.window_min_rtt_ms = Some(window_min_rtt_ms);
+        self.baseline_min_rtt_ms = Some(baseline_min_rtt_ms);
+        self.windows_source_rtt_ms = self.rtt_ms_f32;
+        self
     }
 }
 
@@ -101,8 +135,7 @@ pub struct AbrDecision {
 }
 
 pub(crate) struct CongestionSignals {
-    pub(crate) smoothed_queue_delay_ms: f32,
-    pub(crate) instant_queue_delay_ms: f32,
+    pub(crate) standing_queue_delay_ms: f32,
     pub(crate) instant_loss_pct: f32,
     pub(crate) delta_dropped: u64,
     pub(crate) delta_stream_resets: u64,
@@ -119,13 +152,15 @@ pub(crate) struct BitrateEvalCtx<'a> {
     pub(crate) effective_rtt_u32: u32,
 }
 
-/// 基于延迟梯度（GCC-Lite）、空闲冻结（`IdleHold`）、BBRv3 唤醒预热与指数震荡退避的自适应码率控制器。
+/// 基于短窗最小 RTT 排队延迟、空闲冻结（`IdleHold`）、唤醒预热与指数震荡退避的自适应码率控制器。
 #[derive(Clone, Debug)]
 pub struct AbrController {
     pub(crate) config: AbrConfig,
     pub(crate) current_bitrate_kbps: f32,
     pub(crate) current_fps: u16,
     pub(crate) last_path: TransportPathKind,
+    pub(crate) last_quic_path_id: Option<PathId>,
+    pub(crate) rtt_window: SlidingMinRttTracker,
     pub(crate) baseline_rtt_ms: Option<f32>,
     pub(crate) smoothed_rtt_ms: Option<f32>,
     pub(crate) last_raw_rtt_ms: Option<f32>,
@@ -157,6 +192,8 @@ impl AbrController {
             current_bitrate_kbps: initial_bitrate as f32,
             current_fps: initial_fps,
             last_path: TransportPathKind::Connecting,
+            last_quic_path_id: None,
+            rtt_window: SlidingMinRttTracker::new(),
             baseline_rtt_ms: None,
             smoothed_rtt_ms: None,
             last_raw_rtt_ms: None,
@@ -229,7 +266,12 @@ impl AbrController {
         self.in_idle_hold
     }
 
-    /// 返回当前内部追踪的基线最小 RTT（毫秒）。
+    /// 返回当前 `1s` 短滑动窗口内追踪到的最小 RTT（毫秒）。
+    pub fn window_min_rtt_ms(&self) -> Option<f32> {
+        self.rtt_window.window_min_rtt_ms()
+    }
+
+    /// 返回当前 `20s` 滑动基线最小 RTT（毫秒）。
     pub fn baseline_rtt_ms(&self) -> Option<f32> {
         self.baseline_rtt_ms
     }
@@ -249,7 +291,7 @@ impl AbrController {
         self.observe_internal(sample, None)
     }
 
-    /// 输入携带微秒浮点 RTT、窗口发包与保活帧区分信息的完整采样，支持精确 `IdleHold` 与 BBRv3 唤醒预热。
+    /// 输入携带微秒浮点 RTT、滑动最小 RTT、QUIC `PathId` 与保活帧区分信息的完整采样。
     pub fn observe_with_activity(
         &mut self,
         sample: &AbrSample,
@@ -258,6 +300,7 @@ impl AbrController {
         self.observe_internal(sample, Some(activity))
     }
 
+    /// 统一处理单次 ABR 采样更新：执行节流门禁、`path_kind`/`path_id` 切换基线重置、拥塞判定与平滑限幅。
     fn observe_internal(
         &mut self,
         sample: &AbrSample,
@@ -265,9 +308,15 @@ impl AbrController {
     ) -> AbrDecision {
         let path_changed =
             self.last_update_at.is_some() && sample.stats.path_kind != self.last_path;
+        let incoming_path_id = activity.and_then(|act| act.quic_path_id);
+        let quic_path_id_changed = match (self.last_quic_path_id, incoming_path_id) {
+            (Some(prev_id), Some(cur_id)) => prev_id != cur_id,
+            _ => false,
+        };
 
         if let Some(last_at) = self.last_update_at
             && !path_changed
+            && !quic_path_id_changed
             && sample.sampled_at.saturating_duration_since(last_at)
                 < self.config.min_update_interval
         {
@@ -285,11 +334,17 @@ impl AbrController {
             .saturating_sub(self.last_dropped_frames);
         self.last_dropped_frames = sample.dropped_video_frames;
         self.last_update_at = Some(sample.sampled_at);
+        if let Some(pid) = incoming_path_id {
+            self.last_quic_path_id = Some(pid);
+        } else if path_changed {
+            self.last_quic_path_id = None;
+        }
 
         let prev_path = self.last_path;
         let path_upgraded =
             path_changed && path_tier(sample.stats.path_kind) > path_tier(prev_path);
-        if path_changed {
+        if path_changed || quic_path_id_changed {
+            self.rtt_window.reset();
             self.baseline_rtt_ms = None;
             self.smoothed_rtt_ms = None;
             self.last_raw_rtt_ms = None;
@@ -298,7 +353,7 @@ impl AbrController {
             self.healthy_streak = 0;
             self.cooldown_ticks = 0;
             self.bbr_warmup_ticks = 0;
-            if path_upgraded {
+            if path_upgraded || quic_path_id_changed {
                 self.oscillation_streak = 0;
                 self.last_congestion_at = None;
                 self.last_congestion_bitrate_kbps = None;
@@ -306,9 +361,8 @@ impl AbrController {
         }
         self.last_path = sample.stats.path_kind;
 
-        let rtt_override = activity.and_then(|act| act.rtt_ms_f32);
-        let (smoothed_queue_delay_ms, instant_queue_delay_ms) =
-            self.update_rtt_jitter_and_loss(&sample.stats, rtt_override);
+        let standing_queue_delay_ms =
+            self.update_rtt_jitter_and_loss(sample.sampled_at, &sample.stats, activity);
 
         let is_idle_window = activity.is_some_and(|act| {
             act.window_sent_packets == Some(0) || act.regular_video_frames_sent == 0
@@ -316,14 +370,14 @@ impl AbrController {
         let delta_stream_resets = activity.map_or(0, |act| act.delta_stream_resets);
 
         let signals = CongestionSignals {
-            smoothed_queue_delay_ms,
-            instant_queue_delay_ms,
+            standing_queue_delay_ms,
             instant_loss_pct: sample.stats.packet_loss_pct.clamp(0.0, 100.0),
             delta_dropped,
             delta_stream_resets,
             is_idle_window,
         };
         let congestion = self.classify_congestion(&signals);
+        let rtt_override = activity.and_then(|act| act.rtt_ms_f32);
         let effective_rtt_u32 = rtt_override
             .map(|ms| {
                 if ms <= 0.0 {
@@ -395,65 +449,5 @@ impl AbrController {
             should_request_idr,
             reason,
         }
-    }
-
-    fn update_rtt_jitter_and_loss(
-        &mut self,
-        stats: &PeerConnectionStats,
-        rtt_override_ms: Option<f32>,
-    ) -> (f32, f32) {
-        let slow_alpha = self.config.ema_alpha.clamp(0.05, 0.95);
-        let fast_alpha = self.config.fast_degrade_alpha.clamp(slow_alpha, 0.95);
-
-        let raw_loss = stats.packet_loss_pct.clamp(0.0, 100.0);
-        let loss_alpha = if raw_loss > self.smoothed_loss_pct {
-            fast_alpha
-        } else {
-            slow_alpha
-        };
-        self.smoothed_loss_pct = if self.smoothed_rtt_ms.is_none() {
-            raw_loss
-        } else {
-            self.smoothed_loss_pct * (1.0 - loss_alpha) + raw_loss * loss_alpha
-        };
-
-        let rtt = rtt_override_ms.unwrap_or(stats.rtt_ms as f32).max(0.0);
-        if let Some(prev_raw) = self.last_raw_rtt_ms {
-            let delta_rtt = (rtt - prev_raw).abs();
-            let jitter_alpha = if delta_rtt > self.smoothed_jitter_ms {
-                fast_alpha
-            } else {
-                slow_alpha
-            };
-            self.smoothed_jitter_ms =
-                self.smoothed_jitter_ms * (1.0 - jitter_alpha) + delta_rtt * jitter_alpha;
-        }
-        self.last_raw_rtt_ms = Some(rtt);
-
-        let smoothed_rtt = match self.smoothed_rtt_ms {
-            Some(prev) => {
-                let rtt_alpha = if rtt > prev { fast_alpha } else { slow_alpha };
-                prev * (1.0 - rtt_alpha) + rtt * rtt_alpha
-            }
-            None => rtt,
-        };
-        self.smoothed_rtt_ms = Some(smoothed_rtt);
-
-        let baseline = match self.baseline_rtt_ms {
-            Some(prev) if rtt > 0.0 => {
-                if rtt < prev {
-                    rtt
-                } else {
-                    prev * 0.995 + rtt * 0.005
-                }
-            }
-            Some(prev) => prev,
-            None => rtt,
-        };
-        self.baseline_rtt_ms = Some(baseline);
-
-        let smoothed_queue_delay = (smoothed_rtt - baseline).max(0.0);
-        let instant_queue_delay = (rtt - baseline).max(0.0);
-        (smoothed_queue_delay, instant_queue_delay)
     }
 }

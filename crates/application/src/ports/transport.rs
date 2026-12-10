@@ -2,7 +2,13 @@
 //!
 //! @author kongweiguang
 
-use std::time::Instant;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 use nndesk_domain::{DeviceOs, EndpointIdentity, PeerNetEnvSnapshot, TransportPathKind};
@@ -51,6 +57,77 @@ pub struct PeerConnectionStats {
     pub rx_bitrate_kbps: u32,
     /// 当前活跃路径的对端 IP（直连时为已去映射的纯 IP，中继时为活跃中继主机名）。
     pub remote_addr: Option<String>,
+}
+
+/// 默认视频发送积压背压触发阈值（25ms）：当某屏幕全部活跃订阅发送槽位的最旧待发帧滞留均超过该阈值时，
+/// 置位跨层背压令牌，供上游采集/编码线程原地覆盖最新采集槽位并抑制无谓编码。
+pub const DEFAULT_VIDEO_BACKPRESSURE_LAG_THRESHOLD: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Default)]
+struct VideoBackpressureInner {
+    backpressured: AtomicBool,
+    oldest_pending_lag_us: AtomicU64,
+}
+
+/// 跨层轻量无锁视频发送背压采样令牌（由 `nndesk-transport` 生产、`nndesk-media` 消费）。
+///
+/// 设计原因与约束：
+/// - 仅使用标准库 `Arc` + 原子布尔/微秒水位，保持 `nndesk-transport` 与 `nndesk-media` 严格零横向依赖；
+/// - 144fps/240fps 采集编码热路径仅需单条 `Acquire` 原子读即可判断是否背压，零锁竞争、零系统调用。
+#[derive(Clone, Debug, Default)]
+pub struct VideoSendBackpressureToken {
+    inner: Arc<VideoBackpressureInner>,
+}
+
+impl VideoSendBackpressureToken {
+    /// 创建初始处于非背压健康态（滞留 `0µs`）的共享背压令牌。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 无锁读取当前目标屏幕是否处于全部订阅槽位均积压的编码背压态。
+    pub fn is_backpressured(&self) -> bool {
+        self.inner.backpressured.load(Ordering::Acquire)
+    }
+
+    /// 无锁读取当前聚合后的有效待发滞留微秒水位（多订阅者时取全部活跃槽位的最小滞留水位）。
+    pub fn oldest_pending_lag_us(&self) -> u64 {
+        self.inner.oldest_pending_lag_us.load(Ordering::Acquire)
+    }
+
+    /// 返回当前聚合后的有效待发滞留时长快照。
+    pub fn oldest_pending_lag(&self) -> Duration {
+        Duration::from_micros(self.oldest_pending_lag_us())
+    }
+
+    /// 以最新有效滞留时长与给定阈值原子刷新水位及布尔背压标志（严格 `oldest_lag > threshold` 触发）。
+    pub fn update_lag(&self, oldest_lag: Duration, threshold: Duration) {
+        let lag_us = u64::try_from(oldest_lag.as_micros()).unwrap_or(u64::MAX);
+        let active = oldest_lag > threshold;
+        self.inner
+            .oldest_pending_lag_us
+            .store(lag_us, Ordering::Release);
+        self.inner.backpressured.store(active, Ordering::Release);
+    }
+
+    /// 显式置位或解除背压布尔标志（解除时同步清零滞留微秒水位，便于测试与快速排空重置）。
+    pub fn set_backpressured(&self, active: bool) {
+        if !active {
+            self.inner.oldest_pending_lag_us.store(0, Ordering::Release);
+        }
+        self.inner.backpressured.store(active, Ordering::Release);
+    }
+
+    /// 清零滞留水位并解除背压态（当最后一路活跃订阅槽位退订或断开时调用）。
+    pub fn clear(&self) {
+        self.inner.oldest_pending_lag_us.store(0, Ordering::Release);
+        self.inner.backpressured.store(false, Ordering::Release);
+    }
+
+    /// 判断两个令牌句柄是否指向同一底层共享原子状态。
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
 }
 
 /// 从 Plane 2 独立 Uni-Stream 接收到的完整编码视频帧。
