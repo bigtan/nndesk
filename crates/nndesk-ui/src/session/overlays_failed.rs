@@ -34,26 +34,24 @@ pub struct FailedCardPresentation {
 }
 
 /// 根据失败/中断原因区分锁屏安全桌面（`0x80070005`）、图形采集不支持（`0x887A0004`）、
-/// 无活跃显示器、UIPI 高权限窗口与鉴权错误，返回明确的可操作中文排障引导文案。
+/// 无活跃显示器、UIPI 高权限窗口与鉴权错误，返回聚焦“下一步怎么做”的简明排障建议（不复述主因）。
 pub fn classify_failed_card_guidance(reason: &str) -> Option<&'static str> {
     let lower = reason.to_ascii_lowercase();
     if is_windows_access_denied_reason(reason) || reason.contains("锁屏") {
         return Some(
-            "排查建议：远端可能处于锁屏或安全桌面（0x80070005），普通进程无权采集或注入输入。请在被控端「设置 → 常规」启用「后台系统服务」以支持锁屏直控，或先在远端解锁后重试。",
+            "排查建议：请在被控端「设置 → 常规」启用「后台系统服务」以支持锁屏与安全桌面直控，或先在远端解锁后重试。",
         );
     }
     if is_graphics_capture_unsupported_reason(reason) {
         return Some(
-            "排查建议：被控端显卡驱动、虚拟机或嵌套远程桌面（RDP）环境不支持硬件桌面复制（0x887A0004）。请将两端更新至最新版本（已支持自动降级采集），或检查被控端显卡驱动状态后重试。",
+            "排查建议：请将两端更新至最新版本（已支持自动降级采集），或检查被控端显卡驱动并避免在受限嵌套远程桌面（RDP）中运行。",
         );
     }
     if reason.contains("未检测到任何活跃的桌面")
         || reason.contains("无可用活跃 DXGI 显示输出")
         || reason.contains("未检测到可用显示输出")
     {
-        return Some(
-            "排查建议：被控端当前无活跃显示输出（可能已息屏或处于无头主机状态）。请唤醒远端显示器，或在被控端启用虚拟显示器后重试。",
-        );
+        return Some("排查建议：请唤醒远端显示器，或在被控端启用虚拟显示器后重试连接。");
     }
     if lower.contains("uipi")
         || lower.contains("sendinput")
@@ -74,23 +72,35 @@ pub fn classify_failed_card_guidance(reason: &str) -> Option<&'static str> {
     None
 }
 
-/// 将底层会话错误文本提炼为分层展示模型：主文简洁可读，底层英文/错误码退居次级等宽诊断行。
+/// 判断清理后的错误文本是否包含真正的底层技术异常（如 Win32 API 名或英文 COM 描述），
+/// 仅在确实携带技术线索时才展示等宽诊断行，避免将新版被控端已润色的中文引导再重复展示一遍。
+fn contains_raw_technical_detail(clean: &str) -> bool {
+    let lower = clean.to_ascii_lowercase();
+    lower.contains("d3d11createdevice")
+        || lower.contains("duplicateoutput")
+        || lower.contains("acquirenextframe")
+        || lower.contains("createdxgifactory")
+        || lower.contains("feature level")
+        || lower.contains("not supported")
+        || lower.contains("access is denied")
+        || lower.contains("e_accessdenied")
+        || lower.contains("dxgi_error_")
+        || lower.contains("hresult")
+}
+
+/// 将底层会话错误文本提炼为分层展示模型：主文一句点明原因，引导只讲下一步，底层英文/API 异常退居等宽诊断行。
 ///
-/// 设计取舍：即使连接的是尚未升级的旧版被控端（直接回传裸 `D3D11CreateDevice 失败 ... 0x887A0004`），
-/// 控制端界面也能立即呈现清晰中文主因、可执行排查建议与一键复制的完整诊断文本。
+/// 设计取舍：
+/// - 连接旧版被控端（回传裸 `D3D11CreateDevice 失败 ... 0x887A0004`）时，自动提炼清晰中文主因并将底层异常下沉；
+/// - 连接新版被控端（已格式化为可读中文建议）时，不重复生成冗余等宽技术块，保持卡片极简无重复语义。
 pub fn build_failed_card_presentation(reason: &str) -> FailedCardPresentation {
     let trimmed = reason.trim();
     let clean = strip_redundant_media_error_prefix(trimmed);
     let guidance = classify_failed_card_guidance(trimmed);
 
     if is_graphics_capture_unsupported_reason(trimmed) {
-        let summary =
-            "被控端当前图形环境或显卡驱动不支持硬件桌面采集，媒体管线未能启动。".to_owned();
-        let technical_detail = if clean.is_empty() || clean == summary {
-            None
-        } else {
-            Some(clean.to_owned())
-        };
+        let summary = "被控端图形环境不支持硬件桌面采集（0x887A0004）。".to_owned();
+        let technical_detail = contains_raw_technical_detail(clean).then(|| clean.to_owned());
         return FailedCardPresentation {
             summary,
             guidance,
@@ -99,12 +109,9 @@ pub fn build_failed_card_presentation(reason: &str) -> FailedCardPresentation {
     }
 
     if is_windows_access_denied_reason(trimmed) {
-        let summary = "被控端屏幕采集被系统拒绝访问（远端可能处于锁屏或安全桌面）。".to_owned();
-        let technical_detail = if clean.is_empty() || clean == summary {
-            None
-        } else {
-            Some(clean.to_owned())
-        };
+        let summary =
+            "被控端屏幕采集被系统拒绝访问（0x80070005），远端可能处于锁屏或安全桌面。".to_owned();
+        let technical_detail = contains_raw_technical_detail(clean).then(|| clean.to_owned());
         return FailedCardPresentation {
             summary,
             guidance,

@@ -202,6 +202,12 @@ impl CaptureBackendKind {
     }
 }
 
+/// 判定错误是否属于 DXGI / D3D11 桌面采集明确不支持（`0x887A0004` / `D3D11CreateDevice` 失败等），
+/// 供组合根在首个 VRAM 零拷贝路径遇阻时立即短路跳过后续冗余 DXGI 尝试，避免叠加多轮重试耗时。
+pub fn is_dxgi_capture_unsupported_error(err: &AppError) -> bool {
+    nndesk_application::is_graphics_capture_unsupported_reason(&err.to_string())
+}
+
 /// 判定 Windows DXGI 采集器初始化失败时是否应透明降级至原生 GDI (`BitBlt`) 采集后端。
 ///
 /// 设计约束与取舍：
@@ -287,6 +293,13 @@ impl CaptureFactory {
     ) -> Result<(CaptureBackendKind, Box<dyn ScreenCapturer>), AppError> {
         #[cfg(windows)]
         {
+            if win_desktop_wake::is_windows_remote_session() {
+                tracing::info!(
+                    "检测到 Windows 远程桌面（RDP）会话，跳过不支持的 DXGI 桌面复制并直接启用 GDI 屏幕采集"
+                );
+                let gdi_capturer = win_gdi::WinGdiScreenCapturer::new(display_id, pool)?;
+                return Ok((CaptureBackendKind::WinGdi, Box::new(gdi_capturer)));
+            }
             match win_dxgi::DxgiScreenCapturer::new(display_id, pool.clone()) {
                 Ok(capturer) => Ok((
                     CaptureBackendKind::DxgiDesktopDuplication,

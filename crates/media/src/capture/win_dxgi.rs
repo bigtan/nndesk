@@ -515,7 +515,15 @@ impl DxgiScreenCapturer {
             let (device, context, duplication, shared_flag) = match bound {
                 Some(tuple) => tuple,
                 None => {
-                    let (dev, ctx) = create_adapter_d3d11_device(&adapter)?;
+                    // `create_adapter_d3d11_device` 已完整遍历三级标志与 11_1..9_1 全部特性级别；
+                    // 全部梯队均失败属于适配器/驱动确定性不支持，绝不触发息屏鼠标唤醒休眠循环，立即交由上层降级 GDI。
+                    let (dev, ctx) = create_adapter_d3d11_device(&adapter).map_err(|failure| {
+                        DuplicationInitError {
+                            error: failure.error,
+                            hresult: failure.hresult,
+                            recoverable: false,
+                        }
+                    })?;
                     let dup = duplicate_output_prefer_v5(&output, &dev)?;
                     (dev, ctx, dup, false)
                 }

@@ -148,6 +148,22 @@ pub fn wake_windows_display() -> bool {
     false
 }
 
+/// 判断当前进程是否运行于 Windows RDP 远程桌面会话（`SM_REMOTESESSION != 0`）：
+/// 微软官方文档明确规定 DXGI Desktop Duplication 不支持在 RDP 会话中调用（必返 `0x887A0004`），
+/// 提前识别可直接 0ms 切换至 GDI 采集，避免多级回退白白消耗数秒握手时间。
+pub fn is_windows_remote_session() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        // SAFETY: `GetSystemMetrics(SM_REMOTESESSION)` 为纯只读系统度量查询，无任何副作用。
+        unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// 判断当前进程是否运行于 `LocalSystem` 或以上完整性级别（用于决定启动期重试宽容预算）。
 #[cfg(windows)]
 pub(crate) fn is_current_process_system_privilege() -> bool {

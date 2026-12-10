@@ -93,7 +93,8 @@ pub(crate) async fn start_host_media_runner_with_meta(
 
     tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
-        if prefer_vram && prefer_hw {
+        if prefer_vram && prefer_hw && !nndesk_media::is_windows_remote_session() {
+            let mut skip_mf_vram = false;
             if nndesk_media::is_native_nvenc_dll_available() {
                 match nndesk_media::NvencNativeEncoder::new_with_profile_hint(
                     codec,
@@ -121,9 +122,16 @@ pub(crate) async fn start_host_media_runner_with_meta(
                                 });
                             }
                             Err(err) => {
-                                warn!(
-                                    "原生 NVENC 显存零拷贝管线启动失败，回退 MF 硬件零拷贝：{err}"
-                                );
+                                if nndesk_media::is_dxgi_capture_unsupported_error(&err) {
+                                    skip_mf_vram = true;
+                                    warn!(
+                                        "原生 NVENC 显存零拷贝因 DXGI 采集不支持失败，直接回退标准采集编码路径：{err}"
+                                    );
+                                } else {
+                                    warn!(
+                                        "原生 NVENC 显存零拷贝管线启动失败，回退 MF 硬件零拷贝：{err}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -131,37 +139,39 @@ pub(crate) async fn start_host_media_runner_with_meta(
                 }
             }
 
-            match nndesk_media::MfHardwareEncoder::new_with_profile_hint(
-                codec,
-                enc_cfg.clone(),
-                h264_hint,
-            ) {
-                Ok(hw_encoder) => {
-                    match HostMediaRunner::spawn_vram_zero_copy(
-                        hw_encoder,
-                        media_config.clone(),
-                        pool.clone(),
-                    ) {
-                        Ok(runner) => {
-                            info!(
-                                ?codec,
-                                width = enc_cfg.width,
-                                height = enc_cfg.height,
-                                fps = enc_cfg.target_fps,
-                                "无头被控端已启用 Windows MF 硬件 MFT 显存零拷贝编码管线"
-                            );
-                            return Ok(StartedHostMedia {
-                                runner,
-                                hw_encode: true,
-                                capture_backend: "DXGI",
-                            });
-                        }
-                        Err(err) => {
-                            warn!("MF 硬件 MFT 零拷贝管线启动失败，回退标准采集编码路径：{err}");
+            if !skip_mf_vram {
+                match nndesk_media::MfHardwareEncoder::new_with_profile_hint(
+                    codec,
+                    enc_cfg.clone(),
+                    h264_hint,
+                ) {
+                    Ok(hw_encoder) => {
+                        match HostMediaRunner::spawn_vram_zero_copy(
+                            hw_encoder,
+                            media_config.clone(),
+                            pool.clone(),
+                        ) {
+                            Ok(runner) => {
+                                info!(
+                                    ?codec,
+                                    width = enc_cfg.width,
+                                    height = enc_cfg.height,
+                                    fps = enc_cfg.target_fps,
+                                    "无头被控端已启用 Windows MF 硬件 MFT 显存零拷贝编码管线"
+                                );
+                                return Ok(StartedHostMedia {
+                                    runner,
+                                    hw_encode: true,
+                                    capture_backend: "DXGI",
+                                });
+                            }
+                            Err(err) => {
+                                warn!("MF 硬件 MFT 零拷贝管线启动失败，回退标准采集编码路径：{err}");
+                            }
                         }
                     }
+                    Err(err) => warn!("Media Foundation 硬件编码器初始化失败，回退标准编码工厂：{err}"),
                 }
-                Err(err) => warn!("Media Foundation 硬件编码器初始化失败，回退标准编码工厂：{err}"),
             }
         }
 

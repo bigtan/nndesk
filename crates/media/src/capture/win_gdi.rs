@@ -1,16 +1,23 @@
 //! Windows 原生 GDI (`BitBlt` + 持久化 `CreateDIBSection`) 屏幕采集降级后端与多屏枚举器：
 //! 当宿主机处于 RDP 会话、虚拟机、基础显示驱动或双显卡跨 LUID 导致 DXGI Desktop Duplication
-//! 持续返回 `DXGI_ERROR_UNSUPPORTED (0x887A0004)` 时，透明接管桌面采集，确保远控稳定出画。
+//! 不可用（`0x887A0004`）时，透明接管桌面采集，确保远控稳定低延迟出画。
 //!
 //! 设计原因与约束：
 //! - **持久化 DIBSection 零重复分配**：同尺寸复用内存 DC 与 32bpp 顶向下 DIBSection，消除每帧 GDI 对象抖动；
-//! - **轻量静屏去重**：通过 64-bit FNV-1a 指纹识别静止桌面并返回 `CaptureOutcome::Unchanged`，
-//!   完整复用 `HostMediaRunner` 的 30fps 收敛与 1~2fps 静态保活节能策略；
-//! - **安全桌面自跟随**：每轮抓帧前同步活动输入桌面，GDI 暂时受限时返回 `CaptureOutcome::AccessLost` 保持连接自愈。
+//! - **零碰撞向量化静屏去重**：通过持久化 `last_raw_frame` 直接执行 SIMD 加速 `memcmp` 精确比对，
+//!   既消除串行哈希开销又 100% 检出 1px 细微变化，静止时返回 `CaptureOutcome::Unchanged` 复用保活节能；
+//! - **单遍 Alpha 归一化复制**：画面变化时单遍按 32-bit 像素置 `alpha = 0xFF` 写入池化帧缓冲，避免二次全帧扫描；
+//! - **动态分辨率热感知**：定期轻量刷新当前显示器的真实坐标与宽高，远端改分辨率时自动重建表面并无缝联动编码器；
+//! - **不加 `CAPTUREBLT`**：避免 Windows 经典 GDI `CAPTUREBLT` 导致本机硬件鼠标闪烁（DWM 桌面已合成常规窗口）。
 //!
 //! @author kongweiguang
 
-use std::{ffi::c_void, mem::size_of, ptr, thread, time::Duration};
+use std::{
+    ffi::c_void,
+    mem::size_of,
+    ptr, thread,
+    time::{Duration, Instant},
+};
 
 use nndesk_application::{
     AppError,
@@ -27,15 +34,20 @@ use windows::{
             DEVMODEW, DIB_RGB_COLORS, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
             DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, DeleteDC, DeleteObject,
             ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, EnumDisplayDevicesW,
-            EnumDisplaySettingsExW, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+            EnumDisplaySettingsExW, GetDC, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
+            MonitorFromRect, ReleaseDC, SRCCOPY, SelectObject,
         },
-        UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN},
+        UI::{
+            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN},
+        },
     },
     core::PCWSTR,
 };
 
 use crate::{
     capture::{
+        normalize_display_scale_percent,
         win_desktop_wake::sync_current_thread_to_input_desktop,
         win_dxgi_enum::{
             enumerate_dxgi_displays, now_unix_micros, query_os_cursor_snapshot,
@@ -49,6 +61,8 @@ use crate::{
 const GDI_UNCHANGED_POLL_MIN_SLEEP: Duration = Duration::from_millis(8);
 /// 静止帧轮询最大等待上限，确保指令与光标变化及时响应。
 const GDI_UNCHANGED_POLL_MAX_SLEEP: Duration = Duration::from_millis(16);
+/// 周期性校验目标显示器分辨率与坐标变化的时间间隔（微秒级只读查询，兼顾实时性与零开销）。
+const GDI_GEOMETRY_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 持久化 32bpp 顶向下 DIBSection 表面：在分辨率未变时零重复分配 GDI 句柄，退出时 RAII 精确释放。
 struct PersistentDibSurface {
@@ -152,10 +166,73 @@ impl Drop for ScreenDcGuard {
     }
 }
 
+/// 通过 `MonitorFromRect` + `GetDpiForMonitor` 读取给定显示器矩形的实际有效 DPI 缩放百分比。
+fn query_gdi_rect_scale_percent(x: i32, y: i32, width: u32, height: u32) -> u16 {
+    let rect = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(width as i32),
+        bottom: y.saturating_add(height as i32),
+    };
+    // SAFETY: 只读查询覆盖指定桌面矩形的监视器句柄与有效 DPI。
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        if monitor.0.is_null() {
+            return 100;
+        }
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x >= 96
+        {
+            let raw = ((u64::from(dpi_x) * 100 + 48) / 96) as u32;
+            normalize_display_scale_percent(raw)
+        } else {
+            100
+        }
+    }
+}
+
+/// 按 GDI 设备名（如 `\\.\DISPLAY1`）轻量查询该显示器当前实时 `(x, y, width, height)`，失败返回 `None`。
+fn query_gdi_device_geometry(device_name: &str) -> Option<(i32, i32, u32, u32)> {
+    if !device_name.starts_with(r"\\.\") {
+        return None;
+    }
+    let wide: Vec<u16> = device_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: `wide` 以 NUL 结尾且 `mode.dmSize` 已初始化。
+    let ok = unsafe {
+        EnumDisplaySettingsExW(
+            PCWSTR(wide.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+            ENUM_DISPLAY_SETTINGS_FLAGS(0),
+        )
+        .as_bool()
+    };
+    if !ok || mode.dmPelsWidth == 0 || mode.dmPelsHeight == 0 {
+        return None;
+    }
+    // SAFETY: `EnumDisplaySettingsExW` 成功后 `Anonymous2.dmPosition` 为有效坐标字段。
+    let (x, y) = unsafe {
+        (
+            mode.Anonymous1.Anonymous2.dmPosition.x,
+            mode.Anonymous1.Anonymous2.dmPosition.y,
+        )
+    };
+    Some((x, y, mode.dmPelsWidth, mode.dmPelsHeight))
+}
+
 /// 通过纯 Win32 GDI (`EnumDisplayDevicesW` + `EnumDisplaySettingsExW`) 枚举当前所有附着桌面的显示器。
 ///
 /// 设计原因：当宿主机无 DXGI 活跃输出（如部分 RDP/纯基础显示驱动/无 GPU 虚拟机）时，
-/// 仍能准确获取多屏坐标、物理分辨率与刷新率，兜底 `CaptureFactory::enumerate_displays()`。
+/// 仍能准确获取多屏坐标、物理分辨率、刷新率与 DPI 缩放比，兜底 `CaptureFactory::enumerate_displays()`。
 pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
     const MAX_GDI_DEVICES: u32 = 64;
     let mut displays = Vec::new();
@@ -210,6 +287,7 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
                 mode.Anonymous1.Anonymous2.dmPosition.y,
             )
         };
+        let scale_percent = query_gdi_rect_scale_percent(x, y, mode.dmPelsWidth, mode.dmPelsHeight);
         displays.push(DisplayInfo {
             id: next_id,
             name: if name.is_empty() {
@@ -225,8 +303,8 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
             y,
             is_primary,
             is_virtual,
-            scale_percent: 100,
-            dpi_scale_percent: 100,
+            scale_percent,
+            dpi_scale_percent: scale_percent,
         });
         next_id = next_id.saturating_add(1);
     }
@@ -236,6 +314,7 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
         // SAFETY: 只读查询主显示器像素宽高。
         let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         if w > 0 && h > 0 {
+            let scale_percent = query_gdi_rect_scale_percent(0, 0, w as u32, h as u32);
             displays.push(DisplayInfo {
                 id: 0,
                 name: "显示屏 1".to_owned(),
@@ -247,8 +326,8 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
                 y: 0,
                 is_primary: true,
                 is_virtual: false,
-                scale_percent: 100,
-                dpi_scale_percent: 100,
+                scale_percent,
+                dpi_scale_percent: scale_percent,
             });
         }
     }
@@ -265,12 +344,23 @@ fn resolve_available_displays() -> Vec<DisplayInfo> {
     enumerate_gdi_displays()
 }
 
+/// 单遍将 32bpp BGRA 源缓冲拷贝至目标缓冲并将每像素 Alpha 通道统一置为 `0xFF`，消除二次全帧内存遍历。
+fn copy_bgra_opaque_single_pass(src: &[u8], dst: &mut [u8]) {
+    let len = src.len().min(dst.len());
+    let (src_px, _) = src[..len].as_chunks::<4>();
+    let (dst_px, _) = dst[..len].as_chunks_mut::<4>();
+    for (d, s) in dst_px.iter_mut().zip(src_px.iter()) {
+        *d = [s[0], s[1], s[2], 0xFF];
+    }
+}
+
 /// Windows 原生 GDI (`BitBlt`) 降级屏幕采集器。
 pub struct WinGdiScreenCapturer {
     pool: FrameBufferPool,
     selected_display: DisplayInfo,
     surface: Option<PersistentDibSurface>,
-    last_frame_hash: Option<u64>,
+    last_raw_frame: Vec<u8>,
+    last_geometry_check_at: Instant,
     last_cursor: Option<(bool, i32, i32)>,
     pending_cursor: Option<CursorInfo>,
 }
@@ -305,10 +395,46 @@ impl WinGdiScreenCapturer {
             pool,
             selected_display,
             surface: None,
-            last_frame_hash: None,
+            last_raw_frame: Vec::new(),
+            last_geometry_check_at: Instant::now(),
             last_cursor: None,
             pending_cursor: None,
         })
+    }
+
+    /// 轻量刷新当前绑定显示器的实时坐标与分辨率，远端改分辨率时自动清理旧表面与静屏缓存。
+    fn refresh_selected_geometry_if_due(&mut self, force: bool) {
+        if !force && self.last_geometry_check_at.elapsed() < GDI_GEOMETRY_REFRESH_INTERVAL {
+            return;
+        }
+        self.last_geometry_check_at = Instant::now();
+        let updated = query_gdi_device_geometry(&self.selected_display.name).or_else(|| {
+            resolve_available_displays()
+                .into_iter()
+                .find(|d| d.id == self.selected_display.id)
+                .map(|d| (d.x, d.y, d.width, d.height))
+        });
+        if let Some((x, y, width, height)) = updated
+            && (self.selected_display.x != x
+                || self.selected_display.y != y
+                || self.selected_display.width != width
+                || self.selected_display.height != height)
+        {
+            debug!(
+                display_id = self.selected_display.id,
+                old_w = self.selected_display.width,
+                old_h = self.selected_display.height,
+                new_w = width,
+                new_h = height,
+                "GDI 采集器感知到显示器几何变化，自动重建 DIBSection 表面"
+            );
+            self.selected_display.x = x;
+            self.selected_display.y = y;
+            self.selected_display.width = width;
+            self.selected_display.height = height;
+            self.surface = None;
+            self.last_raw_frame.clear();
+        }
     }
 
     /// 轮询全局操作系统光标状态并在位置或显隐变化时更新 `pending_cursor`。
@@ -363,28 +489,12 @@ impl WinGdiScreenCapturer {
         if needs_rebuild {
             self.surface = None;
             self.surface = Some(PersistentDibSurface::create(screen_dc, w, h)?);
-            self.last_frame_hash = None;
+            self.last_raw_frame.clear();
         }
         self.surface
             .as_ref()
             .ok_or_else(|| AppError::Media("GDI DIBSection 缓存未初始化".to_owned()))
     }
-}
-
-/// 对 BGRA8 像素缓冲计算快速 64-bit FNV-1a 跨步指纹（兼顾极低 CPU 开销与细微变化检出）。
-fn hash_bgra_frame_fast(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    // 以 8 字节字为单位读取，每帧 1080p 约 1M 次 u64 异或乘法，耗时 < 0.4ms 且不漏 1px 文本变更。
-    let (chunks, tail) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        hash ^= u64::from_ne_bytes(*chunk);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    for &b in tail {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 impl ScreenCapturer for WinGdiScreenCapturer {
@@ -400,12 +510,14 @@ impl ScreenCapturer for WinGdiScreenCapturer {
             .ok_or_else(|| AppError::NotFound(format!("未找到 GDI 显示器 #{display_id}")))?;
         self.selected_display = next;
         self.surface = None;
-        self.last_frame_hash = None;
+        self.last_raw_frame.clear();
+        self.last_geometry_check_at = Instant::now();
         Ok(())
     }
 
     fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         let _ = sync_current_thread_to_input_desktop();
+        self.refresh_selected_geometry_if_due(false);
         self.poll_cursor();
 
         // SAFETY: 只读获取整个虚拟桌面设备上下文，并由 `ScreenDcGuard` 确保释放。
@@ -449,14 +561,14 @@ impl ScreenCapturer for WinGdiScreenCapturer {
             .is_ok()
         };
         if !blt_ok {
+            self.refresh_selected_geometry_if_due(true);
             thread::sleep(Duration::from_millis(25));
             return Ok(CaptureOutcome::AccessLost);
         }
 
         // SAFETY: `bits_ptr` 指向 `total_bytes` 有效 32bpp 顶向下 DIB 像素，存活至 `self.surface` 释放。
         let src_slice = unsafe { std::slice::from_raw_parts(bits_ptr, total_bytes) };
-        let frame_hash = hash_bgra_frame_fast(src_slice);
-        if self.last_frame_hash == Some(frame_hash) {
+        if self.last_raw_frame.len() == total_bytes && self.last_raw_frame.as_slice() == src_slice {
             let sleep_ms = u64::from(timeout_ms).clamp(
                 GDI_UNCHANGED_POLL_MIN_SLEEP.as_millis() as u64,
                 GDI_UNCHANGED_POLL_MAX_SLEEP.as_millis() as u64,
@@ -464,14 +576,14 @@ impl ScreenCapturer for WinGdiScreenCapturer {
             thread::sleep(Duration::from_millis(sleep_ms));
             return Ok(CaptureOutcome::Unchanged);
         }
-        self.last_frame_hash = Some(frame_hash);
+
+        if self.last_raw_frame.len() != total_bytes {
+            self.last_raw_frame.resize(total_bytes, 0);
+        }
+        self.last_raw_frame.copy_from_slice(src_slice);
 
         let mut pooled = self.pool.acquire_sized(total_bytes);
-        let dst = pooled.as_vec_mut();
-        dst[..total_bytes].copy_from_slice(src_slice);
-        for px in dst[..total_bytes].as_chunks_mut::<4>().0 {
-            px[3] = 0xFF;
-        }
+        copy_bgra_opaque_single_pass(src_slice, &mut pooled.as_vec_mut()[..total_bytes]);
 
         Ok(CaptureOutcome::Frame(CapturedFrame {
             display_id,

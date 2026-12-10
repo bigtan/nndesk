@@ -44,16 +44,16 @@ pub use capture::win_desktop_wake::{
     CaptureRetryBudget, HRESULT_DXGI_ERROR_ACCESS_LOST, HRESULT_DXGI_ERROR_INVALID_CALL,
     HRESULT_DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, HRESULT_DXGI_ERROR_SESSION_DISCONNECTED,
     HRESULT_DXGI_ERROR_UNSUPPORTED, HRESULT_E_ACCESSDENIED, is_recoverable_dxgi_capture_hresult,
-    should_trigger_wake_pulse, startup_capture_retry_budget, sync_current_thread_to_input_desktop,
-    wake_windows_display,
+    is_windows_remote_session, should_trigger_wake_pulse, startup_capture_retry_budget,
+    sync_current_thread_to_input_desktop, wake_windows_display,
 };
 #[cfg(feature = "desktop")]
 pub use capture::{
     CaptureBackendKind, CaptureFactory, HostCaptureAndInput, MS_BASIC_RENDER_DEVICE_ID,
-    MS_BASIC_RENDER_VENDOR_ID, compute_display_scale_percent, is_microsoft_basic_render_adapter,
-    is_virtual_display_device_string, normalize_display_scale_percent,
-    normalize_monitor_model_name, should_fallback_windows_dxgi_to_gdi,
-    should_include_dxgi_adapter_output,
+    MS_BASIC_RENDER_VENDOR_ID, compute_display_scale_percent, is_dxgi_capture_unsupported_error,
+    is_microsoft_basic_render_adapter, is_virtual_display_device_string,
+    normalize_display_scale_percent, normalize_monitor_model_name,
+    should_fallback_windows_dxgi_to_gdi, should_include_dxgi_adapter_output,
 };
 #[cfg(all(feature = "desktop", windows))]
 pub use capture::{

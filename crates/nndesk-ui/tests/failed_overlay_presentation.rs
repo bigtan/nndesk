@@ -7,25 +7,36 @@ use nndesk_ui::session::{
 };
 
 /// 回归测试：针对 Issue #2 旧版被控端透传的裸 `D3D11CreateDevice (0x887A0004)` 双重前缀报错，
-/// 前端必须自动提炼清晰中文主因、给出针对性排查建议，并将干净的技术详情下沉至次级等宽行。
+/// 前端必须自动提炼清晰中文主因、给出针对性排查建议，并将干净的技术详情下沉至次级等宽行；
+/// 而连接新版被控端（已格式化中文建议）时绝不再重复生成冗余等宽技术块。
 #[test]
 fn failed_card_presentation_refines_issue2_d3d11_unsupported_error() {
     let raw = "被控端媒体管线启动失败：媒体管线错误：D3D11CreateDevice 失败：The specified device interface or feature level is not supported on this system. (0x887A0004)";
     let model = build_failed_card_presentation(raw);
 
     assert!(model.summary.contains("不支持硬件桌面采集"));
+    assert!(model.summary.contains("0x887A0004"));
     assert!(!model.summary.contains("媒体管线错误："));
     assert!(!model.summary.contains("The specified device"));
 
     let guidance = model.guidance.expect("必须提供针对 0x887A0004 的排查建议");
-    assert!(guidance.contains("0x887A0004"));
     assert!(guidance.contains("自动降级"));
 
     let detail = model
         .technical_detail
-        .expect("应保留精简技术详情供进阶排障");
+        .expect("旧版裸英文 COM 报错应保留精简技术详情供进阶排障");
     assert!(detail.starts_with("D3D11CreateDevice 失败"));
     assert!(!detail.contains("被控端媒体管线启动失败："));
+
+    let friendly_new_host =
+        "被控端图形环境或显卡驱动不支持硬件桌面采集（0x887A0004），请检查被控端显卡驱动后重试";
+    let clean_model = build_failed_card_presentation(friendly_new_host);
+    assert!(clean_model.summary.contains("0x887A0004"));
+    assert!(clean_model.guidance.is_some());
+    assert!(
+        clean_model.technical_detail.is_none(),
+        "新版被控端已润色的中文说明不得重复塞入等宽技术块：{clean_model:?}"
+    );
 }
 
 /// 验证锁屏安全桌面（`0x80070005`）、无活跃显示器、UIPI 高权限与鉴权失败分类准确且文案清晰。
@@ -35,9 +46,20 @@ fn failed_card_guidance_covers_lock_screen_headless_uipi_and_auth() {
         "被控端媒体管线启动失败：媒体管线错误：DuplicateOutput 失败 (0x80070005)",
     );
     assert!(lock.summary.contains("拒绝访问"));
+    assert!(lock.summary.contains("0x80070005"));
+    assert!(lock.guidance.is_some_and(|g| g.contains("后台系统服务")));
     assert!(
-        lock.guidance
-            .is_some_and(|g| g.contains("后台系统服务") && g.contains("0x80070005"))
+        lock.technical_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("DuplicateOutput"))
+    );
+
+    let friendly_lock = build_failed_card_presentation(
+        "被控端屏幕采集被系统拒绝访问（0x80070005）：远端可能正处于息屏锁屏，请启用「后台系统服务」后重试",
+    );
+    assert!(
+        friendly_lock.technical_detail.is_none(),
+        "新版中文锁屏提示不应产生冗余等宽重复块"
     );
 
     assert!(

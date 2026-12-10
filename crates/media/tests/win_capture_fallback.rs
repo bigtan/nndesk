@@ -16,7 +16,8 @@ use nndesk_application::{
 };
 use nndesk_domain::VideoCodecKind;
 use nndesk_media::{
-    CaptureBackendKind, HostMediaConfig, HostMediaRunner, should_fallback_windows_dxgi_to_gdi,
+    CaptureBackendKind, HostMediaConfig, HostMediaRunner, is_dxgi_capture_unsupported_error,
+    should_fallback_windows_dxgi_to_gdi,
 };
 
 struct LabeledMockCapturer(&'static str);
@@ -98,13 +99,16 @@ fn windows_dxgi_to_gdi_fallback_policy_protects_access_denied_and_not_found() {
         "D3D11CreateDevice 失败：The specified device interface or feature level is not supported on this system. (0x887A0004)".to_owned(),
     );
     assert!(should_fallback_windows_dxgi_to_gdi(&unsupported));
+    assert!(is_dxgi_capture_unsupported_error(&unsupported));
 
     let dup_unsupported = AppError::Media("DuplicateOutput 失败：0x887A0004".to_owned());
     assert!(should_fallback_windows_dxgi_to_gdi(&dup_unsupported));
+    assert!(is_dxgi_capture_unsupported_error(&dup_unsupported));
 
     let access_denied =
         AppError::Media("DuplicateOutput 失败：Access is denied. (0x80070005)".to_owned());
     assert!(!should_fallback_windows_dxgi_to_gdi(&access_denied));
+    assert!(!is_dxgi_capture_unsupported_error(&access_denied));
 
     let not_found = AppError::NotFound("未找到 DXGI 显示器 #9".to_owned());
     assert!(!should_fallback_windows_dxgi_to_gdi(&not_found));
@@ -205,6 +209,10 @@ fn win_gdi_capturer_smoke_enumerates_and_captures_safely() {
             assert_eq!(
                 frame.data.len(),
                 (frame.stride as usize) * (frame.height as usize)
+            );
+            assert!(
+                frame.data.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF),
+                "单遍 BGRA 复制后全部像素 Alpha 通道应为 0xFF"
             );
         }
         CaptureOutcome::Unchanged | CaptureOutcome::AccessLost => {}
