@@ -51,6 +51,9 @@ pub fn compute_frame_delay_ms(telemetry: &TelemetrySnapshot) -> f32 {
 }
 
 /// 格式化 HUD 分辨率与编解码摘要（如 `3840×2160 (4K) · HEVC HW`、`2560×1440 (2K) · HEVC HW 4:4:4`）。
+///
+/// 设计原因：当被控端 `PeerCapabilitiesExt` 权威上报 `host_hw_encode` 与本地解码加速态不一致时，
+/// 诚实标注 `SW/HW`（软编/硬解）或 `HW/SW`（硬编/软解），杜绝单侧降级却笼统显示 `HW` 隐藏降级态。
 pub fn format_hud_resolution_summary(
     effective_res: (u32, u32),
     telemetry: &TelemetrySnapshot,
@@ -63,7 +66,12 @@ pub fn format_hud_resolution_summary(
         Some(VideoCodecKind::H264) => "H.264",
         None => "AUTO",
     };
-    let accel = if telemetry.hw_accelerated { "HW" } else { "SW" };
+    let accel = match (telemetry.host_hw_encode, telemetry.hw_accelerated) {
+        (Some(true) | None, true) => "HW",
+        (Some(false) | None, false) => "SW",
+        (Some(false), true) => "SW/HW",
+        (Some(true), false) => "HW/SW",
+    };
     if telemetry.chroma == Some(ChromaSubsampling::Yuv444) {
         format!("{res_label} · {codec} {accel} 4:4:4")
     } else {
@@ -157,7 +165,11 @@ pub fn render(
         theme.hud_foreground
     };
 
-    let mode_text = format_hud_resolution_summary(effective_res, telemetry);
+    let mode_text = if is_connecting {
+        "--".to_owned()
+    } else {
+        format_hud_resolution_summary(effective_res, telemetry)
+    };
     let label_color = theme.hud_foreground.opacity(0.62);
 
     div()
@@ -165,7 +177,7 @@ pub fn render(
         .absolute()
         .right(px(12.0))
         .bottom(px(18.0))
-        .w(px(268.0))
+        .w(px(296.0))
         .px(px(11.0))
         .py(px(8.0))
         .rounded(theme.radius_panel)
@@ -251,10 +263,10 @@ pub fn render(
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .child(
                     div()
-                        .w(px(84.0))
+                        .w(px(74.0))
                         .flex_shrink_0()
                         .flex()
                         .items_center()

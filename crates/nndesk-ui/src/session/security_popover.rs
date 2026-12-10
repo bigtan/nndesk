@@ -16,7 +16,7 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use nndesk_domain::PrivacyScreenMode;
+use nndesk_domain::{DeviceOs, PrivacyScreenMode};
 
 use crate::{
     session::{
@@ -35,9 +35,9 @@ use crate::{
 pub enum SecurityStatusLevel {
     /// 已开启防窥模式、断开自动锁屏或锁定远端键鼠中的任意一项主动防护。
     Protected,
-    /// 被控端支持防窥黑屏（如 Windows），但尚未开启任何主动会话防护项。
+    /// 被控端支持防窥模式（按宿主机真实能力矩阵上报），但尚未开启任何主动会话防护项。
     Attention,
-    /// 端到端 TLS 1.3 加密通道已就绪，且被控端原生不支持防窥黑屏（如 macOS/Linux），保持克制中性态。
+    /// 端到端 TLS 1.3 加密通道已就绪，且被控端当前未启用防窥能力时保持克制中性态。
     Standard,
 }
 
@@ -245,6 +245,7 @@ pub fn render_security_popover(
     let remote_input_locked = view.control_ack.remote_input_locked;
     let lock_input_pending = view.control_ack.pending_remote_input_lock.is_some();
     let privacy_cap = view.feature_capability(SessionFeature::PrivacyScreen);
+    let vd_cap = view.feature_capability(SessionFeature::VirtualDisplay);
     let mute_cap = view.feature_capability(SessionFeature::HostMute);
     let lock_input_cap = view.feature_capability(SessionFeature::LockRemoteInput);
 
@@ -257,10 +258,19 @@ pub fn render_security_popover(
     } else if privacy_pending {
         "正在等待被控端确认…".to_owned()
     } else {
-        match privacy_mode {
-            PrivacyScreenMode::BlackoutCurtain => "已开启隐私黑屏".to_owned(),
-            PrivacyScreenMode::MonitorPowerOff => "已关闭物理屏".to_owned(),
-            PrivacyScreenMode::Off => "未开启，旁人可见远端屏幕".to_owned(),
+        match (privacy_mode, view.snapshot.remote_os) {
+            (PrivacyScreenMode::BlackoutCurtain, _) => "已开启隐私黑屏".to_owned(),
+            (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows)) if vd_cap.enabled => {
+                "已关闭物理屏（虚拟屏接管真熄屏）".to_owned()
+            }
+            (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows)) => {
+                "已开启纯黑幕布（无虚拟屏驱动回退）".to_owned()
+            }
+            (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::MacOs)) => {
+                "已开启全黑 Gamma 真熄屏".to_owned()
+            }
+            (PrivacyScreenMode::MonitorPowerOff, _) => "已关闭物理屏".to_owned(),
+            (PrivacyScreenMode::Off, _) => "未开启，旁人可见远端屏幕".to_owned(),
         }
     };
 

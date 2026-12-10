@@ -31,8 +31,12 @@ use crate::{
 };
 
 impl RemoteSessionView {
-    /// 读取当前应展示在会话顶缘的远端剪贴板文件供给摘要（已被用户手动收起同一 `offer_id` 时返回 `None`）。
+    /// 读取当前应展示在会话顶缘的远端剪贴板文件供给摘要：
+    /// 关闭双向剪贴板或用户已手动收起同一 `offer_id` 时立即隐藏，杜绝残留过时文件胶囊。
     pub(crate) fn visible_offered_files_summary(&self) -> Option<OfferedRemoteFilesSummary> {
+        if !self.snapshot.profile.clipboard_sync {
+            return None;
+        }
         let summary = self.bridge.offered_remote_files_summary()?;
         if summary.file_count == 0 || self.dismissed_file_offer_id == Some(summary.offer_id) {
             return None;
@@ -90,6 +94,37 @@ fn format_offered_bytes(bytes: u64) -> String {
     }
 }
 
+/// 按本机操作系统格式化远端剪贴板文件供给胶囊标题文案：
+/// - Windows 已挂载原生 OLE 虚拟文件剪贴板，提示 `· 可本地 Ctrl+V`；
+/// - macOS 已挂载 `NSPasteboardItemDataProvider` 延迟承诺剪贴板，提示 `· 可本地 ⌘V`；
+/// - 其他平台保持简洁文件名与大小摘要，引导点击「保存至下载」。
+pub fn format_offered_files_bar_title(
+    summary: &OfferedRemoteFilesSummary,
+    local_os: DeviceOs,
+) -> String {
+    let size_suffix = if summary.total_bytes > 0 {
+        format!("（{}）", format_offered_bytes(summary.total_bytes))
+    } else {
+        String::new()
+    };
+    let paste_hint = match local_os {
+        DeviceOs::Windows => " · 可本地 Ctrl+V",
+        DeviceOs::MacOs => " · 可本地 ⌘V",
+        DeviceOs::Linux | DeviceOs::Unknown => "",
+    };
+    if summary.file_count == 1 {
+        format!(
+            "远端已复制「{}」{size_suffix}{paste_hint}",
+            summary.primary_file_name
+        )
+    } else {
+        format!(
+            "远端已复制 {} 个文件{size_suffix}{paste_hint}",
+            summary.file_count
+        )
+    }
+}
+
 /// 渲染远端剪贴板文件供给顶缘轻量胶囊锚点（100% 消费 `ThemeTokens`，挂载 `.occlude()` 隔离画布点击）。
 pub fn render_offered_files_bar(
     view: &RemoteSessionView,
@@ -98,31 +133,11 @@ pub fn render_offered_files_bar(
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    let is_windows = current_local_os() == DeviceOs::Windows;
+    let local_os = current_local_os();
+    let is_windows = local_os == DeviceOs::Windows;
     let offer_id = summary.offer_id;
     let saving = view.saving_offered_files;
-    let size_suffix = if summary.total_bytes > 0 {
-        format!("（{}）", format_offered_bytes(summary.total_bytes))
-    } else {
-        String::new()
-    };
-    let title_text = if summary.file_count == 1 {
-        if is_windows {
-            format!(
-                "远端已复制「{}」{size_suffix} · 可本地 Ctrl+V",
-                summary.primary_file_name
-            )
-        } else {
-            format!("远端已复制「{}」{size_suffix}", summary.primary_file_name)
-        }
-    } else if is_windows {
-        format!(
-            "远端已复制 {} 个文件{size_suffix} · 可本地 Ctrl+V",
-            summary.file_count
-        )
-    } else {
-        format!("远端已复制 {} 个文件{size_suffix}", summary.file_count)
-    };
+    let title_text = format_offered_files_bar_title(&summary, local_os);
     let full_tooltip = SharedString::from(title_text.clone());
 
     div()
@@ -189,6 +204,7 @@ pub fn render_offered_files_bar(
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, _, window, cx| {
+                                    view.reset_os_input_hooks();
                                     view.release_input_guard(cx);
                                     if let Err(err) = view.bridge.begin_virtual_file_drag_out() {
                                         view.show_error_banner(err, cx);

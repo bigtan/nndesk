@@ -199,6 +199,13 @@ pub fn render_network_stats_popover(
     } else {
         theme.foreground
     };
+    let codec_accel_color = if view.control_ack.hardware_codec_enabled
+        && (model.codec_accel_label.contains("软编") || model.codec_accel_label.contains("软解"))
+    {
+        theme.warning
+    } else {
+        theme.foreground
+    };
     let hud_shortcut = format_local_shortcut(LocalShortcutAction::ToggleTelemetryHud);
     let max_body_height = (f32::from(window.viewport_size().height) - 48.0).max(80.0);
     let copy_summary = model.format_copy_summary();
@@ -354,7 +361,7 @@ pub fn render_network_stats_popover(
                 .child(stat_row(
                     "编解码器：",
                     model.codec_accel_label.to_owned(),
-                    theme.foreground,
+                    codec_accel_color,
                     theme,
                 ))
                 .child(stat_row(

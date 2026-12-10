@@ -75,6 +75,7 @@ pub use control_center_quality::{
     BitrateChoice, SOFTWARE_CODEC_LIMIT_NOTE, guard_software_codec_profile_change,
     resolve_bitrate_slider_event as evaluate_bitrate_slider_event, resolve_chroma_hdr_transition,
 };
+pub use control_center_security::format_privacy_mode_hint;
 pub use display_resolution_model::{
     DisplayResolutionMode, OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX, PendingResolutionTransition,
     ResolutionMenuSelectionState, VIRTUAL_DISPLAY_PRESET_MODES, VirtualDisplayFooterActions,
@@ -93,7 +94,8 @@ pub use network_popover::{
 pub use overlays::{
     FailedCardPresentation, UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY,
     WAITING_FIRST_FRAME_COPY, build_failed_card_copy_text, build_failed_card_presentation,
-    classify_failed_card_guidance, should_show_waiting_frame_elevation_button,
+    classify_failed_card_guidance, format_offered_files_bar_title,
+    should_show_waiting_frame_elevation_button,
 };
 pub use render::resolve_escape_disconnect_reason;
 pub use security_popover::{SecurityStatusLevel, SecurityStatusSummary, resolve_security_status};

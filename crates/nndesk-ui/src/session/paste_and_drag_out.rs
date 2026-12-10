@@ -10,8 +10,10 @@
 //! @author kongweiguang
 
 use gpui_kit::Keystroke;
-use nndesk_application::{MacKeyMapping, MacModifierTarget};
+use nndesk_application::{MacKeyMapping, ModifierFlags, ModifierMappingPolicy};
 use nndesk_domain::DeviceOs;
+
+use crate::session::input_bridge::to_modifier_flags;
 
 /// 触发跨机虚拟文件原生 Drag-Out 的画布边缘感应带宽（逻辑像素）。
 pub const EDGE_DRAG_OUT_BAND_PX: f32 = 8.0;
@@ -19,41 +21,29 @@ pub const EDGE_DRAG_OUT_BAND_PX: f32 = 8.0;
 /// 触发边缘 Drag-Out 前要求的最小拖拽位移（逻辑像素），防止用户在画布边缘普通单击被误判为拖出文件。
 pub const MIN_DRAG_OUT_TRAVEL_PX: f32 = 18.0;
 
-/// 判断当前按下的按键在经过跨平台修饰键映射后是否等价于远端系统的「粘贴」（Windows/Linux `Ctrl+V`，macOS `Cmd+V`）。
+/// 判断当前按下的按键在经过 `ModifierMappingPolicy` 双向修饰键映射后是否等价于远端系统的「粘贴」
+///（Windows/Linux `Ctrl+V` / `Ctrl+Shift+V`，macOS `Cmd+V` / `Cmd+Shift+V`）。
+///
+/// 设计原因：直接复用与 `InputBridge` 完全一致的 `ModifierMappingPolicy::remap_modifier_flags`，
+/// 避免手写 OS 组合分支在 `macOS -> Windows` 互换 `Ctrl ↔ Cmd` 时将 `Win+V` 误判为粘贴触发冗余抢同步。
 pub fn is_remote_paste_keystroke(
     keystroke: &Keystroke,
     remote_os: Option<DeviceOs>,
     local_os: DeviceOs,
     mac_mapping: MacKeyMapping,
 ) -> bool {
-    if !keystroke.key.eq_ignore_ascii_case("v") {
+    if !keystroke.key.eq_ignore_ascii_case("v") || keystroke.modifiers.function {
         return false;
     }
-    let mods = &keystroke.modifiers;
-    if mods.alt || mods.shift || mods.function {
-        return false;
-    }
-    match remote_os.unwrap_or(DeviceOs::Windows) {
-        DeviceOs::MacOs => {
-            if local_os == DeviceOs::MacOs {
-                mods.platform && !mods.control
-            } else {
-                let win_maps_to_cmd =
-                    mods.platform && mac_mapping.win_key == MacModifierTarget::Command;
-                let ctrl_maps_to_cmd =
-                    mods.control && mac_mapping.ctrl_key == MacModifierTarget::Command;
-                (win_maps_to_cmd || ctrl_maps_to_cmd) && !(mods.platform && mods.control)
-            }
-        }
+    let target_os = remote_os.unwrap_or(DeviceOs::Windows);
+    let policy = ModifierMappingPolicy::for_os_pair(local_os, target_os, mac_mapping);
+    let remapped = policy.remap_modifier_flags(to_modifier_flags(keystroke.modifiers));
+    // 忽略 Shift 以同时覆盖纯文本粘贴（Ctrl+Shift+V / Cmd+Shift+V），但排除 Alt 组合避免误判。
+    let non_shift_bits = remapped.0 & !ModifierFlags::SHIFT;
+    match target_os {
+        DeviceOs::MacOs => non_shift_bits == ModifierFlags::META,
         DeviceOs::Windows | DeviceOs::Linux | DeviceOs::Unknown => {
-            if local_os == DeviceOs::MacOs {
-                (mods.control && !mods.platform)
-                    || (mods.platform
-                        && !mods.control
-                        && mac_mapping.win_key == MacModifierTarget::Control)
-            } else {
-                mods.control && !mods.platform
-            }
+            non_shift_bits == ModifierFlags::CTRL
         }
     }
 }

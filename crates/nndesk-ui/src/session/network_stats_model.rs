@@ -366,11 +366,11 @@ impl NetworkPopoverModel {
             local_os_label: format_local_os_label_for(local_os, local_arch),
             remote_os_label: format_remote_os_label(remote_os),
             resolution_label: format_resolution_label(effective_res, telemetry),
-            codec_accel_label: format_codec_accel_label(
-                telemetry,
-                negotiated,
-                hardware_codec_enabled,
-            ),
+            codec_accel_label: if is_connecting {
+                "--"
+            } else {
+                format_codec_accel_label(telemetry, negotiated, hardware_codec_enabled)
+            },
             codec_mode_label: format_codec_mode_label(telemetry, negotiated),
             capture_method_label: resolve_capture_method_label(telemetry, remote_os),
         }

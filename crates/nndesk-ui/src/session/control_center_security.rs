@@ -4,7 +4,7 @@
 //! @author kongweiguang
 
 use gpui_kit::{AnyElement, Context, SharedString, assets::IconName, div, prelude::*, px};
-use nndesk_domain::PrivacyScreenMode;
+use nndesk_domain::{DeviceOs, PrivacyScreenMode};
 
 use crate::{
     session::{
@@ -19,6 +19,71 @@ use crate::{
     theme::ThemeTokens,
 };
 
+/// 生成隐私防窥模式卡片底部的可读状态与行为说明（纯函数，便于外置回归测试校验双平台真熄屏与回退口径）。
+///
+/// 设计原因：
+/// - `MonitorPowerOff` 在 Windows 已升级为「虚拟屏接管 + CCD 断开物理屏真熄屏（无驱动平滑回退纯黑幕布）」，
+///   在 macOS 已升级为「两阶段零泄密防捕获黑幕 + 全黑 Gamma 真熄屏」；
+/// - 统一以宿主机真实下发的 `HostPlatformCapabilities`（防窥与虚拟屏能力）与 `remote_os` 给出诚实、清晰、
+///   含物理紧急退出快捷键（`Ctrl+Alt+P` / `⌃⌥P`）的人性化说明。
+pub fn format_privacy_mode_hint(
+    mode: PrivacyScreenMode,
+    remote_os: Option<DeviceOs>,
+    supports_virtual_display: bool,
+    privacy_supported: bool,
+    privacy_pending: bool,
+    disabled_reason: Option<&str>,
+) -> String {
+    if !privacy_supported {
+        return disabled_reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("远端暂不支持防窥模式")
+            .to_owned();
+    }
+    if privacy_pending {
+        return "正在等待被控端确认防窥模式切换…".to_owned();
+    }
+    match (mode, remote_os) {
+        (PrivacyScreenMode::Off, Some(DeviceOs::Windows)) if supports_virtual_display => {
+            "「关闭物理屏」由虚拟屏接管真熄屏，断连自动恢复；本机按 Ctrl+Alt+P 可紧急退出"
+                .to_owned()
+        }
+        (PrivacyScreenMode::Off, Some(DeviceOs::Windows)) => {
+            "「关闭物理屏」在未装虚拟屏驱动时将平滑回退为纯黑幕布；本机按 Ctrl+Alt+P 可紧急退出"
+                .to_owned()
+        }
+        (PrivacyScreenMode::Off, Some(DeviceOs::MacOs)) => {
+            "「关闭物理屏」启用零泄密黑幕与全黑 Gamma 真熄屏；本机按 ⌃⌥P 可紧急退出".to_owned()
+        }
+        (PrivacyScreenMode::Off, _) => {
+            "开启后可遮挡远端屏幕防旁窥；「关闭物理屏」优先真熄屏，不支持时平滑回退黑幕布"
+                .to_owned()
+        }
+        (PrivacyScreenMode::BlackoutCurtain, Some(DeviceOs::MacOs)) => {
+            "已开启防捕获隐私黑屏，仅你可见桌面；本机按 ⌃⌥P 可紧急退出并锁屏".to_owned()
+        }
+        (PrivacyScreenMode::BlackoutCurtain, _) => {
+            "已开启防捕获隐私黑屏，仅你可见桌面；本机按 Ctrl+Alt+P 可紧急退出并锁屏".to_owned()
+        }
+        (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows))
+            if supports_virtual_display =>
+        {
+            "已由虚拟屏接管并真断开物理屏输出，断连自动点亮；本机按 Ctrl+Alt+P 可紧急退出"
+                .to_owned()
+        }
+        (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::Windows)) => {
+            "未装虚拟屏驱动，已平滑回退纯黑防窥幕布（安装驱动后可真断物理屏输出）".to_owned()
+        }
+        (PrivacyScreenMode::MonitorPowerOff, Some(DeviceOs::MacOs)) => {
+            "已启用全黑 Gamma 真熄屏与防捕获黑幕，断连自动恢复；本机按 ⌃⌥P 可紧急退出".to_owned()
+        }
+        (PrivacyScreenMode::MonitorPowerOff, _) => {
+            "已开启物理屏真熄屏（无驱动时平滑回退黑幕布），断连后自动恢复".to_owned()
+        }
+    }
+}
+
 /// 渲染控制中心「安全」分页：高频隐私三态一步直选，彻底消除飞出子菜单。
 pub(crate) fn render_security_tab(
     view: &RemoteSessionView,
@@ -26,6 +91,7 @@ pub(crate) fn render_security_tab(
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let privacy_cap = view.feature_capability(SessionFeature::PrivacyScreen);
+    let vd_cap = view.feature_capability(SessionFeature::VirtualDisplay);
     let mute_cap = view.feature_capability(SessionFeature::HostMute);
     let lock_cap = view.feature_capability(SessionFeature::LockRemoteInput);
     let cad_cap = view.feature_capability(SessionFeature::CtrlAltDel);
@@ -87,13 +153,30 @@ pub(crate) fn render_security_tab(
         ));
     }
 
+    let privacy_hint = format_privacy_mode_hint(
+        privacy_mode,
+        view.snapshot.remote_os,
+        vd_cap.enabled,
+        privacy_cap.enabled,
+        privacy_pending,
+        privacy_cap.disabled_reason.as_deref(),
+    );
+
     let privacy_card = apple_group_card(theme)
         .child(apple_section_header(
             theme,
             "隐私防窥模式",
             Some(SharedString::from(privacy_status)),
         ))
-        .child(privacy_trough);
+        .child(privacy_trough)
+        .child(
+            div()
+                .px(px(2.0))
+                .text_size(px(11.0))
+                .line_height(px(15.0))
+                .text_color(theme.muted)
+                .child(privacy_hint),
+        );
 
     let lock_reason = if lock_pending {
         "正在等待被控端确认键鼠锁定状态…".to_owned()
