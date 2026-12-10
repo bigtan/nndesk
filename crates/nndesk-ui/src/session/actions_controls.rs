@@ -1,4 +1,4 @@
-//! 远程桌面会话窗口的画质、自定义码率滑块、安全中转、音频/麦克风设备热切、鼠标模式与安全控制命令。
+//! 远程桌面会话窗口的画质、自定义码率滑块、加密中转、音频/麦克风设备热切与挂起回执超时巡检命令。
 //!
 //! 全部能力敏感操作严格经由 `HostPlatformCapabilities` 门控并在挂起期间屏蔽重复点击，杜绝状态反转。
 //!
@@ -12,6 +12,7 @@ use nndesk_domain::{ChromaSubsampling, ColorDepth, StreamProfile, VideoCodecKind
 use crate::session::{
     RemoteSessionView, TopbarPopover,
     capabilities::{BannerTone, SYSTEM_CONTROL_ACK_TIMEOUT, SessionFeature},
+    capture_policy::should_auto_unmute_on_volume_change,
     control_center::ControlCenterState,
     control_center_quality::BitrateChoice,
 };
@@ -62,6 +63,7 @@ impl RemoteSessionView {
         }
         if self.control_ack.pending_virtual_display.is_none() {
             self.pending_virtual_display_preset = None;
+            self.pending_attach_virtual_slot = None;
         }
         for outcome in expired {
             self.show_banner_with_tone(outcome.tone, outcome.message, cx);
@@ -89,60 +91,68 @@ impl RemoteSessionView {
         }
     }
 
-    /// 显式切换码率档位并更新 `bitrate_choice`；仅在桥接成功提交后落库状态。
-    pub(crate) fn select_bitrate_choice(&mut self, choice: BitrateChoice, cx: &mut Context<Self>) {
+    /// 显式切换码率档位并更新 `bitrate_choice` 与 `custom_bitrate_enabled`；仅在桥接成功提交后落库状态，防止 UI 与底层分裂。
+    pub(crate) fn select_bitrate_choice(
+        &mut self,
+        choice: BitrateChoice,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut next = self.snapshot.profile.clone();
         choice.apply_to_profile(&mut next);
         let note = match choice {
-            BitrateChoice::Auto => "码率档位：自动自适应".to_owned(),
-            BitrateChoice::Preset(kbps) => format!("码率档位：{} Mbps", kbps / 1_000),
+            BitrateChoice::Auto => "码率策略：自动自适应".to_owned(),
+            BitrateChoice::Preset(kbps) => format!("码率策略：{} Mbps", kbps / 1_000),
             BitrateChoice::Custom(kbps) => format!("自定义码率已生效：{} Mbps", kbps / 1_000),
         };
         let cursor_changed = self.snapshot.profile.cursor_mode != next.cursor_mode;
         match self.bridge.update_profile(next.clone()) {
             Ok(()) => {
                 self.bitrate_choice = choice;
-                if let BitrateChoice::Custom(kbps) = choice {
-                    self.custom_bitrate_enabled = true;
-                    self.custom_bitrate_preview_mbps = choice.display_mbps();
-                    let _ = kbps;
-                }
+                self.custom_bitrate_enabled = matches!(choice, BitrateChoice::Custom(_));
+                self.custom_bitrate_preview_mbps = choice.display_mbps();
                 self.snapshot.profile = next;
                 if cursor_changed {
                     self.input_bridge.reset_relative_anchor();
                     self.sync_local_cursor_visibility();
                 }
                 self.show_banner_note(note, cx);
+                true
             }
-            Err(err) => self.show_error_banner(err, cx),
+            Err(err) => {
+                self.show_error_banner(err, cx);
+                false
+            }
         }
     }
 
-    /// 切换「启用自定义码率」开关：开启时按当前滑块预览值下发，关闭时平滑回到「自动」档位。
+    /// 切换「启用自定义码率」开关：仅在 `bridge.update_profile` 成功后才提交 `custom_bitrate_enabled` 与滑块值，
+    /// 开启时按当前滑块预览值下发，关闭时平滑回到「自动」档位。
     pub(crate) fn toggle_custom_bitrate_mode(
         &mut self,
         enabled: bool,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.custom_bitrate_enabled = enabled;
-        if enabled {
-            let mbps = self.custom_bitrate_preview_mbps.clamp(
-                BitrateChoice::MIN_CUSTOM_MBPS,
-                BitrateChoice::MAX_CUSTOM_MBPS,
-            );
-            if let Some(window) = window {
-                self.custom_bitrate_slider.update(cx, |s, cx| {
-                    s.set_value(mbps as f32, window, cx);
-                });
-            }
-            self.select_bitrate_choice(BitrateChoice::Custom(mbps * 1_000), cx);
+        let mbps = self.custom_bitrate_preview_mbps.clamp(
+            BitrateChoice::MIN_CUSTOM_MBPS,
+            BitrateChoice::MAX_CUSTOM_MBPS,
+        );
+        let target = if enabled {
+            BitrateChoice::Custom(mbps * 1_000)
         } else {
-            self.select_bitrate_choice(BitrateChoice::Auto, cx);
+            BitrateChoice::Auto
+        };
+        if self.select_bitrate_choice(target, cx)
+            && let Some(window) = window
+        {
+            let synced_mbps = self.bitrate_choice.display_mbps() as f32;
+            self.custom_bitrate_slider.update(cx, |s, cx| {
+                s.set_value(synced_mbps, window, cx);
+            });
         }
     }
 
-    /// 切换本次远控会话的「使用安全中转连接」开关。
+    /// 切换本次远控会话的「优先加密中转」开关。
     pub(crate) fn toggle_force_relay(&mut self, enabled: bool, cx: &mut Context<Self>) {
         match self.bridge.set_force_relay(enabled) {
             Ok(()) => {
@@ -150,7 +160,7 @@ impl RemoteSessionView {
                 self.snapshot.force_relay = enabled;
                 self.show_banner_note(
                     if enabled {
-                        "已开启安全中转连接（仅本次远控生效）"
+                        "已开启优先加密中转（仅本次会话有效）"
                     } else {
                         "已恢复直连优先模式"
                     },
@@ -161,7 +171,8 @@ impl RemoteSessionView {
         }
     }
 
-    /// 一键切换远程游戏模式（`StreamProfile::high_refresh_game()` / 恢复先前配置）。
+    /// 一键切换高刷游戏模式（`StreamProfile::high_refresh_game()` / 恢复先前配置）：
+    /// 进入与退出均同步回显自定义码率滑块，且退出时仅在 `bridge.update_profile` 成功后才消费 `pre_game_profile`。
     pub(crate) fn toggle_game_mode(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if !self.game_mode_active {
             let prev = (self.snapshot.profile.clone(), self.bitrate_choice);
@@ -175,37 +186,48 @@ impl RemoteSessionView {
                 Ok(()) => {
                     self.pre_game_profile = Some(prev);
                     self.game_mode_active = true;
-                    self.bitrate_choice = BitrateChoice::Custom(game.max_bitrate_kbps);
+                    let game_choice = BitrateChoice::Custom(game.max_bitrate_kbps);
+                    self.bitrate_choice = game_choice;
                     self.custom_bitrate_enabled = true;
-                    self.custom_bitrate_preview_mbps = game.max_bitrate_kbps / 1_000;
+                    self.custom_bitrate_preview_mbps = game_choice.display_mbps();
                     self.snapshot.profile = game;
                     self.input_bridge.reset_relative_anchor();
                     self.sync_local_cursor_visibility();
                     if let Some(window) = window {
+                        let mbps = self.custom_bitrate_preview_mbps as f32;
+                        self.custom_bitrate_slider.update(cx, |s, cx| {
+                            s.set_value(mbps, window, cx);
+                        });
                         self.sync_os_input_hooks(window);
                     }
-                    self.show_banner_note("已启用远程游戏模式（144 帧 · 锁定游戏鼠标）", cx);
+                    self.show_banner_note("已启用高刷游戏模式（144 fps · 游戏相对锁鼠）", cx);
                 }
                 Err(err) => self.show_error_banner(err, cx),
             }
         } else {
             let (restored_profile, restored_bitrate) = self
                 .pre_game_profile
-                .take()
+                .clone()
                 .unwrap_or_else(|| (StreamProfile::balanced(), BitrateChoice::Auto));
             match self.bridge.update_profile(restored_profile.clone()) {
                 Ok(()) => {
+                    self.pre_game_profile = None;
                     self.game_mode_active = false;
                     self.bitrate_choice = restored_bitrate;
                     self.custom_bitrate_enabled =
                         matches!(restored_bitrate, BitrateChoice::Custom(_));
+                    self.custom_bitrate_preview_mbps = restored_bitrate.display_mbps();
                     self.snapshot.profile = restored_profile;
                     self.input_bridge.reset_relative_anchor();
                     self.sync_local_cursor_visibility();
                     if let Some(window) = window {
+                        let mbps = self.custom_bitrate_preview_mbps as f32;
+                        self.custom_bitrate_slider.update(cx, |s, cx| {
+                            s.set_value(mbps, window, cx);
+                        });
                         self.sync_os_input_hooks(window);
                     }
-                    self.show_banner_note("已退出远程游戏模式，恢复常规串流配置", cx);
+                    self.show_banner_note("已退出高刷游戏模式，恢复常规串流配置", cx);
                 }
                 Err(err) => self.show_error_banner(err, cx),
             }
@@ -258,7 +280,8 @@ impl RemoteSessionView {
         );
     }
 
-    /// 实时调节控制端播放远端系统声音的音量（`0.0..=1.0`）。
+    /// 实时调节控制端播放远端系统声音的音量（`0.0..=1.0`）；
+    /// 静音态下拖动滑块且值 `> 0` 时自动解除静音并恢复远端声音播放，符合桌面系统直觉。
     pub(crate) fn set_audio_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
         let clamped = volume.clamp(0.0, 1.0);
         match self.bridge.set_audio_volume(clamped) {
@@ -266,6 +289,18 @@ impl RemoteSessionView {
                 self.audio_volume = clamped;
                 if clamped > 0.0 {
                     self.last_nonzero_volume = clamped;
+                }
+                let audio_supported = self.feature_capability(SessionFeature::SystemAudio).enabled;
+                if should_auto_unmute_on_volume_change(
+                    self.snapshot.profile.audio_enabled,
+                    clamped,
+                    audio_supported,
+                ) {
+                    let mut next = self.snapshot.profile.clone();
+                    next.audio_enabled = true;
+                    if self.bridge.update_profile(next.clone()).is_ok() {
+                        self.snapshot.profile = next;
+                    }
                 }
                 cx.notify();
             }
@@ -399,70 +434,6 @@ impl RemoteSessionView {
                 let note = self.control_ack.begin_voice_intercom(next);
                 self.schedule_pending_ack_timeout_check(cx);
                 self.show_banner_with_tone(BannerTone::Info, note, cx);
-            }
-            Err(err) => self.show_error_banner(err, cx),
-        }
-    }
-
-    /// 切换窗口置顶状态。
-    pub(crate) fn toggle_always_on_top(&mut self, cx: &mut Context<Self>) {
-        let next = !self.always_on_top;
-        match self.bridge.set_always_on_top(next) {
-            Ok(()) => {
-                self.always_on_top = next;
-                self.show_banner_note(
-                    if next {
-                        "已开启窗口置顶"
-                    } else {
-                        "已取消窗口置顶"
-                    },
-                    cx,
-                );
-            }
-            Err(err) => self.show_error_banner(err, cx),
-        }
-    }
-
-    /// 切换小窗悬浮模式（`Ctrl+Alt+U` / `⌃⌥U`），成功后立即收起控制中心及顶栏阻挡弹层并恢复画布键鼠捕获态。
-    pub(crate) fn toggle_mini_window_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = !self.mini_window_mode;
-        match self.bridge.set_mini_window_mode(next) {
-            Ok(()) => {
-                self.mini_window_mode = next;
-                if next {
-                    self.pre_mini_always_on_top = Some(self.always_on_top);
-                    self.always_on_top = true;
-                } else {
-                    let restore_top = self.pre_mini_always_on_top.take().unwrap_or(false);
-                    self.always_on_top = restore_top && self.bridge.set_always_on_top(true).is_ok();
-                }
-                close_blocking_popovers_for_mini_mode(
-                    &mut self.control_center,
-                    &mut self.active_topbar_popover,
-                );
-                self.close_control_center(cx);
-                self.restore_canvas_capture_state(window, cx);
-                self.show_banner_note(
-                    if next {
-                        "已切换至小窗模式"
-                    } else {
-                        "已退出小窗模式"
-                    },
-                    cx,
-                );
-            }
-            Err(err) => self.show_error_banner(err, cx),
-        }
-    }
-
-    /// 调节远程会话窗口不透明度（`0.4..=1.0`，支持 `100% / 80% / 60% / 40%`）。
-    pub(crate) fn set_window_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
-        let clamped = opacity.clamp(0.4, 1.0);
-        match self.bridge.set_window_opacity(clamped) {
-            Ok(()) => {
-                self.window_opacity = clamped;
-                let pct = (clamped * 100.0).round() as u8;
-                self.show_banner_note(format!("小窗不透明度：{pct}%"), cx);
             }
             Err(err) => self.show_error_banner(err, cx),
         }

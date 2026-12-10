@@ -89,12 +89,13 @@ impl UpdateStatusSnapshot {
         }
     }
 
-    /// 判断当前是否已有可用新版本或已完成下载等待安装（用于侧栏红点/角标提示）。
+    /// 判断当前是否已配置更新信任根且存在可用新版本或已完成下载等待安装（用于红点/角标提示，口径与顶栏一致）。
     pub fn has_actionable_update(&self) -> bool {
-        matches!(
-            self.phase,
-            UpdatePhase::Available { .. } | UpdatePhase::ReadyToInstall { .. }
-        )
+        self.configured
+            && matches!(
+                self.phase,
+                UpdatePhase::Available { .. } | UpdatePhase::ReadyToInstall { .. }
+            )
     }
 
     /// 判断主控制台标题栏右侧是否应按需渲染「更新」快捷图标。

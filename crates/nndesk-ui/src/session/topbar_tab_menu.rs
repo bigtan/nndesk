@@ -93,7 +93,7 @@ pub(super) fn render_tab_context_menu(
                 theme,
                 IconName::Trash,
                 if is_super_screen {
-                    "退出超级屏"
+                    "退出独占虚拟屏"
                 } else {
                     "销毁此虚拟屏"
                 },

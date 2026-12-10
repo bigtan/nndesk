@@ -6,7 +6,7 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, MouseButton, SharedString,
+    AnyElement, Context, MouseButton, SharedString, Window,
     assets::IconName,
     component::{Icon, tooltip::Tooltip},
     div,
@@ -124,9 +124,10 @@ pub fn resolve_topbar_mic_button_state(
     }
 }
 
-/// 渲染顶栏右侧首枚 `[🎙 麦克风快捷开关]` 按钮；同时反映虚拟麦克风与语音对讲态，不可用或确认在途时点击同样弹出明确中文状态说明。
+/// 渲染顶栏右侧 `[🎙 麦克风快捷开关]` 按钮；同时反映虚拟麦克风与语音对讲态，不可用或确认在途时点击同样弹出明确中文状态说明。
 pub fn render_mic_toggle_button(
     state: TopbarMicButtonState,
+    compact_bar: bool,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
@@ -135,8 +136,9 @@ pub fn render_mic_toggle_button(
 
     div()
         .id("session-mic-toggle")
-        .w(px(30.0))
+        .w(px(if compact_bar { 26.0 } else { 28.0 }))
         .h(px(26.0))
+        .flex_shrink_0()
         .rounded(theme.radius_ctrl)
         .flex()
         .items_center()
@@ -176,10 +178,72 @@ pub fn render_mic_toggle_button(
         .into_any_element()
 }
 
-/// 渲染顶栏展开的显示器切换与扩展虚拟屏/超级屏规格菜单。
+/// 渲染顶栏右侧 `[🔊 本地静音]` 快捷按钮（拆离自 `topbar.rs` 以维持单文件 `<= 500` 行）。
+pub fn render_audio_toggle_button(
+    audio_supported: bool,
+    disabled_reason: Option<String>,
+    audio_enabled: bool,
+    width: gpui_kit::Pixels,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    let reason = disabled_reason.unwrap_or_else(|| "被控端暂不支持系统音频采集".to_owned());
+    let audio_tip = SharedString::from(if !audio_supported {
+        reason.clone()
+    } else if audio_enabled {
+        "本地播放声音（点击静音）".to_owned()
+    } else {
+        "本地已静音（点击开启声音）".to_owned()
+    });
+    div()
+        .id("session-audio-toggle")
+        .w(width)
+        .h(px(26.0))
+        .rounded(theme.radius_ctrl)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(audio_supported, |btn| btn.cursor_pointer())
+        .when(!audio_supported, |btn| {
+            btn.opacity(0.45).cursor_not_allowed()
+        })
+        .text_color(if audio_supported && audio_enabled {
+            theme.accent
+        } else {
+            theme.muted
+        })
+        .when(audio_supported && audio_enabled, |btn| {
+            btn.bg(theme.accent_soft)
+        })
+        .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
+        .tooltip(move |w, cx| Tooltip::new(audio_tip.clone()).build(w, cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.dismiss_open_menus_with_focus(window, cx);
+            if audio_supported {
+                view.toggle_audio_mute_quick(Some(window), cx);
+            } else {
+                view.show_banner_with_tone(BannerTone::Info, reason.clone(), cx);
+            }
+            cx.stop_propagation();
+        }))
+        .child(
+            Icon::new(if audio_supported && audio_enabled {
+                IconName::Volume2
+            } else {
+                IconName::VolumeX
+            })
+            .size(px(14.5)),
+        )
+        .into_any_element()
+}
+
+/// 渲染顶栏展开的显示器切换与扩展虚拟屏/独占虚拟屏规格菜单（含视口安全高度钳制与滚动）。
 pub fn render_display_picker_popover(
     view: &RemoteSessionView,
     theme: ThemeTokens,
+    window: &Window,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let active_id = view.snapshot.active_display_id.unwrap_or(0);
@@ -193,8 +257,13 @@ pub fn render_display_picker_popover(
         "新建扩展虚拟屏 ({}×{} @ {}Hz)",
         local_spec.width, local_spec.height, local_spec.refresh_hz
     );
+    let max_body_height = (f32::from(window.viewport_size().height) - 48.0).max(80.0);
 
-    let mut panel = popup_surface(theme, px(264.0)).p(px(8.0));
+    let mut panel = popup_surface(theme, px(264.0))
+        .id("session-display-picker-scroll")
+        .p(px(8.0))
+        .max_h(px(max_body_height))
+        .overflow_y_scroll();
 
     if !view.snapshot.displays.is_empty() {
         panel = panel.child(submenu_group_title(theme, "切换显示器"));
@@ -215,10 +284,7 @@ pub fn render_display_picker_popover(
         panel = panel.child(popup_divider(theme));
     }
 
-    panel = panel.child(submenu_group_title(
-        theme,
-        "虚拟屏与超级屏（最多 3 块扩展）",
-    ));
+    panel = panel.child(submenu_group_title(theme, "虚拟显示器（最多 3 块扩展）"));
     if vd_cap.enabled {
         panel = panel
             .child(
@@ -233,7 +299,7 @@ pub fn render_display_picker_popover(
                 submenu_option_row(
                     "topbar-add-vd-4k",
                     theme,
-                    "切换超级屏 · 4K @ 120Hz",
+                    "切换至独占虚拟屏 · 4K @ 120Hz",
                     has_virtual && view.resolution_preset == ResolutionPreset::P2160,
                     false,
                 )
@@ -282,7 +348,7 @@ pub fn render_display_picker_popover(
             .child(submenu_option_row_disabled_with_badge(
                 "topbar-add-vd-4k",
                 theme,
-                "切换超级屏 · 4K @ 120Hz",
+                "切换至独占虚拟屏 · 4K @ 120Hz",
                 badge,
                 r2.clone(),
                 cx.listener(move |view, _, _, cx| {

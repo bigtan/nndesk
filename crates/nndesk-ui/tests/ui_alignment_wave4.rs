@@ -1,8 +1,8 @@
 //! 桌面端 UI 细节专项回归测试（Wave 4）：
 //! 1. 居中端口映射弹框的自定义规则命名、本机/会话双桥接端口冲突检测与地址复制闭环；
 //! 2. 「本机被控中」入站会话按同账号/远程协助分组计时、自动展开/保护设置页/结束后自动回退状态机与单/全量踢出；
-//! 3. `开始协助` 最近连接 `nnd1:` 票据真实计算机名解析与星标持久化写入「收藏设备」闭环；
-//! 4. 「全部设备」修改本机名称校验与离线 Hero 诚实反馈常量契约。
+//! 3. `快速连接` 最近连接 `nnd1:` 票据真实计算机名解析与设备簿匹配闭环；
+//! 4. 「全部设备」修改本机名称校验与工作台 2×2 快捷工具离线诚实反馈常量契约。
 //!
 //! @author kongweiguang
 
@@ -293,9 +293,9 @@ fn being_controlled_partition_and_dual_state_nav_transitions_work() {
     assert!(bridge.incoming_controllers().is_empty());
 }
 
-/// 验证最近连接 `nnd1:` 分享票据自动展示已知真实主机名，且点击星标真实持久化到「收藏设备」。
+/// 验证最近连接 `nnd1:` 分享票据自动展示已知真实主机名，并在设备入簿后正确关联设备记录。
 #[test]
-fn recent_assist_ticket_resolves_real_hostname_and_persists_favorite_to_devices() {
+fn recent_assist_ticket_resolves_real_hostname_and_matches_device_book() {
     let (bridge, _dev_id) = make_bridge_fixture();
     let peer_ep = EndpointIdentity::parse("nnd1macstudio9").expect("peer ep");
     let ticket = ShareTicket {
@@ -315,31 +315,18 @@ fn recent_assist_ticket_resolves_real_hostname_and_persists_favorite_to_devices(
     assert_eq!(before.matched_device_id, None);
     assert_eq!(before.display_name.as_deref(), Some("设计师-MacStudio"));
     assert!(before.chip_label.starts_with("设计师-MacStudio · "));
-    assert_eq!(before.favorite_in_devices, None);
 
-    // 点击星标持久化创建收藏设备
-    let added = bridge
-        .toggle_recent_target_favorite(&ticket)
-        .expect("toggle favorite on")
-        .expect("created device");
-    assert!(added.favorite);
-    assert_eq!(added.name, "设计师-MacStudio");
-    assert_eq!(added.os, DeviceOs::MacOs);
-    assert_eq!(added.endpoint_id, peer_ep);
-
-    let after_on = resolve_recent_target_info(&ticket, &bridge.devices());
-    assert_eq!(after_on.matched_device_id, Some(added.id));
-    assert_eq!(after_on.favorite_in_devices, Some(true));
-
-    // 再次点击星标取消收藏
-    let toggled_off = bridge
-        .toggle_recent_target_favorite(&ticket)
-        .expect("toggle favorite off")
-        .expect("updated device");
-    assert!(!toggled_off.favorite);
+    // 若设备已存在于设备簿中，能精准匹配到对应设备 ID 与显示名称
+    let dev = Device::new("工作室-MacStudio", peer_ep, DeviceOs::MacOs, Utc::now())
+        .expect("valid device");
+    let dev_id = dev.id;
+    let after = resolve_recent_target_info(&ticket, &[dev]);
+    assert_eq!(after.matched_device_id, Some(dev_id));
+    assert_eq!(after.display_name.as_deref(), Some("工作室-MacStudio"));
+    assert!(after.chip_label.starts_with("工作室-MacStudio · "));
 }
 
-/// 验证修改本机名称校验与离线 Hero 动作条诚实反馈常量。
+/// 验证修改本机名称校验与设备工作台 2×2 快捷工具离线诚实反馈常量。
 #[test]
 fn rename_local_device_and_offline_hero_contract_work() {
     let (bridge, _) = make_bridge_fixture();
@@ -353,7 +340,7 @@ fn rename_local_device_and_offline_hero_contract_work() {
 
     assert_eq!(
         HERO_ACTION_LABELS,
-        ["文件传输", "观看模式", "终端", "端口映射", "⊞"]
+        ["文件传输", "远程终端", "端口映射", "电源与运维"]
     );
     assert!(OFFLINE_HERO_ACTION_NOTE.contains("离线"));
 }

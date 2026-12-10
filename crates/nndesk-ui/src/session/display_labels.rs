@@ -1,9 +1,22 @@
 //! 远程会话显示器页签与控制中心标题纯函数格式化：消费 EDID `model_name`、Win32 设备名清洗、
-//! 超级屏与多槽位扩展虚拟屏序号命名。
+//! 独占虚拟屏与多槽位扩展虚拟屏统一序号命名。
 //!
 //! @author kongweiguang
 
+use std::collections::HashMap;
+
 use nndesk_application::DisplayDescriptor;
+
+/// 单块显示器的统一命名解析结果（顶栏页签、显示器选择器与控制中心屏幕列表共享同一真值）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedDisplayLabel {
+    pub display_id: u16,
+    pub title: String,
+    pub is_virtual: bool,
+    pub is_exclusive_virtual: bool,
+    pub physical_ordinal: Option<usize>,
+    pub virtual_ordinal: Option<usize>,
+}
 
 /// 拓扑未下发前提供基础主屏占位标签；拓扑到达后按真实显示器清单渲染。
 pub fn effective_display_tabs(displays: &[DisplayDescriptor]) -> Vec<DisplayDescriptor> {
@@ -13,18 +26,59 @@ pub fn effective_display_tabs(displays: &[DisplayDescriptor]) -> Vec<DisplayDesc
     vec![DisplayDescriptor::default()]
 }
 
+/// 判断给定显示器是否属于独占虚拟屏（兼容新版「独占虚拟屏」与旧版被控端上报的「超级屏」名称）。
+pub fn is_exclusive_virtual_display(display: &DisplayDescriptor, physical_count: usize) -> bool {
+    display.is_virtual
+        && (physical_count == 0
+            || display.name.contains("独占虚拟屏")
+            || display.name.contains("超级屏"))
+}
+
+/// 统一计算全部显示器的物理屏序号、扩展虚拟屏序号与展示标题，
+/// 彻底保证顶栏页签、显示器下拉列表与控制中心屏幕列表对同一块物理屏输出 100% 一致的序号与名称。
+pub fn resolve_display_labels(displays: &[DisplayDescriptor]) -> Vec<ResolvedDisplayLabel> {
+    let physical_count = displays.iter().filter(|d| !d.is_virtual).count();
+    let mut physical_ordinal = 0usize;
+    let mut virtual_ordinal = 0usize;
+
+    displays
+        .iter()
+        .map(|display| {
+            let (phys_ord, virt_ord, list_index) = if display.is_virtual {
+                virtual_ordinal += 1;
+                (None, Some(virtual_ordinal), 0)
+            } else {
+                let idx = physical_ordinal;
+                physical_ordinal += 1;
+                (Some(idx + 1), None, idx)
+            };
+            let is_exclusive = is_exclusive_virtual_display(display, physical_count);
+            let title =
+                format_display_tab_title(display, list_index, virt_ord.unwrap_or(0), is_exclusive);
+            ResolvedDisplayLabel {
+                display_id: display.id,
+                title,
+                is_virtual: display.is_virtual,
+                is_exclusive_virtual: is_exclusive,
+                physical_ordinal: phys_ord,
+                virtual_ordinal: virt_ord,
+            }
+        })
+        .collect()
+}
+
 /// 按多屏上下文生成页签标题：
-/// - 超级屏：`超级屏`
+/// - 独占虚拟屏：`独占虚拟屏`
 /// - 扩展虚拟屏：`虚拟屏 1`、`虚拟屏 2`…
 /// - 物理屏：含 EDID 型号时展示 `显示屏 1 (Q27G2G3R4B)`，无型号时展示 `显示屏 1`。
 pub fn format_display_tab_title(
     display: &DisplayDescriptor,
     list_index: usize,
     virtual_ordinal: usize,
-    is_super_screen: bool,
+    is_exclusive_virtual: bool,
 ) -> String {
-    if is_super_screen {
-        return "超级屏".to_owned();
+    if is_exclusive_virtual {
+        return "独占虚拟屏".to_owned();
     }
     if display.is_virtual {
         return format!("虚拟屏 {}", virtual_ordinal.max(1));
@@ -37,8 +91,8 @@ pub fn format_display_tab_title(
     format!("显示屏 {num} ({base})")
 }
 
-/// 格式化单块显示器友好标签：虚拟屏默认返回`超级屏`，Win32 内核路径 `\\.\DISPLAY<N>` 及通用占位名
-///（`显示器` / `显示器 N` / `显示屏 N` / `Display N` / `Monitor N`）统一归一化为 `显示屏 <N>`，
+/// 格式化单块显示器友好标签：虚拟屏默认返回 `独占虚拟屏`，Win32 内核路径 `\\.\DISPLAY<N>` 及通用占位名
+/// （`显示器` / `显示器 N` / `显示屏 N` / `Display N` / `Monitor N`）统一归一化为 `显示屏 <N>`，
 /// 若协议上报真实 EDID `model_name` 或名称尾部附带型号则拼接为 `显示屏 <N> (<型号>)`。
 pub fn display_tab_label(display: &DisplayDescriptor) -> String {
     if display.is_virtual {
@@ -48,7 +102,7 @@ pub fn display_tab_label(display: &DisplayDescriptor) -> String {
                 return format!("虚拟屏 {suffix}");
             }
         }
-        return "超级屏".to_owned();
+        return "独占虚拟屏".to_owned();
     }
     let edid_model = display
         .model_name
@@ -165,5 +219,78 @@ fn extract_clean_model_suffix(raw: &str) -> Option<&str> {
         None
     } else {
         Some(trimmed)
+    }
+}
+
+/// 从扩展虚拟屏友好名中解析 0-based 槽位编号（如 `虚拟屏 2` / `Virtual 2` → `Some(1)`）。
+fn parse_virtual_slot_from_name(name: &str) -> Option<u8> {
+    let trimmed = name.trim();
+    let suffix = trimmed
+        .strip_prefix("虚拟屏")
+        .or_else(|| {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("virtual") {
+                Some(&trimmed["virtual".len()..])
+            } else {
+                None
+            }
+        })?
+        .trim_start_matches(|c: char| !c.is_ascii_digit());
+    let digits: String = suffix.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let one_based = digits.parse::<usize>().ok()?;
+    one_based.checked_sub(1).and_then(|s| u8::try_from(s).ok())
+}
+
+/// 从 `0..max_virtual_displays` 中查找最小未使用扩展虚拟屏槽位，
+/// 彻底根治销毁槽位 0 后再新建虚拟屏撞上既有槽位 1 的碰撞 Bug。
+pub fn find_next_available_virtual_slot(
+    displays: &[DisplayDescriptor],
+    tracked_slots: &[u8],
+    max_virtual_displays: usize,
+) -> Option<u8> {
+    let active_virtual_count = displays.iter().filter(|d| d.is_virtual).count();
+    if active_virtual_count >= max_virtual_displays {
+        return None;
+    }
+    let mut used = vec![false; max_virtual_displays];
+    for &slot in tracked_slots {
+        if let Some(occupied) = used.get_mut(usize::from(slot)) {
+            *occupied = true;
+        }
+    }
+    for disp in displays.iter().filter(|d| d.is_virtual) {
+        if let Some(slot) = parse_virtual_slot_from_name(&disp.name)
+            && let Some(occupied) = used.get_mut(usize::from(slot))
+        {
+            *occupied = true;
+        }
+    }
+    used.iter()
+        .position(|&occupied| !occupied)
+        .and_then(|idx| u8::try_from(idx).ok())
+}
+
+/// 依据最新远端显示器拓扑快照回收已移除的虚拟屏槽位，并将新出现的虚拟屏 `display_id` 绑定到在途槽位。
+///
+/// 设计原因：销毁虚拟屏时不再乐观提前删除 `virtual_display_slots`，统一在远端拓扑确认移除后由本函数回收，
+/// 彻底杜绝销毁被拒或超时后槽位映射提前丢失导致下次新建碰撞。
+pub fn reconcile_virtual_display_slots(
+    displays: &[DisplayDescriptor],
+    virtual_display_slots: &mut HashMap<u16, u8>,
+    pending_attach_virtual_slot: &mut Option<u8>,
+) {
+    let active_virtual_ids: Vec<u16> = displays
+        .iter()
+        .filter(|d| d.is_virtual)
+        .map(|d| d.id)
+        .collect();
+    virtual_display_slots.retain(|id, _| active_virtual_ids.contains(id));
+    if let Some(pending_slot) = *pending_attach_virtual_slot
+        && let Some(&new_id) = active_virtual_ids
+            .iter()
+            .find(|id| !virtual_display_slots.contains_key(id))
+    {
+        virtual_display_slots.insert(new_id, pending_slot);
+        *pending_attach_virtual_slot = None;
     }
 }

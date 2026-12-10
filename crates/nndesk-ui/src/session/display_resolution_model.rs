@@ -1,10 +1,10 @@
-//! 控制中心显示屏分辨率模式互斥状态机、超级屏模式推导、失败/超时回滚与极简候选分辨率列表构建纯函数。
+//! 控制中心显示屏分辨率模式互斥状态机、独占虚拟屏模式推导、失败/超时回滚与极简候选分辨率列表构建纯函数。
 //!
 //! 设计原因与架构约束：
-//! - 将显示分辨率的基线锁定、4 种模式勾选互斥、虚拟超级屏新 `display_id` 模式推导、Ack 拒绝/8s 超时回滚
+//! - 将显示分辨率的基线锁定、4 种模式勾选互斥、独占虚拟屏新 `display_id` 模式推导、Ack 拒绝/8s 超时回滚
 //!   及物理/虚拟屏模式过滤全部沉淀为无 GPUI 依赖的纯函数与状态结构，供 `tests/` 外置确定性回归测试；
 //! - 物理屏（`is_virtual_display == false`）严格只保留被控端真实上报的 EDID 模式，杜绝混入必败的假 4K/带鱼屏预设；
-//! - 虚拟屏/超级屏（`is_virtual_display == true`）融合真实上报与标准 16:9 / 16:10 / 21:9 预设，统一按宽度降序排列。
+//! - 虚拟屏/独占虚拟屏（`is_virtual_display == true`）融合真实上报与标准 16:9 / 16:10 / 21:9 预设，统一按宽度降序排列。
 //!
 //! @author kongweiguang
 
@@ -17,13 +17,15 @@ use gpui_kit::Context;
 use nndesk_application::{DisplayDescriptor, DisplayModeDescriptor};
 
 use crate::session::{
-    RemoteSessionView, capabilities::SYSTEM_CONTROL_ACK_TIMEOUT, topbar::format_display_tab_title,
+    RemoteSessionView,
+    capabilities::SYSTEM_CONTROL_ACK_TIMEOUT,
+    topbar::{is_exclusive_virtual_display, resolve_display_labels},
 };
 
 /// 「其他分辨率 ›」三级飞出面板紧凑宽度（适配纯净 `{W} × {H}` + 右侧勾选符 `✓`）。
 pub const OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX: f32 = 196.0;
 
-/// 仅面向超级屏 / 扩展虚拟屏合并补充的标准 16:9、16:10 与 21:9 常用分辨率预设（默认 60Hz）。
+/// 仅面向独占虚拟屏 / 扩展虚拟屏合并补充的标准 16:9、16:10 与 21:9 常用分辨率预设（默认 60Hz）。
 pub const VIRTUAL_DISPLAY_PRESET_MODES: [(u32, u32, u16); 13] = [
     (3840, 2160, 60),
     (3440, 1440, 60),
@@ -63,7 +65,7 @@ pub struct ResolutionMenuSelectionState {
     pub custom_selected: Option<(u32, u32)>,
 }
 
-/// 挂起中的分辨率/超级屏模式切换回滚快照，用于在被控端回执 `accepted: false` 或 8 秒超时后精确还原真实勾选态。
+/// 挂起中的分辨率/独占虚拟屏模式切换回滚快照，用于在被控端回执 `accepted: false` 或 8 秒超时后精确还原真实勾选态。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PendingResolutionTransition {
     pub origin_display_id: u16,
@@ -129,7 +131,7 @@ pub fn begin_resolution_transition(
     });
 }
 
-/// 在收到 `DisplayMode` 或 `VirtualDisplay` 成功回执时提交挂起模式，并同步绑定到最新 `active_display_id`（覆盖自动挂载超级屏导致 `display_id` 迁移的场景）。
+/// 在收到 `DisplayMode` 或 `VirtualDisplay` 成功回执时提交挂起模式，并同步绑定到最新 `active_display_id`（覆盖自动挂载独占虚拟屏导致 `display_id` 迁移的场景）。
 pub fn commit_resolution_transition(
     explicit_modes: &mut HashMap<u16, DisplayResolutionMode>,
     pending: &mut Option<PendingResolutionTransition>,
@@ -207,8 +209,8 @@ fn restore_single_explicit_mode(
 /// 综合显式选择记录、窗口自适应标志、当前屏幕虚拟属性与原始基线推导当前生效的分辨率模式。
 ///
 /// 设计原因与约束：
-/// - 虚拟屏 / 超级屏（`is_virtual_display == true`）即使因新挂载尚未写入 `explicit_mode`（如点击「切换使用超级屏」
-///   或「跟随当前显示屏」超物理上限自动回退超级屏产生新 `display_id`），也**绝不默认勾选物理基线 `FollowRemote`**，
+/// - 虚拟屏 / 独占虚拟屏（`is_virtual_display == true`）即使因新挂载尚未写入 `explicit_mode`（如点击「切换至独占虚拟屏」
+///   或「匹配本地屏幕」超物理上限自动回退独占虚拟屏产生新 `display_id`），也**绝不默认勾选物理基线 `FollowRemote`**，
 ///   而是按当前宽高是否匹配 `local_res` 精确推导为 `FollowLocal` 或 `Custom { width, height }`；
 /// - 物理屏无显式记录时，仅在当前宽高与 `baseline_res` 一致时默认 `FollowRemote`，偏离基线时如实推导为 `Custom`。
 pub fn derive_effective_display_resolution_mode(
@@ -284,7 +286,7 @@ pub const fn resolve_resolution_menu_selection(
 }
 
 /// 根据最新显示器快照同步或按需刷新各非虚拟物理屏的原始基线分辨率 `(width, height)`；
-/// 观测到有效物理屏时同步清理已热拔除的陈旧物理 `display_id`，避免切超级屏后回退到过时基线。
+/// 观测到有效物理屏时同步清理已热拔除的陈旧物理 `display_id`，避免切换独占虚拟屏后回退到过时基线。
 pub fn sync_baseline_display_resolutions(
     baselines: &mut HashMap<u16, (u32, u32)>,
     displays: &[DisplayDescriptor],
@@ -340,50 +342,43 @@ pub fn format_clean_resolution_label(width: u32, height: u32) -> String {
     format!("{width} × {height}")
 }
 
-/// 控制中心「显示屏」二级子菜单底部的超级屏与扩展虚拟屏动作配置。
+/// 控制中心「显示」分页底部的独占虚拟屏与扩展虚拟屏动作配置。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VirtualDisplayFooterActions {
-    /// 当前是否已处于独占超级屏模式（`true` 显示「退出超级屏」，`false` 始终显示「切换使用超级屏」）。
+    /// 当前是否已处于独占虚拟屏模式（`true` 显示「退出独占虚拟屏」，`false` 始终显示「切换至独占虚拟屏」）。
     pub in_super_screen: bool,
-    /// 非超级屏模式下是否同时挂载了扩展虚拟屏（`true` 时并列显示「关闭扩展虚拟屏」）。
+    /// 非独占虚拟屏模式下是否同时挂载了扩展虚拟屏（`true` 时并列显示「关闭扩展虚拟屏」）。
     pub show_close_extend_virtual: bool,
 }
 
-/// 按与顶栏页签及控制中心首行 1:1 同构的规则生成二级子菜单「切换显示器」列表项 `(display_id, label)`。
+/// 按与顶栏页签 1:1 统一的物理屏序号规则生成屏幕切换列表项 `(display_id, label)`。
 ///
-/// 设计原因：旧实现直接调用不感知 `physical_count` 的 `display_tab_label`，会把多屏下的扩展虚拟屏误标为 `超级屏`；
-/// 统一复用 `format_display_tab_title` 确保物理屏、独占超级屏与扩展 `虚拟屏 N` 在顶栏、主菜单与子菜单三处 100% 同名。
+/// 设计原因：直接复用 `resolve_display_labels` 单一真值，彻底根治物理屏前存在虚拟屏时
+/// 顶栏页签与控制中心屏幕列表对同一块物理屏计算出的序号错位问题。
 pub fn build_display_switcher_labels(displays: &[DisplayDescriptor]) -> Vec<(u16, String)> {
-    let physical_count = displays.iter().filter(|d| !d.is_virtual).count();
-    let mut virtual_ord = 0usize;
-    displays
-        .iter()
-        .enumerate()
-        .map(|(idx, disp)| {
-            if disp.is_virtual {
-                virtual_ord += 1;
-            }
-            let is_super = disp.is_virtual && (physical_count == 0 || disp.name.contains("超级屏"));
-            let title = format_display_tab_title(disp, idx, virtual_ord, is_super);
+    resolve_display_labels(displays)
+        .into_iter()
+        .zip(displays.iter())
+        .map(|(resolved, disp)| {
             (
-                disp.id,
-                format!("{title}（{} × {}）", disp.width, disp.height),
+                resolved.display_id,
+                format!("{}（{} × {}）", resolved.title, disp.width, disp.height),
             )
         })
         .collect()
 }
 
-/// 根据当前显示器列表判定底部超级屏主动作与扩展虚拟屏关闭入口。
+/// 根据当前显示器列表判定底部独占虚拟屏主动作与扩展虚拟屏关闭入口。
 ///
 /// 设计原因：当物理屏在线且挂载了扩展 `虚拟屏 1`（`in_super_screen == false` 但存在虚拟屏）时，
-/// 底部必须保留「切换使用超级屏」入口并额外提供「关闭扩展虚拟屏」，杜绝误显示为「退出超级屏」。
+/// 底部必须保留「切换至独占虚拟屏」入口并额外提供「关闭扩展虚拟屏」，杜绝误显示为「退出独占虚拟屏」。
 pub fn resolve_virtual_display_footer_actions(
     displays: &[DisplayDescriptor],
 ) -> VirtualDisplayFooterActions {
     let physical_count = displays.iter().filter(|d| !d.is_virtual).count();
     let has_super_screen = displays
         .iter()
-        .any(|d| d.is_virtual && (physical_count == 0 || d.name.contains("超级屏")));
+        .any(|d| is_exclusive_virtual_display(d, physical_count));
     let has_virtual = displays.iter().any(|d| d.is_virtual);
     VirtualDisplayFooterActions {
         in_super_screen: has_super_screen,
@@ -443,7 +438,7 @@ pub fn build_clean_resolution_candidates(
 }
 
 impl RemoteSessionView {
-    /// 记录分辨率或超级屏模式切换前快照，并挂载 8 秒超时自动回滚守卫，杜绝切换失败或超时后残留假勾选。
+    /// 记录分辨率或独占虚拟屏模式切换前快照，并挂载 8 秒超时自动回滚守卫，杜绝切换失败或超时后残留假勾选。
     pub(crate) fn record_pending_resolution_mode(
         &mut self,
         display_id: u16,

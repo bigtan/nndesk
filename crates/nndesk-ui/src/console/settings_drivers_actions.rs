@@ -62,8 +62,9 @@ pub(crate) fn init_driver_select_controls(
                 return;
             }
             view.driver_snapshot_generation = view.driver_snapshot_generation.wrapping_add(1);
-            view.commit_ui_prefs_change(|p| p.preferred_virtual_display_driver = next.clone(), cx);
-            if view.settings_save_error.is_none() {
+            if view
+                .commit_ui_prefs_change(|p| p.preferred_virtual_display_driver = next.clone(), cx)
+            {
                 view.peripheral_drivers = view.bridge.peripheral_driver_snapshot();
                 sync_driver_select_states(view, window, cx);
                 let msg = if next.is_none() {
@@ -90,8 +91,8 @@ pub(crate) fn init_driver_select_controls(
                 return;
             }
             view.driver_snapshot_generation = view.driver_snapshot_generation.wrapping_add(1);
-            view.commit_ui_prefs_change(|p| p.preferred_virtual_audio_driver = next.clone(), cx);
-            if view.settings_save_error.is_none() {
+            if view.commit_ui_prefs_change(|p| p.preferred_virtual_audio_driver = next.clone(), cx)
+            {
                 view.peripheral_drivers = view.bridge.peripheral_driver_snapshot();
                 sync_driver_select_states(view, window, cx);
                 let msg = if next.is_none() {

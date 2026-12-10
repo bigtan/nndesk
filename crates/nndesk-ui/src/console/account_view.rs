@@ -614,8 +614,10 @@ pub(crate) fn submit_account_auth(
     } else {
         effective_server_url(view)
     };
-    if !server_url.is_empty() && server_url != view.ui_prefs.server_url {
-        view.commit_ui_prefs_change(|prefs| prefs.server_url = server_url.clone(), cx);
+    if !server_url.is_empty()
+        && server_url != view.ui_prefs.server_url
+        && view.commit_ui_prefs_change(|prefs| prefs.server_url = server_url.clone(), cx)
+    {
         view.account_snapshot.server_url = server_url.clone();
     }
     let username = view

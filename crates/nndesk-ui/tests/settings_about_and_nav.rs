@@ -1,4 +1,4 @@
-//! 设置页 6 分页（含独立「驱动」与「关于」分页）契约与无 UUID 占位设备名收藏回归测试。
+//! 设置页 6 分页（含独立「驱动」与「关于」分页）、顶栏设置入口、纯扁平侧栏导航与导航切换模态清理回归测试。
 //!
 //! @author kongweiguang
 
@@ -6,7 +6,13 @@ use nndesk_application::{
     IdrReason, ReliableInputEvent, RemotePowerAction, ports::storage::AppSettings,
 };
 use nndesk_domain::{EndpointIdentity, StreamProfile};
-use nndesk_ui::{InMemoryUiBridge, SessionCommandBridge, SettingsTab, UiAppBridge};
+use nndesk_ui::{
+    InMemoryUiBridge, SessionCommandBridge, SettingsTab, UiAppBridge,
+    console::{
+        actions::clear_transient_overlays_for_nav, sidebar::SIDEBAR_PRIMARY_NAV_LABELS,
+        titlebar::TITLEBAR_FIXED_TOOL_IDS,
+    },
+};
 
 /// 最小会话桥接桩：记录 `upload_dropped_files` 收到的路径以验证默认 `upload_dropped_files_at` 兼容路由。
 struct RecordingDropBridge {
@@ -114,9 +120,9 @@ fn settings_tabs_include_dedicated_about_tab() {
     assert_eq!(tabs[5], (SettingsTab::About, "settings-tab-about", "关于"));
 }
 
-/// 验证收藏裸 EndpointId 目标时不再把截断十六进制短码作为设备名称保存，而是使用友好默认名称。
+/// 验证裸 EndpointId 入簿时使用友好默认名称而非裸十六进制短码占位。
 #[test]
-fn favoriting_bare_endpoint_uses_friendly_name_instead_of_short_hash() {
+fn bare_endpoint_entry_uses_friendly_name_instead_of_short_hash() {
     let local = EndpointIdentity::parse("nnd1localnav001").expect("local");
     let peer =
         EndpointIdentity::parse("16552bd50135aac388d605d476ceaee0b44bcd74345a18101e94c2807ad62ae7")
@@ -125,13 +131,40 @@ fn favoriting_bare_endpoint_uses_friendly_name_instead_of_short_hash() {
 
     let created = bridge
         .toggle_recent_target_favorite(peer.as_str())
-        .expect("favorite ok")
+        .expect("register ok")
         .expect("device created");
     assert_eq!(created.name, "未命名设备");
     assert_ne!(created.name, peer.short_label());
     assert!(nndesk_application::is_placeholder_device_name(
         &created.name
     ));
+}
+
+/// 回归测试：设置入口已移至顶部标题栏、左侧栏精简为扁平主导航（不含收藏与设置），且导航切换统一清理模态与菜单。
+#[test]
+fn titlebar_hosts_settings_sidebar_is_flat_and_nav_change_clears_overlays() {
+    assert_eq!(
+        TITLEBAR_FIXED_TOOL_IDS,
+        ["titlebar-account", "titlebar-settings"]
+    );
+    assert_eq!(SIDEBAR_PRIMARY_NAV_LABELS, ["全部设备", "快速连接"]);
+    assert!(!SIDEBAR_PRIMARY_NAV_LABELS.contains(&"收藏设备"));
+    assert!(!SIDEBAR_PRIMARY_NAV_LABELS.contains(&"设置"));
+
+    let mut active_modal = Some("rename_modal");
+    let mut device_menu_open = true;
+    let mut more_actions_open = true;
+    let mut file_drawer_open = true;
+    clear_transient_overlays_for_nav(
+        &mut active_modal,
+        &mut device_menu_open,
+        &mut more_actions_open,
+        &mut file_drawer_open,
+    );
+    assert_eq!(active_modal, None);
+    assert!(!device_menu_open);
+    assert!(!more_actions_open);
+    assert!(!file_drawer_open);
 }
 
 /// 验证 `SessionCommandBridge::upload_dropped_files_at` 默认向后兼容路由至 `upload_dropped_files`。

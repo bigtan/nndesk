@@ -1,5 +1,5 @@
 //! 独立远程桌面会话窗口根视图：整合 36px 超薄多屏顶栏、DPI 校正 GPU 视频画布、0ms 硬件光标叠加、
-//! USB HID 键鼠桥接、控制中心 8 大子菜单、连续滑块、右下角遥测 HUD 与生命周期覆盖层。
+//! USB HID 键鼠桥接、Apple HIG 现代分段面板式控制中心、连续滑块、双列遥测 HUD 与生命周期覆盖层。
 //!
 //! @author kongweiguang
 
@@ -41,10 +41,11 @@ mod actions_security;
 pub mod capabilities;
 pub mod capture_policy;
 pub mod control_center;
-mod control_center_display;
+mod control_center_audio;
+pub mod control_center_display;
+mod control_center_kit;
 pub mod control_center_quality;
 mod control_center_security;
-pub mod control_center_submenus;
 mod control_center_tools;
 pub mod display_resolution_model;
 pub mod fullscreen_hud;
@@ -64,11 +65,12 @@ pub mod uipi_elevation_model;
 pub mod video_canvas;
 
 pub use actions_controls::close_blocking_popovers_for_mini_mode;
-pub use control_center_display::{
-    ControlCenterCascadeGeometry, OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX,
-    compute_control_center_cascade_geometry, compute_control_center_horizontal_positions,
-    is_flyout_resolution_selected,
+pub use actions_display::find_next_available_virtual_slot;
+pub use control_center::{
+    CONTROL_CENTER_PANEL_MIN_WIDTH_PX, CONTROL_CENTER_PANEL_WIDTH_PX, ControlCenterPanelGeometry,
+    ControlCenterTab, compute_control_center_panel_geometry,
 };
+pub use control_center_display::{MINI_OPACITY_STEPS, is_flyout_resolution_selected};
 pub use control_center_quality::{
     BitrateChoice, SOFTWARE_CODEC_LIMIT_NOTE, guard_software_codec_profile_change,
     resolve_bitrate_slider_event as evaluate_bitrate_slider_event, resolve_chroma_hdr_transition,
@@ -94,7 +96,10 @@ pub use overlays::{
 };
 pub use render::resolve_escape_disconnect_reason;
 pub use security_popover::{SecurityStatusLevel, SecurityStatusSummary, resolve_security_status};
-pub use topbar::{TopbarLayoutPolicy, compute_topbar_layout_policy};
+pub use topbar::{
+    ResolvedDisplayLabel, TopbarLayoutPolicy, compute_topbar_layout_policy,
+    estimate_topbar_left_tabs_budget_px, reconcile_virtual_display_slots, resolve_display_labels,
+};
 pub use uipi_elevation_model::{
     INPUT_ELEVATION_REQUEST_TIMEOUT, InputElevationRequestTracker,
     evaluate_input_elevation_outcome, is_passive_uipi_block_probe, is_passive_uipi_recovery_probe,
@@ -129,7 +134,7 @@ pub enum ResolutionPreset {
 /// 彻底根治多布尔字段分散维护导致的漏清、浮层重叠及切换页签/进入全屏后画布输入锁死缺陷。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TopbarPopover {
-    /// 显示器切换与超级屏/扩展虚拟屏选择器。
+    /// 显示器切换与独占虚拟屏/扩展虚拟屏选择器。
     DisplayPicker,
     /// 顶栏安全盾牌「安全状态」快捷防护卡片。
     Security,
@@ -189,7 +194,8 @@ pub struct RemoteSessionView {
     pub(crate) native_scroll: (f32, f32),
     pub(crate) canvas_bounds: Option<Bounds<Pixels>>,
     pub(crate) control_center: ControlCenterState,
-    pub(crate) cc_hover_generation: u64,
+    pub(crate) virtual_display_slots: HashMap<u16, u8>,
+    pub(crate) pending_attach_virtual_slot: Option<u8>,
     pub(crate) active_topbar_popover: Option<TopbarPopover>,
     pub(crate) fullscreen_hud: FullscreenHudState,
     pub(crate) hud_visible: bool,
@@ -285,7 +291,7 @@ impl RemoteSessionView {
                     resolve_bitrate_slider_event(view.custom_bitrate_enabled, is_release, raw_mbps);
                 view.custom_bitrate_preview_mbps = clamped_mbps;
                 if let Some(choice) = commit {
-                    view.select_bitrate_choice(choice, cx);
+                    let _ = view.select_bitrate_choice(choice, cx);
                 } else {
                     cx.notify();
                 }
@@ -439,7 +445,8 @@ impl RemoteSessionView {
             native_scroll: (0.0, 0.0),
             canvas_bounds: None,
             control_center: ControlCenterState::default(),
-            cc_hover_generation: 0,
+            virtual_display_slots: HashMap::new(),
+            pending_attach_virtual_slot: None,
             active_topbar_popover: None,
             fullscreen_hud: FullscreenHudState::default(),
             hud_visible: true,

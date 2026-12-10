@@ -133,3 +133,47 @@ fn hide_trigger_strip_hides_collapsed_bar_while_preserving_hover_reveal() {
     hud.set_hide_trigger_strip(false);
     assert!(hud.should_render_trigger_strip());
 }
+
+/// 回归测试：主动切换全屏后 600ms 意图守卫期间忽略 `window.is_fullscreen()` 异步滞后旧值（消除闪烁），
+/// 待 OS 抵达目标态时自动解除守卫；若超时未生效则诚实回落窗口真实状态。
+#[test]
+fn async_fullscreen_toggle_guard_prevents_stale_window_state_flicker() {
+    use std::time::{Duration, Instant};
+
+    use nndesk_ui::session::fullscreen_hud::FULLSCREEN_TRANSITION_GUARD_DURATION;
+
+    let mut hud = FullscreenHudState::default();
+    let t0 = Instant::now();
+    let gen_enter = hud.begin_toggle_at(true, t0);
+    assert!(hud.is_active());
+    assert!(hud.is_revealed());
+
+    // 100ms 后 OS 尚未完成全屏动画，`window.is_fullscreen()` 仍返回 false：守卫必须拦截避免打回闪烁
+    assert_eq!(
+        hud.sync_with_window_fullscreen_at(false, t0 + Duration::from_millis(100)),
+        None
+    );
+    assert!(hud.is_active());
+    assert_eq!(hud.generation(), gen_enter);
+
+    // 250ms 后 OS 真正进入全屏：清除守卫，无额外代次抖动
+    assert_eq!(
+        hud.sync_with_window_fullscreen_at(true, t0 + Duration::from_millis(250)),
+        None
+    );
+    assert!(hud.is_active());
+
+    // 发起退出全屏意图，但假设 OS 拒绝切换：超过 600ms 守卫期后诚实回落为窗口真实态
+    let t1 = t0 + Duration::from_secs(1);
+    let _ = hud.begin_toggle_at(false, t1);
+    assert!(!hud.is_active());
+    assert_eq!(
+        hud.sync_with_window_fullscreen_at(true, t1 + Duration::from_millis(200)),
+        None
+    );
+    assert!(
+        hud.sync_with_window_fullscreen_at(true, t1 + FULLSCREEN_TRANSITION_GUARD_DURATION)
+            .is_some()
+    );
+    assert!(hud.is_active());
+}

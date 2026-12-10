@@ -12,7 +12,7 @@ use nndesk_ui::{
     gpui_kit::{WindowAppearance, px},
     motion_allowed, resolve_is_dark,
     session::{
-        control_center::{ControlCenterEntry, submenu_top_offset},
+        control_center::{CONTROL_CENTER_PANEL_WIDTH_PX, compute_control_center_panel_geometry},
         topbar::display_tab_label,
     },
 };
@@ -83,15 +83,15 @@ fn light_and_dark_palettes_meet_wcag_aa_contrast_targets() {
             "{mode_label}: danger/popup_surface 对比度不足 ({danger_on_popup:.2})"
         );
 
-        // 性能监控 HUD 文本在更通透半透明暗底上清晰可读 (>= 10.0 且透明度控制在 0.25..=0.35)
+        // 性能监控 HUD 文本在沉稳深色磨砂玻璃底上清晰可读（>= 10.0 且透明度 0.65..=0.80 兼顾浅/深远端背景）
         let hud_ratio = contrast_ratio(tokens.hud_foreground, tokens.hud_surface);
         assert!(
             hud_ratio >= 10.0,
             "{mode_label}: hud_foreground/hud_surface 对比度不足 ({hud_ratio:.2})"
         );
         assert!(
-            (0.25..=0.35).contains(&tokens.hud_surface.a),
-            "{mode_label}: hud_surface 透明度应为轻透暗色玻璃 ({:.2})",
+            (0.65..=0.80).contains(&tokens.hud_surface.a),
+            "{mode_label}: hud_surface 透明度应为沉稳可读深色玻璃 ({:.2})",
             tokens.hud_surface.a
         );
     }
@@ -161,18 +161,16 @@ fn display_tab_label_hides_win32_device_paths_and_submenu_anchors_to_hovered_row
 
     assert_eq!(display_tab_label(&win_display_1), "显示屏 1");
     assert_eq!(display_tab_label(&win_display_2), "显示屏 2");
-    assert_eq!(display_tab_label(&virtual_display), "超级屏");
+    assert_eq!(display_tab_label(&virtual_display), "独占虚拟屏");
 
     let theme = ThemeTokens::from_dark(true, px(16.0));
-    let vd_offset = f32::from(submenu_top_offset(
-        ControlCenterEntry::VirtualDisplay,
-        theme,
-    ));
-    let quality_offset = f32::from(submenu_top_offset(ControlCenterEntry::Quality, theme));
-    let more_offset = f32::from(submenu_top_offset(ControlCenterEntry::More, theme));
-    assert_eq!(vd_offset, 0.0);
-    assert!(quality_offset > vd_offset);
-    assert!(more_offset >= quality_offset && more_offset <= 230.0);
+    let topbar_h = f32::from(theme.metrics.session_topbar_height);
+    let regular = compute_control_center_panel_geometry(1280.0, 800.0, topbar_h, false);
+    assert_eq!(regular.width_px, CONTROL_CENTER_PANEL_WIDTH_PX);
+    assert!(regular.top_offset_px >= topbar_h);
+    let mini = compute_control_center_panel_geometry(520.0, 340.0, topbar_h, false);
+    assert!(mini.width_px <= 364.0 && mini.width_px >= 280.0);
+    assert!(mini.max_height_px <= 340.0 - topbar_h);
 }
 
 #[test]
@@ -260,6 +258,31 @@ fn brand_logo_asset_and_assist_pin_formatting_meet_visual_contracts() {
         nndesk_ui::console::quick_assist::parse_assist_share_input("nnd1:abc-def_123456 902314");
     assert_eq!(ticket_inline, "nnd1:abc-def_123456");
     assert_eq!(pin_inline.as_deref(), Some("902314"));
+
+    // 局域网发现卡片优先展示 RFC1918 私网 IP，过滤外部公网 QAD 反射地址
+    assert_eq!(
+        nndesk_ui::console::quick_assist::preferred_lan_address_label(&[
+            "61.183.115.202:51820".to_owned(),
+            "192.168.1.42:51820".to_owned(),
+        ]),
+        "192.168.1.42"
+    );
+    assert_eq!(
+        nndesk_ui::console::quick_assist::preferred_lan_address_label(&[
+            "61.183.115.202:51820".to_owned(),
+        ]),
+        "同网段直连"
+    );
+
+    // 控制中心打开时右下角性能 HUD 主动向左让位，避免与控制中心重叠
+    let hud_closed = nndesk_ui::session::telemetry_hud::compute_hud_right_inset_px(
+        false, false, 148.0, 364.0, 1280.0,
+    );
+    let hud_shifted = nndesk_ui::session::telemetry_hud::compute_hud_right_inset_px(
+        true, false, 148.0, 364.0, 1280.0,
+    );
+    assert_eq!(hud_closed, 12.0);
+    assert!(hud_shifted > 148.0 + 364.0);
 
     let (ep_target, ep_pin) = nndesk_ui::console::quick_assist::parse_assist_share_input(
         "EndpointId：b87e34129900aabbccddfaae\nPIN: 314 159",

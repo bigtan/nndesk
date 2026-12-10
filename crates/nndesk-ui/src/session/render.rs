@@ -120,15 +120,18 @@ impl RemoteSessionView {
         .detach();
     }
 
-    /// 与操作系统原生窗口全屏态保持单一真值同步；原生触发进入全屏时一并清理顶栏浮层防输入锁死。
+    /// 与操作系统原生窗口全屏态保持单一真值同步；进出全屏均清理顶栏浮层，退出全屏时一并收起控制中心。
     fn sync_window_fullscreen(&mut self, window_fullscreen: bool, cx: &mut Context<Self>) {
         if let Some(generation) = self
             .fullscreen_hud
             .sync_with_window_fullscreen(window_fullscreen)
-            && window_fullscreen
         {
             self.close_topbar_popovers();
-            self.schedule_fullscreen_auto_hide(generation, cx);
+            if window_fullscreen {
+                self.schedule_fullscreen_auto_hide(generation, cx);
+            } else {
+                self.close_control_center(cx);
+            }
         }
     }
 }
@@ -168,13 +171,32 @@ impl Render for RemoteSessionView {
         let elapsed_text = self.formatted_elapsed();
         let viewport = window.viewport_size();
         let phase_overlay = render_phase_overlay(self, theme, cx);
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+        let topbar_h = f32::from(theme.metrics.session_topbar_height);
+        let cc_geom = crate::session::control_center::compute_control_center_panel_geometry(
+            vw, vh, topbar_h, fullscreen,
+        );
+        let cc_right_offset = crate::theme::ui_surface::control_center_right_offset_px(
+            crate::session::input_bridge::current_local_os(),
+            fullscreen,
+            f32::from(theme.metrics.window_control_width),
+            crate::theme::ui_surface::visible_window_control_count(window),
+        );
+        let hud_right_inset = telemetry_hud::compute_hud_right_inset_px(
+            self.control_center.open,
+            fullscreen,
+            cc_right_offset,
+            cc_geom.width_px,
+            vw,
+        );
+        let hud_fits_with_cc = !self.control_center.open
+            || fullscreen
+            || (cc_right_offset + cc_geom.width_px + telemetry_hud::TELEMETRY_HUD_WIDTH_PX + 26.0
+                <= vw);
         let show_hud = phase_overlay.is_none()
-            && should_render_telemetry_hud(
-                self.hud_visible,
-                self.has_blocking_overlay(),
-                f32::from(viewport.width),
-                f32::from(viewport.height),
-            );
+            && hud_fits_with_cc
+            && should_render_telemetry_hud(self.hud_visible, self.has_blocking_overlay(), vw, vh);
         let reconnecting_attempt = match self.snapshot.phase {
             SessionPhase::Reconnecting { attempt } => Some(attempt),
             _ => None,
@@ -213,6 +235,7 @@ impl Render for RemoteSessionView {
                             window.prevent_default();
                         }
                     } else if matches!(key.as_str(), "enter" | "return")
+                        && !view.has_blocking_overlay()
                         && (view.snapshot.phase == SessionPhase::Failed
                             || (view.snapshot.phase == SessionPhase::Closed
                                 && view.snapshot.last_error.is_some()))
@@ -240,6 +263,7 @@ impl Render for RemoteSessionView {
                             elapsed_text,
                             self.effective_resolution(),
                             &self.snapshot.telemetry,
+                            hud_right_inset,
                             theme,
                         ))
                     })
@@ -283,11 +307,13 @@ impl Render for RemoteSessionView {
                     })
                     .when_some(phase_overlay, |vp, overlay| vp.child(overlay)),
             )
-            .when(fullscreen, |win| {
-                win.child(fullscreen_hud::render(self, theme, cx))
-            })
+            // 控制中心遮罩层置于全屏顶部悬浮栏下方，确保点击全屏栏「固定 / 退出全屏」一步生效不被遮挡；
+            // 控制中心面板本身经 `deferred(DEFERRED_PRIORITY_CC_MAIN)` 绘制于 y=44px 之下，互不重叠。
             .when(self.control_center.open, |win| {
                 win.child(control_center::render(self, theme, window, cx))
+            })
+            .when(fullscreen, |win| {
+                win.child(fullscreen_hud::render(self, theme, cx))
             })
             .when(self.port_forward_modal_open, |win| {
                 win.child(

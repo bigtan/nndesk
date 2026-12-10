@@ -1,4 +1,4 @@
-//! 远程桌面会话窗口的安全策略控制（防窥、静音、断开锁屏、锁键鼠）与鼠标光标三态/游戏锁鼠切换。
+//! 远程桌面会话窗口的安全策略控制（防窥、静音、断开锁屏、锁键鼠）、鼠标光标三态/游戏锁鼠、窗口形态与端口映射动作。
 //!
 //! 拆离自 `session/actions_controls.rs` 以保持单文件 `<500` 行高内聚。
 //!
@@ -19,6 +19,7 @@ use crate::{
     },
     session::{
         RemoteSessionView,
+        actions_controls::close_blocking_popovers_for_mini_mode,
         capabilities::{BannerTone, SessionFeature},
         input_bridge::{LocalShortcutAction, format_local_shortcut},
     },
@@ -92,7 +93,7 @@ impl RemoteSessionView {
         }
     }
 
-    /// 精细切换被控端防窥模式（不开启 / 隐私屏保 / 关闭显示屏）。
+    /// 精细切换被控端防窥模式（关闭 / 隐私黑屏 / 关闭物理屏）。
     pub(crate) fn set_privacy_mode(&mut self, mode: PrivacyScreenMode, cx: &mut Context<Self>) {
         if self.control_ack.pending_privacy_screen.is_some() {
             return;
@@ -120,7 +121,7 @@ impl RemoteSessionView {
         }
     }
 
-    /// 快捷开关被控端防窥隐私屏保（顶栏盾牌卡片使用）。
+    /// 快捷开关被控端防窥隐私黑屏（顶栏盾牌卡片使用）。
     pub(crate) fn toggle_privacy_screen(&mut self, cx: &mut Context<Self>) {
         let next_mode = if self.control_ack.privacy_screen_enabled {
             PrivacyScreenMode::Off
@@ -156,7 +157,7 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换桌面鼠标模式（智能鼠标 / 使用被控端鼠标 / 使用主控端鼠标）。
+    /// 切换桌面鼠标模式（自动 / 远端光标 / 本地光标）。
     pub(crate) fn set_desktop_pointer_mode(
         &mut self,
         mode: CursorMode,
@@ -165,9 +166,9 @@ impl RemoteSessionView {
     ) {
         self.preferred_desktop_cursor_mode = mode;
         let note = match mode {
-            CursorMode::Smart => "鼠标模式：智能鼠标",
-            CursorMode::RemoteRendered => "鼠标模式：使用被控端鼠标",
-            CursorMode::DesktopLocal | CursorMode::GameRelativeLocked => "鼠标模式：使用主控端鼠标",
+            CursorMode::Smart => "鼠标模式：自动",
+            CursorMode::RemoteRendered => "鼠标模式：远端光标",
+            CursorMode::DesktopLocal | CursorMode::GameRelativeLocked => "鼠标模式：本地光标",
         };
         let mut next = self.snapshot.profile.clone();
         next.cursor_mode = mode;
@@ -177,13 +178,14 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换锁定游戏鼠标（`Ctrl+Alt+Enter`）：开启进入相对锁鼠，关闭恢复先前选择的桌面光标策略。
+    /// 切换游戏相对锁鼠（`Ctrl+Alt+Enter`）：开启进入相对锁鼠，解锁时同步复位 `game_mode_active` 并恢复先前桌面光标策略。
     pub(crate) fn toggle_game_pointer_lock(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let next_mode = if self.snapshot.profile.cursor_mode == CursorMode::GameRelativeLocked {
+        let unlocking = self.snapshot.profile.cursor_mode == CursorMode::GameRelativeLocked;
+        let next_mode = if unlocking {
             self.preferred_desktop_cursor_mode
         } else {
             self.preferred_desktop_cursor_mode = self.snapshot.profile.cursor_mode;
@@ -193,13 +195,16 @@ impl RemoteSessionView {
         next.cursor_mode = next_mode;
         let note = if next_mode == CursorMode::GameRelativeLocked {
             format!(
-                "已锁定游戏鼠标（按 {} 解锁）",
+                "已开启游戏相对锁鼠（按 {} 解锁）",
                 format_local_shortcut(LocalShortcutAction::ToggleCursorMode)
             )
         } else {
             "已解锁游戏鼠标，恢复桌面光标".to_owned()
         };
         self.apply_profile_with_note(next, note, cx);
+        if unlocking && self.snapshot.profile.cursor_mode != CursorMode::GameRelativeLocked {
+            self.game_mode_active = false;
+        }
         if let Some(window) = window {
             self.sync_os_input_hooks(window);
         }
@@ -396,5 +401,69 @@ impl RemoteSessionView {
             });
         })
         .detach();
+    }
+
+    /// 切换窗口置顶状态。
+    pub(crate) fn toggle_always_on_top(&mut self, cx: &mut Context<Self>) {
+        let next = !self.always_on_top;
+        match self.bridge.set_always_on_top(next) {
+            Ok(()) => {
+                self.always_on_top = next;
+                self.show_banner_note(
+                    if next {
+                        "已开启窗口置顶"
+                    } else {
+                        "已取消窗口置顶"
+                    },
+                    cx,
+                );
+            }
+            Err(err) => self.show_error_banner(err, cx),
+        }
+    }
+
+    /// 切换小窗悬浮模式（`Ctrl+Alt+U` / `⌃⌥U`），成功后立即收起控制中心及顶栏阻挡弹层并恢复画布键鼠捕获态。
+    pub(crate) fn toggle_mini_window_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.mini_window_mode;
+        match self.bridge.set_mini_window_mode(next) {
+            Ok(()) => {
+                self.mini_window_mode = next;
+                if next {
+                    self.pre_mini_always_on_top = Some(self.always_on_top);
+                    self.always_on_top = true;
+                } else {
+                    let restore_top = self.pre_mini_always_on_top.take().unwrap_or(false);
+                    self.always_on_top = restore_top && self.bridge.set_always_on_top(true).is_ok();
+                }
+                close_blocking_popovers_for_mini_mode(
+                    &mut self.control_center,
+                    &mut self.active_topbar_popover,
+                );
+                self.close_control_center(cx);
+                self.restore_canvas_capture_state(window, cx);
+                self.show_banner_note(
+                    if next {
+                        "已切换至小窗模式"
+                    } else {
+                        "已退出小窗模式"
+                    },
+                    cx,
+                );
+            }
+            Err(err) => self.show_error_banner(err, cx),
+        }
+    }
+
+    /// 调节远程会话窗口不透明度（`0.4..=1.0`，支持 `100% / 80% / 60% / 40%`）。
+    pub(crate) fn set_window_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let clamped = opacity.clamp(0.4, 1.0);
+        match self.bridge.set_window_opacity(clamped) {
+            Ok(()) => {
+                self.window_opacity = clamped;
+                let pct = (clamped * 100.0).round() as u8;
+                self.show_banner_note(format!("小窗不透明度：{pct}%"), cx);
+            }
+            Err(err) => self.show_error_banner(err, cx),
+        }
     }
 }

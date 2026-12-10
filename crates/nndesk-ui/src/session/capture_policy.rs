@@ -1,21 +1,26 @@
-//! 远程画布键鼠捕获归还策略：统一封装「收起弹层 → 归还焦点 → 恢复 `input_bridge.capturing`」闭环。
+//! 远程画布键鼠捕获归还、阻断弹层输入隔离、弹层期本地快捷键路由与终态清理策略纯函数。
 //!
-//! 设计原因：顶栏页签、显示器选择器、页签右键菜单与控制中心的每个点击出口都必须在动作完成后
-//! 把打开弹层时暂停的画布捕获原子还原；把判定收敛为纯函数 `resolve_canvas_capture`，
-//! 既让 GPUI 视图层只保留一处副作用实现，也让 `tests/` 能脱离窗口直接锁死判定真值表。
+//! 设计原因：把捕获判定、鼠标/滚轮/修饰键弹层隔离、弹层打开时本地快捷键放行、静音滑块自动解静音
+//! 以及会话终态浮层清理全部收敛为无 GPUI 窗口依赖的纯函数，确保视图层与 `tests/` 共享唯一真值。
 //!
 //! @author kongweiguang
 
-use gpui_kit::{Context, Window};
-use nndesk_domain::AccessMode;
+use gpui_kit::{Context, Keystroke, Window};
+use nndesk_application::RemotePowerAction;
+use nndesk_domain::{AccessMode, SessionPhase};
 
-use crate::session::RemoteSessionView;
+use crate::session::{
+    RemoteSessionView, TopbarPopover,
+    control_center::ControlCenterState,
+    fullscreen_hud::FullscreenHudState,
+    input_bridge::{InputBridge, LocalShortcutAction},
+};
 
 /// 画布捕获判定输入快照（纯值，不持有任何窗口或实体引用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct CanvasCaptureInput {
-    /// 用户是否开启「发送系统快捷键到被控端」。
+    /// 用户是否开启「透传系统快捷键」。
     pub capture_system_combos: bool,
     /// 会话是否处于推流中（`Streaming`）。
     pub is_streaming: bool,
@@ -48,6 +53,105 @@ pub fn resolve_canvas_capture(input: CanvasCaptureInput) -> bool {
         && input.is_streaming
         && input.full_control
         && !input.has_blocking_overlay
+}
+
+/// 判定鼠标移动、滚轮或修饰键事件是否允许继续发往远端桌面：
+/// 仅在推流中且不存在任何阻断弹层时放行，彻底杜绝浮层展开期间鼠标/滚轮/修饰键穿透画布。
+pub const fn should_forward_remote_pointer_or_modifiers(
+    is_streaming: bool,
+    has_blocking_overlay: bool,
+) -> bool {
+    is_streaming && !has_blocking_overlay
+}
+
+/// 键盘按下事件在阻断弹层打开/关闭场景下的路由决策。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverlayKeyDecision {
+    /// 命中本地保留快捷键：即使控制中心或顶栏浮层处于展开态也立即放行执行（如 `Ctrl+Alt+M`/`F`/`H`/`U`）。
+    ExecuteLocalShortcut(LocalShortcutAction),
+    /// 存在阻断弹层且未命中本地快捷键：严格阻断远端键位透传。
+    BlockRemoteInOverlay,
+    /// 无阻断弹层：进入常规 `InputBridge::on_key_down` 透传流程。
+    ForwardToInputBridge,
+}
+
+/// 解析键盘按下事件在模态对话框 / 非模态浮层 / 无浮层场景下的本地快捷键与远端阻断策略。
+///
+/// 设计约束：
+/// - 模态对话框（电源二次确认、居中端口映射弹框，`has_modal_dialog == true`）打开期间，
+///   阻断除 `Esc` 外的全部本地保留快捷键与远端键位透传，彻底杜绝叠加控制中心或切换紧凑小窗；
+/// - 仅非模态浮层（控制中心 / 顶栏弹层）打开时，优先放行 `Ctrl+Alt+M/F/H/U` 等本地快捷键，
+///   非本地按键严格返回 `BlockRemoteInOverlay` 绝不透传远端。
+pub fn resolve_overlay_key_decision(
+    keystroke: &Keystroke,
+    has_blocking_overlay: bool,
+    has_modal_dialog: bool,
+) -> OverlayKeyDecision {
+    if has_modal_dialog {
+        return OverlayKeyDecision::BlockRemoteInOverlay;
+    }
+    if let Some(action) = InputBridge::match_local_shortcut(keystroke) {
+        return OverlayKeyDecision::ExecuteLocalShortcut(action);
+    }
+    if has_blocking_overlay {
+        OverlayKeyDecision::BlockRemoteInOverlay
+    } else {
+        OverlayKeyDecision::ForwardToInputBridge
+    }
+}
+
+/// 判定当前会话阶段是否允许打开顶栏弹层（安全状态 / 网络详情 / 控制中心）：
+/// 终态（`Failed` / `Closed`）下禁止再叠弹浮层覆盖断线/失败恢复卡片。
+pub fn can_open_session_topbar_popovers(phase: SessionPhase) -> bool {
+    !phase.is_terminal()
+}
+
+/// 判定本地静音态下拖动音量滑块是否应自动解除静音并恢复远端声音播放。
+pub const fn should_auto_unmute_on_volume_change(
+    audio_enabled: bool,
+    new_volume: f32,
+    system_audio_supported: bool,
+) -> bool {
+    !audio_enabled && new_volume > 0.0 && system_audio_supported
+}
+
+/// 判定是否允许执行「恢复物理显示器拓扑 / 退出独占虚拟屏」：
+/// 即便虚拟屏驱动能力探测异常返回 `false`，只要当前仍存在激活的虚拟屏就放行兜底恢复，绝不困住用户。
+pub const fn can_restore_physical_displays(
+    virtual_display_supported: bool,
+    has_virtual_display: bool,
+) -> bool {
+    virtual_display_supported || has_virtual_display
+}
+
+/// 在会话进入终态（`Failed` / `Closed`）或发生代次切换时，一次性清理全部浮层与模态框状态，
+/// 杜绝陈旧的 `deferred` 弹层覆盖在连接失败或断线卡片之上；返回是否确实清除了任一浮层。
+pub fn clear_all_session_overlays(
+    control_center: &mut ControlCenterState,
+    fullscreen_hud: &mut FullscreenHudState,
+    active_topbar_popover: &mut Option<TopbarPopover>,
+    pending_power_confirm: &mut Option<RemotePowerAction>,
+    port_forward_modal_open: &mut bool,
+    port_forward_error: &mut Option<String>,
+) -> bool {
+    let mut changed = false;
+    if control_center.open {
+        control_center.close_menu();
+        fullscreen_hud.set_menu_open(false);
+        changed = true;
+    }
+    if active_topbar_popover.take().is_some() {
+        changed = true;
+    }
+    if pending_power_confirm.take().is_some() {
+        changed = true;
+    }
+    if *port_forward_modal_open {
+        *port_forward_modal_open = false;
+        *port_forward_error = None;
+        changed = true;
+    }
+    changed
 }
 
 impl RemoteSessionView {
@@ -83,10 +187,6 @@ impl RemoteSessionView {
     }
 
     /// 收起全部顶栏弹层与控制中心，并**无条件**归还画布焦点、键盘捕获与底层 OS 钩子。
-    ///
-    /// 设计原因：`dismiss_open_menus_with_focus` 仅在确实收起了弹层时才恢复捕获，
-    /// 而页签按钮点击时弹层可能早已被互斥状态机收起（返回 `false`），旧代码直接调用
-    /// `close_topbar_popovers()` 便会跳过恢复，导致切屏 / 拆合窗 / 关虚拟屏后快捷键全部失效。
     pub(crate) fn dismiss_menus_restoring_capture(
         &mut self,
         window: &mut Window,

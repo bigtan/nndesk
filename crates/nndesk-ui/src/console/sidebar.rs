@@ -1,7 +1,10 @@
-//! 主控制台 `228px` 极简左侧导航栏：
-//! - 顶部条件挂载醒目的蓝色折叠卡片 `ControlledMessageCard`（本机被远控且当前未停留在被控详情页时展示）；
-//! - 中部滚动区聚焦`我的设备`与`远程协助`；
-//! - 底部固定分隔常驻`设置`导航项（遵循 GPUI Kit 设计规范：导航选中态采用背景填充+字重，不加单侧竖条）。
+//! 主控制台 `228px` 极简左侧导航栏（Apple 原生工作台美学，纯粹聚焦设备与连接）：
+//! - 顶部条件挂载「本机被控中」状态提示卡（本机被远控且当前未停留在被控详情页时展示）；
+//! - 顶层扁平主导航：`全部设备`（带在线/总计轻量计数）与 `快速连接`；
+//! - 中部可滚动区：`设备` 分组（可折叠，展示在线状态、原创几何 OS 图标、真实设备名与活跃会话角标）；
+//! - 底部细顶线轻量本机 P2P 节点状态栏（一键直达「快速连接」查看连接凭证；设置入口已移至顶部标题栏）。
+//!
+//! 遵循 GPUI Kit 设计规范：导航选中态采用柔和背景填充 + 字重区分，不加单侧竖条。
 //!
 //! @author kongweiguang
 
@@ -23,24 +26,76 @@ use crate::{
     },
 };
 
+/// 左侧栏顶层主导航固定标签顺序（扁平直达，不含收藏与设置），供外置测试核验导航信息架构。
+pub const SIDEBAR_PRIMARY_NAV_LABELS: [&str; 2] = ["全部设备", "快速连接"];
+
 /// 渲染 `228px` 极简左侧导航栏。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let my_devices_expanded = view.my_devices_expanded;
-    let assist_expanded = view.assist_group_expanded;
+    let devices_expanded = view.my_devices_expanded;
     let show_controlled_card =
         !view.incoming_controllers.is_empty() && view.active_nav != ConsoleNav::BeingControlled;
     let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
-    let has_actionable_update = view.update_status.has_actionable_update();
 
-    let mut device_group = div().flex().flex_col().mb(px(16.0)).child(group_header(
+    let local_endpoint = &view.node_status.endpoint_id;
+    let remote_devices: Vec<&Device> = view
+        .devices
+        .iter()
+        .filter(|device| &device.endpoint_id != local_endpoint)
+        .collect();
+    let remote_online = remote_devices
+        .iter()
+        .filter(|device| device.status == DeviceStatus::Online)
+        .count();
+    let total_computers = 1 + remote_devices.len();
+    let total_online = usize::from(view.node_status.ready) + remote_online;
+    let all_count_badge = SharedString::from(format!("{total_online}/{total_computers}"));
+
+    let primary_nav = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .mb(px(16.0))
+        .child(primary_nav_item(
+            PrimaryNavSpec {
+                id: "sidebar-nav-all-devices",
+                icon: IconName::LayoutGrid,
+                title: "全部设备",
+                selected: view.active_nav == ConsoleNav::AllDevices,
+                count_badge: Some(all_count_badge),
+            },
+            theme,
+            cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::AllDevices, cx)),
+        ))
+        .child(primary_nav_item(
+            PrimaryNavSpec {
+                id: "sidebar-nav-quick-assist",
+                icon: IconName::Link2,
+                title: "快速连接",
+                selected: view.active_nav == ConsoleNav::QuickAssist,
+                count_badge: None,
+            },
+            theme,
+            cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::QuickAssist, cx)),
+        ));
+
+    let device_count_label = if remote_devices.is_empty() {
+        None
+    } else {
+        Some(SharedString::from(format!(
+            "{remote_online}/{}",
+            remote_devices.len()
+        )))
+    };
+
+    let mut device_section = div().flex().flex_col().child(section_group_header(
         "sidebar-group-devices",
-        IconName::Monitor,
-        "我的设备",
-        my_devices_expanded,
+        "设备",
+        device_count_label,
+        devices_expanded,
         theme,
         cx.listener(|view, _, _, cx| {
             view.my_devices_expanded = !view.my_devices_expanded;
@@ -48,58 +103,29 @@ pub fn render(
         }),
     ));
 
-    if my_devices_expanded {
-        for device in &view.devices {
-            let selected = view.active_nav == ConsoleNav::Device(device.id);
-            let active_sessions = view.bridge.active_session_count(&device.id);
-            device_group = device_group.child(device_nav_item(
-                device,
-                selected,
-                active_sessions,
-                theme,
-                cx,
-            ));
+    if devices_expanded {
+        if remote_devices.is_empty() {
+            device_section = device_section.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(theme.text_xs)
+                    .text_color(theme.subtle)
+                    .child("暂无已保存远端设备"),
+            );
+        } else {
+            for device in remote_devices {
+                let selected = view.active_nav == ConsoleNav::Device(device.id);
+                let active_sessions = view.bridge.active_session_count(&device.id);
+                device_section = device_section.child(device_nav_item(
+                    device,
+                    selected,
+                    active_sessions,
+                    theme,
+                    cx,
+                ));
+            }
         }
-        device_group = device_group.child(static_nav_item(
-            "sidebar-nav-all-devices",
-            IconName::LayoutGrid,
-            "全部设备",
-            view.active_nav == ConsoleNav::AllDevices,
-            theme,
-            cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::AllDevices, cx)),
-        ));
-    }
-
-    let mut assist_group = div().flex().flex_col().mb(px(16.0)).child(group_header(
-        "sidebar-group-assist",
-        IconName::Users,
-        "远程协助",
-        assist_expanded,
-        theme,
-        cx.listener(|view, _, _, cx| {
-            view.assist_group_expanded = !view.assist_group_expanded;
-            cx.notify();
-        }),
-    ));
-
-    if assist_expanded {
-        assist_group = assist_group
-            .child(static_nav_item(
-                "sidebar-nav-quick-assist",
-                IconName::Link2,
-                "开始协助",
-                view.active_nav == ConsoleNav::QuickAssist,
-                theme,
-                cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::QuickAssist, cx)),
-            ))
-            .child(static_nav_item(
-                "sidebar-nav-favorites",
-                IconName::Star,
-                "收藏设备",
-                view.active_nav == ConsoleNav::Favorites,
-                theme,
-                cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::Favorites, cx)),
-            ));
     }
 
     div()
@@ -123,29 +149,88 @@ pub fn render(
                 .when(show_controlled_card, |scroll| {
                     scroll.child(render_controlled_message_card(controlled_count, theme, cx))
                 })
-                .child(device_group)
-                .child(assist_group),
+                .child(primary_nav)
+                .child(device_section),
         )
+        .child(render_local_node_footer(view, theme, cx))
+        .into_any_element()
+}
+
+/// 渲染侧栏底部轻量本机 P2P 节点状态栏：展示真实就绪态与短节点 ID，点击直达「快速连接」。
+fn render_local_node_footer(
+    view: &MainConsoleView,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let ready = view.node_status.ready;
+    let status_text = if ready {
+        "本机 P2P 就绪"
+    } else {
+        "节点初始化中"
+    };
+    let short_id = view.node_status.endpoint_id.short_label();
+    let tip = SharedString::from(format!(
+        "点击前往快速连接查看本机凭证（{}）",
+        view.node_status.path_summary
+    ));
+
+    div()
+        .flex_shrink_0()
+        .px(px(10.0))
+        .py(px(8.0))
+        .border_t_1()
+        .border_color(theme.border)
         .child(
             div()
-                .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(8.0))
-                .border_t_1()
-                .border_color(theme.border)
-                .child(render_static_nav_item(
-                    StaticNavItemSpec {
-                        id: "sidebar-nav-settings",
-                        icon: IconName::Settings,
-                        title: "设置",
-                        selected: view.active_nav == ConsoleNav::Settings,
-                        show_badge: has_actionable_update,
-                        tooltip: has_actionable_update.then_some("应用设置（发现新版本）"),
-                        bottom_gap: false,
-                    },
-                    theme,
-                    cx.listener(|view, _, _, cx| view.toggle_settings_nav(cx)),
-                )),
+                .id("sidebar-local-node-status")
+                .h(px(34.0))
+                .px(px(9.0))
+                .rounded(theme.radius_ctrl)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .hover(move |style| style.bg(theme.hover))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.select_nav(ConsoleNav::QuickAssist, cx);
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(status_dot(theme, ready))
+                        .child(
+                            div()
+                                .text_size(theme.text_xs)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if ready { theme.foreground } else { theme.muted })
+                                .truncate()
+                                .child(status_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .font_family(ThemeTokens::mono_font_family())
+                                .text_size(px(10.5))
+                                .text_color(theme.subtle)
+                                .child(short_id),
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronRight)
+                                .size(px(12.0))
+                                .text_color(theme.subtle),
+                        ),
+                ),
         )
         .into_any_element()
 }
@@ -200,43 +285,53 @@ fn render_controlled_message_card(
         .into_any_element()
 }
 
-/// 渲染侧栏可折叠分组标题行。
-fn group_header(
+/// 渲染侧栏可折叠分组标题行（如 `设备` + 在线计数 + 展开箭头）。
+fn section_group_header(
     id: &'static str,
-    icon: IconName,
     title: &'static str,
+    count_label: Option<SharedString>,
     expanded: bool,
     theme: ThemeTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
     div()
         .id(id)
-        .px(px(8.0))
-        .pt(px(4.0))
+        .px(px(10.0))
+        .pt(px(2.0))
         .pb(px(6.0))
+        .rounded(theme.radius_ctrl)
         .flex()
         .items_center()
         .justify_between()
         .cursor_pointer()
-        .text_size(theme.text_xs)
+        .text_size(px(11.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.muted)
+        .text_color(theme.subtle)
+        .hover(move |style| style.text_color(theme.muted))
         .on_click(on_click)
+        .child(title)
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(7.0))
-                .child(Icon::new(icon).size(theme.metrics.icon_size_sm))
-                .child(title),
-        )
-        .child(
-            Icon::new(if expanded {
-                IconName::ChevronUp
-            } else {
-                IconName::ChevronDown
-            })
-            .size(px(12.0)),
+                .gap(px(6.0))
+                .when_some(count_label, |right, text| {
+                    right.child(
+                        div()
+                            .font_family(ThemeTokens::mono_font_family())
+                            .text_size(px(11.0))
+                            .text_color(theme.subtle)
+                            .child(text),
+                    )
+                })
+                .child(
+                    Icon::new(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(px(12.0)),
+                ),
         )
         .into_any_element()
 }
@@ -304,44 +399,18 @@ fn device_nav_item(
         .into_any_element()
 }
 
-/// 固定功能导航项配置参数，收口图标、选中态与可选的新版本提示圆点，避免多位置参数。
-struct StaticNavItemSpec {
+/// 顶层扁平主导航项参数集合。
+struct PrimaryNavSpec {
     id: &'static str,
     icon: IconName,
     title: &'static str,
     selected: bool,
-    show_badge: bool,
-    tooltip: Option<&'static str>,
-    bottom_gap: bool,
+    count_badge: Option<SharedString>,
 }
 
-/// 渲染固定功能导航项（如`全部设备`、`开始协助`、`收藏设备`）。
-fn static_nav_item(
-    id: &'static str,
-    icon: IconName,
-    title: &'static str,
-    selected: bool,
-    theme: ThemeTokens,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
-) -> AnyElement {
-    render_static_nav_item(
-        StaticNavItemSpec {
-            id,
-            icon,
-            title,
-            selected,
-            show_badge: false,
-            tooltip: None,
-            bottom_gap: true,
-        },
-        theme,
-        on_click,
-    )
-}
-
-/// 渲染带可选行尾更新提示圆点与提示气泡的固定导航项（用于承载唯一「设置」入口的新版本提醒闭环）。
-fn render_static_nav_item(
-    spec: StaticNavItemSpec,
+/// 渲染顶层扁平主导航项（`全部设备` / `快速连接`），自带指针手型与可选右侧轻量计数徽章。
+fn primary_nav_item(
+    spec: PrimaryNavSpec,
     theme: ThemeTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
@@ -349,9 +418,9 @@ fn render_static_nav_item(
         .id(spec.id)
         .relative()
         .h(theme.metrics.nav_item_height)
-        .when(spec.bottom_gap, |item| item.mb(px(2.0)))
         .px(px(10.0))
         .rounded(theme.radius_ctrl)
+        .cursor_pointer()
         .flex()
         .items_center()
         .gap(px(9.0))
@@ -363,21 +432,29 @@ fn render_static_nav_item(
         .when(!spec.selected, |item| {
             item.hover(move |style| style.bg(theme.hover))
         })
-        .when_some(spec.tooltip, |item, tip| {
-            let shared = SharedString::from(tip);
-            item.tooltip(move |window, cx| Tooltip::new(shared.clone()).build(window, cx))
-        })
         .on_click(on_click)
-        .child(Icon::new(spec.icon).small().text_color(theme.accent))
+        .child(Icon::new(spec.icon).small().text_color(if spec.selected {
+            theme.accent
+        } else {
+            theme.muted
+        }))
         .child(div().flex_1().min_w_0().truncate().child(spec.title))
-        .when(spec.show_badge, |item| {
+        .when_some(spec.count_badge, |item, badge| {
             item.child(
                 div()
-                    .w(px(6.0))
-                    .h(px(6.0))
+                    .px(px(6.0))
+                    .py(px(1.5))
                     .flex_shrink_0()
-                    .rounded_full()
-                    .bg(theme.accent),
+                    .rounded(px(5.0))
+                    .bg(if spec.selected {
+                        theme.background
+                    } else {
+                        theme.hover
+                    })
+                    .font_family(ThemeTokens::mono_font_family())
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .child(badge),
             )
         })
         .into_any_element()

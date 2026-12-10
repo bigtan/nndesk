@@ -266,8 +266,8 @@ fn format_offline_display_pref_label(pref: &str) -> String {
         "parsec_vdd" => "Parsec Virtual Display Adapter",
         "amyuni_usbmmidd_v2" => "Amyuni Virtual Display (usbmmidd_v2)",
         "sudo_vda" => "SudoVDA Virtual Display",
-        "gameviewer_vdd" => "GameViewer / UU Remote Virtual Display",
-        "oray_vdd" => "Oray / ToDesk Virtual Display",
+        "gameviewer_vdd" => "第三方 IddCx 虚拟显示器驱动",
+        "oray_vdd" => "第三方虚拟显示器驱动",
         "nndesk_idd" => "NNDesk Virtual Display (IddCx)",
         "third_party_vdd" => "第三方虚拟显示器驱动",
         _ => pref.trim(),
@@ -312,7 +312,7 @@ pub fn format_virtual_display_status(summary: &VirtualDisplayDriverSummary) -> S
         }
         DriverReadiness::NeedsInstall => {
             if detail.is_empty() {
-                "未安装 · 启用后可使用超级屏与无头远控".to_owned()
+                "未安装 · 启用后可使用独占虚拟屏与无头远控".to_owned()
             } else if detail.starts_with("未安装") {
                 detail.to_owned()
             } else {

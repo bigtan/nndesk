@@ -4,7 +4,10 @@
 //!
 //! @author kongweiguang
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use gpui_kit::{
     Context, Entity, FocusHandle, Subscription, Window,
@@ -31,7 +34,7 @@ use crate::{
 };
 
 pub mod account_view;
-mod actions;
+pub mod actions;
 mod actions_diagnostics;
 mod actions_settings;
 pub use actions_settings::relay_policy_matches_url;
@@ -66,7 +69,6 @@ pub enum ConsoleNav {
     BeingControlled,
     AllDevices,
     QuickAssist,
-    Favorites,
     Account,
     Settings,
 }
@@ -112,6 +114,7 @@ pub struct MainConsoleView {
     pub(crate) share_ticket: String,
     pub(crate) temporary_pin: String,
     pub(crate) devices: Vec<Device>,
+    pub(crate) active_session_counts: HashMap<DeviceId, usize>,
     pub(crate) lan_peers: Vec<DiscoveredLanPeer>,
     pub(crate) incoming_controllers: Vec<IncomingControllerSession>,
     pub(crate) controlled_view_dismissed: bool,
@@ -137,6 +140,7 @@ pub struct MainConsoleView {
     pub(crate) account_password_input: Entity<InputState>,
     pub(crate) settings_draft: AppSettings,
     pub(crate) settings_committed_revision: u64,
+    pub(crate) settings_ui_sync_dirty: bool,
     pub(crate) settings_save_error: Option<String>,
     pub(crate) settings_status_note: Option<String>,
     pub(crate) settings_tab: settings_view::SettingsTab,
@@ -151,11 +155,9 @@ pub struct MainConsoleView {
     pub(crate) active_nav: ConsoleNav,
     pub(crate) last_non_settings_nav: ConsoleNav,
     pub(crate) my_devices_expanded: bool,
-    pub(crate) assist_group_expanded: bool,
-    pub(crate) allow_remote_assist: bool,
     pub(crate) pin_visible: bool,
+    pub(crate) pin_refresh_busy: bool,
     pub(crate) recent_assist_targets: Vec<String>,
-    pub(crate) starred_recent_targets: HashSet<String>,
     pub(crate) hidden_finished_transfers: HashSet<TransferId>,
     pub(crate) device_menu_open: bool,
     pub(crate) more_actions_open: bool,
@@ -173,8 +175,9 @@ pub struct MainConsoleView {
     pub(crate) file_drawer_device_id: Option<DeviceId>,
     pub(crate) file_upload_busy: bool,
     pub(crate) confirming_cancel_transfer: Option<TransferId>,
+    pub(crate) session_launching_for: Option<DeviceId>,
+    pub(crate) file_transfer_opening_for: Option<DeviceId>,
     pub(crate) terminal_opening_for: Option<DeviceId>,
-    pub(crate) port_forward_drawer_open: bool,
     pub(crate) port_forward_drawer_device_id: Option<DeviceId>,
     pub(crate) port_forward_busy: bool,
     pub(crate) pf_rule_name_input: Entity<InputState>,
@@ -236,53 +239,8 @@ impl MainConsoleView {
             fallback_nav
         };
 
-        let assist_target_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("粘贴对端设备票据 / EndpointId / 完整分享口令")
-        });
-        let assist_credential_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("验证码 / PIN")
-                .masked(true)
-        });
-        let target_sub = cx.subscribe_in(
-            &assist_target_input,
-            window,
-            |view, input, event: &InputEvent, window, cx| match event {
-                InputEvent::Change if view.ui_prefs.clipboard_assist_auto_detect => {
-                    let raw = input.read(cx).value().to_string();
-                    let (parsed_target, parsed_pin) = quick_assist::parse_assist_share_input(&raw);
-                    if let Some(pin) = parsed_pin
-                        && parsed_target != raw.trim()
-                    {
-                        view.assist_target_input.update(cx, |state, cx| {
-                            state.set_value(parsed_target, window, cx);
-                        });
-                        view.assist_credential_input.update(cx, |state, cx| {
-                            state.set_value(pin, window, cx);
-                        });
-                        view.assist_error = None;
-                        view.show_notice(
-                            NoticeKind::Info,
-                            "已自动识别分享口令中的票据与验证码",
-                            cx,
-                        );
-                    }
-                }
-                InputEvent::PressEnter { .. } => {
-                    quick_assist::submit_assist_connection(view, window, cx);
-                }
-                _ => {}
-            },
-        );
-        let cred_sub = cx.subscribe_in(
-            &assist_credential_input,
-            window,
-            |view, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    quick_assist::submit_assist_connection(view, window, cx);
-                }
-            },
-        );
+        let (assist_target_input, assist_credential_input, assist_subs) =
+            quick_assist::init_assist_inputs(window, cx);
 
         let account_username_input = cx.new(|cx| InputState::new(window, cx).placeholder("用户名"));
         let account_password_input =
@@ -370,13 +328,8 @@ impl MainConsoleView {
                 }
             },
         );
-        let mut input_subs = vec![
-            target_sub,
-            cred_sub,
-            account_pwd_sub,
-            rename_sub,
-            quick_app_sub,
-        ];
+        let mut input_subs = vec![account_pwd_sub, rename_sub, quick_app_sub];
+        input_subs.extend(assist_subs);
         input_subs.extend(pf_subs);
 
         let (display_driver_select, audio_driver_select, driver_select_subs) =
@@ -400,7 +353,10 @@ impl MainConsoleView {
             }
         });
 
-        let allow_remote_assist = settings.access_policy.allow_incoming;
+        let active_session_counts = devices
+            .iter()
+            .map(|d| (d.id, bridge.active_session_count(&d.id)))
+            .collect();
         let recent_assist_targets = bridge.recent_assist_targets();
         let update_panel =
             update_panel::UpdatePanelUiState::from_initial_snapshot(&update_status, false);
@@ -412,6 +368,7 @@ impl MainConsoleView {
             share_ticket,
             temporary_pin,
             devices,
+            active_session_counts,
             lan_peers,
             incoming_controllers,
             controlled_view_dismissed: false,
@@ -437,6 +394,7 @@ impl MainConsoleView {
             account_password_input,
             settings_draft: settings,
             settings_committed_revision: committed_revision,
+            settings_ui_sync_dirty: false,
             settings_save_error: None,
             settings_status_note: None,
             settings_tab: settings_view::SettingsTab::General,
@@ -451,11 +409,9 @@ impl MainConsoleView {
             active_nav: initial_nav,
             last_non_settings_nav: fallback_nav,
             my_devices_expanded: true,
-            assist_group_expanded: true,
-            allow_remote_assist,
             pin_visible: false,
+            pin_refresh_busy: false,
             recent_assist_targets,
-            starred_recent_targets: HashSet::new(),
             hidden_finished_transfers: HashSet::new(),
             device_menu_open: false,
             more_actions_open: false,
@@ -473,8 +429,9 @@ impl MainConsoleView {
             file_drawer_device_id: None,
             file_upload_busy: false,
             confirming_cancel_transfer: None,
+            session_launching_for: None,
+            file_transfer_opening_for: None,
             terminal_opening_for: None,
-            port_forward_drawer_open: false,
             port_forward_drawer_device_id: None,
             port_forward_busy: false,
             pf_rule_name_input,

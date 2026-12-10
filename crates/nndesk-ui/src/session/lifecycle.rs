@@ -7,12 +7,9 @@
 #[path = "lifecycle_snapshot_eq.rs"]
 mod snapshot_eq;
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
-use gpui_kit::{Bounds, Context, Pixels};
+use gpui_kit::Context;
 use nndesk_application::{
     CursorShapeUpdate, MacKeyMapping, ViewerSessionSnapshot, ports::media::DecodedFrame,
 };
@@ -28,14 +25,16 @@ use crate::{
         capabilities::{
             BannerTone, ControlCapabilityDecision, CustomCursorGateInput,
             SYSTEM_CONTROL_ACK_TIMEOUT, SessionFeature, evaluate_custom_cursor_render,
-            evaluate_feature_capability, sync_input_bridge_from_snapshot,
+            evaluate_feature_capability, sync_input_bridge_from_snapshot_with_overlay,
         },
+        capture_policy::clear_all_session_overlays,
+        control_center_quality::BitrateChoice,
         display_resolution_model::{
             DisplayResolutionMode, commit_resolution_transition, rollback_resolution_transition,
             rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
         },
+        topbar::reconcile_virtual_display_slots,
         uipi_elevation_model::is_passive_uipi_block_probe,
-        video_canvas::ViewportGeometry,
     },
 };
 
@@ -133,10 +132,13 @@ impl RemoteSessionView {
                 | nndesk_application::SystemControlKind::DetachVirtualDisplay
         ) {
             self.pending_virtual_display_preset = None;
+            self.pending_attach_virtual_slot = None;
         }
         if outcome.displays_restored {
             self.resolution_preset = ResolutionPreset::Auto;
             self.pending_virtual_display_preset = None;
+            self.virtual_display_slots.clear();
+            self.pending_attach_virtual_slot = None;
             self.adaptive_window_resolution = false;
             self.last_adaptive_target = None;
             self.pending_resolution_transition = None;
@@ -212,6 +214,12 @@ impl RemoteSessionView {
             self.frozen_elapsed_secs = None;
             self.last_notified_elapsed_secs = None;
             self.control_ack.reset_for_new_session();
+            self.bitrate_choice = BitrateChoice::Auto;
+            self.custom_bitrate_enabled = false;
+            self.custom_bitrate_preview_mbps = 30;
+            self.game_mode_active = false;
+            self.pre_game_profile = None;
+            self.resolution_preset = ResolutionPreset::Auto;
             self.pending_virtual_display_preset = None;
             self.adaptive_window_resolution = false;
             self.last_adaptive_target = None;
@@ -220,6 +228,9 @@ impl RemoteSessionView {
             self.display_resolution_modes.clear();
             self.pending_resolution_transition = None;
             self.display_modes_requested_for = None;
+            self.virtual_display_slots.clear();
+            self.pending_attach_virtual_slot = None;
+            self.local_view_only_override = false;
             self.uac_secure_desktop_warning = false;
             self.uac_warning_dismissed = false;
             self.uipi_elevation.reset();
@@ -227,10 +238,24 @@ impl RemoteSessionView {
             self.dismissed_file_offer_id = None;
             self.saving_offered_files = false;
             self.last_negotiation_reasons.clear();
-            self.close_topbar_popovers();
+            clear_all_session_overlays(
+                &mut self.control_center,
+                &mut self.fullscreen_hud,
+                &mut self.active_topbar_popover,
+                &mut self.pending_power_confirm,
+                &mut self.port_forward_modal_open,
+                &mut self.port_forward_error,
+            );
             ui_changed = true;
         } else if next.phase.is_terminal() {
-            if self.close_topbar_popovers() {
+            if clear_all_session_overlays(
+                &mut self.control_center,
+                &mut self.fullscreen_hud,
+                &mut self.active_topbar_popover,
+                &mut self.pending_power_confirm,
+                &mut self.port_forward_modal_open,
+                &mut self.port_forward_error,
+            ) {
                 ui_changed = true;
             }
             if self.frozen_elapsed_secs.is_none() {
@@ -282,7 +307,7 @@ impl RemoteSessionView {
         }
         self.snapshot = effective_next;
         let next_active_id = self.snapshot.active_display_id.unwrap_or(0);
-        // 仅当确实存在在途分辨率切换（例如超物理上限自动回退超级屏产生新 `display_id`）时才迁移旧屏模式，
+        // 仅当确实存在在途分辨率切换（例如超物理上限自动回退独占虚拟屏产生新 `display_id`）时才迁移旧屏模式，
         // 避免用户普通点击顶栏切到新建扩展虚拟屏时偷走物理屏显式分辨率记录。
         if next_active_id != prev_active_id
             && self.pending_resolution_transition.is_some()
@@ -311,12 +336,20 @@ impl RemoteSessionView {
         if self.refresh_baseline_on_next_snapshot && saw_physical {
             self.refresh_baseline_on_next_snapshot = false;
         }
-        sync_input_bridge_from_snapshot(
+        // 同步本地虚拟屏槽位表：仅随远端真实拓扑回收已拔除槽位，并将新挂载虚拟屏绑定至 pending 槽位。
+        reconcile_virtual_display_slots(
+            &self.snapshot.displays,
+            &mut self.virtual_display_slots,
+            &mut self.pending_attach_virtual_slot,
+        );
+        let has_blocking_overlay = self.has_blocking_overlay();
+        sync_input_bridge_from_snapshot_with_overlay(
             &mut self.input_bridge,
             self.bridge.as_ref(),
             &self.snapshot,
             self.snapshot.access_mode,
             self.capture_system_combos,
+            has_blocking_overlay,
         );
         if self.port_forward_modal_open {
             let next_rules = self.bridge.port_forward_rules();
@@ -354,10 +387,12 @@ impl RemoteSessionView {
 
     /// 返回当前画布是否存在遮挡型本地菜单或确认弹窗。
     pub(crate) fn has_blocking_overlay(&self) -> bool {
-        self.control_center.open
-            || self.active_topbar_popover.is_some()
-            || self.pending_power_confirm.is_some()
-            || self.port_forward_modal_open
+        self.control_center.open || self.active_topbar_popover.is_some() || self.has_modal_dialog()
+    }
+
+    /// 返回当前是否打开了模态对话框（危险电源确认框或端口映射弹窗），用于严格隔离非 `Esc` 本地快捷键。
+    pub(crate) fn has_modal_dialog(&self) -> bool {
+        self.pending_power_confirm.is_some() || self.port_forward_modal_open
     }
 
     /// 判断当前是否应在画布内叠加绘制 0ms 远端硬件光标并隐藏冗余本地系统光标。
@@ -380,104 +415,5 @@ impl RemoteSessionView {
             window_scale_factor: self.window_scale_factor,
             native_scroll: self.native_scroll,
         })
-    }
-
-    /// 返回当前有效远端画面分辨率：优先取已解码帧真实尺寸，否则回退到协商/遥测尺寸。
-    pub fn effective_resolution(&self) -> (u32, u32) {
-        let frame_res = self.frame_store.resolution();
-        if frame_res.0 > 0 && frame_res.1 > 0 {
-            return frame_res;
-        }
-        if let Some(neg) = &self.snapshot.negotiated
-            && neg.width > 0
-            && neg.height > 0
-        {
-            return (neg.width, neg.height);
-        }
-        if self.snapshot.telemetry.width > 0 && self.snapshot.telemetry.height > 0 {
-            return (
-                self.snapshot.telemetry.width,
-                self.snapshot.telemetry.height,
-            );
-        }
-        (1920, 1080)
-    }
-
-    /// 将当前会话已运行时长格式化为 `HH:MM:SS` 等宽计时字符串。
-    pub fn formatted_elapsed(&self) -> String {
-        let total = self
-            .frozen_elapsed_secs
-            .unwrap_or_else(|| self.started_at.elapsed().as_secs());
-        let hours = total / 3600;
-        let minutes = (total % 3600) / 60;
-        let seconds = total % 60;
-        format!("{hours:02}:{minutes:02}:{seconds:02}")
-    }
-
-    /// 更新画布最新逻辑像素边界与 DPI 倍率，钳制 1:1 滚动偏移并在开启自适应窗口时防抖同步远端分辨率。
-    pub(crate) fn update_canvas_bounds(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        scale_factor: f32,
-        cx: &mut Context<Self>,
-    ) {
-        self.canvas_bounds = Some(bounds);
-        self.window_scale_factor = scale_factor;
-        let logical_w = f32::from(bounds.size.width);
-        let logical_h = f32::from(bounds.size.height);
-        let res = self.effective_resolution();
-        self.native_scroll = ViewportGeometry::clamp_native_scroll_with_scale(
-            logical_w,
-            logical_h,
-            res.0,
-            res.1,
-            scale_factor,
-            self.native_scroll,
-        );
-        self.schedule_adaptive_window_resize(logical_w, logical_h, scale_factor, cx);
-        self.sync_local_cursor_visibility();
-        cx.notify();
-    }
-
-    /// 展示短时自动消失的底部轻状态反馈（默认成功态）。
-    pub(crate) fn show_banner_note(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.show_banner_with_tone(BannerTone::Success, message, cx);
-    }
-
-    /// 展示短时自动消失的错误/拒绝告警 Toast。
-    pub(crate) fn show_error_banner(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.show_banner_with_tone(BannerTone::Error, message, cx);
-    }
-
-    /// 展示携带明确语义色级别的底部轻提示条。
-    pub(crate) fn show_banner_with_tone(
-        &mut self,
-        tone: BannerTone,
-        message: impl Into<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.banner_generation = self.banner_generation.saturating_add(1);
-        let generation = self.banner_generation;
-        self.banner_note = Some((generation, tone, message.into()));
-        let duration = if tone == BannerTone::Error {
-            Duration::from_millis(3400)
-        } else {
-            Duration::from_millis(2400)
-        };
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(duration).await;
-            let _ = this.update(cx, |view, cx| {
-                if view
-                    .banner_note
-                    .as_ref()
-                    .is_some_and(|(g, _, _)| *g == generation)
-                {
-                    view.banner_note = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
     }
 }

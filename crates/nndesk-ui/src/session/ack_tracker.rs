@@ -129,9 +129,9 @@ impl SystemControlAckTracker {
             sent_at: now,
         });
         match target {
-            PrivacyScreenMode::Off => "正在请求关闭被控端防窥模式…",
-            PrivacyScreenMode::BlackoutCurtain => "正在请求开启被控端隐私屏保…",
-            PrivacyScreenMode::MonitorPowerOff => "正在请求关闭被控端物理显示屏…",
+            PrivacyScreenMode::Off => "正在请求关闭防窥模式…",
+            PrivacyScreenMode::BlackoutCurtain => "正在请求开启隐私黑屏…",
+            PrivacyScreenMode::MonitorPowerOff => "正在请求关闭物理屏…",
         }
     }
 
@@ -351,7 +351,7 @@ impl SystemControlAckTracker {
             self.pending_virtual_display = None;
             outcomes.push(AckOutcome::simple(
                 BannerTone::Error,
-                "启用超级屏虚拟显示器超时（超过 8 秒未响应），请重试",
+                "启用独占虚拟屏超时（超过 8 秒未响应），请重试",
             ));
         }
         if let Some(sent_at) = self.pending_restore_displays

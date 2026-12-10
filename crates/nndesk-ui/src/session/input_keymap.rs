@@ -68,37 +68,43 @@ pub const fn format_local_shortcut(action: LocalShortcutAction) -> &'static str 
     format_shortcut_for_os(action, current_local_os())
 }
 
-/// 返回设置页「功能快捷键」一览所需的平台自适应文案列表。
-pub const fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static str); 8] {
+/// 返回设置页「功能快捷键」一览所需的平台自适应文案列表（完整涵盖控制中心与 Ctrl+Alt+Del）。
+pub const fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static str); 10] {
     match os {
         DeviceOs::MacOs => [
+            ("打开 / 关闭控制中心", "⌃⌥M"),
             ("锁定 / 解锁游戏鼠标", "⌃⌥↩"),
             ("切换上一个 / 下一个屏幕", "⌃⌥← / →"),
-            ("小窗悬浮模式", "⌃⌥U"),
+            ("紧凑小窗模式", "⌃⌥U"),
             ("打开远程终端", "⌃⌥T"),
-            ("启用 / 退出观看模式", "⌥⇧V"),
-            ("显示 / 隐藏网络状态 (HUD)", "⌃⌥H"),
-            ("全屏状态隐藏悬浮球", "⌃⌥G"),
+            ("只读观看模式", "⌥⇧V"),
+            ("显示 / 隐藏性能监控浮窗", "⌃⌥H"),
+            ("隐藏全屏顶部提示条", "⌃⌥G"),
+            ("发送 Ctrl+Alt+Del", "⌃⌥⌫"),
             ("切换独占全屏", "⌃⌥F"),
         ],
         DeviceOs::Linux => [
+            ("打开 / 关闭控制中心", "Ctrl + Alt + M"),
             ("锁定 / 解锁游戏鼠标", "Ctrl + Alt + Enter"),
             ("切换上一个 / 下一个屏幕", "Ctrl + Alt + ← / → 或 [ / ]"),
-            ("小窗悬浮模式", "Ctrl + Alt + U"),
+            ("紧凑小窗模式", "Ctrl + Alt + U"),
             ("打开远程终端", "Ctrl + Alt + T"),
-            ("启用 / 退出观看模式", "Alt + Shift + V"),
-            ("显示 / 隐藏网络状态 (HUD)", "Ctrl + Alt + H"),
-            ("全屏状态隐藏悬浮球", "Ctrl + Alt + G"),
+            ("只读观看模式", "Alt + Shift + V"),
+            ("显示 / 隐藏性能监控浮窗", "Ctrl + Alt + H"),
+            ("隐藏全屏顶部提示条", "Ctrl + Alt + G"),
+            ("发送 Ctrl+Alt+Del", "Ctrl + Alt + End"),
             ("切换独占全屏", "Ctrl + Alt + F"),
         ],
         DeviceOs::Windows | DeviceOs::Unknown => [
+            ("打开 / 关闭控制中心", "Ctrl + Alt + M"),
             ("锁定 / 解锁游戏鼠标", "Ctrl + Alt + Enter"),
             ("切换上一个 / 下一个屏幕", "Ctrl + Alt + ← / →"),
-            ("小窗悬浮模式", "Ctrl + Alt + U"),
+            ("紧凑小窗模式", "Ctrl + Alt + U"),
             ("打开远程终端", "Ctrl + Alt + T"),
-            ("启用 / 退出观看模式", "Alt + Shift + V"),
-            ("显示 / 隐藏网络状态 (HUD)", "Ctrl + Alt + H"),
-            ("全屏状态隐藏悬浮球", "Ctrl + Alt + G"),
+            ("只读观看模式", "Alt + Shift + V"),
+            ("显示 / 隐藏性能监控浮窗", "Ctrl + Alt + H"),
+            ("隐藏全屏顶部提示条", "Ctrl + Alt + G"),
+            ("发送 Ctrl+Alt+Del", "Ctrl + Alt + End"),
             ("切换独占全屏", "Ctrl + Alt + F"),
         ],
     }

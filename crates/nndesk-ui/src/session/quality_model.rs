@@ -12,7 +12,7 @@ pub enum BitrateChoice {
     /// 自动（ABR 自适应码率，默认上限 45 Mbps）
     #[default]
     Auto,
-    /// 固定档位预设（kbps：`30_000` 原画 / `14_000` 超清 / `8_000` 高清）
+    /// 固定档位预设（kbps：`30_000` 高码率 / `14_000` 均衡 / `8_000` 流畅）
     Preset(u32),
     /// 手动自定义码率（kbps：`1_000..=500_000`，对应 `1..=500 Mbps`）
     Custom(u32),
@@ -25,11 +25,11 @@ impl BitrateChoice {
     pub const MAX_CUSTOM_MBPS: u32 = 500;
     /// 自动档位默认码率上限（kbps），与 `StreamProfile::balanced()` 保持一致。
     pub const AUTO_MAX_KBPS: u32 = 45_000;
-    /// 原画档位码率（30 Mbps = 30,000 kbps）。
+    /// 高码率档位（30 Mbps = 30,000 kbps）。
     pub const ORIGINAL_KBPS: u32 = 30_000;
-    /// 超清档位码率（14 Mbps = 14,000 kbps）。
+    /// 均衡档位（14 Mbps = 14,000 kbps）。
     pub const ULTRA_HD_KBPS: u32 = 14_000;
-    /// 高清档位码率（8 Mbps = 8,000 kbps）。
+    /// 流畅档位（8 Mbps = 8,000 kbps）。
     pub const HD_KBPS: u32 = 8_000;
     /// 步进快捷微调增量（Mbps）。
     pub const CUSTOM_STEP_MBPS: i32 = 5;
@@ -127,13 +127,13 @@ pub fn resolve_chroma_hdr_transition(
                 turned_off_hdr = true;
             }
             let note = match (turned_off_hdr, switched_codec) {
-                (true, _) => "已开启真彩 (4:4:4)；真彩与 HDR 硬件互斥，已自动关闭 HDR".to_owned(),
-                (false, true) => "已开启真彩 (4:4:4)，编码器已自动切换为 HEVC".to_owned(),
-                (false, false) => "已切换为真彩 (4:4:4)".to_owned(),
+                (true, _) => "已开启锐利 4:4:4；与 10-bit HDR 硬件互斥，已自动关闭 HDR".to_owned(),
+                (false, true) => "已开启锐利 4:4:4，编码器已自动切换为 HEVC".to_owned(),
+                (false, false) => "已切换为锐利 4:4:4".to_owned(),
             };
             return (next, note);
         }
-        return (next, "已切换为常规色彩 (4:2:0)".to_owned());
+        return (next, "已切换为常规 4:2:0".to_owned());
     }
 
     if let Some(enable_hdr) = target_hdr {
@@ -143,7 +143,7 @@ pub fn resolve_chroma_hdr_transition(
             ColorDepth::Bit8
         };
         if !enable_hdr {
-            return (next, "已关闭 HDR".to_owned());
+            return (next, "已关闭 10-bit HDR".to_owned());
         }
         let mut switched_codec = false;
         let mut downgraded_chroma = false;
@@ -156,9 +156,11 @@ pub fn resolve_chroma_hdr_transition(
             downgraded_chroma = true;
         }
         let note = match (downgraded_chroma, switched_codec) {
-            (true, _) => "已开启 HDR；HDR 与真彩 4:4:4 硬件互斥，已自动切换为常规色彩".to_owned(),
-            (false, true) => "已开启 HDR，编码器已自动切换为 HEVC".to_owned(),
-            (false, false) => "已开启 HDR".to_owned(),
+            (true, _) => {
+                "已开启 10-bit HDR；与锐利 4:4:4 硬件互斥，已自动切回常规 4:2:0".to_owned()
+            }
+            (false, true) => "已开启 10-bit HDR，编码器已自动切换为 HEVC".to_owned(),
+            (false, false) => "已开启 10-bit HDR".to_owned(),
         };
         return (next, note);
     }
@@ -166,9 +168,9 @@ pub fn resolve_chroma_hdr_transition(
     (next, "画质配置已生效".to_owned())
 }
 
-/// 关闭「使用硬件编解码」处于软编解码模式时的能力限制统一提示文案。
+/// 关闭「硬件编解码加速」处于软编解码模式时的能力限制统一提示文案。
 pub const SOFTWARE_CODEC_LIMIT_NOTE: &str =
-    "软编解码模式仅支持 H.264 常规 8-bit 色彩，请先开启「使用硬件编解码」";
+    "软编解码模式仅支持 H.264 常规 4:2:0 (8-bit)，请先开启「硬件编解码加速」";
 
 /// 校验软编解码模式（`!hardware_codec_enabled`）下对 `HEVC`/`AV1`、`真彩 4:4:4` 或 `HDR` 的请求：
 /// 若当前处于软编解码模式且请求超出 H.264 + YUV420 + 8-bit 能力范围，返回明确引导文案以拦截乐观假切换。

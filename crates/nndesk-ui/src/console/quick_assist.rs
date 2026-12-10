@@ -1,15 +1,17 @@
-//! 远程协助视图：精致三段式结构——顶部一体化焦点连接条（智能解析分享口令 + 最近连接胶囊），
-//! 下方 50% / 50% 并排对称双卡：左卡`本机协助凭证`（`quick_assist_local.rs`）与右卡`局域网附近设备 (mDNS)`（`quick_assist_lan.rs`）。
+//! 快速连接视图：精致三段式结构——顶部一体化焦点连接条（智能解析分享口令 + 最近连接胶囊），
+//! 下方自适应并排对称双卡：左卡`本机连接凭证`（`quick_assist_local.rs`）与右卡`局域网附近设备 (mDNS)`（`quick_assist_lan.rs`）。
+//!
+//! 严格适配最小窗宽 `780px`：输入栏与双卡在窄窗下平滑折行，绝不挤爆或截断关键操作按钮。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton, SharedString, Window,
+    AnyElement, Context, Entity, FontWeight, MouseButton, SharedString, Subscription, Window,
     assets::IconName,
     component::{
         Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::Input,
+        input::{Input, InputEvent, InputState},
     },
     div,
     prelude::*,
@@ -26,9 +28,11 @@ use crate::{
     theme::ThemeTokens,
 };
 
-pub use crate::console::quick_assist_lan::{compact_ticket, format_pin, parse_assist_share_input};
+pub use crate::console::quick_assist_lan::{
+    compact_ticket, format_pin, parse_assist_share_input, preferred_lan_address_label,
+};
 
-/// 渲染现代三段式远程协助主内容区：顶部焦点连接命令卡 + 下方并排对称双卡（本机凭证 / mDNS 局域网发现）。
+/// 渲染现代三段式快速连接主内容区：顶部焦点连接命令卡 + 下方自适应对称双卡（本机凭证 / mDNS 局域网发现）。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -55,7 +59,7 @@ pub fn render(
                     div()
                         .text_size(theme.text_title)
                         .font_weight(FontWeight::BOLD)
-                        .child("远程协助"),
+                        .child("快速连接"),
                 )
                 .child(
                     div()
@@ -76,6 +80,55 @@ pub fn render(
                 .child(render_lan_discovery_card(view, theme, cx)),
         )
         .into_any_element()
+}
+
+/// 初始化快速连接页的目标票据与验证码输入框及其剪贴板口令自动拆填/回车提交订阅。
+pub(super) fn init_assist_inputs(
+    window: &mut Window,
+    cx: &mut Context<MainConsoleView>,
+) -> (Entity<InputState>, Entity<InputState>, Vec<Subscription>) {
+    let target_input = cx.new(|cx| {
+        InputState::new(window, cx).placeholder("粘贴对端设备票据 / EndpointId / 完整分享口令")
+    });
+    let credential_input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("验证码 / PIN")
+            .masked(true)
+    });
+    let target_sub = cx.subscribe_in(
+        &target_input,
+        window,
+        |view, input, event: &InputEvent, window, cx| match event {
+            InputEvent::Change if view.ui_prefs.clipboard_assist_auto_detect => {
+                let raw = input.read(cx).value().to_string();
+                let (parsed_target, parsed_pin) = parse_assist_share_input(&raw);
+                if let Some(pin) = parsed_pin
+                    && parsed_target != raw.trim()
+                {
+                    view.assist_target_input.update(cx, |state, cx| {
+                        state.set_value(parsed_target, window, cx);
+                    });
+                    view.assist_credential_input.update(cx, |state, cx| {
+                        state.set_value(pin, window, cx);
+                    });
+                    view.assist_error = None;
+                    view.show_notice(NoticeKind::Info, "已自动识别分享口令中的票据与验证码", cx);
+                }
+            }
+            InputEvent::PressEnter { .. } => submit_assist_connection(view, window, cx),
+            _ => {}
+        },
+    );
+    let cred_sub = cx.subscribe_in(
+        &credential_input,
+        window,
+        |view, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                submit_assist_connection(view, window, cx);
+            }
+        },
+    );
+    (target_input, credential_input, vec![target_sub, cred_sub])
 }
 
 /// 统一执行远控连接提交：先尝试智能解析分享口令自动拆填目标与 PIN，再经桥接发起真实 P2P 会话。
@@ -134,14 +187,14 @@ pub(crate) fn submit_assist_connection(
     }
 }
 
-/// 渲染顶部焦点连接命令卡（远控他人优先）：单行组合输入框 + 主按钮 + 最近连接快捷胶囊。
+/// 渲染顶部焦点连接命令卡（远控他人优先）：自适应组合输入框 + 主按钮 + 最近连接快捷胶囊。
 fn render_focus_connect_card(
     view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let error_text = view.assist_error.clone();
-    let recent_targets = sorted_recent_targets(view);
+    let recent_targets = view.recent_assist_targets.clone();
 
     div()
         .flex()
@@ -157,9 +210,10 @@ fn render_focus_connect_card(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
@@ -182,7 +236,7 @@ fn render_focus_connect_card(
                                 .text_size(theme.text_body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("快速远控他人"),
+                                .child("连接远端设备"),
                         ),
                 )
                 .child(
@@ -196,27 +250,30 @@ fn render_focus_connect_card(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(200.0))
                         .child(Input::new(&view.assist_target_input)),
                 )
                 .child(
                     div()
-                        .w(px(168.0))
+                        .w(px(140.0))
                         .flex_shrink_0()
                         .child(Input::new(&view.assist_credential_input)),
                 )
                 .child(
-                    Button::new("assist-connect-submit")
-                        .primary()
-                        .label("发起连接 →")
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            submit_assist_connection(view, window, cx);
-                        })),
+                    div().flex_shrink_0().child(
+                        Button::new("assist-connect-submit")
+                            .primary()
+                            .label("发起连接")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                submit_assist_connection(view, window, cx);
+                            })),
+                    ),
                 ),
         )
         .when(!recent_targets.is_empty(), |card| {
@@ -239,7 +296,6 @@ pub struct RecentTargetResolved {
     pub matched_device_id: Option<DeviceId>,
     pub display_name: Option<String>,
     pub chip_label: String,
-    pub favorite_in_devices: Option<bool>,
 }
 
 /// 解析最近连接记录中的 `nnd1:` 票据（提取 `endpoint_id` 与对端真实 `device_name`）并与本地设备簿匹配。
@@ -285,11 +341,10 @@ pub fn resolve_recent_target_info(target: &str, devices: &[Device]) -> RecentTar
         matched_device_id: matched.map(|d| d.id),
         display_name,
         chip_label,
-        favorite_in_devices: matched.map(|d| d.favorite),
     }
 }
 
-/// 渲染输入栏下方的紧凑「最近连接」胶囊行，支持点击回填、收藏星标持久化、单条移除与一键清空。
+/// 渲染输入栏下方的紧凑「最近连接」胶囊行，支持点击回填、单条移除与一键清空。
 fn render_recent_chips_bar(
     view: &MainConsoleView,
     recent_targets: Vec<String>,
@@ -299,94 +354,26 @@ fn render_recent_chips_bar(
     let mut tags_row = div().flex().flex_wrap().items_center().gap(px(6.0));
     for target in recent_targets {
         let info = resolve_recent_target_info(&target, &view.devices);
-        let is_starred = info
-            .favorite_in_devices
-            .unwrap_or_else(|| view.starred_recent_targets.contains(&target));
         let chip_label = info.chip_label;
-
         let target_fill = target.clone();
-        let target_star = target.clone();
         let target_remove = target.clone();
         let fill_id = SharedString::from(format!("assist-recent-fill-{target}"));
-        let star_id = SharedString::from(format!("assist-recent-star-{target}"));
         let rm_id = SharedString::from(format!("assist-recent-rm-{target}"));
 
         tags_row = tags_row.child(
             div()
                 .h(px(26.0))
-                .pl(px(4.0))
+                .pl(px(8.0))
                 .pr(px(4.0))
                 .rounded_full()
                 .border_1()
-                .border_color(if is_starred {
-                    theme.accent
-                } else {
-                    theme.border
-                })
-                .bg(if is_starred {
-                    theme.accent_soft
-                } else {
-                    theme.surface_subtle
-                })
+                .border_color(theme.border)
+                .bg(theme.surface_subtle)
                 .flex()
                 .items_center()
                 .gap(px(2.0))
                 .text_size(px(11.5))
-                .text_color(if is_starred {
-                    theme.foreground
-                } else {
-                    theme.muted
-                })
-                .child(
-                    div()
-                        .id(star_id)
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(if is_starred {
-                            theme.warning
-                        } else {
-                            theme.subtle
-                        })
-                        .hover(move |style| style.bg(theme.selected).text_color(theme.warning))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            cx.stop_propagation();
-                            match view.bridge.toggle_recent_target_favorite(&target_star) {
-                                Ok(Some(updated)) => {
-                                    view.devices = view.bridge.devices();
-                                    if updated.favorite {
-                                        view.starred_recent_targets.insert(target_star.clone());
-                                    } else {
-                                        view.starred_recent_targets.remove(&target_star);
-                                    }
-                                    view.show_notice(
-                                        NoticeKind::Info,
-                                        if updated.favorite {
-                                            format!("已收藏设备「{}」", updated.name)
-                                        } else {
-                                            format!("已取消收藏「{}」", updated.name)
-                                        },
-                                        cx,
-                                    );
-                                }
-                                Ok(None) => {
-                                    if view.starred_recent_targets.contains(&target_star) {
-                                        view.starred_recent_targets.remove(&target_star);
-                                    } else {
-                                        view.starred_recent_targets.insert(target_star.clone());
-                                    }
-                                    cx.notify();
-                                }
-                                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                            }
-                        }))
-                        .child(Icon::new(IconName::Star).size(px(11.5))),
-                )
+                .text_color(theme.muted)
                 .child(
                     div()
                         .id(fill_id)
@@ -425,7 +412,6 @@ fn render_recent_chips_bar(
                             cx.stop_propagation();
                             view.recent_assist_targets
                                 .retain(|item| item != &target_remove);
-                            view.starred_recent_targets.remove(&target_remove);
                             view.persist_recent_assist_targets();
                             cx.notify();
                         }))
@@ -459,7 +445,6 @@ fn render_recent_chips_bar(
                         .label("清空")
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.recent_assist_targets.clear();
-                            view.starred_recent_targets.clear();
                             view.persist_recent_assist_targets();
                             cx.notify();
                         })),
@@ -467,17 +452,4 @@ fn render_recent_chips_bar(
         )
         .child(tags_row)
         .into_any_element()
-}
-
-/// 按星标优先排序最近连接记录，便于常用设备保持在首行可见位置。
-fn sorted_recent_targets(view: &MainConsoleView) -> Vec<String> {
-    let mut items = view.recent_assist_targets.clone();
-    items.sort_by_key(|target| {
-        let info = resolve_recent_target_info(target, &view.devices);
-        let starred = info
-            .favorite_in_devices
-            .unwrap_or_else(|| view.starred_recent_targets.contains(target));
-        !starred
-    });
-    items
 }

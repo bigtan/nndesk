@@ -347,67 +347,60 @@ fn video_frame_store_push_owned_zero_copy_preserves_bgra_pixels_for_screenshot()
     assert_eq!(rendered.as_bytes(0), Some(pixels.as_slice()));
 }
 
-/// 回归测试（B1 + B2）：
-/// 1. `VirtualDisplay` 二级子菜单宽度扩至 `288px`，容纳 `显示屏 1 (PHL 279P1)（3840 × 2160）` + `✓` 不截断；
-/// 2. 二/三级面板最大高度收敛在 36px 顶栏下方安全区，`OtherResolutions` 封顶 `440px` 且对齐 `sub_top`，
-///    经 `snap_to_window_with_margin(8.0)` 贴边修正后顶部 `y` 仍恒 `>= top_offset_px > 36.0`，绝不遮挡顶栏页签。
+/// 回归测试：现代分段控制中心面板宽度与高度随视口严格钳制（364px 标准宽、小窗自适应、矮视口不顶入 36px 顶栏），
+/// 并验证 5 项分段标签页循环切换与静音滑块自动解静音策略。
 #[test]
-fn control_center_cascade_geometry_keeps_flyout_below_topbar_and_widens_display_submenu() {
-    use nndesk_ui::{
-        ThemeTokens,
-        gpui_kit::px,
-        session::{
-            OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX, compute_control_center_cascade_geometry,
-            control_center::{ControlCenterEntry, ControlCenterFlyout, submenu_top_offset},
-            control_center_submenus::submenu_width_for,
-        },
+fn control_center_panel_geometry_tab_state_and_volume_auto_unmute_work() {
+    use nndesk_ui::session::{
+        CONTROL_CENTER_PANEL_MIN_WIDTH_PX, CONTROL_CENTER_PANEL_WIDTH_PX, ControlCenterTab,
+        capture_policy::should_auto_unmute_on_volume_change, compute_control_center_panel_geometry,
+        control_center::ControlCenterState,
     };
 
-    let theme = ThemeTokens::from_dark(true, px(16.0));
-    assert_eq!(
-        submenu_width_for(ControlCenterEntry::VirtualDisplay, theme),
-        px(288.0)
+    // 1. 标准大窗与紧凑小窗宽度/高度几何验证
+    let regular = compute_control_center_panel_geometry(1280.0, 800.0, 36.0, false);
+    assert_eq!(regular.width_px, CONTROL_CENTER_PANEL_WIDTH_PX);
+    assert_eq!(regular.top_offset_px, 40.0);
+    assert_eq!(regular.max_height_px, 740.0);
+
+    let mini = compute_control_center_panel_geometry(520.0, 340.0, 36.0, false);
+    assert_eq!(mini.width_px, CONTROL_CENTER_PANEL_WIDTH_PX);
+    assert_eq!(mini.max_height_px, 280.0);
+
+    let ultra_narrow = compute_control_center_panel_geometry(320.0, 160.0, 36.0, false);
+    assert!(
+        ultra_narrow.width_px >= CONTROL_CENTER_PANEL_MIN_WIDTH_PX
+            && ultra_narrow.width_px <= 304.0
     );
-    assert_eq!(
-        submenu_width_for(ControlCenterEntry::Peripherals, theme),
-        px(264.0)
+    let snapped_top = ultra_narrow
+        .top_offset_px
+        .min(160.0 - 8.0 - ultra_narrow.max_height_px);
+    assert!(
+        snapped_top >= 40.0,
+        "矮视口控制中心绝不能顶入 36px 顶栏：y={snapped_top}"
     );
 
-    let vdisp_offset = f32::from(submenu_top_offset(
-        ControlCenterEntry::VirtualDisplay,
-        theme,
-    ));
-    for (vh, top_offset_px) in [
-        (340.0_f32, 40.0_f32),
-        (720.0, 40.0),
-        (800.0, 40.0),
-        (1080.0, 40.0),
-        (1080.0, 44.0),
-        (2160.0, 44.0),
-    ] {
-        let geom = compute_control_center_cascade_geometry(
-            vh,
-            top_offset_px,
-            vdisp_offset,
-            Some(ControlCenterFlyout::OtherResolutions),
-        );
-        assert!(geom.flyout_max_height_px <= OTHER_RESOLUTIONS_FLYOUT_MAX_HEIGHT_PX);
-        assert_eq!(geom.flyout_top_px, geom.submenu_top_px);
-        assert!(geom.flyout_top_px >= top_offset_px);
+    // 2. 5 项分段标签页循环切换并自动收起内联展开区
+    let mut cc = ControlCenterState::default();
+    cc.open_menu();
+    assert!(cc.open);
+    assert_eq!(cc.active_tab, ControlCenterTab::Quality);
+    assert!(cc.select_tab(ControlCenterTab::Display));
+    cc.show_more_resolutions = true;
+    cc.show_more_scales = true;
+    assert!(cc.step_tab(1));
+    assert_eq!(cc.active_tab, ControlCenterTab::Audio);
+    assert!(!cc.show_more_resolutions && !cc.show_more_scales);
+    assert!(cc.step_tab(-1));
+    assert_eq!(cc.active_tab, ControlCenterTab::Display);
+    assert!(cc.step_tab(-2));
+    assert_eq!(cc.active_tab, ControlCenterTab::Tools);
 
-        let snapped_sub_top = geom
-            .submenu_top_px
-            .min(vh - 8.0 - geom.submenu_max_height_px);
-        let snapped_flyout_top = geom.flyout_top_px.min(vh - 8.0 - geom.flyout_max_height_px);
-        assert!(
-            snapped_sub_top >= top_offset_px && snapped_sub_top > 36.0,
-            "submenu overlapped 36px topbar at vh={vh}: y={snapped_sub_top}"
-        );
-        assert!(
-            snapped_flyout_top >= top_offset_px && snapped_flyout_top > 36.0,
-            "OtherResolutions overlapped 36px topbar at vh={vh}: y={snapped_flyout_top}"
-        );
-    }
+    // 3. 本地静音态下拖动音量滑块 > 0 自动解除静音；0 音量或远端不支持音频时不误开
+    assert!(should_auto_unmute_on_volume_change(false, 0.35, true));
+    assert!(!should_auto_unmute_on_volume_change(false, 0.0, true));
+    assert!(!should_auto_unmute_on_volume_change(true, 0.5, true));
+    assert!(!should_auto_unmute_on_volume_change(false, 0.5, false));
 }
 
 /// 回归测试（B3）：

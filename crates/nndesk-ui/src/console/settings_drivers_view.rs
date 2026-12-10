@@ -144,7 +144,8 @@ fn render_display_driver_card(
     };
 
     let select_control = div()
-        .w(px(300.0))
+        .w(px(240.0))
+        .max_w_full()
         .child(
             Select::new(&view.display_driver_select)
                 .id("settings-driver-display-select")
@@ -172,9 +173,9 @@ fn render_display_driver_card(
 
     if !is_unsupported {
         let install_hint = if display.managed_vdd_installed {
-            "内置 MttVDD 已托管 · 兼容 Parsec / SudoVDA / UU / ToDesk 等虚拟屏驱动"
+            "内置 MttVDD 已托管 · 兼容标准 Windows IddCx 虚拟显示器驱动"
         } else {
-            "支持内置 MttVDD 及 Parsec / SudoVDA / UU / ToDesk 等驱动，用于超级屏与无头远控"
+            "支持内置 MttVDD 及标准 Windows IddCx 虚拟显示器驱动，用于独占虚拟屏与无头远控"
         };
         card = card.child(render_install_action_row(
             "安装与获取",
@@ -227,7 +228,8 @@ fn render_audio_driver_card(
     };
 
     let select_control = div()
-        .w(px(300.0))
+        .w(px(240.0))
+        .max_w_full()
         .child(
             Select::new(&view.audio_driver_select)
                 .id("settings-driver-audio-select")
@@ -256,7 +258,7 @@ fn render_audio_driver_card(
     if !is_unsupported {
         card = card.child(render_install_action_row(
             "安装与获取",
-            "自动配对 Steam / VB-Cable / VoiceMeeter / UU / ToDesk 同族声卡，未配置时仍可扬声器对讲",
+            "自动配对本机虚拟声卡驱动，未配置时仍可扬声器对讲",
             render_audio_install_actions(audio, audio_action, cx),
             theme,
         ));

@@ -1,15 +1,17 @@
 //! 设置视图主框架：顶部紧凑 6 分页下划线 Tab（`常规` | `安全` | `键盘` | `网络` | `驱动` | `关于`），
-//! 本文件负责分页导航、自动保存状态条与`常规`/`安全`两个分页，`键盘`/`网络`拆离至 `settings_tabs.rs`，
-//! `驱动`拆离至 `settings_drivers.rs`，`关于`拆离至 `settings_about.rs`。
+//! 本文件负责分页导航、自动保存状态条与`常规`分页，`安全`拆离至 `settings_security_tab.rs`，
+//! `键盘`/`网络`拆离至 `settings_tabs.rs`，`驱动`拆离至 `settings_drivers.rs`，`关于`拆离至 `settings_about.rs`。
 //!
 //! @author kongweiguang
 
+#[path = "settings_security_tab.rs"]
+mod security_tab;
+
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString,
+    AnyElement, Context, FontWeight,
     component::{
         Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::Input,
         switch::Switch,
     },
     div,
@@ -19,9 +21,8 @@ use gpui_kit::{
 use nndesk_application::ports::storage::ThemePreference;
 
 use crate::{
-    bridge::AssistAuthMode,
     console::{
-        MainConsoleView, NoticeKind, settings_about, settings_drivers, settings_drivers_actions,
+        MainConsoleView, settings_about, settings_drivers, settings_drivers_actions,
         settings_tabs::{choice_button, render_keyboard_tab, render_network_tab, setting_row},
     },
     theme::{
@@ -94,7 +95,7 @@ pub fn render(
     };
     let tab_body = match effective_tab {
         SettingsTab::General => render_general_tab(view, theme, cx),
-        SettingsTab::Security => render_security_tab(view, theme, cx),
+        SettingsTab::Security => security_tab::render_security_tab(view, theme, cx),
         SettingsTab::Keyboard => render_keyboard_tab(view, theme, cx),
         SettingsTab::Network => render_network_tab(view, theme, cx),
         SettingsTab::Drivers => settings_drivers::render_drivers_tab(view, theme, cx),
@@ -442,179 +443,4 @@ fn render_general_tab(
     }
 
     card.into_any_element()
-}
-
-/// 渲染「安全」分页：同账号控制权限、允许远程协助、验证方式与无人值守密码、协助文件互传权限。
-fn render_security_tab(
-    view: &MainConsoleView,
-    theme: ThemeTokens,
-    cx: &mut Context<MainConsoleView>,
-) -> AnyElement {
-    let settings = &view.settings_draft;
-    let prefs = &view.ui_prefs;
-    let auth_mode = prefs.assist_auth_mode;
-    let show_unattended_input = matches!(
-        auth_mode,
-        AssistAuthMode::UnattendedOnly | AssistAuthMode::Both
-    );
-
-    panel_card(theme)
-        .child(section_header(
-            theme,
-            "访问权限与安全校验",
-            Some(SharedString::from("敏感密码仅通过系统加密 Vault 保存")),
-        ))
-        .child(setting_row(
-            "允许同账号控制本设备",
-            "同一自建账号下的已信任设备可直接连接本机而无需每次输入临时验证码",
-            true,
-            theme,
-            Switch::new("settings-allow-same-account")
-                .checked(prefs.allow_same_account_control)
-                .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                    let enabled = *checked;
-                    view.commit_ui_prefs_change(|p| p.allow_same_account_control = enabled, cx);
-                }))
-                .into_any_element(),
-        ))
-        .child(setting_row(
-            "允许他人远程协助",
-            "关闭后将拒绝来自外部临时票据与验证码的所有入站协助请求",
-            true,
-            theme,
-            Switch::new("settings-allow-incoming-assist")
-                .checked(settings.access_policy.allow_incoming)
-                .on_click(cx.listener(|view, checked: &bool, window, cx| {
-                    let enabled = *checked;
-                    view.commit_settings_change(
-                        |draft| draft.access_policy.allow_incoming = enabled,
-                        window,
-                        cx,
-                    );
-                    if view.settings_save_error.is_none() {
-                        view.allow_remote_assist = enabled;
-                    } else {
-                        let persisted = view.bridge.settings().access_policy.allow_incoming;
-                        view.allow_remote_assist = persisted;
-                        view.settings_draft.access_policy.allow_incoming = persisted;
-                    }
-                }))
-                .into_any_element(),
-        ))
-        .child(setting_row(
-            "远程协助验证方式",
-            "选择仅临时验证码、固定无人值守密码或两者均可验证接入",
-            true,
-            theme,
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(choice_button(
-                    "settings-auth-pin",
-                    "仅临时验证码",
-                    auth_mode == AssistAuthMode::PinOnly,
-                    theme,
-                    cx.listener(|view, _, window, cx| {
-                        view.commit_ui_prefs_change(
-                            |p| p.assist_auth_mode = AssistAuthMode::PinOnly,
-                            cx,
-                        );
-                        view.commit_settings_change(
-                            |draft| draft.access_policy.allow_unattended = false,
-                            window,
-                            cx,
-                        );
-                    }),
-                ))
-                .child(choice_button(
-                    "settings-auth-unattended",
-                    "固定无人值守密码",
-                    auth_mode == AssistAuthMode::UnattendedOnly,
-                    theme,
-                    cx.listener(|view, _, window, cx| {
-                        view.commit_ui_prefs_change(
-                            |p| p.assist_auth_mode = AssistAuthMode::UnattendedOnly,
-                            cx,
-                        );
-                        view.commit_settings_change(
-                            |draft| draft.access_policy.allow_unattended = true,
-                            window,
-                            cx,
-                        );
-                    }),
-                ))
-                .child(choice_button(
-                    "settings-auth-both",
-                    "两者均可",
-                    auth_mode == AssistAuthMode::Both,
-                    theme,
-                    cx.listener(|view, _, window, cx| {
-                        view.commit_ui_prefs_change(
-                            |p| p.assist_auth_mode = AssistAuthMode::Both,
-                            cx,
-                        );
-                        view.commit_settings_change(
-                            |draft| draft.access_policy.allow_unattended = true,
-                            window,
-                            cx,
-                        );
-                    }),
-                ))
-                .into_any_element(),
-        ))
-        .when(show_unattended_input, |card| {
-            card.child(
-                div()
-                    .pb(px(12.0))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&view.unattended_password_input)),
-                    )
-                    .child(
-                        Button::new("settings-save-unattended-pwd")
-                            .primary()
-                            .small()
-                            .label("设置无人值守密码")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                let pwd =
-                                    view.unattended_password_input.read(cx).value().to_string();
-                                match view.bridge.set_unattended_password(&pwd) {
-                                    Ok(()) => {
-                                        view.unattended_password_input.update(cx, |s, cx| {
-                                            s.set_value(String::new(), window, cx);
-                                        });
-                                        view.show_notice(
-                                            NoticeKind::Success,
-                                            "无人值守密码已加密写入系统 Vault",
-                                            cx,
-                                        );
-                                    }
-                                    Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                                }
-                            })),
-                    ),
-            )
-        })
-        .child(setting_row(
-            "被远程协助时允许文件互传",
-            "开启后远控协助方可通过低优先级安全通道与本机互传文件",
-            false,
-            theme,
-            Switch::new("settings-allow-assist-files")
-                .checked(prefs.allow_assist_file_transfer)
-                .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                    let enabled = *checked;
-                    view.commit_ui_prefs_change(|p| p.allow_assist_file_transfer = enabled, cx);
-                }))
-                .into_any_element(),
-        ))
-        .into_any_element()
 }

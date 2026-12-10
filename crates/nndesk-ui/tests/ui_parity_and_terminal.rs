@@ -24,12 +24,11 @@ use nndesk_ui::{
     file_transfer::state::format_transfer_eta,
     gpui_kit::{Keystroke, Modifiers, px},
     session::{
-        BitrateChoice, DEFERRED_PRIORITY_CC_FLYOUT, DEFERRED_PRIORITY_CC_MAIN,
+        BitrateChoice, ControlCenterTab, DEFERRED_PRIORITY_CC_FLYOUT, DEFERRED_PRIORITY_CC_MAIN,
         DEFERRED_PRIORITY_CC_SUBMENU, DEFERRED_PRIORITY_MODAL, DEFERRED_PRIORITY_TOAST,
-        DEFERRED_PRIORITY_TOPBAR_POPOVER,
+        DEFERRED_PRIORITY_TOPBAR_POPOVER, MINI_OPACITY_STEPS,
         capabilities::{CustomCursorGateInput, evaluate_custom_cursor_render},
-        control_center::{ControlCenterEntry, ControlCenterFlyout, ControlCenterState},
-        control_center_submenus::MINI_OPACITY_STEPS,
+        control_center::ControlCenterState,
         evaluate_bitrate_slider_event, resolve_chroma_hdr_transition,
         telemetry_hud::{
             FrameDelaySeverity, classify_frame_delay_severity, compute_frame_delay_ms,
@@ -68,10 +67,10 @@ fn make_two_device_bridge() -> (
 }
 
 #[test]
-fn hero_five_cell_bar_and_port_forward_templates_conflict_advice_work() {
+fn hero_tool_grid_and_port_forward_templates_conflict_advice_work() {
     assert_eq!(
         HERO_ACTION_LABELS,
-        ["文件传输", "观看模式", "终端", "端口映射", "⊞"]
+        ["文件传输", "远程终端", "端口映射", "电源与运维"]
     );
     let tpl_labels: Vec<&str> = PORT_FORWARD_TEMPLATES.iter().map(|t| t.label).collect();
     assert_eq!(
@@ -182,7 +181,7 @@ fn display_tabs_format_edid_model_super_screen_and_virtual_ordinals() {
         ..DisplayDescriptor::default()
     };
     assert_eq!(format_display_tab_title(&ext_vd, 1, 1, false), "虚拟屏 1");
-    assert_eq!(format_display_tab_title(&ext_vd, 0, 1, true), "超级屏");
+    assert_eq!(format_display_tab_title(&ext_vd, 0, 1, true), "独占虚拟屏");
 }
 
 #[test]
@@ -217,38 +216,29 @@ fn slider_release_only_commit_chroma_hdr_exclusivity_and_flyout_state_invariants
     assert_eq!(after_hdr.color_depth, ColorDepth::Bit10);
     assert_eq!(after_hdr.chroma, ChromaSubsampling::Yuv420);
     assert_eq!(after_hdr.preferred_codec, VideoCodecKind::Hevc);
-    assert!(note_hdr.contains("互斥") && note_hdr.contains("常规色彩"));
+    assert!(note_hdr.contains("互斥") && note_hdr.contains("常规 4:2:0"));
     hdr_profile = after_hdr;
     assert!(hdr_profile.validate().is_ok());
 
-    // 3. 控制中心二/三级级联状态机：级联行先 hover 再 click 必须幂等保持展开；切换二级菜单或关闭主菜单自动收起
+    // 3. 现代分段面板式控制中心状态机：5 个分段标签页切换幂等，切页或关闭时自动重置内联展开态
     let mut cc = ControlCenterState::default();
     cc.open_menu();
-    cc.set_open_submenu(Some(ControlCenterEntry::Quality));
-    for flyout in [
-        ControlCenterFlyout::CustomBitrate,
-        ControlCenterFlyout::OtherResolutions,
-        ControlCenterFlyout::OtherScales,
-        ControlCenterFlyout::MiniOpacity,
-        ControlCenterFlyout::PrivacyMode,
-        ControlCenterFlyout::MouseMode,
+    assert_eq!(cc.active_tab, ControlCenterTab::Quality);
+    assert!(!cc.select_tab(ControlCenterTab::Quality));
+    assert!(cc.select_tab(ControlCenterTab::Display));
+    cc.show_more_resolutions = true;
+    cc.show_more_scales = true;
+    for tab in [
+        ControlCenterTab::Audio,
+        ControlCenterTab::Security,
+        ControlCenterTab::Tools,
     ] {
-        // 模拟 `.on_hover` 首次进入级联行打开三级面板
-        assert!(cc.set_open_flyout(Some(flyout)));
-        assert_eq!(cc.open_flyout, Some(flyout));
-        // 模拟紧接着用户左键点击同一级联行：幂等保持展开，绝不关闭回 None
-        assert!(!cc.set_open_flyout(Some(flyout)));
-        assert_eq!(cc.open_flyout, Some(flyout));
+        assert!(cc.select_tab(tab));
+        assert_eq!(cc.active_tab, tab);
+        assert!(!cc.show_more_resolutions && !cc.show_more_scales);
     }
-    cc.set_open_submenu(Some(ControlCenterEntry::Window));
-    assert_eq!(cc.open_flyout, None);
-    cc.toggle_flyout(ControlCenterFlyout::MiniOpacity);
-    assert_eq!(cc.open_flyout, Some(ControlCenterFlyout::MiniOpacity));
-    cc.toggle_flyout(ControlCenterFlyout::MiniOpacity);
-    assert_eq!(cc.open_flyout, None);
-    assert!(cc.set_open_flyout(Some(ControlCenterFlyout::MiniOpacity)));
     cc.close_menu();
-    assert!(!cc.open && cc.open_submenu.is_none() && cc.open_flyout.is_none());
+    assert!(!cc.open && !cc.show_more_resolutions && !cc.show_more_scales);
 
     // 4. 三态鼠标模式门控：Smart 与 DesktopLocal 允许 0ms 叠加，RemoteRendered 与 GameRelativeLocked 关闭叠加
     let base_gate = CustomCursorGateInput {
@@ -449,7 +439,7 @@ fn overlay_z_priority_opaque_popups_and_virtual_display_driver_badge_work() {
         let _ = submenu_option_row_disabled_with_badge(
             "test-vd-driver-badge",
             tokens,
-            "切换使用超级屏",
+            "切换至独占虚拟屏",
             "需虚拟屏驱动",
             "Windows 被控端尚未安装签名 IddCx 虚拟屏驱动",
             |_, _, _| {},

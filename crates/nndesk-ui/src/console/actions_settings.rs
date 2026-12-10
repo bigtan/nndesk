@@ -17,29 +17,32 @@ use crate::{
 };
 
 impl MainConsoleView {
-    /// 修改核心设置草稿后立即触发乐观 revision 自动保存；失败时保留草稿并在固定提示区告警。
+    /// 修改核心设置草稿后立即触发乐观 revision 自动保存；返回是否落盘成功。
+    ///
+    /// 设计约束：仅在持久化返回 `Ok(saved)` 后才调用 `apply_theme_preference` 更新全局主题，
+    /// 彻底杜绝保存失败时界面外观已漂移却伴随错误告警的视觉/状态分裂。
     pub(crate) fn commit_settings_change(
         &mut self,
         mutator: impl FnOnce(&mut AppSettings),
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let mut next = self.settings_draft.clone();
         mutator(&mut next);
         self.settings_draft = next.clone();
-        apply_theme_preference(
-            self.settings_draft.theme,
-            self.settings_draft.reduce_motion,
-            window.appearance(),
-            cx,
-        );
-        match self
+        let ok = match self
             .bridge
             .save_settings(next, self.settings_committed_revision)
         {
             Ok(saved) => {
                 self.settings_committed_revision = saved.revision;
                 self.settings_draft = saved;
+                apply_theme_preference(
+                    self.settings_draft.theme,
+                    self.settings_draft.reduce_motion,
+                    window.appearance(),
+                    cx,
+                );
                 self.node_status = self.bridge.local_node_status();
                 self.share_ticket = self.bridge.local_share_ticket();
                 self.settings_save_error = None;
@@ -47,37 +50,72 @@ impl MainConsoleView {
                     "已自动保存（修订号 #{}）",
                     self.settings_committed_revision
                 ));
+                true
             }
             Err(err) => {
                 self.settings_save_error = Some(err);
                 self.settings_status_note = None;
+                false
             }
-        }
+        };
         cx.notify();
+        ok
     }
 
-    /// 修改扩展界面偏好后立即保存至桥接，失败时回滚至持久化快照并反馈真实原因。
+    /// 修改扩展界面偏好后立即保存至桥接；返回是否落盘成功，失败时回滚至持久化快照并反馈真实原因。
     pub(crate) fn commit_ui_prefs_change(
         &mut self,
         mutator: impl FnOnce(&mut UiExtraPreferences),
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let previous = self.ui_prefs.clone();
         let mut next = previous.clone();
         mutator(&mut next);
-        match self.bridge.save_ui_preferences(next.clone()) {
+        let ok = match self.bridge.save_ui_preferences(next.clone()) {
             Ok(()) => {
                 self.ui_prefs = next;
                 self.settings_save_error = None;
                 self.settings_status_note = Some("已自动保存偏好设置".to_owned());
+                true
             }
             Err(err) => {
                 self.ui_prefs = previous;
                 self.settings_save_error = Some(err);
                 self.settings_status_note = None;
+                false
+            }
+        };
+        cx.notify();
+        ok
+    }
+
+    /// 将外部配置修订同步至窗口外观主题与自定义中继输入框（由 `render` 消费 `settings_ui_sync_dirty` 触发）。
+    pub(crate) fn sync_settings_ui_with_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        apply_theme_preference(
+            self.settings_draft.theme,
+            self.settings_draft.reduce_motion,
+            window.appearance(),
+            cx,
+        );
+        match &self.settings_draft.relay_policy {
+            RelayPolicy::Custom(urls) => {
+                self.editing_custom_relay = true;
+                let joined = urls.join(", ");
+                self.custom_relay_input.update(cx, |state, cx| {
+                    state.set_value(joined, window, cx);
+                });
+            }
+            _ => {
+                self.editing_custom_relay = false;
+                self.custom_relay_input.update(cx, |state, cx| {
+                    state.set_value(String::new(), window, cx);
+                });
             }
         }
-        cx.notify();
     }
 
     /// 将持久化后的 `AppSettings` 同步回草稿、修订号与自定义中继输入框。
@@ -261,7 +299,6 @@ impl MainConsoleView {
         self.device_menu_open = false;
         self.more_actions_open = false;
         self.port_forward_drawer_device_id = resolved;
-        self.port_forward_drawer_open = false;
         self.active_modal = Some(ConsoleModal::PortForward {
             device_id: resolved,
         });

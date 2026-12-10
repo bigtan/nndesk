@@ -181,7 +181,7 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
         virtual_display: VirtualDisplayDriverSummary {
             readiness: DriverReadiness::NeedsInstall,
             driver_label: String::new(),
-            detail: "启用后可使用超级屏与无头远控".to_owned(),
+            detail: "启用后可使用独占虚拟屏与无头远控".to_owned(),
             can_install_bundled: true,
             download_url: Some(
                 "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest"
@@ -205,7 +205,17 @@ fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
 
     assert_eq!(
         format_virtual_display_status(&initial.virtual_display),
-        "未安装 · 启用后可使用超级屏与无头远控"
+        "未安装 · 启用后可使用独占虚拟屏与无头远控"
+    );
+    assert!(
+        VirtualDisplayDriverSummary::default()
+            .detail
+            .contains("独占虚拟屏")
+    );
+    assert!(
+        !VirtualDisplayDriverSummary::default()
+            .detail
+            .contains("超级屏")
     );
     assert_eq!(
         resolve_display_driver_action(&initial, None),
@@ -336,7 +346,7 @@ fn settings_drivers_no_bundled_vdd_offers_download_page_and_ready_audio_keeps_de
         virtual_display: VirtualDisplayDriverSummary {
             readiness: DriverReadiness::NeedsInstall,
             driver_label: String::new(),
-            detail: "启用后可使用超级屏与无头远控".to_owned(),
+            detail: "启用后可使用独占虚拟屏与无头远控".to_owned(),
             can_install_bundled: false,
             download_url: Some(vdd_url.clone()),
             available_drivers: Vec::new(),
@@ -597,34 +607,46 @@ fn drivers_tab_select_items_handle_auto_multi_restricted_and_stale_prefs() {
     assert!(stale_items[3].disabled);
     assert!(stale_items[3].label.contains("已离线 · 已回退"));
 
-    // 2. 虚拟麦克风：UU + ToDesk 双成对声卡 -> 首项自动选择，支持剥离 wasapi: 前缀匹配，
+    // 第三方虚拟屏驱动离线回退展示中性技术名称，绝不暴露竞品产品名
+    let (third_party_items, _) =
+        build_display_driver_select_items(&display_summary, Some("gameviewer_vdd"));
+    let fallback_label = third_party_items[3].label.as_ref();
+    assert!(fallback_label.contains("第三方 IddCx 虚拟显示器驱动"));
+    assert!(!fallback_label.contains("UU") && !fallback_label.contains("GameViewer"));
+
+    let (oray_items, _) = build_display_driver_select_items(&display_summary, Some("oray_vdd"));
+    let oray_label = oray_items[3].label.as_ref();
+    assert!(oray_label.contains("第三方虚拟显示器驱动"));
+    assert!(!oray_label.contains("ToDesk") && !oray_label.contains("Oray"));
+
+    // 2. 虚拟麦克风：双成对声卡 -> 首项自动选择，支持剥离 wasapi: 前缀匹配，
     //    离线 COM GUID 回显友好中文占位（绝不暴露裸 GUID）
     let audio_summary = VirtualAudioDriverSummary {
         readiness: DriverReadiness::Ready,
-        driver_label: "UU 远程虚拟音频".to_owned(),
-        detail: "当前生效 · UU 远程虚拟音频（麦克风阵列 (UU远程虚拟音频设备)）".to_owned(),
+        driver_label: "Steam 虚拟声卡".to_owned(),
+        detail: "当前生效 · Steam 虚拟声卡（Steam Streaming Microphone）".to_owned(),
         can_enable_steam_audio: true,
         vb_cable_url: Some("https://vb-audio.com/Cable/".to_owned()),
         available_drivers: vec![
             DriverChoiceOption {
-                id: "{0.0.1.00000000}.{uu-c}".to_owned(),
-                label: "UU 远程 · 麦克风阵列 (UU远程虚拟音频设备)".to_owned(),
-                detail: "注入 扬声器 → 录音 麦克风阵列".to_owned(),
+                id: "{0.0.1.00000000}.{steam-c}".to_owned(),
+                label: "Steam 虚拟声卡 · Steam Streaming Microphone".to_owned(),
+                detail: "注入 扬声器 → 录音 麦克风".to_owned(),
                 ready: true,
             },
             DriverChoiceOption {
-                id: "{0.0.1.00000000}.{td-c}".to_owned(),
-                label: "ToDesk · 麦克风 (ToDesk Virtual Audio)".to_owned(),
+                id: "{0.0.1.00000000}.{vb-c}".to_owned(),
+                label: "VB-Cable · CABLE Output (VB-Audio Virtual Cable)".to_owned(),
                 detail: "注入 扬声器 → 录音 麦克风".to_owned(),
                 ready: true,
             },
         ],
     };
-    let (audio_items, sel_td) =
-        build_audio_driver_select_items(&audio_summary, Some("wasapi:{0.0.1.00000000}.{td-c}"));
+    let (audio_items, sel_vb) =
+        build_audio_driver_select_items(&audio_summary, Some("wasapi:{0.0.1.00000000}.{vb-c}"));
     assert_eq!(audio_items.len(), 3);
     assert_eq!(audio_items[0].value, DRIVER_AUTO_VALUE);
-    assert_eq!(sel_td, "{0.0.1.00000000}.{td-c}");
+    assert_eq!(sel_vb, "{0.0.1.00000000}.{vb-c}");
     let (missing_items, sel_missing) =
         build_audio_driver_select_items(&audio_summary, Some("{0.0.1.00000000}.{dead-beef-0000}"));
     assert_eq!(sel_missing, "{0.0.1.00000000}.{dead-beef-0000}");

@@ -12,7 +12,8 @@ use nndesk_domain::AccessMode;
 use crate::session::{
     RemoteSessionView, TopbarPopover,
     capabilities::{BannerTone, SessionFeature},
-    control_center::ControlCenterEntry,
+    capture_policy::can_open_session_topbar_popovers,
+    control_center::ControlCenterTab,
     input_bridge::LocalShortcutAction,
     video_canvas::ScaleMode,
 };
@@ -31,6 +32,9 @@ impl RemoteSessionView {
                 self.close_control_center(cx);
             }
         } else {
+            if !can_open_session_topbar_popovers(self.snapshot.phase) {
+                return;
+            }
             self.close_topbar_popovers();
             self.release_input_guard(cx);
             self.refresh_cached_audio_devices();
@@ -50,15 +54,23 @@ impl RemoteSessionView {
         self.cached_audio_input_devices = self.bridge.audio_input_devices();
     }
 
-    /// 按目标二级子菜单按需刷新对应方向的本地音频设备列表缓存。
-    pub(crate) fn refresh_cached_audio_devices_for(&mut self, entry: ControlCenterEntry) {
-        match entry {
-            ControlCenterEntry::Audio => {
-                self.cached_audio_output_devices = self.bridge.audio_output_devices();
-            }
-            ControlCenterEntry::Peripherals => {
-                self.cached_audio_input_devices = self.bridge.audio_input_devices();
-            }
+    /// 切换控制中心分段标签页，按需刷新目标分页依赖的显示模式或本地音频设备列表缓存。
+    pub(crate) fn select_control_center_tab(
+        &mut self,
+        tab: ControlCenterTab,
+        cx: &mut Context<Self>,
+    ) {
+        if self.control_center.select_tab(tab) {
+            self.on_control_center_tab_changed(tab);
+            cx.notify();
+        }
+    }
+
+    /// 切换至目标分页时按需触发一次远端显示模式或本地音频设备列表刷新。
+    pub(crate) fn on_control_center_tab_changed(&mut self, tab: ControlCenterTab) {
+        match tab {
+            ControlCenterTab::Display => self.request_display_modes_if_needed(),
+            ControlCenterTab::Audio => self.refresh_cached_audio_devices(),
             _ => {}
         }
     }
@@ -94,6 +106,9 @@ impl RemoteSessionView {
             self.active_topbar_popover = None;
             self.restore_canvas_capture_state(window, cx);
         } else {
+            if !can_open_session_topbar_popovers(self.snapshot.phase) {
+                return;
+            }
             self.active_topbar_popover = Some(target);
             self.close_control_center(cx);
             self.release_input_guard(cx);
@@ -145,45 +160,46 @@ impl RemoteSessionView {
     }
 
     /// 切换独占全屏模式并启动 `2500ms` 顶部悬浮栏自动淡出计时器；
-    /// 进入全屏前统一收起顶栏弹出层，防止顶栏卸载后残留的 `active_topbar_popover` 永久锁死画布键鼠捕获。
+    /// 进入与退出全屏均统一收起顶栏弹层与控制中心，登记异步防抖意图守卫消除 OS 过渡期闪烁，并恢复画布捕获态。
     pub(crate) fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next_active = !window.is_fullscreen();
-        if next_active {
-            self.close_topbar_popovers();
-            self.close_control_center(cx);
-        }
+        self.close_topbar_popovers();
+        self.close_control_center(cx);
         window.toggle_fullscreen();
-        let generation = self.fullscreen_hud.set_active(next_active);
+        let generation = self.fullscreen_hud.begin_toggle(next_active);
         if next_active {
             self.schedule_fullscreen_auto_hide(generation, cx);
-            self.restore_canvas_capture_state(window, cx);
         }
-        cx.notify();
+        self.restore_canvas_capture_state(window, cx);
     }
 
-    /// 切换全屏状态隐藏顶部悬浮球开关（对应 `Ctrl+Alt+G` 与更多菜单）。
+    /// 切换「隐藏全屏顶部提示条」开关（对应 `Ctrl+Alt+G` 与工具页）。
     pub(crate) fn toggle_hide_fullscreen_strip(&mut self, cx: &mut Context<Self>) {
         let hidden = self.fullscreen_hud.toggle_hide_trigger_strip();
         self.show_banner_note(
             if hidden {
-                "全屏收起时已隐藏顶部悬浮球（移至顶边或按快捷键仍可唤出）"
+                "已隐藏全屏顶部提示条（移至顶边或按快捷键仍可唤出）"
             } else {
-                "已恢复显示全屏顶部悬浮球"
+                "已恢复显示全屏顶部提示条"
             },
             cx,
         );
     }
 
-    /// 打开绑定当前会话的独立原生 GPUI 远程终端窗口（对应 `Ctrl+Alt+T` 与工具菜单）。
+    /// 打开绑定当前会话的独立原生 GPUI 远程终端窗口（对应 `Ctrl+Alt+T` 与工具菜单）；
+    /// 成功打开新窗时释放钩子避免跨窗抢夺光标，能力不足或桥接失败时完整归还画布焦点与键鼠捕获态。
     pub(crate) fn open_remote_terminal_window(
         &mut self,
-        _window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.close_control_center(cx);
-        self.reset_os_input_hooks();
         let decision = self.feature_capability(SessionFeature::RemoteTerminal);
         if !decision.enabled {
+            if let Some(window) = window {
+                self.close_control_center_with_focus(window, cx);
+            } else {
+                self.close_control_center(cx);
+            }
             self.show_error_banner(
                 decision
                     .disabled_reason
@@ -193,22 +209,39 @@ impl RemoteSessionView {
             return;
         }
         match self.bridge.open_remote_terminal() {
-            Ok(()) => self.show_banner_note("已打开远程持久化终端窗口", cx),
-            Err(err) => self.show_error_banner(err, cx),
+            Ok(()) => {
+                self.close_control_center(cx);
+                self.reset_os_input_hooks();
+                self.show_banner_note("已打开远程持久化终端窗口", cx);
+            }
+            Err(err) => {
+                if let Some(window) = window {
+                    self.close_control_center_with_focus(window, cx);
+                } else {
+                    self.close_control_center(cx);
+                }
+                self.show_error_banner(err, cx);
+            }
         }
     }
 
-    /// 从控制中心外设菜单跳转打开主控台「设置 → 键盘」快捷键页，并主动释放钩子避免跨窗抢夺光标。
+    /// 从控制中心外设菜单跳转打开主控台「设置 → 键盘」快捷键页；
+    /// 成功跳转时释放钩子避免跨窗抢夺光标，桥接失败时恢复画布焦点与键鼠捕获态。
     pub(crate) fn open_shortcut_settings_from_menu(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_control_center(cx);
-        self.reset_os_input_hooks();
         match self.bridge.open_shortcut_settings() {
-            Ok(()) => self.show_banner_note("已打开主控台快捷键配置页", cx),
-            Err(err) => self.show_error_banner(err, cx),
+            Ok(()) => {
+                self.close_control_center(cx);
+                self.reset_os_input_hooks();
+                self.show_banner_note("已打开主控台快捷键配置页", cx);
+            }
+            Err(err) => {
+                self.close_control_center_with_focus(window, cx);
+                self.show_error_banner(err, cx);
+            }
         }
     }
 
@@ -339,7 +372,7 @@ impl RemoteSessionView {
         }
     }
 
-    /// 发送已经过二次确认的电源动作，归还画布焦点并等待被控端 `SystemControlAck` 反馈结果。
+    /// 发送已经过二次确认的电源动作，完整恢复画布焦点、键盘捕获与 OS 钩子并等待被控端 `SystemControlAck` 反馈。
     pub(crate) fn execute_confirmed_power_action(
         &mut self,
         action: RemotePowerAction,
@@ -348,9 +381,7 @@ impl RemoteSessionView {
         cx: &mut Context<Self>,
     ) {
         self.pending_power_confirm = None;
-        self.sync_local_cursor_visibility();
-        window.focus(&self.focus_handle, cx);
-        self.sync_os_input_hooks(window);
+        self.restore_canvas_capture_state(window, cx);
         match self.bridge.send_power_action(action) {
             Ok(()) => self.show_banner_with_tone(BannerTone::Info, pending_msg, cx),
             Err(err) => self.show_error_banner(err, cx),
@@ -387,85 +418,45 @@ impl RemoteSessionView {
         }
     }
 
-    /// 控制中心菜单展开时的方向键、回车与 Escape 导航处理。
+    /// 控制中心展开时的轻量键盘导航：支持 `←`/`→` 与数字键 `1`~`5` 切换 5 个分段标签页及 `Esc` 收起。
     pub(crate) fn handle_control_center_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let m = event.keystroke.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
         match event.keystroke.key.to_ascii_lowercase().as_str() {
             "escape" | "esc" => {
                 let _ = self.dismiss_top_overlay_on_escape(window, cx);
             }
-            "up" | "arrowup" => {
-                let prev = self.control_center.open_submenu;
-                self.control_center.move_selection(-1);
-                self.on_control_center_submenu_changed(prev);
-                cx.notify();
-            }
-            "down" | "arrowdown" => {
-                let prev = self.control_center.open_submenu;
-                self.control_center.move_selection(1);
-                self.on_control_center_submenu_changed(prev);
-                cx.notify();
-            }
             "left" | "arrowleft" => {
-                let entry = self.control_center.active_entry();
-                if entry.has_submenu() {
-                    let prev = self.control_center.open_submenu;
-                    self.control_center.set_open_submenu(Some(entry));
-                    self.on_control_center_submenu_changed(prev);
+                if self.control_center.step_tab(-1) {
+                    let tab = self.control_center.active_tab;
+                    self.on_control_center_tab_changed(tab);
                     cx.notify();
                 }
             }
             "right" | "arrowright" => {
-                if self.control_center.open_flyout.take().is_none() {
-                    self.control_center.set_open_submenu(None);
-                }
-                cx.notify();
-            }
-            "enter" | "return" => match self.control_center.active_entry() {
-                ControlCenterEntry::NextDisplay => {
-                    self.switch_next_display(cx);
-                    self.close_control_center_with_focus(window, cx);
-                }
-                ControlCenterEntry::Fullscreen => {
-                    self.close_control_center_with_focus(window, cx);
-                    self.toggle_fullscreen(window, cx);
-                }
-                ControlCenterEntry::Disconnect => {
-                    self.close_control_center(cx);
-                    self.disconnect_session("用户主动退出远控", cx);
-                }
-                other if other.has_submenu() => {
-                    let prev = self.control_center.open_submenu;
-                    self.control_center.set_open_submenu(Some(other));
-                    self.on_control_center_submenu_changed(prev);
+                if self.control_center.step_tab(1) {
+                    let tab = self.control_center.active_tab;
+                    self.on_control_center_tab_changed(tab);
                     cx.notify();
                 }
-                _ => {}
-            },
+            }
+            "1" => self.select_control_center_tab(ControlCenterTab::Quality, cx),
+            "2" => self.select_control_center_tab(ControlCenterTab::Display, cx),
+            "3" => self.select_control_center_tab(ControlCenterTab::Audio, cx),
+            "4" => self.select_control_center_tab(ControlCenterTab::Security, cx),
+            "5" => self.select_control_center_tab(ControlCenterTab::Tools, cx),
             _ => return false,
         }
         cx.stop_propagation();
         window.prevent_default();
         true
-    }
-
-    /// 控制中心二级子菜单发生切换时按需触发一次远端显示模式或本地音频设备列表刷新。
-    pub(crate) fn on_control_center_submenu_changed(
-        &mut self,
-        previous: Option<ControlCenterEntry>,
-    ) {
-        let Some(current) = self.control_center.open_submenu else {
-            return;
-        };
-        if current == ControlCenterEntry::VirtualDisplay {
-            self.request_display_modes_if_needed();
-        } else if previous != Some(current) {
-            self.refresh_cached_audio_devices_for(current);
-        }
     }
 
     /// 执行已拦截的最高优先级本地保留组合键动作。

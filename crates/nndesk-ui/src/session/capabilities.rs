@@ -12,6 +12,7 @@ use nndesk_domain::{AccessMode, CursorMode, DeviceOs, SessionPhase};
 use crate::{
     bridge::SessionCommandBridge,
     session::{
+        capture_policy::{CanvasCaptureInput, resolve_canvas_capture},
         input_bridge::InputBridge,
         video_canvas::{ScaleMode, ViewportGeometry},
     },
@@ -126,11 +127,11 @@ pub fn evaluate_feature_capability(
             if remote_os == Some(DeviceOs::Windows) {
                 ControlCapabilityDecision::disabled_with_badge(
                     "需虚拟屏驱动",
-                    "Windows 被控端尚未安装签名 IddCx 虚拟屏驱动，请在被控端「设置 → 驱动」一键安装后启用超级屏与扩展虚拟屏",
+                    "Windows 被控端尚未安装签名 IddCx 虚拟屏驱动，请在被控端「设置 → 驱动」一键安装后启用独占虚拟屏与扩展虚拟屏",
                 )
             } else {
                 ControlCapabilityDecision::disabled(format!(
-                    "{os_name} 被控端暂不支持虚拟显示器与超级屏{missing_hint}"
+                    "{os_name} 被控端暂不支持虚拟显示器与独占虚拟屏{missing_hint}"
                 ))
             }
         }
@@ -314,10 +315,9 @@ pub fn evaluate_custom_cursor_render(input: CustomCursorGateInput) -> bool {
     geometry.map_to_normalized(pointer.0, pointer.1).is_some()
 }
 
-/// 将最新会话快照与桥接当前的 `MacKeyMapping` 热同步至 `InputBridge`。
+/// 将最新会话快照与桥接当前的 `MacKeyMapping` 热同步至 `InputBridge`（无阻断浮层兼容入口）。
 ///
-/// 供 `RemoteSessionView::apply_snapshot()` 复用，确保用户在设置页切换跨平台按键映射后，
-/// 已打开的远控会话无需重连即可立即生效。
+/// 供既有外部测试兼容调用；会话运行期请统一调用 `sync_input_bridge_from_snapshot_with_overlay`。
 pub fn sync_input_bridge_from_snapshot(
     input_bridge: &mut InputBridge,
     bridge: &dyn SessionCommandBridge,
@@ -325,11 +325,35 @@ pub fn sync_input_bridge_from_snapshot(
     effective_access_mode: AccessMode,
     capture_system_combos: bool,
 ) {
+    sync_input_bridge_from_snapshot_with_overlay(
+        input_bridge,
+        bridge,
+        snapshot,
+        effective_access_mode,
+        capture_system_combos,
+        false,
+    );
+}
+
+/// 将最新会话快照与桥接当前的 `MacKeyMapping` 热同步至 `InputBridge`，
+/// 并复用 `capture_policy::resolve_canvas_capture` 唯一真值判定捕获态，
+/// 确保任何阻断浮层打开期间定时快照轮询绝不会将 `input_bridge.capturing` 静默翻回 `true`。
+pub fn sync_input_bridge_from_snapshot_with_overlay(
+    input_bridge: &mut InputBridge,
+    bridge: &dyn SessionCommandBridge,
+    snapshot: &ViewerSessionSnapshot,
+    effective_access_mode: AccessMode,
+    capture_system_combos: bool,
+    has_blocking_overlay: bool,
+) {
     input_bridge.set_remote_os(snapshot.remote_os);
     input_bridge.set_mac_key_mapping(bridge.mac_key_mapping());
-    let should_capture = snapshot.phase == SessionPhase::Streaming
-        && effective_access_mode == AccessMode::FullControl
-        && capture_system_combos;
+    let should_capture = resolve_canvas_capture(CanvasCaptureInput::new(
+        capture_system_combos,
+        snapshot.phase == SessionPhase::Streaming,
+        effective_access_mode == AccessMode::FullControl,
+        has_blocking_overlay,
+    ));
     input_bridge.set_capturing(should_capture);
 }
 

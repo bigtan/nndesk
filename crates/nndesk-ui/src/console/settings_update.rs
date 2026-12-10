@@ -1,9 +1,12 @@
 //! 设置页「关于」分页内的应用内签名自更新卡片：展示当前版本、Ed25519 验签与 SHA-256 校验状态、
-//! 下载进度条与全部交互动作（检查更新、下载、取消、重启安装、打开发布页）。
+//! 检查更新、发现新版本与统一命名的「前往发布页」入口；下载/安装/错误态拆离至 `settings_update_progress.rs`。
 //!
 //! 严禁引入 `tokio`、`std::fs`、`std::process` 或直接网络调用，所有更新动作均通过 `UiAppBridge` 委派。
 //!
 //! @author kongweiguang
+
+#[path = "settings_update_progress.rs"]
+mod progress;
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, SharedString,
@@ -17,6 +20,11 @@ use gpui_kit::{
     px,
 };
 
+pub(crate) use self::progress::{format_bytes, summarize_release_notes};
+use self::progress::{
+    render_downloading_body, render_error_body, render_installing_body,
+    render_ready_to_install_body,
+};
 use crate::{
     bridge::UpdatePhase,
     console::{MainConsoleView, NoticeKind},
@@ -25,6 +33,9 @@ use crate::{
         ui_surface::{mono_meta_badge, panel_card, section_header},
     },
 };
+
+/// 跳转官方 GitHub Releases 页面的全仓统一按钮文案，消除各状态碎片化命名。
+pub(crate) const RELEASE_PAGE_BUTTON_LABEL: &str = "前往发布页";
 
 /// 渲染「关于」分页内的应用内签名自更新卡片，依据 `UpdateStatusSnapshot` 状态机展示对应信息与操作。
 pub(crate) fn render_update_card(
@@ -144,7 +155,7 @@ fn render_unconfigured_body(
                 Button::new("settings-update-open-releases-unconfigured")
                     .small()
                     .icon(IconName::ArrowRight)
-                    .label("打开 Release 页面")
+                    .label(RELEASE_PAGE_BUTTON_LABEL)
                     .on_click(cx.listener(|view, _, _, cx| {
                         let res = view.bridge.open_releases_page();
                         run_update_action(view, res, cx);
@@ -154,7 +165,7 @@ fn render_unconfigured_body(
         .into_any_element()
 }
 
-/// 渲染空闲或已是最新版本态：展示最新确认文案（含上次检查时间）、`检查更新` 与 `打开发布页`。
+/// 渲染空闲或已是最新版本态：展示最新确认文案（含上次检查时间）、`检查更新` 与 `前往发布页`。
 fn render_idle_or_up_to_date_body(
     checked_at: Option<&str>,
     theme: ThemeTokens,
@@ -223,7 +234,7 @@ fn render_idle_or_up_to_date_body(
                     Button::new("settings-update-open-releases")
                         .ghost()
                         .small()
-                        .label("打开发布页")
+                        .label(RELEASE_PAGE_BUTTON_LABEL)
                         .on_click(cx.listener(|view, _, _, cx| {
                             let res = view.bridge.open_releases_page();
                             run_update_action(view, res, cx);
@@ -233,7 +244,7 @@ fn render_idle_or_up_to_date_body(
         .into_any_element()
 }
 
-/// 渲染检查更新进行中状态：显示禁用态 `正在检查...` 按钮防止重复发起请求。
+/// 渲染检查更新进行中状态：显示禁用态 `正在检查…` 按钮防止重复发起请求。
 fn render_checking_body(theme: ThemeTokens) -> AnyElement {
     div()
         .flex()
@@ -267,7 +278,7 @@ struct AvailableUpdateView<'a> {
     manual_update_reason: Option<&'a str>,
 }
 
-/// 渲染发现新版本高亮提示区：按 `can_self_install` 决定展示“下载更新”或“前往发布页手动升级”引导。
+/// 渲染发现新版本高亮提示区：按 `can_self_install` 决定展示“下载更新”或“前往发布页”引导。
 fn render_available_body(
     info: AvailableUpdateView<'_>,
     theme: ThemeTokens,
@@ -325,7 +336,7 @@ fn render_available_body(
                 Button::new("settings-update-open-releases-avail")
                     .ghost()
                     .small()
-                    .label("打开发布页")
+                    .label(RELEASE_PAGE_BUTTON_LABEL)
                     .on_click(cx.listener(|view, _, _, cx| {
                         let res = view.bridge.open_releases_page();
                         run_update_action(view, res, cx);
@@ -372,7 +383,7 @@ fn render_available_body(
                         .primary()
                         .small()
                         .icon(IconName::ArrowRight)
-                        .label("前往发布页下载更新")
+                        .label(RELEASE_PAGE_BUTTON_LABEL)
                         .on_click(cx.listener(|view, _, _, cx| {
                             let res = view.bridge.open_releases_page();
                             run_update_action(view, res, cx);
@@ -431,302 +442,6 @@ fn render_available_body(
         .into_any_element()
 }
 
-/// 渲染流式下载进度状态：嵌套百分比宽度进度条、已下载/总大小与百分比文案以及 `取消下载` 按钮。
-fn render_downloading_body(
-    version: &str,
-    received_bytes: u64,
-    total_bytes: u64,
-    theme: ThemeTokens,
-    cx: &mut Context<MainConsoleView>,
-) -> AnyElement {
-    let version_tag = format_version_tag(version);
-    let ratio = if total_bytes > 0 {
-        (received_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let progress_text = if total_bytes > 0 {
-        let pct = (ratio * 100.0).round() as u32;
-        format!(
-            "{} / {} · {}%",
-            format_bytes(received_bytes),
-            format_bytes(total_bytes),
-            pct
-        )
-    } else {
-        format!("已下载 {}", format_bytes(received_bytes))
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_size(theme.text_sm)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .child(format!("正在下载更新 {version_tag}")),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(ThemeTokens::mono_font_family())
-                        .text_size(theme.text_xs)
-                        .text_color(theme.accent)
-                        .child(progress_text),
-                ),
-        )
-        .child(
-            div()
-                .h(px(6.0))
-                .w_full()
-                .rounded_full()
-                .bg(theme.hover)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(gpui_kit::relative(ratio))
-                        .rounded_full()
-                        .bg(theme.accent),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_size(theme.text_xs)
-                        .text_color(theme.subtle)
-                        .child(if total_bytes > 0 && received_bytes >= total_bytes {
-                            "下载完成，正在校验 SHA-256 完整性与安装包安全边界…"
-                        } else {
-                            "下载完成后将自动校验 SHA-256 完整性与安装包格式安全边界"
-                        }),
-                )
-                .child(
-                    Button::new("settings-update-cancel-download")
-                        .ghost()
-                        .small()
-                        .icon(IconName::X)
-                        .label("取消下载")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            let res = view.bridge.cancel_update_download();
-                            run_update_action(view, res, cx);
-                        })),
-                ),
-        )
-        .into_any_element()
-}
-
-/// 渲染更新包验签就绪态：明示 Ed25519 验签与 SHA-256 校验通过，并提供 `重启并安装` 主按钮。
-fn render_ready_to_install_body(
-    version: &str,
-    release_tag: &str,
-    notes: &str,
-    theme: ThemeTokens,
-    cx: &mut Context<MainConsoleView>,
-) -> AnyElement {
-    let version_tag = format_version_tag(version);
-    let tag_trimmed = release_tag.trim();
-    let show_tag = !tag_trimmed.is_empty() && tag_trimmed != version_tag;
-    let note_lines = summarize_release_notes(notes);
-
-    let mut summary_box = div()
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(theme.radius_ctrl)
-        .border_1()
-        .border_color(theme.success)
-        .bg(theme.background)
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(theme.success)
-                                .child(Icon::new(IconName::Shield).size(px(14.0))),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.text_sm)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child(format!("{version_tag} 已通过 Ed25519 验签与 SHA-256 校验")),
-                        ),
-                )
-                .when(show_tag, |row| {
-                    row.child(mono_meta_badge(
-                        theme,
-                        SharedString::from(tag_trimmed.to_owned()),
-                    ))
-                }),
-        );
-
-    if !note_lines.is_empty() {
-        let mut notes_col = div().flex().flex_col().gap(px(2.0));
-        for line in note_lines {
-            notes_col = notes_col.child(
-                div()
-                    .text_size(theme.text_xs)
-                    .text_color(theme.muted)
-                    .child(line),
-            );
-        }
-        summary_box = summary_box.child(notes_col);
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(summary_box)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    Button::new("settings-update-install")
-                        .primary()
-                        .small()
-                        .icon(IconName::RotateCw)
-                        .label("重启并安装")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            let res = view.bridge.install_update_and_restart();
-                            run_update_action(view, res, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .text_size(theme.text_xs)
-                        .text_color(theme.subtle)
-                        .child("安装过程中将优雅退出当前实例并自动重启新版"),
-                ),
-        )
-        .into_any_element()
-}
-
-/// 渲染正在应用更新并重启的过渡禁用态。
-fn render_installing_body(version: &str, theme: ThemeTokens) -> AnyElement {
-    let version_tag = format_version_tag(version);
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            div()
-                .text_size(theme.text_xs)
-                .text_color(theme.muted)
-                .child(format!("正在应用 {version_tag} 更新载荷并准备重启应用…")),
-        )
-        .child(
-            Button::new("settings-update-installing")
-                .primary()
-                .small()
-                .disabled(true)
-                .icon(IconName::RotateCw)
-                .label("正在安装并重启…"),
-        )
-        .into_any_element()
-}
-
-/// 渲染更新流程可恢复错误态：红色告警说明 + `重试检查` 与 `手动下载` 恢复动作。
-fn render_error_body(
-    message: &str,
-    theme: ThemeTokens,
-    cx: &mut Context<MainConsoleView>,
-) -> AnyElement {
-    let error_text = if message.trim().is_empty() {
-        "检查或下载更新失败，请稍后重试或前往发布页手动下载".to_owned()
-    } else {
-        message.trim().to_owned()
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            div()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(theme.radius_ctrl)
-                .border_1()
-                .border_color(theme.danger)
-                .bg(theme.background)
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(theme.danger)
-                        .child(Icon::new(IconName::CircleAlert).size(px(14.0))),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_size(theme.text_xs)
-                        .text_color(theme.danger)
-                        .child(error_text),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    Button::new("settings-update-retry")
-                        .small()
-                        .icon(IconName::RefreshCw)
-                        .label("重试检查")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            let res = view.bridge.check_for_updates();
-                            run_update_action(view, res, cx);
-                        })),
-                )
-                .child(
-                    Button::new("settings-update-manual-download")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Download)
-                        .label("手动下载")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            let res = view.bridge.open_releases_page();
-                            run_update_action(view, res, cx);
-                        })),
-                ),
-        )
-        .into_any_element()
-}
-
 /// 在点击更新动作后立即同步桥接状态快照与浮层可见性；失败时通过底部错误轻提示反馈并刷新界面。
 pub(crate) fn run_update_action(
     view: &mut MainConsoleView,
@@ -749,43 +464,4 @@ pub(crate) fn run_update_action(
 /// 将版本号规范化为单 `v` 前缀标签，统一委托应用层规范化逻辑避免重复实现。
 pub(crate) fn format_version_tag(version: &str) -> String {
     nndesk_application::normalize_version_tag(version)
-}
-
-/// 将更新包字节数格式化为紧凑的 MB / KB / B 展示文案。
-pub(crate) fn format_bytes(bytes: u64) -> String {
-    const MIB: f64 = 1024.0 * 1024.0;
-    const KIB: f64 = 1024.0;
-    let val = bytes as f64;
-    if val >= MIB {
-        format!("{:.1} MB", val / MIB)
-    } else if val >= KIB {
-        format!("{:.0} KB", val / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-/// 提炼最多 3 行更新说明摘要，按字符边界安全截断以防超长 Release Notes 撑破设置卡片或更新浮层。
-pub(crate) fn summarize_release_notes(notes: &str) -> Vec<String> {
-    const MAX_LINES: usize = 3;
-    const MAX_CHARS_PER_LINE: usize = 120;
-
-    let mut non_empty = notes.lines().map(str::trim).filter(|line| !line.is_empty());
-    let mut result = Vec::new();
-    for line in non_empty.by_ref().take(MAX_LINES) {
-        let mut chars = line.chars();
-        let taken: String = chars.by_ref().take(MAX_CHARS_PER_LINE).collect();
-        if chars.next().is_some() {
-            result.push(format!("{taken}…"));
-        } else {
-            result.push(taken);
-        }
-    }
-    if non_empty.next().is_some()
-        && let Some(last) = result.last_mut()
-        && !last.ends_with('…')
-    {
-        last.push('…');
-    }
-    result
 }

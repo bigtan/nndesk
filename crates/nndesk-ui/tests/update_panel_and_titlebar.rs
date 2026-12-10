@@ -224,3 +224,30 @@ fn in_memory_bridge_drives_download_cancel_install_and_manual_release_fallback()
     bridge.open_releases_page().expect("open releases");
     assert_eq!(bridge.opened_releases_count(), 1);
 }
+
+/// 回归测试：`configured == false` 时 `has_actionable_update()` 与 `has_titlebar_indicator()` 必须同时返回 `false`。
+#[test]
+fn unconfigured_update_snapshot_gates_actionable_update_and_titlebar_indicator() {
+    let mut unconfigured = UpdateStatusSnapshot::unavailable("0.1.8", "未配置更新公钥");
+    unconfigured.phase = UpdatePhase::Available {
+        version: "0.1.9".to_owned(),
+        release_tag: "v0.1.9".to_owned(),
+        notes: "测试".to_owned(),
+        published_at: "2026-12-09".to_owned(),
+        size_bytes: 1024,
+    };
+    assert!(!unconfigured.has_actionable_update());
+    assert!(!unconfigured.has_titlebar_indicator());
+
+    unconfigured.phase = UpdatePhase::ReadyToInstall {
+        version: "0.1.9".to_owned(),
+        release_tag: "v0.1.9".to_owned(),
+        notes: String::new(),
+    };
+    assert!(!unconfigured.has_actionable_update());
+    assert!(!unconfigured.has_titlebar_indicator());
+
+    let configured_avail = available_snapshot("0.1.9");
+    assert!(configured_avail.has_actionable_update());
+    assert!(configured_avail.has_titlebar_indicator());
+}

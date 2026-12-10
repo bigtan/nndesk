@@ -30,7 +30,7 @@ pub fn render_lan_discovery_card(
     let peer_count = view.lan_peers.len();
     let mut card = panel_card(theme)
         .flex_1()
-        .min_w(px(330.0))
+        .min_w(px(280.0))
         .bg(if theme.is_dark() {
             theme.surface
         } else {
@@ -87,11 +87,7 @@ pub fn render_lan_discovery_card(
         let mut list = div().flex().flex_col();
         for (idx, peer) in view.lan_peers.iter().enumerate() {
             let is_last = idx + 1 == view.lan_peers.len();
-            let addr_summary = peer
-                .addresses
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "LAN".to_owned());
+            let addr_summary = preferred_lan_address_label(&peer.addresses);
             let os_label = match peer.os {
                 DeviceOs::Windows => "Windows",
                 DeviceOs::MacOs => "macOS",
@@ -323,6 +319,41 @@ pub fn format_pin(raw: &str) -> String {
     } else {
         chars.into_iter().collect()
     }
+}
+
+/// 从局域网发现的直连地址列表中优先提取 RFC1918 私网 IPv4 或链路本地地址用于界面展示，
+/// 避免将外部公网 QAD 反射地址误显示在「局域网附近设备」卡片中。
+pub fn preferred_lan_address_label(addresses: &[String]) -> String {
+    fn strip_port(raw: &str) -> &str {
+        if let Some(rest) = raw.strip_prefix('[')
+            && let Some((host, _)) = rest.split_once(']')
+        {
+            return host;
+        }
+        raw.rsplit_once(':')
+            .and_then(|(host, port)| {
+                (!host.contains(':') && port.chars().all(|c| c.is_ascii_digit())).then_some(host)
+            })
+            .unwrap_or(raw)
+    }
+    let is_private_lan = |addr: &str| -> bool {
+        let host = strip_port(addr.trim());
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return match ip {
+                std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+                std::net::IpAddr::V6(v6) => {
+                    let seg0 = v6.segments()[0];
+                    (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+                }
+            };
+        }
+        false
+    };
+    addresses
+        .iter()
+        .find(|addr| is_private_lan(addr))
+        .map(|addr| strip_port(addr.trim()).to_owned())
+        .unwrap_or_else(|| "同网段直连".to_owned())
 }
 
 /// 压缩过长的分享票据或节点标识以便展示，按 Unicode 字符数切分防止多字节 UTF-8 越界 panic；复制操作仍复制完整字符串。

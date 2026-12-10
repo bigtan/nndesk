@@ -1,112 +1,198 @@
-//! 控制中心`画质`二级子菜单与`自定义 ›`三级码率滑块飞出面板。
-//!
-//! 画质与帧率子菜单：`自动 (当前档位)` / `原画 30M` / `超清 14M` / `高清 8M` / `自定义 ›`
-//! （展开 `[✓] 启用自定义码率` + `1~500 Mbps` 可拖拽 `Slider`，松手 `Release` 才发信令）、
-//! `144 帧 / 90 帧 / 60 帧 / 30 帧`、`真彩 / 常规色彩`、`HDR`（硬件互斥联动切换+清晰 Toast）与`使用安全中转连接`。
+//! 控制中心「画质」分页（默认页）：码率策略分段胶囊 + 内联 `1~500 Mbps` 自定义滑块、
+//! 目标帧率、色彩采样与编码器、10-bit HDR、硬件编解码加速与加密中转链路策略。
 //!
 //! @author kongweiguang
 
-use gpui_kit::{AnyElement, Context, Div, MouseButton, SharedString, div, prelude::*, px};
-use nndesk_domain::{ChromaSubsampling, ColorDepth, StreamProfile, VideoCodecKind};
+use gpui_kit::{
+    AnyElement, Context, FontWeight, SharedString, component::slider::Slider, div, prelude::*, px,
+};
+use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 
-#[path = "control_center_quality_flyout.rs"]
-mod flyout;
 #[path = "quality_model.rs"]
 mod model;
-pub use flyout::render_custom_bitrate_flyout;
 pub use model::{
     BitrateChoice, SOFTWARE_CODEC_LIMIT_NOTE, guard_software_codec_profile_change,
     resolve_bitrate_slider_event, resolve_chroma_hdr_transition,
 };
 
 use crate::{
-    session::{RemoteSessionView, capabilities::BannerTone, control_center::ControlCenterFlyout},
-    theme::{
-        ThemeTokens,
-        ui_popup::{
-            PopupSwitchRowSpec, compact_pill, popup_divider, popup_switch_row, submenu_cascade_row,
-            submenu_group_title, submenu_option_row,
+    session::{
+        RemoteSessionView,
+        capabilities::BannerTone,
+        control_center_kit::{
+            AppleSwitchRowSpec, apple_group_card, apple_section_header, apple_segment_item,
+            apple_segmented_trough, apple_switch_row,
         },
     },
+    theme::ThemeTokens,
 };
 
-/// 根据实时传输码率推导「自动 (当前档位)」右侧括号内的可读档位名。
-fn resolve_auto_tier_name(bitrate_kbps: u32) -> &'static str {
-    if bitrate_kbps >= 24_000 {
-        "原画"
-    } else if bitrate_kbps >= 11_000 {
-        "超清"
-    } else {
-        "高清"
-    }
-}
-
-/// 渲染控制中心`画质`二级子菜单内容。
-pub fn render_quality_submenu(
-    panel: Div,
+/// 渲染控制中心「画质」分页：Apple HIG 分组卡片布局，零手抖级联菜单。
+pub(crate) fn render_quality_tab(
     view: &RemoteSessionView,
-    profile: &StreamProfile,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
-) -> Div {
-    let bitrate_choice = view.bitrate_choice;
+) -> AnyElement {
+    let profile = &view.snapshot.profile;
+    let choice = view.bitrate_choice;
+    let is_custom = view.custom_bitrate_enabled || matches!(choice, BitrateChoice::Custom(_));
     let live_kbps = if view.snapshot.telemetry.bitrate_kbps > 0 {
         view.snapshot.telemetry.bitrate_kbps
     } else {
         profile.max_bitrate_kbps
     };
-    let auto_label = format!("自动 ({})", resolve_auto_tier_name(live_kbps));
-    let custom_active = view.control_center.open_flyout == Some(ControlCenterFlyout::CustomBitrate);
-    let custom_summary = match bitrate_choice {
-        BitrateChoice::Custom(kbps) => Some(SharedString::from(format!("{}M", kbps / 1_000))),
-        _ if view.custom_bitrate_enabled => Some(SharedString::from(format!(
-            "{}M",
-            view.custom_bitrate_preview_mbps
-        ))),
-        _ => None,
+    let bitrate_summary = match choice {
+        BitrateChoice::Auto => format!(
+            "自动 · {:.1} Mbps",
+            f64::from(live_kbps.max(1_000)) / 1_000.0
+        ),
+        BitrateChoice::Preset(kbps) => format!("{} Mbps", kbps / 1_000),
+        BitrateChoice::Custom(_) => format!("{} Mbps", view.custom_bitrate_preview_mbps),
     };
 
-    let fps_row = div()
-        .flex_shrink_0()
-        .px(px(6.0))
-        .pb(px(4.0))
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .child(fps_pill(
-            "sub-fps-144",
-            "144 帧",
-            144,
-            profile.target_fps,
+    let bitrate_trough = apple_segmented_trough(theme)
+        .child(bitrate_pill(
+            "cc-q-br-auto",
+            "自动",
+            BitrateChoice::Auto,
+            choice == BitrateChoice::Auto && !view.custom_bitrate_enabled,
             theme,
             cx,
         ))
-        .child(fps_pill(
-            "sub-fps-90",
-            "90 帧",
-            90,
-            profile.target_fps,
+        .child(bitrate_pill(
+            "cc-q-br-smooth",
+            "流畅",
+            BitrateChoice::Preset(BitrateChoice::HD_KBPS),
+            choice == BitrateChoice::Preset(BitrateChoice::HD_KBPS),
             theme,
             cx,
         ))
-        .child(fps_pill(
-            "sub-fps-60",
-            "60 帧",
-            60,
-            profile.target_fps,
+        .child(bitrate_pill(
+            "cc-q-br-balanced",
+            "均衡",
+            BitrateChoice::Preset(BitrateChoice::ULTRA_HD_KBPS),
+            choice == BitrateChoice::Preset(BitrateChoice::ULTRA_HD_KBPS),
             theme,
             cx,
         ))
-        .child(fps_pill(
-            "sub-fps-30",
-            "30 帧",
-            30,
-            profile.target_fps,
+        .child(bitrate_pill(
+            "cc-q-br-high",
+            "高码率",
+            BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
+            choice == BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
             theme,
             cx,
+        ))
+        .child(apple_segment_item(
+            "cc-q-br-custom",
+            "自定义",
+            is_custom,
+            false,
+            theme,
+            cx.listener(|view, _, window, cx| {
+                if !view.custom_bitrate_enabled {
+                    view.toggle_custom_bitrate_mode(true, Some(window), cx);
+                }
+            }),
         ));
 
+    let bitrate_card = apple_group_card(theme)
+        .child(apple_section_header(
+            theme,
+            "码率策略",
+            Some(SharedString::from(bitrate_summary)),
+        ))
+        .child(bitrate_trough)
+        .when(is_custom, |card| {
+            let preview_mbps = view.custom_bitrate_preview_mbps;
+            card.child(
+                div()
+                    .flex_shrink_0()
+                    .pt(px(4.0))
+                    .px(px(2.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.muted)
+                                    .child("目标码率上限"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(ThemeTokens::mono_font_family())
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent)
+                                    .child(format!("{preview_mbps} Mbps")),
+                            ),
+                    )
+                    .child(Slider::new(&view.custom_bitrate_slider))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .font_family(ThemeTokens::mono_font_family())
+                            .text_size(px(10.0))
+                            .text_color(theme.subtle)
+                            .child("1 Mbps")
+                            .child("拖动预览 · 松手提交")
+                            .child("500 Mbps"),
+                    ),
+            )
+        });
+
+    let fps_card = apple_group_card(theme)
+        .child(apple_section_header(
+            theme,
+            "目标帧率",
+            Some(SharedString::from(format!("{} fps", profile.target_fps))),
+        ))
+        .child(
+            apple_segmented_trough(theme)
+                .child(fps_pill(
+                    "cc-q-fps-30",
+                    "30",
+                    30,
+                    profile.target_fps,
+                    theme,
+                    cx,
+                ))
+                .child(fps_pill(
+                    "cc-q-fps-60",
+                    "60",
+                    60,
+                    profile.target_fps,
+                    theme,
+                    cx,
+                ))
+                .child(fps_pill(
+                    "cc-q-fps-90",
+                    "90",
+                    90,
+                    profile.target_fps,
+                    theme,
+                    cx,
+                ))
+                .child(fps_pill(
+                    "cc-q-fps-144",
+                    "144",
+                    144,
+                    profile.target_fps,
+                    theme,
+                    cx,
+                )),
+        );
+
     let hw_enabled = view.control_ack.hardware_codec_enabled;
+    let hw_pending = view.control_ack.pending_hardware_codec.is_some();
     let eff_chroma = if hw_enabled {
         profile.chroma
     } else {
@@ -119,22 +205,31 @@ pub fn render_quality_submenu(
     };
     let eff_hdr = hw_enabled && profile.color_depth == ColorDepth::Bit10;
 
-    let chroma_row = div()
-        .flex_shrink_0()
-        .px(px(6.0))
-        .pb(px(4.0))
-        .flex()
-        .items_center()
-        .gap(px(4.0))
+    let color_codec_card = apple_group_card(theme)
+        .child(apple_section_header(theme, "色彩与编码", None))
         .child(
-            div()
-                .flex_1()
-                .flex()
-                .when(!hw_enabled, |w| w.opacity(0.6))
-                .child(compact_pill(
-                    "sub-chroma-444",
-                    "真彩",
+            apple_segmented_trough(theme)
+                .child(apple_segment_item(
+                    "cc-q-chroma-420",
+                    "常规 4:2:0",
+                    eff_chroma == ChromaSubsampling::Yuv420,
+                    false,
+                    theme,
+                    cx.listener(|view, _, _, cx| {
+                        let (next, note) = resolve_chroma_hdr_transition(
+                            &view.snapshot.profile,
+                            Some(ChromaSubsampling::Yuv420),
+                            None,
+                            true,
+                        );
+                        view.apply_profile_with_note(next, note, cx);
+                    }),
+                ))
+                .child(apple_segment_item(
+                    "cc-q-chroma-444",
+                    "锐利 4:4:4",
                     eff_chroma == ChromaSubsampling::Yuv444,
+                    !hw_enabled,
                     theme,
                     cx.listener(|view, _, _, cx| {
                         if let Some(reason) = guard_software_codec_profile_change(
@@ -156,127 +251,35 @@ pub fn render_quality_submenu(
                     }),
                 )),
         )
-        .child(compact_pill(
-            "sub-chroma-420",
-            "常规色彩",
-            eff_chroma == ChromaSubsampling::Yuv420,
-            theme,
-            cx.listener(|view, _, _, cx| {
-                let (next, note) = resolve_chroma_hdr_transition(
-                    &view.snapshot.profile,
-                    Some(ChromaSubsampling::Yuv420),
-                    None,
-                    true,
-                );
-                view.apply_profile_with_note(next, note, cx);
-            }),
-        ));
-
-    let codec_row = div()
-        .flex_shrink_0()
-        .px(px(6.0))
-        .pb(px(4.0))
-        .flex()
-        .items_center()
-        .gap(px(4.0))
         .child(
-            div()
-                .flex_1()
-                .flex()
-                .when(!hw_enabled, |w| w.opacity(0.6))
+            apple_segmented_trough(theme)
                 .child(codec_pill(
-                    "sub-codec-hevc",
+                    "cc-q-codec-hevc",
                     "HEVC",
                     VideoCodecKind::Hevc,
                     eff_codec,
+                    !hw_enabled,
+                    theme,
+                    cx,
+                ))
+                .child(codec_pill(
+                    "cc-q-codec-h264",
+                    "H.264",
+                    VideoCodecKind::H264,
+                    eff_codec,
+                    false,
                     theme,
                     cx,
                 )),
         )
-        .child(codec_pill(
-            "sub-codec-h264",
-            "H.264",
-            VideoCodecKind::H264,
-            eff_codec,
-            theme,
-            cx,
-        ));
-
-    let hw_pending = view.control_ack.pending_hardware_codec.is_some();
-
-    panel
-        .child(submenu_group_title(theme, "码率档位"))
-        .child(bitrate_row(
-            "sub-br-auto",
-            auto_label,
-            BitrateChoice::Auto,
-            bitrate_choice == BitrateChoice::Auto,
-            theme,
-            cx,
-        ))
-        .child(bitrate_row(
-            "sub-br-30m",
-            "原画 30M",
-            BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
-            bitrate_choice == BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
-            theme,
-            cx,
-        ))
-        .child(bitrate_row(
-            "sub-br-14m",
-            "超清 14M",
-            BitrateChoice::Preset(BitrateChoice::ULTRA_HD_KBPS),
-            bitrate_choice == BitrateChoice::Preset(BitrateChoice::ULTRA_HD_KBPS),
-            theme,
-            cx,
-        ))
-        .child(bitrate_row(
-            "sub-br-8m",
-            "高清 8M",
-            BitrateChoice::Preset(BitrateChoice::HD_KBPS),
-            bitrate_choice == BitrateChoice::Preset(BitrateChoice::HD_KBPS),
-            theme,
-            cx,
-        ))
-        .child(
-            submenu_cascade_row(
-                "sub-br-custom-cascade",
-                theme,
-                "自定义",
-                custom_summary,
-                custom_active || matches!(bitrate_choice, BitrateChoice::Custom(_)),
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
-                if *hovered
-                    && view
-                        .control_center
-                        .set_open_flyout(Some(ControlCenterFlyout::CustomBitrate))
-                {
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.control_center
-                    .set_open_flyout(Some(ControlCenterFlyout::CustomBitrate));
-                cx.notify();
-            })),
-        )
-        .child(popup_divider(theme))
-        .child(submenu_group_title(theme, "帧率"))
-        .child(fps_row)
-        .child(popup_divider(theme))
-        .child(submenu_group_title(theme, "色彩与编码"))
-        .child(chroma_row)
-        .child(popup_switch_row(
-            PopupSwitchRowSpec {
-                id: "sub-q-hdr10",
-                label: SharedString::from("HDR"),
-                subtitle: (!hw_enabled)
-                    .then(|| SharedString::from("需开启硬件编解码支持 10-bit HDR")),
+        .child(apple_switch_row(
+            AppleSwitchRowSpec {
+                id: "cc-q-hdr10",
+                label: SharedString::from("10-bit HDR"),
+                subtitle: (!hw_enabled).then(|| SharedString::from("需开启硬件编解码加速")),
                 checked: eff_hdr,
                 disabled: !hw_enabled,
-                border_bottom: false,
+                disabled_badge: None,
             },
             theme,
             cx.listener(|view, checked: &bool, _, cx| {
@@ -301,19 +304,18 @@ pub fn render_quality_submenu(
                 view.show_banner_with_tone(BannerTone::Info, SOFTWARE_CODEC_LIMIT_NOTE, cx);
             }))),
         ))
-        .child(codec_row)
-        .child(popup_switch_row(
-            PopupSwitchRowSpec {
-                id: "sub-q-hwcodec",
-                label: SharedString::from("使用硬件编解码"),
+        .child(apple_switch_row(
+            AppleSwitchRowSpec {
+                id: "cc-q-hwcodec",
+                label: SharedString::from("硬件编解码加速"),
                 subtitle: Some(SharedString::from(if hw_pending {
                     "正在等待被控端确认编解码切换…"
                 } else {
-                    "提升高分辨率与高刷流畅度"
+                    "提升高分辨率与高刷新率流畅度"
                 })),
-                checked: view.control_ack.hardware_codec_enabled,
+                checked: hw_enabled,
                 disabled: hw_pending,
-                border_bottom: false,
+                disabled_badge: None,
             },
             theme,
             cx.listener(|view, checked: &bool, _, cx| {
@@ -326,47 +328,61 @@ pub fn render_quality_submenu(
                     cx,
                 );
             }))),
-        ))
-        .child(popup_divider(theme))
-        .child(popup_switch_row(
-            PopupSwitchRowSpec {
-                id: "sub-q-force-relay",
-                label: SharedString::from("使用安全中转连接"),
+        ));
+
+    let relay_card = apple_group_card(theme)
+        .child(apple_section_header(theme, "链路策略", None))
+        .child(apple_switch_row(
+            AppleSwitchRowSpec {
+                id: "cc-q-force-relay",
+                label: SharedString::from("优先加密中转"),
                 subtitle: Some(SharedString::from(
-                    "画面卡顿时，可提升流畅度，仅本次远控生效",
+                    "直连丢包或抖动时切至加密中转，仅本次会话有效",
                 )),
                 checked: view.force_relay_enabled || view.snapshot.force_relay,
                 disabled: false,
-                border_bottom: false,
+                disabled_badge: None,
             },
             theme,
             cx.listener(|view, checked: &bool, _, cx| {
                 view.toggle_force_relay(*checked, cx);
             }),
             None,
-        ))
+        ));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(bitrate_card)
+        .child(fps_card)
+        .child(color_codec_card)
+        .child(relay_card)
+        .into_any_element()
 }
 
-/// 渲染码率档位单选行。
-fn bitrate_row(
+/// 渲染码率策略预设分段项；不提前乐观覆写 `custom_bitrate_enabled`，仅在桥接提交成功后更新状态。
+fn bitrate_pill(
     id: &'static str,
-    label: impl Into<SharedString>,
+    label: &'static str,
     choice: BitrateChoice,
     selected: bool,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    submenu_option_row(id, theme, label, selected, false)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |view, _, _, cx| {
-            view.custom_bitrate_enabled = false;
-            view.control_center.open_flyout = None;
-            view.select_bitrate_choice(choice, cx);
-        }))
-        .into_any_element()
+    apple_segment_item(
+        id,
+        label,
+        selected,
+        false,
+        theme,
+        cx.listener(move |view, _, _, cx| {
+            let _ = view.select_bitrate_choice(choice, cx);
+        }),
+    )
 }
 
-/// 渲染帧率分段选择胶囊按钮。
+/// 渲染目标帧率分段胶囊按钮。
 fn fps_pill(
     id: &'static str,
     label: &'static str,
@@ -375,32 +391,35 @@ fn fps_pill(
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    compact_pill(
+    apple_segment_item(
         id,
         label,
         current_fps == fps,
+        false,
         theme,
         cx.listener(move |view, _, _, cx| {
             let mut next = view.snapshot.profile.clone();
             next.target_fps = fps;
-            view.apply_profile_with_note(next, format!("帧率已切换为 {fps} 帧"), cx);
+            view.apply_profile_with_note(next, format!("目标帧率已切换为 {fps} fps"), cx);
         }),
     )
 }
 
-/// 渲染视频编码器分段选择胶囊按钮；切回 H.264 时同步关闭真彩与 HDR 并明确提示。
+/// 渲染视频编码器分段胶囊按钮；切回 H.264 时同步关闭锐利 4:4:4 与 10-bit HDR 并提示。
 fn codec_pill(
     id: &'static str,
     label: &'static str,
     codec: VideoCodecKind,
     current: VideoCodecKind,
+    disabled: bool,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    compact_pill(
+    apple_segment_item(
         id,
         label,
         current == codec,
+        disabled,
         theme,
         cx.listener(move |view, _, _, cx| {
             if let Some(reason) = guard_software_codec_profile_change(
@@ -421,7 +440,7 @@ fn codec_pill(
                 next.chroma = ChromaSubsampling::Yuv420;
                 next.color_depth = ColorDepth::Bit8;
                 if downgraded {
-                    note = "已切换为 H.264，真彩 4:4:4 与 HDR 已自动关闭";
+                    note = "已切换为 H.264，锐利 4:4:4 与 10-bit HDR 已自动关闭";
                 }
             }
             view.apply_profile_with_note(next, note, cx);

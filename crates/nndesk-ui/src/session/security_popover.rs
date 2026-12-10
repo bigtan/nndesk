@@ -22,6 +22,7 @@ use crate::{
     session::{
         RemoteSessionView,
         capabilities::{BannerTone, SessionFeature},
+        capture_policy::can_open_session_topbar_popovers,
     },
     theme::{
         ThemeTokens,
@@ -143,13 +144,15 @@ fn render_security_shield_emblem(
         .into_any_element()
 }
 
-/// 渲染顶栏设备名右侧的「安全状态」精致盾牌徽章触发器，内置悬停提亮、展开态高亮与语义提示。
+/// 渲染顶栏右侧紧邻控制中心的「安全状态」精致盾牌徽章触发器，内置悬停提亮、展开态高亮与会话终态禁用保护。
 pub fn render_security_status_trigger(
     view: &RemoteSessionView,
     open: bool,
+    compact_bar: bool,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
+    let disabled = !can_open_session_topbar_popovers(view.snapshot.phase);
     let status = current_security_status(view);
     let (fg, rest_bg, rest_border) = security_badge_colors(status.level, theme);
     let hover_bg = match status.level {
@@ -181,8 +184,9 @@ pub fn render_security_status_trigger(
 
     div()
         .id("session-security-status-trigger")
-        .w(px(26.0))
+        .w(px(if compact_bar { 26.0 } else { 28.0 }))
         .h(px(26.0))
+        .flex_shrink_0()
         .rounded(theme.radius_ctrl)
         .border_1()
         .border_color(active_border)
@@ -190,25 +194,33 @@ pub fn render_security_status_trigger(
         .flex()
         .items_center()
         .justify_center()
-        .cursor_pointer()
         .text_color(fg)
-        .hover(move |style| {
-            style
-                .bg(if open { theme.selected } else { hover_bg })
-                .border_color(if open {
-                    active_border
-                } else {
-                    fg.opacity(0.45)
-                })
-                .text_color(hover_fg)
+        .when(!disabled, |btn| {
+            btn.cursor_pointer().hover(move |style| {
+                style
+                    .bg(if open { theme.selected } else { hover_bg })
+                    .border_color(if open {
+                        active_border
+                    } else {
+                        fg.opacity(0.45)
+                    })
+                    .text_color(hover_fg)
+            })
         })
+        .when(disabled, |btn| btn.opacity(0.45).cursor_not_allowed())
         .when(!open, |btn| {
-            let tip = status.tooltip;
+            let tip = if disabled {
+                "会话已结束，重连后可查看安全状态"
+            } else {
+                status.tooltip
+            };
             btn.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|view, _, window, cx| {
-            view.toggle_security_popover(window, cx);
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if !disabled {
+                view.toggle_security_popover(window, cx);
+            }
             cx.stop_propagation();
         }))
         .child(Icon::new(status.icon).size(px(14.5)))
@@ -246,8 +258,8 @@ pub fn render_security_popover(
         "正在等待被控端确认…".to_owned()
     } else {
         match privacy_mode {
-            PrivacyScreenMode::BlackoutCurtain => "已开启隐私屏保".to_owned(),
-            PrivacyScreenMode::MonitorPowerOff => "已关闭物理显示屏".to_owned(),
+            PrivacyScreenMode::BlackoutCurtain => "已开启隐私黑屏".to_owned(),
+            PrivacyScreenMode::MonitorPowerOff => "已关闭物理屏".to_owned(),
             PrivacyScreenMode::Off => "未开启，旁人可见远端屏幕".to_owned(),
         }
     };
@@ -275,9 +287,9 @@ pub fn render_security_popover(
     } else if mute_pending {
         "正在等待被控端确认…".to_owned()
     } else if host_muted {
-        "已静音（控制端仍能听声音）".to_owned()
+        "已静默远端外放（主控端仍可收听）".to_owned()
     } else {
-        "已外放".to_owned()
+        "静默远端本机外放，不影响主控端收听声音".to_owned()
     };
 
     let privacy_disabled = !privacy_cap.enabled || privacy_pending;
@@ -298,7 +310,7 @@ pub fn render_security_popover(
     } else {
         mute_reason
     };
-    let max_body_height = (f32::from(window.viewport_size().height) - 56.0).max(180.0);
+    let max_body_height = (f32::from(window.viewport_size().height) - 48.0).max(80.0);
 
     let panel = popup_surface(theme, px(296.0))
         .id("session-security-popover-scroll")
@@ -347,7 +359,7 @@ pub fn render_security_popover(
         .child(popup_switch_row(
             PopupSwitchRowSpec {
                 id: "sec-pop-privacy",
-                label: SharedString::from("防窥模式"),
+                label: SharedString::from("防窥黑屏"),
                 subtitle: Some(SharedString::from(privacy_subtitle)),
                 checked: privacy_enabled,
                 disabled: privacy_disabled,
@@ -381,7 +393,7 @@ pub fn render_security_popover(
         .child(popup_switch_row(
             PopupSwitchRowSpec {
                 id: "sec-pop-mute",
-                label: SharedString::from("被控静音"),
+                label: SharedString::from("静音远端扬声器"),
                 subtitle: Some(SharedString::from(mute_subtitle)),
                 checked: host_muted,
                 disabled: mute_disabled,
@@ -398,9 +410,9 @@ pub fn render_security_popover(
         .child(popup_switch_row(
             PopupSwitchRowSpec {
                 id: "sec-pop-autolock",
-                label: SharedString::from("自动锁屏"),
+                label: SharedString::from("断开后自动锁屏"),
                 subtitle: Some(SharedString::from(if view.lock_on_disconnect {
-                    "远程结束后被控端自动锁屏"
+                    "结束远控后自动锁定远端桌面"
                 } else {
                     "未开启"
                 })),

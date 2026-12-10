@@ -12,28 +12,14 @@ use nndesk_domain::{AccessMode, CursorMode};
 
 use crate::session::{
     RemoteSessionView,
-    control_center::ControlCenterState,
+    capture_policy::{
+        OverlayKeyDecision, resolve_overlay_key_decision,
+        should_forward_remote_pointer_or_modifiers,
+    },
     input_bridge::{KeyDispatchOutcome, current_local_os},
     paste_and_drag_out::is_remote_paste_keystroke,
     video_canvas::map_window_point,
 };
-
-impl ControlCenterState {
-    /// 按栈顶到栈底顺序逐层收起控制中心（三级飞出 → 二级子菜单 → 一级主菜单），返回本次是否消费并收起了某层。
-    pub fn dismiss_top_layer(&mut self) -> bool {
-        if !self.open {
-            return false;
-        }
-        if self.open_flyout.take().is_some() {
-            return true;
-        }
-        if self.open_submenu.take().is_some() {
-            return true;
-        }
-        self.close_menu();
-        true
-    }
-}
 
 impl RemoteSessionView {
     /// 响应画布悬停进入/离开：离开画布立即清空本地指针并恢复系统光标，避免光标永久消失。
@@ -57,7 +43,10 @@ impl RemoteSessionView {
             cx.notify();
         }
 
-        if !self.is_streaming() || self.pending_power_confirm.is_some() {
+        if !should_forward_remote_pointer_or_modifiers(
+            self.is_streaming(),
+            self.has_blocking_overlay(),
+        ) {
             return;
         }
         if self.snapshot.profile.cursor_mode == CursorMode::GameRelativeLocked {
@@ -195,7 +184,12 @@ impl RemoteSessionView {
         false
     }
 
-    /// 处理键盘按下：弹层展开时优先服务本地交互并彻底阻断远端透传，否则先检保留快捷键再透传远端。
+    /// 处理键盘按下：
+    /// 1. 优先响应 `Esc` 逐层收起本地弹层（含模态框）；
+    /// 2. 模态框打开期间（危险电源确认 / 端口映射弹窗）严格阻断除 `Esc` 外的全部本地快捷键，避免叠加控制中心或切迷你窗；
+    /// 3. 非模态浮层（控制中心 / 顶栏弹层）展开期间放行本地保留快捷键（`Ctrl+Alt+M/F/H/U` 等），确保一键开关；
+    /// 4. 控制中心展开时支持 `←`/`→`/`1`~`5` 切换分段标签页；
+    /// 5. 其余非本地按键在阻断弹层打开期间严格拦截，绝不透传远端。
     pub(crate) fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -211,13 +205,31 @@ impl RemoteSessionView {
             window.prevent_default();
             return;
         }
-        if self.control_center.open && self.handle_control_center_key(event, window, cx) {
-            return;
-        }
-        if self.has_blocking_overlay() {
-            cx.stop_propagation();
-            window.prevent_default();
-            return;
+        match resolve_overlay_key_decision(
+            &event.keystroke,
+            self.has_blocking_overlay(),
+            self.has_modal_dialog(),
+        ) {
+            OverlayKeyDecision::ExecuteLocalShortcut(action) => {
+                if !event.is_held {
+                    if self.can_control_remote() && !self.has_blocking_overlay() {
+                        self.release_input_guard(cx);
+                    }
+                    self.execute_local_shortcut(action, window, cx);
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+            OverlayKeyDecision::BlockRemoteInOverlay => {
+                if self.control_center.open && self.handle_control_center_key(event, window, cx) {
+                    return;
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+            OverlayKeyDecision::ForwardToInputBridge => {}
         }
         match self.input_bridge.on_key_down(
             &event.keystroke,
@@ -280,14 +292,17 @@ impl RemoteSessionView {
         }
     }
 
-    /// 处理系统修饰键状态变化，差分同步远端修饰键避免漏释。
+    /// 处理系统修饰键状态变化，阻断弹层展开时严格隔离远端修饰键透传，正常控制态差分同步避免漏释。
     pub(crate) fn handle_modifiers_changed(
         &mut self,
         event: &ModifiersChangedEvent,
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        if !self.is_streaming() {
+        if !should_forward_remote_pointer_or_modifiers(
+            self.is_streaming(),
+            self.has_blocking_overlay(),
+        ) {
             return;
         }
         let events = self

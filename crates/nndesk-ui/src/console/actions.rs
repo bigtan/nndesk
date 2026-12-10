@@ -7,7 +7,7 @@
 #[path = "actions_launch.rs"]
 mod launch;
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use gpui_kit::Context;
 use nndesk_domain::{Device, DeviceId};
@@ -18,16 +18,27 @@ use crate::console::{
     controlled_view::reconcile_controlled_nav_transition, modals::ConsoleModal,
 };
 
+/// 统一清理主控台切换导航时必须关闭的全部瞬态模态弹层、设备菜单与抽屉标志（纯函数，供测试锁死防残留契约）。
+pub fn clear_transient_overlays_for_nav<M>(
+    active_modal: &mut Option<M>,
+    device_menu_open: &mut bool,
+    more_actions_open: &mut bool,
+    file_drawer_open: &mut bool,
+) {
+    *active_modal = None;
+    *device_menu_open = false;
+    *more_actions_open = false;
+    *file_drawer_open = false;
+}
+
 impl MainConsoleView {
-    /// 解析退出「设置 / 账号 / 本机被控中」后的安全回退页面（设备已删除时自动回落首台设备或「开始协助」）。
+    /// 解析退出「设置 / 账号 / 本机被控中」后的安全回退页面（设备已删除时自动回落首台设备或「快速连接」）。
     pub(crate) fn resolve_fallback_nav(&self) -> ConsoleNav {
         match self.last_non_settings_nav {
             ConsoleNav::Device(id) if self.devices.iter().any(|d| d.id == id) => {
                 ConsoleNav::Device(id)
             }
-            ConsoleNav::AllDevices | ConsoleNav::QuickAssist | ConsoleNav::Favorites => {
-                self.last_non_settings_nav
-            }
+            ConsoleNav::AllDevices | ConsoleNav::QuickAssist => self.last_non_settings_nav,
             _ => self
                 .devices
                 .first()
@@ -66,13 +77,24 @@ impl MainConsoleView {
         let persisted_settings = self.bridge.settings();
         if persisted_settings.revision != self.settings_committed_revision {
             self.settings_committed_revision = persisted_settings.revision;
-            self.allow_remote_assist = persisted_settings.access_policy.allow_incoming;
             self.settings_draft = persisted_settings;
+            self.settings_save_error = None;
+            self.settings_status_note = None;
+            self.settings_ui_sync_dirty = true;
             ui_changed = true;
         }
         let next_devices = self.bridge.devices();
         if next_devices != self.devices {
             self.devices = next_devices;
+            ui_changed = true;
+        }
+        let next_active_counts: HashMap<DeviceId, usize> = self
+            .devices
+            .iter()
+            .map(|device| (device.id, self.bridge.active_session_count(&device.id)))
+            .collect();
+        if next_active_counts != self.active_session_counts {
+            self.active_session_counts = next_active_counts;
             ui_changed = true;
         }
         let next_lan_peers = self.bridge.discovered_lan_peers();
@@ -227,10 +249,15 @@ impl MainConsoleView {
         if self.is_viewing_about_settings() && self.update_panel.is_open() {
             self.update_panel.dismiss(&self.update_status);
         }
-        self.device_menu_open = false;
-        self.more_actions_open = false;
-        self.file_drawer_open = false;
-        self.port_forward_drawer_open = false;
+        clear_transient_overlays_for_nav(
+            &mut self.active_modal,
+            &mut self.device_menu_open,
+            &mut self.more_actions_open,
+            &mut self.file_drawer_open,
+        );
+        self.rename_error = None;
+        self.quick_app_error = None;
+        self.port_forward_error = None;
         self.confirming_cancel_transfer = None;
         cx.notify();
     }
@@ -264,7 +291,7 @@ impl MainConsoleView {
         }
     }
 
-    /// 侧栏底部唯一设置入口切换：非设置页时进入 6 分页设置并同步更新状态快照，已在设置页时切回先前页面。
+    /// 顶部标题栏设置入口切换：非设置页时进入 6 分页设置并同步更新状态快照，已在设置页时切回先前页面。
     pub(crate) fn toggle_settings_nav(&mut self, cx: &mut Context<Self>) {
         if self.active_nav == ConsoleNav::Settings {
             let fallback = self.resolve_fallback_nav();

@@ -188,7 +188,7 @@ pub enum DriverReadiness {
 pub struct DriverChoiceOption {
     /// 稳定驱动/端点标识（用于持久化与底层路由精确绑定）。
     pub id: String,
-    /// 下拉框主展示名称（如 `Virtual Display Driver (MttVDD)` 或 `UU 远程虚拟音频 · 麦克风阵列 (...)`）。
+    /// 下拉框主展示名称（如 `Virtual Display Driver (MttVDD)` 或 `Steam 虚拟声卡`）。
     pub label: String,
     /// 面向用户的补充说明（如通道配对详情、控制能力或权限受限原因）。
     pub detail: String,
@@ -211,12 +211,12 @@ pub struct VirtualDisplayDriverSummary {
 }
 
 impl Default for VirtualDisplayDriverSummary {
-    /// 返回默认的未安装虚拟显示器驱动摘要，提示安装后可解锁超级屏与无头远控，并附带官方下载页出口。
+    /// 返回默认的未安装虚拟显示器驱动摘要，提示安装后可解锁独占虚拟屏与无头远控，并附带官方下载页出口。
     fn default() -> Self {
         Self {
             readiness: DriverReadiness::NeedsInstall,
             driver_label: "未安装".to_owned(),
-            detail: "启用后可使用超级屏与无头远控".to_owned(),
+            detail: "启用后可使用独占虚拟屏与无头远控".to_owned(),
             can_install_bundled: false,
             download_url: Some(
                 "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest"

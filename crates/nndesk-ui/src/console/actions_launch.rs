@@ -15,7 +15,7 @@ use crate::{
 };
 
 impl MainConsoleView {
-    /// 按设备与指定模式/画质发起远程桌面连接。
+    /// 按设备与指定模式/画质发起远程桌面连接，内置短冷却防双击重入避免重复拉起双会话窗。
     pub(crate) fn launch_device_session(
         &mut self,
         device_id: DeviceId,
@@ -24,6 +24,9 @@ impl MainConsoleView {
         preferred_display_id: Option<u16>,
         cx: &mut Context<Self>,
     ) {
+        if self.session_launching_for == Some(device_id) {
+            return;
+        }
         let Some(device) = self
             .devices
             .iter()
@@ -33,6 +36,7 @@ impl MainConsoleView {
             self.show_notice(NoticeKind::Error, "未找到目标设备", cx);
             return;
         };
+        self.session_launching_for = Some(device_id);
         let req = SessionLaunchRequest {
             device_id: Some(device.id),
             target_input: device.endpoint_id.as_str().to_owned(),
@@ -43,6 +47,8 @@ impl MainConsoleView {
         };
         match self.bridge.open_session(req) {
             Ok(()) => {
+                let count = self.bridge.active_session_count(&device_id);
+                self.active_session_counts.insert(device_id, count);
                 let mode_text = match access_mode {
                     AccessMode::FullControl => "远控会话",
                     AccessMode::ViewOnly => "观看模式会话",
@@ -52,8 +58,23 @@ impl MainConsoleView {
                     format!("正在打开 {} 的{}", device.name, mode_text),
                     cx,
                 );
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(600))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.session_launching_for == Some(device_id) {
+                            view.session_launching_for = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
             }
-            Err(err) => self.show_notice(NoticeKind::Error, err, cx),
+            Err(err) => {
+                self.session_launching_for = None;
+                self.show_notice(NoticeKind::Error, err, cx);
+            }
         }
     }
 
@@ -98,22 +119,30 @@ impl MainConsoleView {
         .detach();
     }
 
-    /// 优先异步拉起独立双栏文件传输窗口；仅当桥接层尚未接入独立窗口时回退到右侧文件传输抽屉。
+    /// 优先异步拉起独立双栏文件传输窗口（防重入）；仅当桥接层尚未接入独立窗口时回退到右侧文件传输抽屉。
     pub(crate) fn open_file_transfer_for(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        if self.file_transfer_opening_for.is_some() {
+            return;
+        }
         self.device_menu_open = false;
         self.more_actions_open = false;
+        self.file_transfer_opening_for = Some(device_id);
+        cx.notify();
         let bridge = Arc::clone(&self.bridge);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { bridge.open_file_transfer_window(device_id) })
                 .await;
-            let _ = this.update(cx, |view, cx| match result {
-                Ok(()) => cx.notify(),
-                Err(err) if err.contains("尚未接入独立文件传输窗口") => {
-                    view.open_file_drawer(device_id, cx);
+            let _ = this.update(cx, |view, cx| {
+                view.file_transfer_opening_for = None;
+                match result {
+                    Ok(()) => cx.notify(),
+                    Err(err) if err.contains("尚未接入独立文件传输窗口") => {
+                        view.open_file_drawer(device_id, cx);
+                    }
+                    Err(err) => view.show_notice(NoticeKind::Error, err, cx),
                 }
-                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
             });
         })
         .detach();
@@ -129,7 +158,6 @@ impl MainConsoleView {
         let resolved = device_id
             .or_else(|| self.selected_device().map(|device| device.id))
             .or_else(|| self.devices.first().map(|device| device.id));
-        self.port_forward_drawer_open = false;
         self.device_menu_open = false;
         self.more_actions_open = false;
         self.confirming_cancel_transfer = None;

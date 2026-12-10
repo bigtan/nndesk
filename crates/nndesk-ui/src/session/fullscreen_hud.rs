@@ -1,10 +1,14 @@
 //! 独占全屏顶部悬浮栏状态机与视图：进入后展示 `2500ms` 自动淡出，悬停/固定/菜单展开常驻。
 //!
-//! 每次进入或退出全屏均递增 `generation`，确保迟到的旧定时器回调绝不收起新一轮全屏悬浮栏。
+//! 设计约束：
+//! - 每次进入或退出全屏均递增 `generation`，确保迟到的旧定时器回调绝不收起新一轮全屏悬浮栏；
+//! - 引入短时 `pending_transition` 守卫窗口（600ms），彻底消除异步全屏切换期间 `window.is_fullscreen()`
+//!   短暂返回旧值导致的来回闪烁；
+//! - 折叠/隐藏态顶边触发区极细（3px）且仅响应悬停唤出，绝不吞噬远端顶边菜单栏或浏览器标签页点击/滚轮。
 //!
 //! @author kongweiguang
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, Context, FontWeight, MouseButton,
@@ -26,6 +30,9 @@ use crate::{
 /// 进入独占全屏后顶部悬浮栏自动保持展开的初始时长（`2500ms`）。
 pub const FULLSCREEN_INITIAL_REVEAL_DURATION: Duration = Duration::from_millis(2500);
 
+/// 主动调用 `window.toggle_fullscreen()` 后的异步状态防抖守卫时长，避免 OS 动画未落地前被旧值打回闪烁。
+pub const FULLSCREEN_TRANSITION_GUARD_DURATION: Duration = Duration::from_millis(600);
+
 /// 独占全屏顶部悬浮栏纯状态机，独立于 GPUI 渲染循环以便在 `tests/fullscreen_hud.rs` 全面验证。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FullscreenHudState {
@@ -36,6 +43,7 @@ pub struct FullscreenHudState {
     pinned: bool,
     menu_open: bool,
     hide_trigger_strip: bool,
+    pending_transition: Option<(bool, Instant)>,
 }
 
 impl FullscreenHudState {
@@ -50,8 +58,40 @@ impl FullscreenHudState {
         self.generation
     }
 
+    /// 记录用户主动发起的全屏切换意图并挂载异步防抖守卫，消除下一帧 `window.is_fullscreen()` 滞后导致的闪烁。
+    pub fn begin_toggle(&mut self, target_active: bool) -> u64 {
+        self.begin_toggle_at(target_active, Instant::now())
+    }
+
+    /// 在指定时间戳登记全屏切换意图（便于单元测试确定性校验守卫窗口边界）。
+    pub fn begin_toggle_at(&mut self, target_active: bool, now: Instant) -> u64 {
+        self.pending_transition = Some((target_active, now));
+        self.set_active(target_active)
+    }
+
     /// 按系统窗口真实全屏状态对齐 HUD：一致时返回 `None`，不一致时切换状态并返回新代次。
     pub fn sync_with_window_fullscreen(&mut self, window_fullscreen: bool) -> Option<u64> {
+        self.sync_with_window_fullscreen_at(window_fullscreen, Instant::now())
+    }
+
+    /// 在指定时间戳按窗口真实全屏状态对齐 HUD：
+    /// - 存在未过期切换意图守卫且 OS 尚未落地目标态时静默等待（绝不打回旧态造成闪烁）；
+    /// - OS 抵达目标态时清除守卫；守卫超时仍未生效时诚实回落为窗口实际状态。
+    pub fn sync_with_window_fullscreen_at(
+        &mut self,
+        window_fullscreen: bool,
+        now: Instant,
+    ) -> Option<u64> {
+        if let Some((target, started_at)) = self.pending_transition {
+            if window_fullscreen == target {
+                self.pending_transition = None;
+                return None;
+            }
+            if now.saturating_duration_since(started_at) < FULLSCREEN_TRANSITION_GUARD_DURATION {
+                return None;
+            }
+            self.pending_transition = None;
+        }
         if self.active == window_fullscreen {
             return None;
         }
@@ -88,23 +128,23 @@ impl FullscreenHudState {
         self.menu_open = open;
     }
 
-    /// 设置全屏收起时是否隐藏顶部 4px 细触发条（仍支持顶部悬停与 `Ctrl+Alt+M` / `Ctrl+Alt+F` 唤醒）。
+    /// 设置全屏收起时是否隐藏顶部提示细条（仍支持顶部悬停与 `Ctrl+Alt+M` / `Ctrl+Alt+F` 唤醒）。
     pub fn set_hide_trigger_strip(&mut self, hide: bool) {
         self.hide_trigger_strip = hide;
     }
 
-    /// 切换「全屏状态隐藏悬浮条」偏好并返回最新状态。
+    /// 切换「隐藏全屏顶部提示条」偏好并返回最新状态。
     pub fn toggle_hide_trigger_strip(&mut self) -> bool {
         self.hide_trigger_strip = !self.hide_trigger_strip;
         self.hide_trigger_strip
     }
 
-    /// 返回是否启用了「全屏状态隐藏悬浮条」偏好。
+    /// 返回是否启用了「隐藏全屏顶部提示条」偏好。
     pub const fn is_trigger_strip_hidden(&self) -> bool {
         self.hide_trigger_strip
     }
 
-    /// 返回当前是否应绘制可见的 4px 顶部细触发条。
+    /// 返回当前是否应绘制可见的顶部细提示条。
     pub const fn should_render_trigger_strip(&self) -> bool {
         self.active && !self.is_revealed() && !self.hide_trigger_strip
     }
@@ -130,7 +170,9 @@ impl FullscreenHudState {
     }
 }
 
-/// 渲染绝对定位的全屏顶部悬浮栏：展开时显示设备/计时/固定/控制中心/退出全屏，收起时仅保留细触发条。
+/// 渲染绝对定位的全屏顶部悬浮栏：
+/// - 展开时渲染完整胶囊栏并阻断栏内点击/滚轮透传画布；
+/// - 收起时仅在顶边保留极细 `3px` 悬停唤醒区（不绑定点击与滚轮拦截），确保用户可正常点击远端顶部标签栏与菜单栏。
 pub fn render(
     view: &RemoteSessionView,
     theme: ThemeTokens,
@@ -151,17 +193,18 @@ pub fn render(
             if view.fullscreen_hud.set_hovered(*hovered) {
                 cx.notify();
             }
-        }))
-        .on_mouse_move(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-        .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()));
-
-    for button in MouseButton::all() {
-        hud = hud
-            .on_mouse_down(button, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .on_mouse_up(button, cx.listener(|_, _, _, cx| cx.stop_propagation()));
-    }
+        }));
 
     if revealed {
+        hud = hud
+            .on_mouse_move(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        for button in MouseButton::all() {
+            hud = hud
+                .on_mouse_down(button, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .on_mouse_up(button, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        }
+
         let bar = div()
             .id("nndesk-fullscreen-bar")
             .occlude()
@@ -253,16 +296,20 @@ pub fn render(
             hud = hud.child(bar);
         }
     } else {
+        // 折叠/隐藏态极细 3px 顶边仅监听 on_hover 唤出，绝不吞噬远端顶部标签栏与菜单栏的鼠标点击与滚轮。
         let show_strip = view.fullscreen_hud.should_render_trigger_strip();
-        hud = hud.w(px(300.0)).h(px(12.0)).when(show_strip, |strip_host| {
-            strip_host.child(
-                div()
-                    .w(px(88.0))
-                    .h(px(4.0))
-                    .rounded_full()
-                    .bg(theme.subtle.opacity(0.55)),
-            )
-        });
+        hud = hud
+            .w(px(220.0))
+            .h(px(if show_strip { 5.0 } else { 3.0 }))
+            .when(show_strip, |strip_host| {
+                strip_host.child(
+                    div()
+                        .w(px(72.0))
+                        .h(px(3.0))
+                        .rounded_full()
+                        .bg(theme.subtle.opacity(0.55)),
+                )
+            });
     }
 
     div()

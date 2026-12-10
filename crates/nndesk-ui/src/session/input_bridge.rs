@@ -40,7 +40,7 @@ pub enum LocalShortcutAction {
     ToggleControlCenter,
     /// `Ctrl+Alt+Enter` / `⌃⌥↩`：切换锁定游戏鼠标（相对锁鼠模式）。
     ToggleCursorMode,
-    /// `Ctrl+Alt+G` / `⌃⌥G`：全屏状态隐藏/显示顶部悬浮球。
+    /// `Ctrl+Alt+G` / `⌃⌥G`：隐藏/显示全屏顶部提示条。
     ToggleHideFullscreenStrip,
     /// `Ctrl+Alt+H` / `⌃⌥H`：显隐右下角网络状态监控浮窗 (HUD)。
     ToggleTelemetryHud,
@@ -196,7 +196,7 @@ impl InputBridge {
     ///
     /// - 兼容 MacBook 无物理 `End`/`Break`：额外支持 `Backspace` / `Delete` 发送 `Ctrl+Alt+Del`；
     /// - 兼容 Linux 桌面占用 `Ctrl+Alt+←/→` 切工作区：额外支持 `[` / `]` 切换上一个 / 下一个屏幕；
-    /// - 支持 `Ctrl+Alt+U` 切换小窗模式、`Alt+Shift+V` 切换远程游戏模式。
+    /// - 支持 `Ctrl+Alt+U` 切换紧凑小窗模式、`Alt+Shift+V` 切换只读观看模式。
     pub fn match_local_shortcut(keystroke: &Keystroke) -> Option<LocalShortcutAction> {
         let m = keystroke.modifiers;
         let key = keystroke.key.to_ascii_lowercase();

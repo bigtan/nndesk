@@ -1,19 +1,15 @@
-//! 设备详情页主视图：极简状态行、`⋮` 干净三项设备操作菜单与舒展的一体化 Hero 卡。
-//!
-//! 去除设备头冗余技术徽标与下方快捷场景卡片，让 Hero 预览卡与 4 格动作条成为主视图舒展克制的绝对主角。
+//! 设备详情页主视图（Apple HIG 原生工作台美学）：
+//! - 顶部设备指挥卡 + 模块化 2×2 快捷工具网格（`device_hero.rs` / `device_hero_preview.rs`）；
+//! - 紧凑水平常用应用微卡片区（`quick_apps.rs`）；
+//! - 弹出菜单打开时在视口内挂载透明 `.occlude()` 拦截层，点击空白处安全关闭且绝不穿透触发主操作。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, anchored,
-    assets::IconName,
-    component::{Icon, Sizable as _},
-    deferred, div,
-    prelude::*,
-    px,
+    AnyElement, Context, MouseButton, SharedString, assets::IconName, div, prelude::*, px,
 };
 use nndesk_application::RemotePowerAction;
-use nndesk_domain::{Device, DeviceId, DeviceStatus};
+use nndesk_domain::{DeviceId, DeviceStatus};
 
 use crate::{
     console::{
@@ -23,13 +19,13 @@ use crate::{
     theme::{
         ThemeTokens,
         ui_popup::{menu_item_row, popup_divider, popup_surface},
-        ui_surface::{empty_state, status_pill},
+        ui_surface::empty_state,
     },
 };
 
 pub use crate::console::device_grid::render_device_grid;
 
-/// 渲染单台选中设备的极简详情主内容区（仅含状态行 + 一体化 Hero 预览卡与 4 格动作条）。
+/// 渲染单台选中设备的原生工作台主内容区，并在上下文菜单展开时挂载防穿透拦截层。
 pub fn render_device_detail(
     view: &MainConsoleView,
     device_id: DeviceId,
@@ -43,12 +39,13 @@ pub fn render_device_detail(
             .min_h_0()
             .px(theme.metrics.main_padding_x)
             .py(theme.metrics.main_padding_y)
+            .bg(theme.background)
             .child(empty_state(
                 theme,
                 IconName::Monitor,
                 "尚未选择设备",
                 Some(SharedString::from(
-                    "请在左侧选择一台已配对设备，或前往“开始协助”通过 P2P 票据直连",
+                    "请在左侧选择一台已配对设备，或前往“快速连接”通过 P2P 票据直连",
                 )),
             ))
             .into_any_element();
@@ -57,145 +54,62 @@ pub fn render_device_detail(
     let online = device.status == DeviceStatus::Online;
     let active_sessions = view.bridge.active_session_count(&device.id);
     let default_profile = device.default_profile.clone();
+    let any_popover_open = view.device_menu_open || view.more_actions_open;
 
     div()
-        .id("console-pane-device-detail")
+        .id("console-pane-device-detail-host")
         .relative()
         .flex_1()
         .min_w_0()
         .min_h_0()
-        .overflow_y_scroll()
-        .px(theme.metrics.main_padding_x)
-        .py(theme.metrics.main_padding_y)
+        .overflow_hidden()
         .bg(theme.background)
-        .flex()
-        .flex_col()
-        .gap(theme.metrics.section_gap)
-        .on_click(cx.listener(|view, _, _, cx| {
-            if view.device_menu_open || view.more_actions_open {
-                view.device_menu_open = false;
-                view.more_actions_open = false;
-                cx.notify();
-            }
-        }))
-        .child(render_device_header(
-            view,
-            device,
-            online,
-            active_sessions,
-            theme,
-            cx,
-        ))
-        .child(render_hero_card(
-            view,
-            device,
-            online,
-            active_sessions,
-            default_profile,
-            theme,
-            cx,
-        ))
-        .child(render_quick_apps_section(view, device, theme, cx))
-        .into_any_element()
-}
-
-/// 渲染设备顶部极简状态行：在线/离线状态胶囊 + 设备名 + `⋮` 上下文菜单触发器，右侧彻底留白保持呼吸感。
-fn render_device_header(
-    view: &MainConsoleView,
-    device: &Device,
-    online: bool,
-    active_sessions: usize,
-    theme: ThemeTokens,
-    cx: &mut Context<MainConsoleView>,
-) -> AnyElement {
-    let device_id = device.id;
-    let device_name = device.name.clone();
-    let menu_device_name = device_name.clone();
-
-    div()
-        .relative()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
         .child(
             div()
+                .id("console-pane-device-detail")
+                .size_full()
+                .overflow_y_scroll()
+                .px(theme.metrics.main_padding_x)
+                .py(theme.metrics.main_padding_y)
                 .flex()
-                .items_center()
-                .gap(px(10.0))
-                .min_w_0()
-                .child(status_pill(
-                    theme,
+                .flex_col()
+                .gap(px(22.0))
+                .child(render_hero_card(
+                    view,
+                    device,
                     online,
-                    if online { "在线" } else { "离线" },
+                    active_sessions,
+                    default_profile,
+                    theme,
+                    cx,
                 ))
-                .child(
-                    div()
-                        .text_size(theme.text_title)
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.foreground)
-                        .truncate()
-                        .child(device_name),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .id("device-more-menu-trigger")
-                                .w(px(30.0))
-                                .h(px(30.0))
-                                .rounded(theme.radius_ctrl)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(theme.muted)
-                                .when(view.device_menu_open, |btn| btn.bg(theme.hover))
-                                .hover(move |style| {
-                                    style.bg(theme.hover).text_color(theme.foreground)
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.device_menu_open = !view.device_menu_open;
-                                    view.more_actions_open = false;
-                                    window.focus(&view.focus_handle, cx);
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }))
-                                .child(Icon::new(IconName::EllipsisVertical).small()),
-                        )
-                        .when(view.device_menu_open, |anchor_host| {
-                            anchor_host.child(
-                                div().absolute().top_full().left_0().child(
-                                    deferred(
-                                        anchored()
-                                            .anchor(Anchor::TopLeft)
-                                            .snap_to_window_with_margin(px(8.0))
-                                            .child(render_device_context_menu(
-                                                device_id,
-                                                menu_device_name,
-                                                device.favorite,
-                                                active_sessions,
-                                                theme,
-                                                cx,
-                                            )),
-                                    )
-                                    .with_priority(1),
-                                ),
-                            )
-                        }),
-                ),
+                .child(render_quick_apps_section(view, device, theme, cx)),
         )
+        .when(any_popover_open, |host| {
+            // 透明全屏拦截层位于 deferred(priority=1) 弹出菜单之下、正文工作台之上，
+            // 点击空白处安全收起菜单且彻底阻断事件穿透到底层主按钮或卡片。
+            host.child(
+                div()
+                    .id("device-detail-popover-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.device_menu_open = false;
+                        view.more_actions_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+        })
         .into_any_element()
 }
 
-/// 渲染紧贴设备标题旁 `⋮` 按钮的弹出菜单（经 `deferred + anchored` 置于最顶层）：`刷新` / `收藏` / `重命名` / `删除设备`。
-fn render_device_context_menu(
+/// 渲染设备指挥卡右上角 `⋮` 按钮的干净三项上下文菜单（`刷新状态` / `重命名` / `删除设备`）。
+pub(crate) fn render_device_context_menu(
     device_id: DeviceId,
     device_name: String,
-    favorite: bool,
     active_sessions: usize,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
@@ -216,7 +130,7 @@ fn render_device_context_menu(
                         "dev-menu-refresh",
                         theme,
                         IconName::RefreshCw,
-                        "刷新",
+                        "刷新状态",
                         None,
                         false,
                         false,
@@ -224,40 +138,7 @@ fn render_device_context_menu(
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.device_menu_open = false;
                         view.refresh_snapshots(cx);
-                        view.show_notice(NoticeKind::Info, "已刷新设备与局域网列表", cx);
-                    })),
-                )
-                .child(
-                    menu_item_row(
-                        "dev-menu-favorite",
-                        theme,
-                        IconName::Star,
-                        if favorite {
-                            "取消收藏"
-                        } else {
-                            "收藏设备"
-                        },
-                        None,
-                        false,
-                        false,
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.device_menu_open = false;
-                        match view.bridge.toggle_favorite(device_id) {
-                            Ok(updated) => {
-                                view.refresh_snapshots(cx);
-                                view.show_notice(
-                                    NoticeKind::Success,
-                                    if updated.favorite {
-                                        "已添加至收藏设备"
-                                    } else {
-                                        "已取消设备收藏"
-                                    },
-                                    cx,
-                                );
-                            }
-                            Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                        }
+                        view.show_notice(NoticeKind::Info, "已刷新设备与局域网状态", cx);
                     })),
                 )
                 .child(
@@ -313,7 +194,7 @@ fn render_device_context_menu(
         .into_any_element()
 }
 
-/// 渲染 Hero 第 5 格 `⊞ 更多` 实用电源与唤醒菜单（离线时置灰禁用重启/关机，在线时必经二次确认浮层）。
+/// 渲染「电源与运维」工具卡弹出菜单：局域网唤醒 (WoL)、重启远端设备、关闭远端设备（在线时均经二次确认弹层）。
 pub(crate) fn render_more_actions_popover(
     device_id: DeviceId,
     device_name: String,
@@ -327,17 +208,17 @@ pub(crate) fn render_more_actions_popover(
     div()
         .id("hero-more-menu-popover")
         .occlude()
-        .pb(px(6.0))
+        .pt(px(6.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(
-            popup_surface(theme, px(196.0))
+            popup_surface(theme, px(200.0))
                 .child(
                     menu_item_row(
                         "hero-more-wol",
                         theme,
                         IconName::Wifi,
-                        "远程开机 (WoL)",
+                        "局域网唤醒 (WoL)",
                         None,
                         false,
                         false,

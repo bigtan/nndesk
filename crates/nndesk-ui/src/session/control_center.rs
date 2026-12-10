@@ -1,191 +1,210 @@
-//! 控制中心 11 项主悬浮菜单、8 大二级子菜单与三级级联飞出面板编排。
+//! Apple HIG / macOS Control Center 风格现代分段面板式控制中心。
 //!
-//! 全链路采用 `deferred(anchored().snap_to_window_with_margin(px(8.0)))` 视口自适应防溢出定位，
-//! 彻底解决窄窗与 `520×340` 小窗模式下二级/三级子菜单越界被裁切无法点击的问题。
+//! 设计架构与取舍：
+//! - 彻底取代脆弱的三级向左悬停级联菜单：锚定于顶栏右上角 `[控制中心]` 正下方，
+//!   总宽 `364px`（小窗自适应 `min(364.0, (vw - 16.0).max(280.0))`），最大高度严格受视口钳制；
+//! - 顶部固定 5 项 macOS Segmented Control（`画质 | 显示 | 音频 | 安全 | 工具`），支持点击与 `←`/`→`/`1`~`5` 切换；
+//! - 正文区独立垂直滚动，底部操作条（`切下一屏` + `全屏/退出全屏` + `结束远控`）永远固定可见；
+//! - 透明背景遮罩挂载 `.occlude()` 并完整拦截左右中键/移动/滚轮事件，杜绝任何交互穿透到底层远程画布。
 //!
 //! @author kongweiguang
 
 use gpui_kit::{
-    Anchor, AnyElement, Context, MouseButton, Pixels, SharedString, Window, anchored,
+    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, Window, anchored,
     assets::IconName, deferred, div, point, prelude::*, px,
 };
 
 use crate::{
     session::{
-        DEFERRED_PRIORITY_CC_FLYOUT, DEFERRED_PRIORITY_CC_MAIN, DEFERRED_PRIORITY_CC_SUBMENU,
-        RemoteSessionView,
-        control_center_display::{
-            active_display_menu_label, compute_control_center_cascade_geometry,
-            compute_control_center_horizontal_positions,
-        },
-        control_center_submenus::{
-            flyout_width_for, render_flyout, render_submenu, submenu_width_for,
-        },
-        input_bridge::{LocalShortcutAction, current_local_os, format_local_shortcut},
+        DEFERRED_PRIORITY_CC_MAIN, RemoteSessionView,
+        capabilities::BannerTone,
+        control_center_audio::render_audio_tab,
+        control_center_display::render_display_tab,
+        control_center_kit::{apple_action_button, apple_segmented_trough},
+        control_center_quality::render_quality_tab,
+        control_center_security::render_security_tab,
+        control_center_tools::render_tools_tab,
+        input_bridge::current_local_os,
     },
     theme::{
         ThemeTokens,
-        ui_popup::{menu_item_row, popup_divider, popup_surface},
         ui_surface::{control_center_right_offset_px, visible_window_control_count},
     },
 };
 
-/// 控制中心 11 项主菜单枚举（对齐 `design.md` §2.2）。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ControlCenterEntry {
-    VirtualDisplay,
-    NextDisplay,
+/// 控制中心现代分段面板标准宽度（逻辑像素）。
+pub const CONTROL_CENTER_PANEL_WIDTH_PX: f32 = 364.0;
+/// 控制中心紧凑小窗最小可用宽度（逻辑像素）。
+pub const CONTROL_CENTER_PANEL_MIN_WIDTH_PX: f32 = 280.0;
+
+/// 控制中心顶部 5 项现代分段标签页。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ControlCenterTab {
+    /// 默认页：码率策略、目标帧率、色彩编码与链路中转。
+    #[default]
     Quality,
-    Window,
+    /// 屏幕切换、分辨率适配、DPI 缩放、独占虚拟屏与窗口形态。
+    Display,
+    /// 本地播放音量、播放设备与麦克风/语音对讲。
     Audio,
+    /// 隐私防窥模式、安全开关与快捷安全指令。
     Security,
-    Peripherals,
+    /// 2×2 快捷工具、操控外设、调试诊断与设备电源维护。
     Tools,
-    More,
-    Fullscreen,
-    Disconnect,
 }
 
-impl ControlCenterEntry {
-    /// 返回主菜单固定有序列表，用于键盘上下循环导航。
-    pub const ALL: [Self; 11] = [
-        Self::VirtualDisplay,
-        Self::NextDisplay,
+impl ControlCenterTab {
+    /// 固定顺序的 5 项分段标签页，供顶栏分段切换与键盘左右/数字键导航共享。
+    pub const ALL: [Self; 5] = [
         Self::Quality,
-        Self::Window,
+        Self::Display,
         Self::Audio,
         Self::Security,
-        Self::Peripherals,
         Self::Tools,
-        Self::More,
-        Self::Fullscreen,
-        Self::Disconnect,
     ];
 
-    /// 返回主菜单项在列表中的行序，供二级级联子菜单计算垂直对齐偏移。
-    pub fn row_index(self) -> usize {
-        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
-    }
-
-    /// 判断当前主菜单项是否拥有二级级联子菜单。
-    pub const fn has_submenu(self) -> bool {
-        matches!(
-            self,
-            Self::VirtualDisplay
-                | Self::Quality
-                | Self::Window
-                | Self::Audio
-                | Self::Security
-                | Self::Peripherals
-                | Self::Tools
-                | Self::More
-        )
-    }
-}
-
-/// 二级子菜单继续向左/内侧展开的三级飞出子面板类型。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ControlCenterFlyout {
-    /// 显示屏 › 其他分辨率 ›
-    OtherResolutions,
-    /// 显示屏 › 其他缩放 ›
-    OtherScales,
-    /// 画质 › 自定义 ›（启用自定义码率 + 1~500 Mbps 连续滑块）
-    CustomBitrate,
-    /// 窗口 › 小窗不透明度 ›（100% / 80% / 60% / 40%）
-    MiniOpacity,
-    /// 安全 › 被控端防窥模式 ›
-    PrivacyMode,
-    /// 外设 › 鼠标模式 ›（智能鼠标 / 被控端鼠标 / 主控端鼠标）
-    MouseMode,
-}
-
-/// 控制中心弹出菜单的瞬态交互状态（不持久化）。
-#[derive(Clone, Debug, Default)]
-pub struct ControlCenterState {
-    pub open: bool,
-    pub active_index: usize,
-    pub open_submenu: Option<ControlCenterEntry>,
-    pub open_flyout: Option<ControlCenterFlyout>,
-}
-
-impl ControlCenterState {
-    /// 打开控制中心并重置默认焦点项。
-    pub fn open_menu(&mut self) {
-        self.open = true;
-        self.active_index = 0;
-        self.open_submenu = None;
-        self.open_flyout = None;
-    }
-
-    /// 关闭控制中心及所有二/三级级联面板。
-    pub fn close_menu(&mut self) {
-        self.open = false;
-        self.open_submenu = None;
-        self.open_flyout = None;
-    }
-
-    /// 切换二级子菜单并自动清理不隶属该子菜单的三级飞出面板。
-    pub fn set_open_submenu(&mut self, submenu: Option<ControlCenterEntry>) {
-        if self.open_submenu != submenu {
-            self.open_submenu = submenu;
-            self.open_flyout = None;
+    /// 返回顶部 Segmented Control 展示的简洁中文标签。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Quality => "画质",
+            Self::Display => "显示",
+            Self::Audio => "音频",
+            Self::Security => "安全",
+            Self::Tools => "工具",
         }
     }
 
-    /// 幂等设置当前展开的三级飞出面板（供级联行悬停与点击共用，避免 hover 展开后再 click 误关回 `None`）。
-    pub fn set_open_flyout(&mut self, flyout: Option<ControlCenterFlyout>) -> bool {
-        if self.open_flyout != flyout {
-            self.open_flyout = flyout;
+    /// 返回当前标签页在 `ALL` 中的索引（`0..5`）。
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Quality => 0,
+            Self::Display => 1,
+            Self::Audio => 2,
+            Self::Security => 3,
+            Self::Tools => 4,
+        }
+    }
+
+    /// 根据 0-based 索引解析对应标签页，越界返回 `None`。
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Quality),
+            1 => Some(Self::Display),
+            2 => Some(Self::Audio),
+            3 => Some(Self::Security),
+            4 => Some(Self::Tools),
+            _ => None,
+        }
+    }
+
+    /// 按偏移量循环切换相邻分段标签页（支持 `←`/`→` 键盘导航）。
+    pub fn step(self, delta: isize) -> Self {
+        let len = Self::ALL.len() as isize;
+        let next = (self.index() as isize + delta).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+}
+
+/// 控制中心瞬态交互状态机（极简扁平，彻底消除脆弱的 90ms 悬停计时与三级级联碰撞态）。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ControlCenterState {
+    pub open: bool,
+    pub active_tab: ControlCenterTab,
+    pub show_more_resolutions: bool,
+    pub show_more_scales: bool,
+}
+
+impl ControlCenterState {
+    /// 打开控制中心并默认定位至「画质」页，收起内联折叠网格。
+    pub fn open_menu(&mut self) {
+        self.open = true;
+        self.active_tab = ControlCenterTab::Quality;
+        self.show_more_resolutions = false;
+        self.show_more_scales = false;
+    }
+
+    /// 关闭控制中心并重置全部内联展开态。
+    pub fn close_menu(&mut self) {
+        self.open = false;
+        self.show_more_resolutions = false;
+        self.show_more_scales = false;
+    }
+
+    /// 切换激活的分段标签页并自动收起「显示」页的内联分辨率/缩放展开区，返回是否发生变更。
+    pub fn select_tab(&mut self, tab: ControlCenterTab) -> bool {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            self.show_more_resolutions = false;
+            self.show_more_scales = false;
             true
         } else {
             false
         }
     }
 
-    /// 显式展开或收起指定三级飞出面板（供编程式切换使用；级联菜单行点击须走 `set_open_flyout` 幂等展开）。
-    pub fn toggle_flyout(&mut self, flyout: ControlCenterFlyout) {
-        self.open_flyout = if self.open_flyout == Some(flyout) {
-            None
-        } else {
-            Some(flyout)
-        };
+    /// 左右步进切换当前标签页，返回是否发生变更。
+    pub fn step_tab(&mut self, delta: isize) -> bool {
+        let next = self.active_tab.step(delta);
+        self.select_tab(next)
     }
 
-    /// 上下移动主菜单高亮索引，自动展开带子菜单项的二级级联面板。
-    pub fn move_selection(&mut self, delta: isize) {
-        let len = ControlCenterEntry::ALL.len() as isize;
-        let next = (self.active_index as isize + delta).rem_euclid(len) as usize;
-        self.active_index = next;
-        let entry = ControlCenterEntry::ALL[next];
-        self.set_open_submenu(entry.has_submenu().then_some(entry));
-    }
-
-    /// 返回当前高亮的主菜单条目。
-    pub fn active_entry(&self) -> ControlCenterEntry {
-        ControlCenterEntry::ALL[self.active_index % ControlCenterEntry::ALL.len()]
+    /// 按 Esc 逐层收起：先收起内联展开的指定分辨率/更多缩放面板，再关闭整个控制中心。
+    pub fn dismiss_top_layer(&mut self) -> bool {
+        if !self.open {
+            return false;
+        }
+        if self.show_more_resolutions {
+            self.show_more_resolutions = false;
+            return true;
+        }
+        if self.show_more_scales {
+            self.show_more_scales = false;
+            return true;
+        }
+        self.close_menu();
+        true
     }
 }
 
-/// 计算二级级联子菜单相对主菜单顶部的理想垂直偏移。
-pub fn submenu_top_offset(entry: ControlCenterEntry, theme: ThemeTokens) -> Pixels {
-    let row_h = f32::from(theme.metrics.cc_item_height);
-    let raw = entry.row_index() as f32 * row_h;
-    let max_offset = match entry {
-        ControlCenterEntry::VirtualDisplay => 0.0,
-        ControlCenterEntry::Quality | ControlCenterEntry::Security => row_h * 1.5,
-        ControlCenterEntry::Peripherals => row_h * 2.5,
-        ControlCenterEntry::Window | ControlCenterEntry::Tools => row_h * 3.5,
-        _ => row_h * 5.0,
-    };
-    px(raw.min(max_offset))
+/// 控制中心面板在不同视口尺寸与全屏态下的精确几何布局预算。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlCenterPanelGeometry {
+    pub width_px: f32,
+    pub max_height_px: f32,
+    pub top_offset_px: f32,
 }
 
-/// 渲染控制中心主菜单、二级子菜单与可选三级飞出面板。
+/// 计算控制中心面板在任意视口下的宽度、最大高度与顶缘安全偏移。
 ///
-/// 设计原因与防遮挡约束：
-/// - 所有弹出面板均收敛在 36px 顶栏下方的安全高度预算（`compute_control_center_cascade_geometry`），
-///   确保 `snap_to_window_with_margin(px(8.0))` 永远不会把长飞出面板向上顶入顶栏页签区。
+/// 设计约束：
+/// - 宽度严格遵循 `min(364.0, (vw - 16.0).max(280.0))`，确保 520×340 紧凑小窗不溢出；
+/// - 最大高度钳制在 `(vh - topbar - 24.0).max(80.0)`，矮视口下经 `snap_to_window_with_margin(8.0)`
+///   仍严格停留在 36px 顶栏下方安全区，绝不遮挡顶栏。
+pub fn compute_control_center_panel_geometry(
+    viewport_width_px: f32,
+    viewport_height_px: f32,
+    topbar_height_px: f32,
+    fullscreen: bool,
+) -> ControlCenterPanelGeometry {
+    let vw = viewport_width_px.max(296.0);
+    let vh = viewport_height_px.max(140.0);
+    let width_px =
+        CONTROL_CENTER_PANEL_WIDTH_PX.min((vw - 16.0).max(CONTROL_CENTER_PANEL_MIN_WIDTH_PX));
+    let top_offset_px = if fullscreen {
+        44.0
+    } else {
+        topbar_height_px + 4.0
+    };
+    let max_height_px = (vh - topbar_height_px - 24.0).max(80.0);
+    ControlCenterPanelGeometry {
+        width_px,
+        max_height_px,
+        top_offset_px,
+    }
+}
+
+/// 渲染现代分段面板式控制中心：带 `.occlude()` 防穿透遮罩、顶部 5 项 Apple Segmented Tabs、
+/// 独立滚动正文区与永久可见底栏动作条。
 pub fn render(
     view: &RemoteSessionView,
     theme: ThemeTokens,
@@ -193,14 +212,15 @@ pub fn render(
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let fullscreen = window.is_fullscreen() || view.fullscreen_hud.is_active();
-    let top_offset_px = if fullscreen { 44.0 } else { 40.0 };
     let viewport = window.viewport_size();
     let vw = f32::from(viewport.width).max(320.0);
-    let vh = f32::from(viewport.height).max(220.0);
-    let menu_w = f32::from(theme.metrics.cc_menu_width);
+    let vh = f32::from(viewport.height).max(160.0);
+    let topbar_h = f32::from(theme.metrics.session_topbar_height);
+    let geom = compute_control_center_panel_geometry(vw, vh, topbar_h, fullscreen);
 
-    let main_x = if fullscreen {
-        ((vw - menu_w) * 0.5).clamp(8.0, (vw - menu_w - 8.0).max(8.0))
+    // 锚定到顶栏右上角 `[控制中心]` 右缘（全屏态居中于顶部悬浮栏下方）
+    let anchor_right_x = if fullscreen {
+        ((vw + geom.width_px) * 0.5).clamp(geom.width_px + 8.0, (vw - 8.0).max(geom.width_px + 8.0))
     } else {
         let right_offset = control_center_right_offset_px(
             current_local_os(),
@@ -208,272 +228,241 @@ pub fn render(
             f32::from(theme.metrics.window_control_width),
             visible_window_control_count(window),
         );
-        (vw - right_offset - menu_w).clamp(8.0, (vw - menu_w - 8.0).max(8.0))
+        (vw - right_offset).clamp(geom.width_px + 8.0, (vw - 8.0).max(geom.width_px + 8.0))
     };
 
-    let active_entry = view.control_center.active_entry();
-    let submenu_entry = view.control_center.open_submenu;
-    let flyout_kind = view.control_center.open_flyout;
-    let display_entry_label = active_display_menu_label(view);
+    let active_tab = view.control_center.active_tab;
+    let body_content = match active_tab {
+        ControlCenterTab::Quality => render_quality_tab(view, theme, cx),
+        ControlCenterTab::Display => render_display_tab(view, theme, cx),
+        ControlCenterTab::Audio => render_audio_tab(view, theme, cx),
+        ControlCenterTab::Security => render_security_tab(view, theme, cx),
+        ControlCenterTab::Tools => render_tools_tab(view, theme, cx),
+    };
 
-    let mut menu = popup_surface(theme, theme.metrics.cc_menu_width);
-    for (idx, entry) in ControlCenterEntry::ALL.iter().copied().enumerate() {
-        if entry == ControlCenterEntry::Fullscreen {
-            menu = menu.child(popup_divider(theme));
-        }
-        let highlighted =
-            entry == active_entry && (submenu_entry == Some(entry) || !entry.has_submenu());
-        menu = menu.child(render_main_entry(
-            idx,
-            entry,
-            &display_entry_label,
-            highlighted,
-            theme,
-            cx,
-        ));
-    }
-    let main_menu_el = div()
+    let multi_display = view.snapshot.displays.len() > 1;
+    let mut panel_card = div()
         .id("session-control-center-popover")
         .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-        .child(
-            menu.id("session-control-center-main-menu")
-                .max_h(px((vh - top_offset_px - 10.0).max(180.0)))
-                .overflow_y_scroll(),
-        );
+        .w(px(geom.width_px))
+        .max_h(px(geom.max_height_px))
+        .rounded(theme.radius_panel)
+        .border_1()
+        .border_color(theme.popup_border)
+        .bg(theme.popup_surface)
+        .text_color(theme.foreground)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .on_mouse_move(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        .on_click(|_, _, cx| cx.stop_propagation());
 
-    div()
+    // 拦截全部鼠标按键（含中键与侧键）防止在面板内误点冒泡到外层 backdrop 导致控制中心关闭。
+    for button in MouseButton::all() {
+        panel_card = panel_card
+            .on_mouse_down(button, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(button, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+    }
+
+    let panel_card = panel_card
+        // 1. 顶部固定 Apple HIG Segmented Tabs 切换栏
+        .child(render_segmented_header(active_tab, theme, cx))
+        // 2. 独立垂直滚动正文区
+        .child(
+            div()
+                .id("session-control-center-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(10.0))
+                .py(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(body_content),
+        )
+        // 3. 底部永久固定操作条（Pinned Footer）
+        .child(render_pinned_footer(multi_display, fullscreen, theme, cx));
+
+    let mut backdrop = div()
         .id("session-control-center-layer")
+        .occlude()
         .absolute()
         .inset_0()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|view, _, window, cx| {
-                view.close_control_center_with_focus(window, cx);
-                cx.stop_propagation();
-            }),
-        )
+        .on_mouse_move(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+        .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()));
+
+    for button in MouseButton::all() {
+        backdrop = backdrop
+            .on_mouse_down(
+                button,
+                cx.listener(|view, _, window, cx| {
+                    view.close_control_center_with_focus(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(button, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+    }
+
+    backdrop
         .child(
             deferred(
                 anchored()
-                    .position(point(px(main_x), px(top_offset_px)))
-                    .anchor(Anchor::TopLeft)
+                    .position(point(px(anchor_right_x), px(geom.top_offset_px)))
+                    .anchor(Anchor::TopRight)
                     .snap_to_window_with_margin(px(8.0))
-                    .child(main_menu_el),
+                    .child(panel_card),
             )
             .with_priority(DEFERRED_PRIORITY_CC_MAIN),
         )
-        .when_some(submenu_entry, |layer, entry| {
-            let cascade = compute_control_center_cascade_geometry(
-                vh,
-                top_offset_px,
-                f32::from(submenu_top_offset(entry, theme)),
-                flyout_kind,
-            );
-            let sub_w = f32::from(submenu_width_for(entry, theme));
-            let flyout_w = flyout_kind
-                .map(|f| f32::from(flyout_width_for(f)))
-                .unwrap_or(0.0);
-            let (sub_x, flyout_x) =
-                compute_control_center_horizontal_positions(vw, main_x, menu_w, sub_w, flyout_w);
-
-            let layer = layer.child(
-                deferred(
-                    anchored()
-                        .position(point(px(sub_x), px(cascade.submenu_top_px)))
-                        .anchor(Anchor::TopLeft)
-                        .snap_to_window_with_margin(px(8.0))
-                        .child(render_submenu(
-                            view,
-                            entry,
-                            px(cascade.submenu_max_height_px),
-                            theme,
-                            cx,
-                        )),
-                )
-                .with_priority(DEFERRED_PRIORITY_CC_SUBMENU),
-            );
-
-            if let Some(flyout) = flyout_kind {
-                layer.child(
-                    deferred(
-                        anchored()
-                            .position(point(px(flyout_x), px(cascade.flyout_top_px)))
-                            .anchor(Anchor::TopLeft)
-                            .snap_to_window_with_margin(px(8.0))
-                            .child(render_flyout(
-                                view,
-                                flyout,
-                                px(cascade.flyout_max_height_px),
-                                theme,
-                                cx,
-                            )),
-                    )
-                    .with_priority(DEFERRED_PRIORITY_CC_FLYOUT),
-                )
-            } else {
-                layer
-            }
-        })
         .into_any_element()
 }
 
-/// 返回主菜单条目的组件 ID、图标、展示文案、尾部提示与危险态标记。
-fn main_entry_meta(
-    entry: ControlCenterEntry,
-    display_label: &str,
-) -> (&'static str, IconName, &str, Option<&'static str>, bool) {
-    let next_sc = format_local_shortcut(LocalShortcutAction::NextDisplay);
-    let fs_sc = format_local_shortcut(LocalShortcutAction::ToggleFullscreen);
-    match entry {
-        ControlCenterEntry::VirtualDisplay => (
-            "cc-item-vdisplay",
-            IconName::MonitorPlay,
-            display_label,
-            Some("›"),
-            false,
-        ),
-        ControlCenterEntry::NextDisplay => (
-            "cc-item-next-display",
-            IconName::Monitor,
-            "切换下一个屏幕",
-            Some(next_sc),
-            false,
-        ),
-        ControlCenterEntry::Quality => (
-            "cc-item-quality",
-            IconName::SlidersHorizontal,
-            "画质",
-            Some("›"),
-            false,
-        ),
-        ControlCenterEntry::Window => (
-            "cc-item-window",
-            IconName::AppWindow,
-            "窗口",
-            Some("›"),
-            false,
-        ),
-        ControlCenterEntry::Audio => ("cc-item-audio", IconName::Volume2, "声音", Some("›"), false),
-        ControlCenterEntry::Security => (
-            "cc-item-security",
-            IconName::Shield,
-            "安全",
-            Some("›"),
-            false,
-        ),
-        ControlCenterEntry::Peripherals => (
-            "cc-item-peripherals",
-            IconName::Gamepad2,
-            "外设",
-            Some("›"),
-            false,
-        ),
-        ControlCenterEntry::Tools => ("cc-item-tools", IconName::Wrench, "工具", Some("›"), false),
-        ControlCenterEntry::More => (
-            "cc-item-more",
-            IconName::LayoutGrid,
-            "更多",
-            Some("›"),
-            false,
-        ),
-        ControlCenterEntry::Fullscreen => (
-            "cc-item-fullscreen",
-            IconName::Maximize2,
-            "全屏",
-            Some(fs_sc),
-            false,
-        ),
-        ControlCenterEntry::Disconnect => (
-            "cc-item-disconnect",
-            IconName::LogOut,
-            "退出远控",
-            None,
-            true,
-        ),
-    }
-}
-
-/// 激活主菜单指定行并幂等同步其二级子菜单（切入显示屏/声音/外设时按需刷新一次模式或设备列表缓存）。
-fn activate_main_entry_submenu(
-    view: &mut RemoteSessionView,
-    idx: usize,
-    entry: ControlCenterEntry,
-    cx: &mut Context<RemoteSessionView>,
-) {
-    let previous = view.control_center.open_submenu;
-    view.control_center.active_index = idx;
-    view.control_center
-        .set_open_submenu(entry.has_submenu().then_some(entry));
-    view.on_control_center_submenu_changed(previous);
-    cx.notify();
-}
-
-/// 渲染控制中心主菜单单行条目，绑定悬停展开子菜单与直接点击动作。
-fn render_main_entry(
-    idx: usize,
-    entry: ControlCenterEntry,
-    display_label: &str,
-    highlighted: bool,
+/// 渲染控制中心顶部固定 Apple HIG Segmented Control 标签栏（`画质 | 显示 | 音频 | 安全 | 工具`）。
+fn render_segmented_header(
+    active_tab: ControlCenterTab,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    let (id, icon, label, trailing, danger) = main_entry_meta(entry, display_label);
-
-    menu_item_row(
-        id,
-        theme,
-        icon,
-        SharedString::from(label.to_owned()),
-        trailing.map(SharedString::from),
-        highlighted,
-        danger,
-    )
-    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
-        if !*hovered {
-            return;
-        }
-        view.cc_hover_generation = view.cc_hover_generation.wrapping_add(1);
-        let hover_gen = view.cc_hover_generation;
-        let already_open_other = view
-            .control_center
-            .open_submenu
-            .is_some_and(|open| open != entry);
-        if !already_open_other {
-            activate_main_entry_submenu(view, idx, entry, cx);
-        } else {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(90))
-                    .await;
-                let _ = this.update(cx, |view, cx| {
-                    if view.control_center.open && view.cc_hover_generation == hover_gen {
-                        activate_main_entry_submenu(view, idx, entry, cx);
+    let mut trough = apple_segmented_trough(theme);
+    for tab in ControlCenterTab::ALL {
+        let selected = tab == active_tab;
+        let id = SharedString::from(format!("cc-tab-{}", tab.index()));
+        trough = trough.child(
+            div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .h(px(26.0))
+                .px(px(4.0))
+                .rounded(px(5.5))
+                .border_1()
+                .border_color(if selected {
+                    theme.border_strong
+                } else {
+                    theme.background.opacity(0.0)
+                })
+                .bg(if selected {
+                    theme.surface
+                } else {
+                    theme.background.opacity(0.0)
+                })
+                .when(selected, |el| el.shadow_sm())
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected {
+                    theme.foreground
+                } else {
+                    theme.muted
+                })
+                .hover(move |s| {
+                    if selected {
+                        s
+                    } else {
+                        s.bg(theme.hover).text_color(theme.foreground)
                     }
-                });
-            })
-            .detach();
-        }
-    }))
-    .on_click(cx.listener(move |view, _, window, cx| match entry {
-        ControlCenterEntry::NextDisplay => {
-            view.switch_next_display(cx);
-            view.close_control_center_with_focus(window, cx);
-        }
-        ControlCenterEntry::Fullscreen => {
-            view.close_control_center_with_focus(window, cx);
-            view.toggle_fullscreen(window, cx);
-        }
-        ControlCenterEntry::Disconnect => {
-            view.close_control_center(cx);
-            view.disconnect_session("用户主动退出远控", cx);
-        }
-        other if other.has_submenu() => {
-            activate_main_entry_submenu(view, idx, other, cx);
-        }
-        _ => {}
-    }))
-    .into_any_element()
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.select_control_center_tab(tab, cx);
+                    cx.stop_propagation();
+                }))
+                .child(div().min_w_0().truncate().child(tab.label())),
+        );
+    }
+
+    div()
+        .flex_shrink_0()
+        .px(px(10.0))
+        .pt(px(10.0))
+        .pb(px(8.0))
+        .border_b_1()
+        .border_color(theme.border)
+        .child(trough)
+        .into_any_element()
+}
+
+/// 渲染控制中心底部永久固定操作条（左侧 `切下一屏` + `全屏/退出全屏`，右侧危险红 `结束远控`）。
+fn render_pinned_footer(
+    multi_display: bool,
+    fullscreen: bool,
+    theme: ThemeTokens,
+    cx: &mut Context<RemoteSessionView>,
+) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .px(px(10.0))
+        .py(px(8.0))
+        .border_t_1()
+        .border_color(theme.border)
+        .bg(theme.surface_subtle)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(apple_action_button(
+                    "cc-footer-next-display",
+                    Some(IconName::Monitor),
+                    "切下一屏",
+                    false,
+                    !multi_display,
+                    theme,
+                    cx.listener(move |view, _, window, cx| {
+                        if multi_display {
+                            view.switch_next_display(cx);
+                            view.close_control_center_with_focus(window, cx);
+                        } else {
+                            view.show_banner_with_tone(
+                                BannerTone::Info,
+                                "远端当前仅探测到单个显示器",
+                                cx,
+                            );
+                        }
+                    }),
+                ))
+                .child(apple_action_button(
+                    "cc-footer-fullscreen",
+                    Some(if fullscreen {
+                        IconName::Minimize2
+                    } else {
+                        IconName::Maximize2
+                    }),
+                    if fullscreen { "退出全屏" } else { "全屏" },
+                    false,
+                    false,
+                    theme,
+                    cx.listener(|view, _, window, cx| {
+                        view.close_control_center_with_focus(window, cx);
+                        view.toggle_fullscreen(window, cx);
+                    }),
+                )),
+        )
+        .child(apple_action_button(
+            "cc-footer-disconnect",
+            Some(IconName::LogOut),
+            "结束远控",
+            true,
+            false,
+            theme,
+            cx.listener(|view, _, _, cx| {
+                view.close_control_center(cx);
+                view.disconnect_session("用户主动结束远控", cx);
+            }),
+        ))
+        .into_any_element()
 }

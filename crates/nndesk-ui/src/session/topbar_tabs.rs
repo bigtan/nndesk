@@ -1,4 +1,4 @@
-//! 远程会话 `36px` 顶栏多屏浏览器式页签簇：真实 EDID 型号解析、超级屏/扩展虚拟屏区分、
+//! 远程会话 `36px` 顶栏多屏浏览器式页签簇：真实 EDID 型号解析、独占虚拟屏/扩展虚拟屏区分、
 //! 虚拟屏 `×` 一键单独销毁、多屏右键/快捷图标「拆分为独立副屏窗口 / 合并回主窗口」与 `[+]` 一键新建扩展虚拟屏。
 //!
 //! @author kongweiguang
@@ -11,7 +11,7 @@ use crate::{
     theme::ThemeTokens,
 };
 use gpui_kit::{
-    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, anchored,
+    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, Window, anchored,
     assets::IconName,
     component::{Icon, tooltip::Tooltip},
     deferred, div,
@@ -23,20 +23,26 @@ use gpui_kit::{
 mod labels;
 #[path = "topbar_tab_menu.rs"]
 mod tab_menu;
-pub use labels::{display_tab_label, effective_display_tabs, format_display_tab_title};
+pub use labels::{
+    ResolvedDisplayLabel, display_tab_label, effective_display_tabs,
+    find_next_available_virtual_slot, format_display_tab_title, is_exclusive_virtual_display,
+    reconcile_virtual_display_slots, resolve_display_labels,
+};
 use tab_menu::render_tab_context_menu;
 
 /// 渲染顶栏左侧贴底显示器页签栏及右侧紧跟的 `[+]` 一键新建扩展虚拟屏按钮。
 ///
-/// 设计约束：`compact_bar`（`520×340` 小窗或 `< 720px` 窄窗）下，非激活页签隐藏内联「分窗 / 关闭」次级小图标
+/// 设计约束：`compact_bar`（`520×340` 小窗或 `< 760px` 窄窗）下，非激活页签隐藏内联「分窗 / 关闭」次级小图标
 /// （仍可通过点击激活或右键上下文菜单操作），避免多虚拟屏并存时 `min_w` 内图标互相挤压越界。
 pub fn render_display_tabs_cluster(
     view: &RemoteSessionView,
     compact_bar: bool,
     theme: ThemeTokens,
+    window: &Window,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let displays = effective_display_tabs(&view.snapshot.displays);
+    let resolved_labels = resolve_display_labels(&displays);
     let active_display_id = view.snapshot.active_display_id.unwrap_or(0);
     let is_secondary_win = view.bridge.is_secondary_display_window();
     let detached_ids = view.bridge.detached_display_ids();
@@ -54,28 +60,14 @@ pub fn render_display_tabs_cluster(
         .gap(px(4.0))
         .pt(px(5.0));
 
-    let physical_count = displays.iter().filter(|d| !d.is_virtual).count();
-    let mut physical_ordinal = 0usize;
-    let mut virtual_ordinal = 0usize;
-
-    for display in &displays {
-        let label_index = if display.is_virtual {
-            virtual_ordinal += 1;
-            0
-        } else {
-            let idx = physical_ordinal;
-            physical_ordinal += 1;
-            idx
-        };
-        let is_super_screen =
-            display.is_virtual && (physical_count == 0 || display.name.contains("超级屏"));
+    for (display, resolved) in displays.iter().zip(resolved_labels) {
+        let is_super_screen = resolved.is_exclusive_virtual;
         let is_active = display.id == active_display_id;
         let display_id = display.id;
         let is_detached = detached_ids.contains(&display_id);
         let context_open =
             view.active_topbar_popover == Some(TopbarPopover::TabContext(display_id));
-        let label =
-            format_display_tab_title(display, label_index, virtual_ordinal, is_super_screen);
+        let label = resolved.title;
         let scale_pct = if display.dpi_scale_percent > 0 {
             display.dpi_scale_percent
         } else {
@@ -228,7 +220,7 @@ pub fn render_display_tabs_cluster(
                                     .hover(move |s| s.bg(theme.hover).text_color(theme.danger))
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(if is_super_screen {
-                                            "退出超级屏"
+                                            "退出独占虚拟屏"
                                         } else {
                                             "销毁此虚拟屏"
                                         })
@@ -379,7 +371,7 @@ pub fn render_display_tabs_cluster(
                         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
                         .when(!picker_open, |btn| {
                             btn.tooltip(|window, cx| {
-                                Tooltip::new("展开超级屏与多显示器菜单").build(window, cx)
+                                Tooltip::new("展开独占虚拟屏与多显示器菜单").build(window, cx)
                             })
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -396,7 +388,7 @@ pub fn render_display_tabs_cluster(
                                 anchored()
                                     .anchor(Anchor::TopLeft)
                                     .snap_to_window_with_margin(px(8.0))
-                                    .child(render_display_picker_popover(view, theme, cx)),
+                                    .child(render_display_picker_popover(view, theme, window, cx)),
                             )
                             .with_priority(DEFERRED_PRIORITY_TOPBAR_POPOVER),
                         ),

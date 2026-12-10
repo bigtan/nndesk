@@ -60,8 +60,9 @@ pub fn render_local_device_card(
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let allow_assist = view.allow_remote_assist;
+    let allow_assist = view.settings_draft.access_policy.allow_incoming;
     let pin_visible = view.pin_visible;
+    let pin_refresh_busy = view.pin_refresh_busy;
     let ticket_full = view.share_ticket.clone();
     let ticket_display = compact_ticket(&ticket_full);
     let raw_pin = view.temporary_pin.clone();
@@ -86,7 +87,7 @@ pub fn render_local_device_card(
 
     panel_card(theme)
         .flex_1()
-        .min_w(px(330.0))
+        .min_w(px(280.0))
         .justify_between()
         .bg(if theme.is_dark() {
             theme.surface
@@ -101,6 +102,7 @@ pub fn render_local_device_card(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
@@ -141,42 +143,9 @@ pub fn render_local_device_card(
                                         .checked(allow_assist)
                                         .on_click(cx.listener(
                                             |view, checked: &bool, window, cx| {
-                                                let next = *checked;
-                                                view.commit_settings_change(
-                                                    |draft| {
-                                                        draft.access_policy.allow_incoming = next
-                                                    },
-                                                    window,
-                                                    cx,
+                                                toggle_allow_incoming_assist(
+                                                    view, *checked, window, cx,
                                                 );
-                                                if let Some(err) = view.settings_save_error.clone()
-                                                {
-                                                    let persisted = view
-                                                        .bridge
-                                                        .settings()
-                                                        .access_policy
-                                                        .allow_incoming;
-                                                    view.allow_remote_assist = persisted;
-                                                    view.settings_draft
-                                                        .access_policy
-                                                        .allow_incoming = persisted;
-                                                    view.show_notice(
-                                                        NoticeKind::Error,
-                                                        format!("切换失败：{err}"),
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    view.allow_remote_assist = next;
-                                                    view.show_notice(
-                                                        NoticeKind::Info,
-                                                        if next {
-                                                            "已开启本机远程协助接入"
-                                                        } else {
-                                                            "已关闭外部远程协助接入"
-                                                        },
-                                                        cx,
-                                                    );
-                                                }
                                             },
                                         )),
                                 ),
@@ -233,9 +202,8 @@ pub fn render_local_device_card(
                                                 .open_permission_settings(&primary_perm)
                                             {
                                                 Ok(()) => {
-                                                    view.permission_state = view
-                                                        .bridge
-                                                        .platform_permission_state();
+                                                    view.permission_state =
+                                                        view.bridge.platform_permission_state();
                                                     view.show_notice(
                                                         NoticeKind::Info,
                                                         "已打开系统权限设置，授权完成后将自动就绪",
@@ -442,41 +410,11 @@ pub fn render_local_device_card(
                                                     Button::new("assist-refresh-pin")
                                                         .ghost()
                                                         .xsmall()
+                                                        .disabled(pin_refresh_busy)
                                                         .icon(IconName::RefreshCw)
                                                         .tooltip("刷新临时验证码")
                                                         .on_click(cx.listener(|view, _, _, cx| {
-                                                            let bridge =
-                                                                std::sync::Arc::clone(&view.bridge);
-                                                            cx.spawn(async move |this, cx| {
-                                                                let res = cx
-                                                                    .background_executor()
-                                                                    .spawn(async move {
-                                                                        bridge
-                                                                            .refresh_temporary_pin()
-                                                                    })
-                                                                    .await;
-                                                                let _ = this.update(cx, |view, cx| {
-                                                                    match res {
-                                                                        Ok(pin) => {
-                                                                            view.temporary_pin =
-                                                                                pin;
-                                                                            view.show_notice(
-                                                                                NoticeKind::Success,
-                                                                                "已刷新 6 位临时验证码",
-                                                                                cx,
-                                                                            );
-                                                                        }
-                                                                        Err(err) => {
-                                                                            view.show_notice(
-                                                                                NoticeKind::Error,
-                                                                                err,
-                                                                                cx,
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                });
-                                                            })
-                                                            .detach();
+                                                            refresh_temporary_pin_async(view, cx);
                                                         })),
                                                 ),
                                         ),
@@ -497,9 +435,65 @@ pub fn render_local_device_card(
                     let latest_pin = view.bridge.local_temporary_pin();
                     view.temporary_pin = latest_pin.clone();
                     let pin = format_pin(&latest_pin);
-                    let bundle = format!("nnDesk 远程协助\n票据：{latest}\n验证码：{pin}");
+                    let bundle = format!("nnDesk 快速连接\n票据：{latest}\n验证码：{pin}");
                     view.copy_text(&bundle, "已复制最新分享口令，可直接发送至微信或飞书", cx);
                 })),
         )
         .into_any_element()
+}
+
+/// 切换「允许他人接入」并落盘；保存失败时自动回滚至持久化值并反馈错误。
+fn toggle_allow_incoming_assist(
+    view: &mut MainConsoleView,
+    next: bool,
+    window: &mut gpui_kit::Window,
+    cx: &mut Context<MainConsoleView>,
+) {
+    if view.commit_settings_change(
+        |draft| draft.access_policy.allow_incoming = next,
+        window,
+        cx,
+    ) {
+        let msg = if next {
+            "已开启本机远程协助接入"
+        } else {
+            "已关闭外部远程协助接入"
+        };
+        view.show_notice(NoticeKind::Info, msg, cx);
+    } else {
+        let err = view
+            .settings_save_error
+            .clone()
+            .unwrap_or_else(|| "保存设置失败".to_owned());
+        view.settings_draft.access_policy.allow_incoming =
+            view.bridge.settings().access_policy.allow_incoming;
+        view.show_notice(NoticeKind::Error, format!("切换失败：{err}"), cx);
+    }
+}
+
+/// 在后台线程刷新 6 位临时验证码，内置防重入守卫避免连点触发并发覆盖。
+fn refresh_temporary_pin_async(view: &mut MainConsoleView, cx: &mut Context<MainConsoleView>) {
+    if view.pin_refresh_busy {
+        return;
+    }
+    view.pin_refresh_busy = true;
+    cx.notify();
+    let bridge = std::sync::Arc::clone(&view.bridge);
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move { bridge.refresh_temporary_pin() })
+            .await;
+        let _ = this.update(cx, |view, cx| {
+            view.pin_refresh_busy = false;
+            match res {
+                Ok(pin) => {
+                    view.temporary_pin = pin;
+                    view.show_notice(NoticeKind::Success, "已刷新 6 位临时验证码", cx);
+                }
+                Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+            }
+        });
+    })
+    .detach();
 }

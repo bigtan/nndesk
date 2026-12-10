@@ -36,9 +36,9 @@ impl SystemControlAckTracker {
                     self.privacy_screen_enabled = committed != PrivacyScreenMode::Off;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         match committed {
-                            PrivacyScreenMode::Off => "被控端防窥模式已关闭",
-                            PrivacyScreenMode::BlackoutCurtain => "被控端隐私屏保已开启",
-                            PrivacyScreenMode::MonitorPowerOff => "已关闭被控端物理显示屏",
+                            PrivacyScreenMode::Off => "防窥模式已关闭",
+                            PrivacyScreenMode::BlackoutCurtain => "隐私黑屏已开启",
+                            PrivacyScreenMode::MonitorPowerOff => "已关闭远端物理屏",
                         }
                         .to_owned()
                     });
@@ -77,9 +77,9 @@ impl SystemControlAckTracker {
                     self.host_muted = committed;
                     let msg = custom_detail.map(str::to_owned).unwrap_or_else(|| {
                         if committed {
-                            "已静音被控端外放".to_owned()
+                            "已静音远端扬声器".to_owned()
                         } else {
-                            "已取消被控端静音".to_owned()
+                            "已恢复远端扬声器外放".to_owned()
                         }
                     });
                     AckOutcome::simple(BannerTone::Success, msg)
@@ -301,9 +301,9 @@ impl SystemControlAckTracker {
                     BannerTone::Error
                 },
                 custom_detail.unwrap_or(if ack.accepted {
-                    "安全中转连接策略已生效"
+                    "加密中转策略已生效"
                 } else {
-                    "切换安全中转连接失败"
+                    "切换加密中转失败"
                 }),
             ),
             SystemControlKind::SelectAudioOutputDevice => AckOutcome::simple(
@@ -332,7 +332,7 @@ impl SystemControlAckTracker {
             ),
             SystemControlKind::ColorFormatMutualExclusion => AckOutcome::simple(
                 BannerTone::Info,
-                custom_detail.unwrap_or("真彩 4:4:4 与 HDR 硬件互斥，已为您自动协调色彩位深"),
+                custom_detail.unwrap_or("锐利 4:4:4 与 10-bit HDR 硬件互斥，已自动协调色彩位深"),
             ),
             SystemControlKind::LaunchApp => {
                 if ack.accepted {

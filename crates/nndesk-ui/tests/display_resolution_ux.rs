@@ -216,8 +216,8 @@ fn baseline_display_resolution_locks_original_physical_size_across_switches_and_
         "切换至 1920×1080 后，「跟随被控端」必须继续展示原始物理基线 2240×1400"
     );
 
-    // 3. 切入 3840 × 2160 独占虚拟超级屏（物理屏暂时隐藏）：虚拟屏不污染基线表，展示仍回退 2240 × 1400
-    let super_screen = vec![make_display(3, "超级屏", 3840, 2160, true, true)];
+    // 3. 切入 3840 × 2160 独占虚拟屏（物理屏暂时隐藏）：虚拟屏不污染基线表，展示仍回退 2240 × 1400
+    let super_screen = vec![make_display(3, "独占虚拟屏", 3840, 2160, true, true)];
     assert!(!sync(&mut baselines, &super_screen, false));
     assert!(!baselines.contains_key(&3));
     assert_eq!(
@@ -513,11 +513,11 @@ fn multi_display_switcher_labels_and_super_screen_footer_actions_are_consistent(
     let only_super = vec![make_display(0, r"\\.\DISPLAY4", 3840, 2160, true, true)];
     assert_eq!(
         build_display_switcher_labels(&only_super),
-        vec![(0, "超级屏（3840 × 2160）".to_owned())]
+        vec![(0, "独占虚拟屏（3840 × 2160）".to_owned())]
     );
     assert_eq!(footer(&only_super), (true, false));
 
-    // 回归验证：热拔除物理副屏后 `sync_baseline_display_resolutions` 自动清理过时 display_id，防止切超级屏回退陈旧基线。
+    // 回归验证：热拔除物理副屏后 `sync_baseline_display_resolutions` 自动清理过时 display_id，防止切独占虚拟屏回退陈旧基线。
     let mut baselines = HashMap::new();
     let dual_phys = vec![
         make_display(0, r"\\.\DISPLAY1", 2560, 1440, true, false),
@@ -542,4 +542,103 @@ fn multi_display_switcher_labels_and_super_screen_footer_actions_are_consistent(
         "已热拔除的物理屏 0 必须从基线表清理"
     );
     assert_eq!(baselines.get(&1), Some(&(1920, 1080)));
+}
+
+/// 回归测试：
+/// 1. 销毁扩展虚拟屏槽位 0 后再新建，分配器必须返回最小未使用槽位 0 而非撞上既有槽位 1；
+/// 2. 当虚拟屏排列在物理屏之前时，顶栏页签与控制中心屏幕列表对同一块物理屏输出 100% 一致的物理序号；
+/// 3. 虚拟屏驱动能力探测异常但拓扑中仍有虚拟屏时，依然放行物理屏恢复兜底分支。
+#[test]
+fn virtual_slot_anti_collision_unified_physical_ordinals_and_restore_fallback_work() {
+    use nndesk_ui::session::{
+        capture_policy::can_restore_physical_displays, find_next_available_virtual_slot,
+        resolve_display_labels,
+    };
+
+    // 1. 槽位 0 已销毁、槽位 1 仍在拓扑中（无论名称为「虚拟屏 2」还是裸 Win32 名称）：新建必须复用槽位 0
+    let phys = make_display(0, r"\\.\DISPLAY1", 2560, 1440, true, false);
+    let virt_named_2 = make_display(101, "虚拟屏 2", 1920, 1080, false, true);
+    assert_eq!(
+        find_next_available_virtual_slot(&[phys.clone(), virt_named_2], &[], 3),
+        Some(0),
+        "仅剩「虚拟屏 2」（槽位 1）时，新分配必须返回最小空闲槽位 0 绝不撞槽位 1"
+    );
+
+    let virt_win32 = make_display(101, r"\\.\DISPLAY4", 1920, 1080, false, true);
+    assert_eq!(
+        find_next_available_virtual_slot(&[phys.clone(), virt_win32], &[1], 3),
+        Some(0),
+        "tracked_slots 标记槽位 1 已占用时，新分配必须返回最小空闲槽位 0"
+    );
+
+    // 槽位 0 与 2 已占用 -> 返回 1；全满 -> 返回 None
+    let v_a = make_display(100, "虚拟屏 1", 1920, 1080, false, true);
+    let v_c = make_display(102, "虚拟屏 3", 1920, 1080, false, true);
+    assert_eq!(
+        find_next_available_virtual_slot(&[phys.clone(), v_a.clone(), v_c.clone()], &[0, 2], 3),
+        Some(1)
+    );
+    let v_b = make_display(101, "虚拟屏 2", 1920, 1080, false, true);
+    assert_eq!(
+        find_next_available_virtual_slot(&[phys, v_a, v_b, v_c], &[0, 1, 2], 3),
+        None
+    );
+
+    // 2. 虚拟屏位于数组索引 0、物理屏位于索引 1 且带自定义非占位名：顶栏与控制中心共享物理序号 1，绝不错位成「显示屏 2」
+    let leading_virt = make_display(10, "虚拟屏 1", 1920, 1080, false, true);
+    let trailing_phys = make_display(20, "Dell U2723QE", 3840, 2160, true, false);
+    let mixed = vec![leading_virt, trailing_phys];
+    let resolved = resolve_display_labels(&mixed);
+    assert_eq!(resolved[0].title, "虚拟屏 1");
+    assert_eq!(resolved[1].title, "显示屏 1 (Dell U2723QE)");
+    assert_eq!(resolved[1].physical_ordinal, Some(1));
+    let switcher = build_display_switcher_labels(&mixed);
+    assert_eq!(switcher[1].1, "显示屏 1 (Dell U2723QE)（3840 × 2160）");
+
+    // 3. 降级兜底恢复物理屏：能力探测异常(false)但仍有虚拟屏(true)时放行恢复
+    assert!(can_restore_physical_displays(false, true));
+    assert!(can_restore_physical_displays(true, false));
+    assert!(!can_restore_physical_displays(false, false));
+}
+
+/// 回归测试：虚拟屏槽位对账防止连点撞槽、拒绝/超时泄漏与拔除失败时乐观删除丢失。
+#[test]
+fn virtual_display_slot_reconciliation_prevents_optimistic_loss_and_handles_inflight_pending() {
+    use nndesk_ui::session::{find_next_available_virtual_slot, reconcile_virtual_display_slots};
+
+    let phys = make_display(0, r"\\.\DISPLAY1", 2560, 1440, true, false);
+    let mut slots: HashMap<u16, u8> = HashMap::new();
+    let mut pending_slot: Option<u8> = Some(0);
+
+    // 1. 首块扩展虚拟屏挂载确认：拓扑出现虚拟屏 id=100 后自动绑定至槽位 0 并清空 pending
+    let v0 = make_display(100, r"\\.\DISPLAY4", 1920, 1080, false, true);
+    reconcile_virtual_display_slots(&[phys.clone(), v0.clone()], &mut slots, &mut pending_slot);
+    assert_eq!(slots.get(&100), Some(&0));
+    assert_eq!(pending_slot, None);
+
+    // 2. 第二块虚拟屏在途（pending=Some(1)）：将 pending 纳入占用集合后，不会重复分配槽位 1
+    pending_slot = Some(1);
+    let occupied_with_pending: Vec<u8> = slots.values().copied().chain(pending_slot).collect();
+    assert_eq!(
+        find_next_available_virtual_slot(&[phys.clone(), v0.clone()], &occupied_with_pending, 3),
+        Some(2),
+        "在途 pending 槽位 1 必须计入占用集合，避免连点或竞态撞槽"
+    );
+
+    // 3. 第二块挂载被拒绝或 8 秒超时：清空 pending 后槽位 1 立刻恢复可分配，绝不永久泄漏
+    pending_slot = None;
+    let occupied_after_reject: Vec<u8> = slots.values().copied().chain(pending_slot).collect();
+    assert_eq!(
+        find_next_available_virtual_slot(&[phys.clone(), v0.clone()], &occupied_after_reject, 3),
+        Some(1)
+    );
+
+    // 4. 拔除 id=100 若远端拒绝/超时，拓扑仍含 id=100 时本地槽位表原样保留，绝不因乐观删除丢失映射
+    reconcile_virtual_display_slots(&[phys.clone(), v0], &mut slots, &mut pending_slot);
+    assert_eq!(slots.get(&100), Some(&0));
+
+    // 5. 远端真实拓扑确认移除 id=100 后，槽位 0 自动回收供下次复用
+    reconcile_virtual_display_slots(std::slice::from_ref(&phys), &mut slots, &mut pending_slot);
+    assert!(slots.is_empty());
+    assert_eq!(find_next_available_virtual_slot(&[phys], &[], 3), Some(0));
 }

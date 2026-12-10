@@ -1,23 +1,21 @@
-//! 设备详情页「快速启动」应用区与业务动作协调：一键拉起、远端应用刷新与增删管理。
+//! 设备详情页「常用应用」区与业务动作协调：一键拉起、远端应用刷新与增删管理。
 //!
-//! 弹窗渲染拆分至 `quick_apps_modal.rs`，保持单文件简洁高内聚；所有远端操作均经由 `UiAppBridge` 解耦执行。
+//! 弹窗渲染拆分至 `quick_apps_modal.rs`，保持单文件简洁高内聚；
+//! 采用 Apple 风格紧凑水平圆角微卡片布局，离线时诚实降透并阻止无效拉起，刷新失败时保留旧缓存不误清。
 //!
 //! @author kongweiguang
 
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString, Window,
+    AnyElement, Context, FontWeight, Role, SharedString, Window,
     assets::IconName,
-    component::{
-        Icon, Sizable as _,
-        button::{Button, ButtonVariants as _},
-    },
+    component::{Icon, Sizable as _, button::Button},
     div,
     prelude::*,
     px,
 };
-use nndesk_domain::{Device, DeviceId, QuickLaunchApp};
+use nndesk_domain::{Device, DeviceId, DeviceStatus, QuickLaunchApp};
 use uuid::Uuid;
 
 use crate::{
@@ -27,7 +25,7 @@ use crate::{
 };
 
 impl MainConsoleView {
-    /// 打开指定设备的「快速启动应用管理」弹层，并异步刷新远端已安装应用列表。
+    /// 打开指定设备的「常用应用管理」弹层，并异步刷新远端已安装应用列表。
     pub(crate) fn open_quick_app_manager_modal(
         &mut self,
         device_id: DeviceId,
@@ -54,7 +52,7 @@ impl MainConsoleView {
         cx.notify();
     }
 
-    /// 后台非阻塞拉取目标远端设备已安装应用列表，避免阻塞 UI 渲染线程。
+    /// 后台非阻塞拉取目标远端设备已安装应用列表；刷新失败时保留已有缓存列表不误清。
     pub(crate) fn refresh_remote_installed_apps(
         &mut self,
         device_id: DeviceId,
@@ -88,7 +86,7 @@ impl MainConsoleView {
                         view.remote_installed_apps_error = None;
                     }
                     Err(err) => {
-                        view.remote_installed_apps.clear();
+                        // 瞬时查询失败时保留同设备旧缓存，仅提示错误原因，避免白屏闪空。
                         view.remote_installed_apps_error = Some(err);
                     }
                 }
@@ -98,7 +96,7 @@ impl MainConsoleView {
         .detach();
     }
 
-    /// 一键调用 `bridge.launch_quick_app` 在远端设备启动指定快速启动应用并弹出轻提示反馈。
+    /// 一键调用 `bridge.launch_quick_app` 在远端设备启动指定常用应用并弹出轻提示反馈。
     pub(crate) fn launch_quick_app(
         &mut self,
         device_id: DeviceId,
@@ -119,7 +117,7 @@ impl MainConsoleView {
         }
     }
 
-    /// 将远端枚举发现的 `InstalledAppDescriptor` 立即保存为设备的快速启动应用。
+    /// 将远端枚举发现的 `InstalledAppDescriptor` 立即保存为设备的常用应用。
     pub(crate) fn add_quick_app_from_descriptor(
         &mut self,
         device_id: DeviceId,
@@ -147,7 +145,7 @@ impl MainConsoleView {
         }
     }
 
-    /// 校验手动填写的名称与路径后保存快速启动应用，成功后清空输入框。
+    /// 校验手动填写的名称与路径后保存常用应用，成功后清空输入框。
     pub(crate) fn submit_manual_quick_app(
         &mut self,
         device_id: DeviceId,
@@ -192,7 +190,7 @@ impl MainConsoleView {
         }
     }
 
-    /// 从设备簿移除指定快速启动应用并刷新设备详情展示。
+    /// 从设备簿移除指定常用应用并刷新设备详情展示。
     pub(crate) fn remove_quick_app(
         &mut self,
         device_id: DeviceId,
@@ -203,7 +201,7 @@ impl MainConsoleView {
             Ok(_) => {
                 self.quick_app_error = None;
                 self.refresh_snapshots(cx);
-                self.show_notice(NoticeKind::Info, "已移除快速启动应用", cx);
+                self.show_notice(NoticeKind::Info, "已移除常用应用", cx);
             }
             Err(err) => {
                 self.quick_app_error = Some(err.clone());
@@ -213,21 +211,31 @@ impl MainConsoleView {
     }
 }
 
-/// 渲染设备详情页 Hero 卡下方的「快速启动」应用区：标题行 + 自动换行应用磁贴 + 末尾圆形 `+ 添加` 按钮。
+/// 渲染设备详情页下方的「常用应用」区：标题行 + 紧凑水平圆角微卡片网格 + 末尾同规格 `+ 添加应用` 卡片。
+///
+/// 当目标设备离线且无活跃会话时，应用卡片整体诚实降透并拦截点击，给出清晰提示而非盲目下发启动指令。
 pub fn render_quick_apps_section(
-    _view: &MainConsoleView,
+    view: &MainConsoleView,
     device: &Device,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let device_id = device.id;
+    let reachable =
+        device.status == DeviceStatus::Online || view.bridge.active_session_count(&device.id) > 0;
+    let card_bg = if theme.is_dark() {
+        theme.surface
+    } else {
+        theme.surface_subtle
+    };
+
     let mut tiles = div()
         .id("quick-apps-tile-row")
         .flex()
         .flex_row()
         .flex_wrap()
-        .items_start()
-        .gap_4();
+        .items_center()
+        .gap(px(10.0));
 
     for app in &device.quick_apps {
         let app_clone = app.clone();
@@ -235,36 +243,62 @@ pub fn render_quick_apps_section(
         tiles = tiles.child(
             div()
                 .id(SharedString::from(format!("quick-app-tile-{}", app.id)))
-                .w(px(76.0))
+                .role(Role::Button)
+                .aria_label(SharedString::from(app.name.clone()))
+                .w(px(176.0))
+                .h(px(44.0))
+                .px(px(10.0))
+                .rounded(theme.radius_ctrl)
+                .border_1()
+                .border_color(theme.border)
+                .bg(card_bg)
                 .flex()
-                .flex_col()
                 .items_center()
-                .gap(px(7.0))
-                .cursor_pointer()
+                .gap(px(10.0))
+                .when(reachable, |card| {
+                    card.cursor_pointer()
+                        .hover(move |style| style.bg(theme.hover).border_color(theme.border_strong))
+                })
+                .when(!reachable, |card| card.opacity(0.48).cursor_not_allowed())
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    view.launch_quick_app(device_id, app_clone.clone(), cx);
+                    if reachable {
+                        view.launch_quick_app(device_id, app_clone.clone(), cx);
+                    } else {
+                        view.show_notice(NoticeKind::Info, "设备离线，无法启动远端应用", cx);
+                    }
                 }))
                 .child(
                     div()
-                        .w(px(48.0))
-                        .h(px(48.0))
-                        .rounded(theme.radius_panel)
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.surface_subtle)
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .flex_shrink_0()
+                        .rounded(px(6.0))
+                        .bg(if reachable {
+                            theme.accent_soft
+                        } else {
+                            theme.hover
+                        })
                         .flex()
                         .items_center()
                         .justify_center()
-                        .hover(move |style| style.bg(theme.hover).border_color(theme.accent))
-                        .child(Icon::new(tile_icon).size(px(22.0)).text_color(theme.accent)),
+                        .child(
+                            Icon::new(tile_icon)
+                                .size(px(15.0))
+                                .text_color(if reachable {
+                                    theme.accent
+                                } else {
+                                    theme.subtle
+                                }),
+                        ),
                 )
                 .child(
                     div()
-                        .w_full()
-                        .text_center()
-                        .text_size(theme.text_xs)
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(theme.text_sm)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .line_clamp(2)
+                        .truncate()
                         .child(app.name.clone()),
                 ),
         );
@@ -273,40 +307,47 @@ pub fn render_quick_apps_section(
     tiles = tiles.child(
         div()
             .id("quick-app-add-tile")
-            .w(px(76.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(7.0))
+            .role(Role::Button)
+            .aria_label("添加应用")
+            .w(px(176.0))
+            .h(px(44.0))
+            .px(px(10.0))
+            .rounded(theme.radius_ctrl)
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(theme.background)
             .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .hover(move |style| style.bg(theme.hover).border_color(theme.accent))
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.open_quick_app_manager_modal(device_id, window, cx);
             }))
             .child(
                 div()
-                    .w(px(48.0))
-                    .h(px(48.0))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(theme.border)
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
                     .bg(theme.surface_subtle)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(move |style| style.bg(theme.hover).border_color(theme.border_strong))
                     .child(
                         Icon::new(IconName::Plus)
-                            .size(px(20.0))
+                            .size(px(15.0))
                             .text_color(theme.muted),
                     ),
             )
             .child(
                 div()
-                    .w_full()
-                    .text_center()
-                    .text_size(theme.text_xs)
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(theme.text_sm)
                     .text_color(theme.muted)
-                    .child("添加"),
+                    .truncate()
+                    .child("添加应用"),
             ),
     );
 
@@ -315,7 +356,7 @@ pub fn render_quick_apps_section(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(10.0))
         .child(
             div()
                 .flex()
@@ -327,13 +368,13 @@ pub fn render_quick_apps_section(
                         .text_size(theme.text_sm)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("快速启动"),
+                        .child("常用应用"),
                 )
                 .child(
                     Button::new("quick-apps-manage-btn")
-                        .ghost()
+                        .outline()
                         .xsmall()
-                        .label("应用管理")
+                        .label("管理应用")
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.open_quick_app_manager_modal(device_id, window, cx);
                         })),
@@ -343,7 +384,7 @@ pub fn render_quick_apps_section(
         .into_any_element()
 }
 
-/// 按快速启动应用的 `icon_key`、显示名或可执行文件名挑选语义匹配的内置图标。
+/// 按常用应用的 `icon_key`、显示名或可执行文件名挑选语义匹配的内置图标。
 pub(crate) fn icon_for_quick_app(app: &QuickLaunchApp) -> IconName {
     icon_for_name_or_path(app.icon_key.as_deref(), &app.name, &app.executable_path)
 }

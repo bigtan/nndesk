@@ -239,12 +239,15 @@ pub fn render(
     area.into_any_element()
 }
 
-/// 处理滚轮事件：1:1 溢出模式下按住 `Alt` 平移本地视口，其余情况按协议契约透传可靠滚轮事件。
+/// 处理滚轮事件：阻断弹层打开时严格隔离不透传；1:1 溢出模式下按住 `Alt` 平移本地视口，其余情况透传可靠滚轮事件。
 fn handle_scroll(
     view: &mut RemoteSessionView,
     event: &ScrollEvent,
     cx: &mut Context<RemoteSessionView>,
 ) {
+    if view.has_blocking_overlay() {
+        return;
+    }
     let resolution = view.effective_resolution();
     if view.scale_mode == ScaleMode::NativeOneToOne
         && event.modifiers.alt

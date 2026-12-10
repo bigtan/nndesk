@@ -22,6 +22,10 @@ impl Render for MainConsoleView {
             self.pending_root_focus = false;
             window.focus(&self.focus_handle, cx);
         }
+        if self.settings_ui_sync_dirty {
+            self.settings_ui_sync_dirty = false;
+            self.sync_settings_ui_with_window(window, cx);
+        }
         if self.driver_selects_dirty {
             self.driver_selects_dirty = false;
             settings_drivers_actions::sync_driver_select_states(self, window, cx);
@@ -34,8 +38,7 @@ impl Render for MainConsoleView {
         let main_pane = match self.active_nav {
             ConsoleNav::Device(id) => device_detail::render_device_detail(self, id, theme, cx),
             ConsoleNav::BeingControlled => controlled_view::render(self, theme, cx),
-            ConsoleNav::AllDevices => device_detail::render_device_grid(self, false, theme, cx),
-            ConsoleNav::Favorites => device_detail::render_device_grid(self, true, theme, cx),
+            ConsoleNav::AllDevices => device_detail::render_device_grid(self, theme, cx),
             ConsoleNav::QuickAssist => quick_assist::render(self, theme, cx),
             ConsoleNav::Account => account_view::render(self, theme, cx),
             ConsoleNav::Settings => settings_view::render(self, theme, cx),

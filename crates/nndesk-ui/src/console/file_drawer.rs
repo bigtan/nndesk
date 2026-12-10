@@ -216,6 +216,8 @@ pub fn render(
                                         );
                                         return;
                                     };
+                                    view.file_upload_busy = true;
+                                    cx.notify();
                                     let prompt = cx.prompt_for_paths(PathPromptOptions {
                                         files: true,
                                         directories: false,
@@ -224,6 +226,10 @@ pub fn render(
                                     });
                                     cx.spawn(async move |this, cx| {
                                         let Ok(Ok(Some(paths))) = prompt.await else {
+                                            let _ = this.update(cx, |view, cx| {
+                                                view.file_upload_busy = false;
+                                                cx.notify();
+                                            });
                                             return;
                                         };
                                         let local_paths: Vec<String> = paths
@@ -231,11 +237,13 @@ pub fn render(
                                             .map(|path| path.to_string_lossy().into_owned())
                                             .collect();
                                         if local_paths.is_empty() {
+                                            let _ = this.update(cx, |view, cx| {
+                                                view.file_upload_busy = false;
+                                                cx.notify();
+                                            });
                                             return;
                                         }
-                                        let Ok(bridge) = this.update(cx, |view, cx| {
-                                            view.file_upload_busy = true;
-                                            cx.notify();
+                                        let Ok(bridge) = this.update(cx, |view, _cx| {
                                             Arc::clone(&view.bridge)
                                         }) else {
                                             return;

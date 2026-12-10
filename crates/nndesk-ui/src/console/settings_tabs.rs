@@ -85,9 +85,12 @@ pub(crate) fn render_network_tab(
                         .label("保存地址")
                         .on_click(cx.listener(|view, _, _, cx| {
                             let url = view.server_url_input.read(cx).value().trim().to_owned();
-                            view.commit_ui_prefs_change(|p| p.server_url = url.clone(), cx);
-                            view.account_snapshot.server_url = url;
-                            view.show_notice(NoticeKind::Success, "已保存自建服务器地址", cx);
+                            if view.commit_ui_prefs_change(|p| p.server_url = url.clone(), cx) {
+                                view.account_snapshot.server_url = url;
+                                view.show_notice(NoticeKind::Success, "已保存自建服务器地址", cx);
+                            } else if let Some(err) = view.settings_save_error.clone() {
+                                view.show_notice(NoticeKind::Error, format!("保存失败：{err}"), cx);
+                            }
                         })),
                 )
                 .child(
@@ -134,11 +137,12 @@ pub(crate) fn render_network_tab(
                                                     probe.latency_ms, probe.relay_status
                                                 ),
                                             ));
-                                            view.commit_ui_prefs_change(
+                                            if view.commit_ui_prefs_change(
                                                 |p| p.server_url = url.clone(),
                                                 cx,
-                                            );
-                                            view.account_snapshot.server_url = url;
+                                            ) {
+                                                view.account_snapshot.server_url = url;
+                                            }
                                             cx.notify();
                                         }
                                         Err(err) => {

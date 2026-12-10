@@ -81,18 +81,23 @@ pub fn render_signal_bars(level: u8, active_color: Hsla, theme: ThemeTokens) -> 
         .into_any_element()
 }
 
-/// 渲染顶栏可点击信号格 + 会话计时器触发胶囊：悬停与展开态均有清晰反馈，点击切换网络详情浮层。
+/// 渲染顶栏可点击信号格 + 会话计时器触发胶囊：悬停与展开态均有清晰反馈，会话终态时禁用弹层触发。
 pub fn render_signal_indicator_trigger(
     telemetry: &TelemetrySnapshot,
     elapsed_text: String,
     show_elapsed_timer: bool,
     open: bool,
+    disabled: bool,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let quality = evaluate_signal_quality(telemetry);
     let signal_color = signal_tone_color(quality.tone, theme);
-    let tip = SharedString::from(build_signal_trigger_tooltip(telemetry));
+    let tip = SharedString::from(if disabled {
+        "会话已结束，重连后可查看链路详情".to_owned()
+    } else {
+        build_signal_trigger_tooltip(telemetry)
+    });
     let badge_bg = signal_color.opacity(if theme.is_dark() { 0.16 } else { 0.12 });
 
     div()
@@ -115,26 +120,30 @@ pub fn render_signal_indicator_trigger(
         .flex()
         .items_center()
         .gap(px(6.0))
-        .cursor_pointer()
         .font_family(ThemeTokens::mono_font_family())
         .text_size(theme.text_xs)
         .text_color(if open { theme.foreground } else { theme.muted })
-        .hover(move |style| {
-            style
-                .bg(if open { theme.selected } else { theme.hover })
-                .border_color(if open {
-                    theme.border_strong
-                } else {
-                    theme.border
-                })
-                .text_color(theme.foreground)
+        .when(!disabled, |el| {
+            el.cursor_pointer().hover(move |style| {
+                style
+                    .bg(if open { theme.selected } else { theme.hover })
+                    .border_color(if open {
+                        theme.border_strong
+                    } else {
+                        theme.border
+                    })
+                    .text_color(theme.foreground)
+            })
         })
+        .when(disabled, |el| el.opacity(0.45).cursor_not_allowed())
         .when(!open, |el| {
             el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|view, _, window, cx| {
-            view.toggle_network_popover(window, cx);
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if !disabled {
+                view.toggle_network_popover(window, cx);
+            }
             cx.stop_propagation();
         }))
         .child(
@@ -191,7 +200,7 @@ pub fn render_network_stats_popover(
         theme.foreground
     };
     let hud_shortcut = format_local_shortcut(LocalShortcutAction::ToggleTelemetryHud);
-    let max_body_height = (f32::from(window.viewport_size().height) - 56.0).max(200.0);
+    let max_body_height = (f32::from(window.viewport_size().height) - 48.0).max(80.0);
     let copy_summary = model.format_copy_summary();
 
     let panel = popup_surface(theme, px(284.0))

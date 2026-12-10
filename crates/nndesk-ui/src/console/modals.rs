@@ -98,7 +98,6 @@ impl MainConsoleView {
     /// 关闭当前模态确认或输入弹层、清理临时错误文案并将键盘焦点交还控制台根节点。
     pub(crate) fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.active_modal = None;
-        self.port_forward_drawer_open = false;
         self.rename_error = None;
         self.quick_app_error = None;
         self.port_forward_error = None;

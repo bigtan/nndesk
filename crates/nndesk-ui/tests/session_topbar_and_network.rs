@@ -5,44 +5,27 @@
 use nndesk_domain::{ChromaSubsampling, ColorDepth, DeviceOs};
 
 #[test]
-fn cascade_geometry_respects_topbar_in_short_viewports_and_positions_horizontally_in_narrow_windows()
- {
+fn control_center_panel_geometry_respects_topbar_in_short_and_narrow_viewports() {
     use nndesk_ui::session::{
-        compute_control_center_cascade_geometry, compute_control_center_horizontal_positions,
-        control_center::ControlCenterFlyout,
+        CONTROL_CENTER_PANEL_WIDTH_PX, compute_control_center_panel_geometry,
     };
 
-    // 极扁视口（vh = 160 / 200 / 230）仍严格约束二级与三级面板不得侵入 36px 顶栏
+    // 极扁视口（vh = 160 / 200 / 230）仍严格约束控制中心面板不得顶入 36px 顶栏
     for vh in [160.0_f32, 200.0, 230.0] {
-        let geom = compute_control_center_cascade_geometry(
-            vh,
-            40.0,
-            60.0,
-            Some(ControlCenterFlyout::OtherResolutions),
-        );
-        let snapped_sub_top = geom
-            .submenu_top_px
-            .min(vh - 8.0 - geom.submenu_max_height_px);
-        let snapped_flyout_top = geom.flyout_top_px.min(vh - 8.0 - geom.flyout_max_height_px);
+        let geom = compute_control_center_panel_geometry(1280.0, vh, 36.0, false);
+        let snapped_top = geom.top_offset_px.min(vh - 8.0 - geom.max_height_px);
         assert!(
-            snapped_sub_top >= 40.0 && snapped_flyout_top >= 40.0,
-            "short viewport vh={vh} overlapped topbar: sub={snapped_sub_top}, flyout={snapped_flyout_top}"
+            snapped_top >= 40.0,
+            "short viewport vh={vh} overlapped 36px topbar: y={snapped_top}"
         );
     }
 
-    // 常规 1280px 窗口：三级菜单向左顺序展开，互不重叠
-    let (sub_x, flyout_x) =
-        compute_control_center_horizontal_positions(1280.0, 1044.0, 224.0, 236.0, 176.0);
-    assert!(sub_x + 236.0 <= 1044.0);
-    assert!(flyout_x + 176.0 <= sub_x);
-    assert!(flyout_x >= 8.0);
-
-    // 520px 极窄小窗：二级与三级面板均留在视口安全边距 [8, vw - w - 8] 内且水平阶梯错位，不会重叠盖死
-    let (narrow_sub_x, narrow_flyout_x) =
-        compute_control_center_horizontal_positions(520.0, 288.0, 224.0, 236.0, 176.0);
-    assert!(narrow_sub_x >= 8.0 && narrow_sub_x + 236.0 <= 520.0 - 8.0);
-    assert!(narrow_flyout_x >= 8.0 && narrow_flyout_x + 176.0 <= 520.0 - 8.0);
-    assert!((narrow_sub_x - narrow_flyout_x).abs() >= 32.0);
+    // 常规 1280px 窗口与 520px 紧凑小窗宽度钳制
+    let wide = compute_control_center_panel_geometry(1280.0, 720.0, 36.0, false);
+    assert_eq!(wide.width_px, CONTROL_CENTER_PANEL_WIDTH_PX);
+    let narrow = compute_control_center_panel_geometry(340.0, 340.0, 36.0, false);
+    assert_eq!(narrow.width_px, 324.0);
+    assert!(narrow.width_px + 16.0 <= 340.0);
 }
 
 /// 回归测试：顶缘 UIPI/UAC 告警横幅仅在 `SessionPhase::Streaming` 展示，绝不与终态 `Failed`/`Closed` 卡片重叠。
@@ -78,18 +61,41 @@ fn uac_warning_bar_suppressed_outside_streaming_phase() {
     ));
 }
 
-/// 回归测试：520×340 紧凑小窗模式显式提供一键「还原」按钮并压缩次要元素，防止顶栏右侧动作簇溢出裁切。
+/// 回归测试：520×340 紧凑小窗模式显式提供一键「还原」与右侧安全盾牌，隐藏冗余控制中心文字与计时，
+/// 精确像素预算保证 Windows 520px 窗口下左侧显示器页签 + `[+][▾]` 完整可见、零裁切。
 #[test]
 fn mini_mode_topbar_layout_exposes_restore_and_prevents_520px_overflow() {
-    use nndesk_ui::session::compute_topbar_layout_policy;
+    use nndesk_ui::session::{compute_topbar_layout_policy, estimate_topbar_left_tabs_budget_px};
 
     let mini = compute_topbar_layout_policy(520.0, true);
     assert!(mini.compact_bar);
     assert!(mini.show_mini_restore_button);
     assert!(!mini.show_elapsed_timer);
     assert!(!mini.show_device_name);
-    assert!(!mini.show_security_trigger);
-    assert!(mini.show_control_center_label);
+    assert!(
+        mini.show_security_trigger,
+        "右侧安全盾牌在小窗下也应保持可访问"
+    );
+    assert!(
+        !mini.show_control_center_label,
+        "小窗下控制中心仅显示图标 + Tooltip 以保护左侧页签像素预算"
+    );
+    assert!(mini.show_signal_indicator);
+
+    // Windows 520px 宽小窗（3 枚原生控制键 42px 与最坏 46px）：左侧页签槽必须至少保留 >= 140px
+    // （容纳 1 个激活显示器页签 ~80px + [+] 26px + [▾] 16px + 间距与拖动区 = ~126px，零裁切！）
+    let win_budget_42 =
+        estimate_topbar_left_tabs_budget_px(520.0, true, DeviceOs::Windows, 42.0, 3);
+    assert!(
+        win_budget_42 >= 150.0,
+        "520px Windows(42px×3) 左侧显示器页签槽预算不足：{win_budget_42}px"
+    );
+    let win_budget_46 =
+        estimate_topbar_left_tabs_budget_px(520.0, true, DeviceOs::Windows, 46.0, 3);
+    assert!(
+        win_budget_46 >= 140.0,
+        "520px Windows(46px×3) 左侧显示器页签槽预算不足：{win_budget_46}px"
+    );
 
     let regular = compute_topbar_layout_policy(1280.0, false);
     assert!(!regular.compact_bar);
@@ -98,6 +104,7 @@ fn mini_mode_topbar_layout_exposes_restore_and_prevents_520px_overflow() {
     assert!(regular.show_device_name);
     assert!(regular.show_security_trigger);
     assert!(regular.show_control_center_label);
+    assert!(regular.show_signal_indicator);
 }
 
 /// 回归测试（Finding 3B）：切换小窗模式成功后必须立即关闭控制中心与全部顶栏互斥弹层
@@ -105,8 +112,8 @@ fn mini_mode_topbar_layout_exposes_restore_and_prevents_520px_overflow() {
 #[test]
 fn mini_mode_toggle_clears_control_center_and_topbar_popovers() {
     use nndesk_ui::session::{
-        TopbarPopover, close_blocking_popovers_for_mini_mode,
-        control_center::{ControlCenterEntry, ControlCenterFlyout, ControlCenterState},
+        ControlCenterTab, TopbarPopover, close_blocking_popovers_for_mini_mode,
+        control_center::ControlCenterState,
     };
 
     for popover in [
@@ -117,15 +124,16 @@ fn mini_mode_toggle_clears_control_center_and_topbar_popovers() {
     ] {
         let mut control_center = ControlCenterState::default();
         control_center.open_menu();
-        control_center.set_open_submenu(Some(ControlCenterEntry::Window));
-        control_center.open_flyout = Some(ControlCenterFlyout::MiniOpacity);
+        control_center.select_tab(ControlCenterTab::Display);
+        control_center.show_more_resolutions = true;
+        control_center.show_more_scales = true;
         let mut active_topbar_popover = Some(popover);
 
         close_blocking_popovers_for_mini_mode(&mut control_center, &mut active_topbar_popover);
 
         assert!(!control_center.open);
-        assert_eq!(control_center.open_submenu, None);
-        assert_eq!(control_center.open_flyout, None);
+        assert!(!control_center.show_more_resolutions);
+        assert!(!control_center.show_more_scales);
         assert_eq!(active_topbar_popover, None);
     }
 }

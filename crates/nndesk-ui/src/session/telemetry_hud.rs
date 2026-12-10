@@ -1,12 +1,13 @@
-//! 右下角鼠标穿透性能监控浮窗（HUD）：等宽展示连接时长、`UDP P2P` / `RELAY`、
-//! 实时 `fps`、码率、`ms` 网络延迟、`ms frm.` 端到端帧处理总耗时（超阈值琥珀/红色告警）、
-//! `loss %` 与当前真实分辨率（如 `2560×1440` / `3840×2160 (4K)`）。
+//! 右下角鼠标穿透双列性能遥测浮窗（HUD）：nnDesk 原创紧凑磨砂双列卡片设计。
 //!
-//! 严禁附加任何鼠标事件监听以保证鼠标点击穿透到底层远程画布，零硬编码色值。
+//! 视觉与交互契约：
+//! - 顶部状态条：链路状态色点 + `P2P 直连` / `P2P 局域网` / `加密中转` + 右对齐等宽计时 `HH:MM:SS`；
+//! - 中部 `2×3` 紧凑等宽网格（弱化微标签 + 等宽清晰数值）：`帧率` / `码率` / `延迟` / `帧耗时` / `丢包` / `分辨率 · 编码`；
+//! - 严禁附加任何鼠标事件监听，保证指针点击与滚轮完全穿透到底层远程桌面画布，零硬编码色值。
 //!
 //! @author kongweiguang
 
-use gpui_kit::{AnyElement, div, prelude::*, px};
+use gpui_kit::{AnyElement, FontWeight, Hsla, div, prelude::*, px};
 use nndesk_domain::{ChromaSubsampling, TelemetrySnapshot, TransportPathKind, VideoCodecKind};
 
 use crate::{
@@ -14,16 +15,12 @@ use crate::{
     theme::ThemeTokens,
 };
 
-/// 单帧编码+解码处理总耗时（`ms frm.`）告警等级，用于驱动 HUD 文字语义色。
-///
-/// 设计依据：编码在被控端 GPU 执行、解码在主控端 GPU 执行，两端流水线并行而非串行阻塞单帧周期；
-/// 只要双端之和 `<= 25ms`（1080p/2K/4K 硬编硬解正常区间）即可稳定跑满 60fps+ 丝滑体验，
-/// `25~50ms` 标明亮琥珀黄提醒关注负载，`> 50ms` 才标亮红告警（真实编解码瓶颈或积压）。
+/// 单帧编码+解码处理总耗时告警等级，用于驱动 HUD 文字语义色。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameDelaySeverity {
-    /// `<= 25.0 ms`（正常流畅区间）：高对比白字。
+    /// `<= 25.0 ms`（正常流畅区间）：高对比前景字。
     Normal,
-    /// `> 25.0 ms && <= 50.0 ms`（编解码耗时偏高预警）：明亮琥珀黄（绝不偏暗偏红）。
+    /// `> 25.0 ms && <= 50.0 ms`（编解码耗时偏高预警）：明亮琥珀黄。
     Warning,
     /// `> 50.0 ms`（明显编解码瓶颈或积压）：清晰亮红告警。
     Critical,
@@ -53,7 +50,7 @@ pub fn compute_frame_delay_ms(telemetry: &TelemetrySnapshot) -> f32 {
     0.0
 }
 
-/// 格式化 HUD 底行的真实分辨率与编解码摘要（如 `3840×2160 (4K) · HEVC HW`、`2560×1440 (2K) · HEVC HW 4:4:4`）。
+/// 格式化 HUD 分辨率与编解码摘要（如 `3840×2160 (4K) · HEVC HW`、`2560×1440 (2K) · HEVC HW 4:4:4`）。
 pub fn format_hud_resolution_summary(
     effective_res: (u32, u32),
     telemetry: &TelemetrySnapshot,
@@ -74,11 +71,9 @@ pub fn format_hud_resolution_summary(
     }
 }
 
-/// 判定当前视口与弹层状态下是否应渲染右下角性能监控浮窗（HUD）：
+/// 判定当前视口与弹层状态下是否应渲染右下角性能遥测浮窗（HUD）：
 /// - 用户关闭 HUD 时不渲染；
-/// - 无弹出菜单/确认框时始终渲染（含 `520×340` 小窗模式）；
-/// - 当控制中心、顶栏浮层或确认模态框展开且窗口处于紧凑小窗尺寸（`< 680×460`）时，自动避让隐藏 HUD，
-///   防止窄小视口内菜单边缘将 HUD 文本裁成半截残字，菜单收起后立即恢复显示。
+/// - 展开菜单且视口处于紧凑小窗尺寸（`< 680×460`）时自动避让隐藏，菜单收起立即恢复。
 pub fn should_render_telemetry_hud(
     hud_visible: bool,
     has_open_overlay: bool,
@@ -94,23 +89,49 @@ pub fn should_render_telemetry_hud(
     true
 }
 
-/// 渲染位于画布右下角（避开远端任务栏）的半透明等宽性能监控浮窗。
+/// 性能遥测浮窗（HUD）固定宽度（逻辑像素）。
+pub const TELEMETRY_HUD_WIDTH_PX: f32 = 268.0;
+
+/// 计算右下角性能遥测浮窗距离窗口右缘的安全水平偏移：
+/// - 控制中心关闭时贴近右下角 `12px`；
+/// - 控制中心展开且非全屏（靠右锚定）时自动让位至控制中心面板左侧 `12px`，
+///   确保用户边调整画质/码率边实时观察帧率与帧耗时，且两者绝对零重叠。
+pub fn compute_hud_right_inset_px(
+    control_center_open: bool,
+    fullscreen: bool,
+    control_center_right_offset_px: f32,
+    control_center_panel_width_px: f32,
+    viewport_width: f32,
+) -> f32 {
+    if !control_center_open || fullscreen {
+        return 12.0;
+    }
+    let shifted = control_center_right_offset_px + control_center_panel_width_px + 14.0;
+    if shifted + TELEMETRY_HUD_WIDTH_PX + 12.0 <= viewport_width {
+        shifted
+    } else {
+        12.0
+    }
+}
+
+/// 渲染位于画布右下角的 nnDesk 原创紧凑磨砂双列性能遥测卡片（鼠标事件完全穿透）。
 pub fn render(
     elapsed_text: String,
     effective_res: (u32, u32),
     telemetry: &TelemetrySnapshot,
+    right_inset_px: f32,
     theme: ThemeTokens,
 ) -> AnyElement {
     let (path_text, path_color) = match telemetry.path_kind {
-        TransportPathKind::DirectLan => ("UDP P2P (LAN)", theme.hud_accent),
-        TransportPathKind::DirectWan => ("UDP P2P", theme.hud_accent),
-        TransportPathKind::Relay => ("RELAY", theme.hud_warning),
-        TransportPathKind::Connecting => ("CONNECTING…", theme.subtle),
+        TransportPathKind::DirectLan => ("P2P 局域网", theme.hud_accent),
+        TransportPathKind::DirectWan => ("P2P 直连", theme.hud_accent),
+        TransportPathKind::Relay => ("加密中转", theme.hud_warning),
+        TransportPathKind::Connecting => ("连接中…", theme.subtle),
     };
 
     let is_connecting = telemetry.path_kind == TransportPathKind::Connecting;
     let fps_text = if is_connecting {
-        "-- fps".to_owned()
+        "--".to_owned()
     } else {
         format!("{:.0} fps", telemetry.fps.max(0.0))
     };
@@ -120,16 +141,16 @@ pub fn render(
         format_bandwidth_label(telemetry.bitrate_kbps)
     };
     let rtt_text = if is_connecting {
-        "-- ms".to_owned()
+        "--".to_owned()
     } else {
         format!("{} ms", telemetry.rtt_ms)
     };
 
     let frame_ms = compute_frame_delay_ms(telemetry);
     let frm_text = if is_connecting {
-        "-- ms frm.".to_owned()
+        "--".to_owned()
     } else {
-        format!("{frame_ms:.1} ms frm.")
+        format!("{frame_ms:.1} ms")
     };
     let frm_color = if is_connecting {
         theme.hud_foreground
@@ -143,9 +164,9 @@ pub fn render(
 
     let loss_pct = telemetry.packet_loss_pct.max(0.0);
     let loss_text = if is_connecting {
-        "-- loss".to_owned()
+        "--".to_owned()
     } else {
-        format!("{loss_pct:.1}% loss")
+        format!("{loss_pct:.1}%")
     };
     let loss_color = if is_connecting {
         theme.hud_foreground
@@ -158,32 +179,173 @@ pub fn render(
     };
 
     let mode_text = format_hud_resolution_summary(effective_res, telemetry);
+    let label_color = theme.hud_foreground.opacity(0.62);
 
     div()
         .id("session-telemetry-hud")
         .absolute()
-        .right(px(12.0))
+        .right(px(right_inset_px))
         .bottom(px(46.0))
-        .min_w(px(152.0))
+        .w(px(TELEMETRY_HUD_WIDTH_PX))
         .px(px(11.0))
         .py(px(8.0))
-        .rounded(theme.radius_ctrl)
+        .rounded(theme.radius_panel)
         .border_1()
         .border_color(theme.hud_border)
         .bg(theme.hud_surface)
-        .font_family(ThemeTokens::mono_font_family())
-        .text_size(px(11.0))
-        .line_height(px(17.0))
         .text_color(theme.hud_foreground)
         .flex()
         .flex_col()
-        .child(div().child(elapsed_text))
-        .child(div().text_color(path_color).child(path_text))
-        .child(div().child(fps_text))
-        .child(div().child(bitrate_text))
-        .child(div().child(rtt_text))
-        .child(div().text_color(frm_color).child(frm_text))
-        .child(div().text_color(loss_color).child(loss_text))
-        .child(div().child(mode_text))
+        .gap(px(5.0))
+        // 顶部状态条：链路状态色点 + 路径标签 + 右对齐等宽计时
+        .child(
+            div()
+                .pb(px(5.0))
+                .border_b_1()
+                .border_color(theme.hud_border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .rounded_full()
+                                .bg(path_color)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(path_color)
+                                .child(path_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(ThemeTokens::mono_font_family())
+                        .text_size(px(11.0))
+                        .text_color(theme.hud_foreground.opacity(0.88))
+                        .child(elapsed_text),
+                ),
+        )
+        // 中部 2×3 紧凑等宽网格
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(hud_metric_cell(
+                    "帧率",
+                    fps_text,
+                    label_color,
+                    theme.hud_foreground,
+                ))
+                .child(hud_metric_cell(
+                    "码率",
+                    bitrate_text,
+                    label_color,
+                    theme.hud_foreground,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(hud_metric_cell(
+                    "延迟",
+                    rtt_text,
+                    label_color,
+                    theme.hud_foreground,
+                ))
+                .child(hud_metric_cell("帧耗时", frm_text, label_color, frm_color)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w(px(84.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(label_color)
+                                .child("丢包"),
+                        )
+                        .child(
+                            div()
+                                .font_family(ThemeTokens::mono_font_family())
+                                .text_size(px(11.0))
+                                .text_color(loss_color)
+                                .child(loss_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(ThemeTokens::mono_font_family())
+                                .text_size(px(10.5))
+                                .text_color(theme.hud_foreground.opacity(0.92))
+                                .child(mode_text),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 渲染双列遥测网格中的单个指标单元格（左弱化微标签 + 右等宽清晰数值）。
+fn hud_metric_cell(
+    label: &'static str,
+    value: String,
+    label_color: Hsla,
+    value_color: Hsla,
+) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.0))
+                .text_color(label_color)
+                .child(label),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(ThemeTokens::mono_font_family())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(value_color)
+                .child(value),
+        )
         .into_any_element()
 }

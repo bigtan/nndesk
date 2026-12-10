@@ -21,8 +21,7 @@ use nndesk_ui::{
     encode_terminal_keystroke,
     gpui_kit::{Keystroke, Modifiers},
     session::{
-        SOFTWARE_CODEC_LIMIT_NOTE,
-        control_center::{ControlCenterEntry, ControlCenterFlyout, ControlCenterState},
+        ControlCenterTab, SOFTWARE_CODEC_LIMIT_NOTE, control_center::ControlCenterState,
         guard_software_codec_profile_change, resolve_escape_disconnect_reason,
     },
     should_consume_terminal_escape,
@@ -108,7 +107,7 @@ fn software_codec_guard_blocks_hevc_444_hdr_with_clear_guidance_and_allows_h264(
         guard_software_codec_profile_change(false, None, None, Some(true)),
         Some(SOFTWARE_CODEC_LIMIT_NOTE)
     );
-    assert!(SOFTWARE_CODEC_LIMIT_NOTE.contains("使用硬件编解码"));
+    assert!(SOFTWARE_CODEC_LIMIT_NOTE.contains("硬件编解码加速"));
 
     // 软编解码允许切回 H.264、YUV420 与关闭 HDR
     assert_eq!(
@@ -140,36 +139,34 @@ fn software_codec_guard_blocks_hevc_444_hdr_with_clear_guidance_and_allows_h264(
     );
 }
 
-/// 验证控制中心 `Esc` 逐层剥离（三级飞出 → 二级子菜单 → 一级主菜单 → 空操作）及终端浮层 `Esc` 拦截语义。
+/// 验证控制中心 `Esc` 逐层剥离（展开指定分辨率 → 展开更多缩放 → 控制中心面板 → 空操作）及终端浮层 `Esc` 拦截语义。
 #[test]
 fn escape_peels_control_center_layers_one_by_one_and_terminal_popups_block_pty_esc() {
     let mut state = ControlCenterState::default();
     assert!(!state.dismiss_top_layer());
 
     state.open_menu();
-    state.set_open_submenu(Some(ControlCenterEntry::Quality));
-    state.set_open_flyout(Some(ControlCenterFlyout::CustomBitrate));
+    state.select_tab(ControlCenterTab::Display);
+    state.show_more_resolutions = true;
+    state.show_more_scales = true;
     assert!(state.open);
-    assert_eq!(state.open_submenu, Some(ControlCenterEntry::Quality));
-    assert_eq!(state.open_flyout, Some(ControlCenterFlyout::CustomBitrate));
 
-    // 第 1 次 Esc：仅收起三级自定义码率滑块飞出面板，保留二级画质子菜单与一级主菜单
+    // 第 1 次 Esc：先收起展开的指定分辨率网格
     assert!(state.dismiss_top_layer());
     assert!(state.open);
-    assert_eq!(state.open_submenu, Some(ControlCenterEntry::Quality));
-    assert_eq!(state.open_flyout, None);
+    assert!(!state.show_more_resolutions);
+    assert!(state.show_more_scales);
 
-    // 第 2 次 Esc：收起二级画质子菜单，保留一级主菜单
+    // 第 2 次 Esc：收起展开的高分屏缩放区
     assert!(state.dismiss_top_layer());
     assert!(state.open);
-    assert_eq!(state.open_submenu, None);
-    assert_eq!(state.open_flyout, None);
+    assert!(!state.show_more_scales);
 
-    // 第 3 次 Esc：收起一级控制中心主菜单
+    // 第 3 次 Esc：关闭整个现代分段控制中心面板
     assert!(state.dismiss_top_layer());
     assert!(!state.open);
 
-    // 第 4 次 Esc：菜单已全部关闭，不再消费 Esc
+    // 第 4 次 Esc：控制中心已关闭，不再消费 Esc
     assert!(!state.dismiss_top_layer());
 
     // 终端视图：重命名或新建 Shell 下拉展开时消费本地 Esc，空闲时才把 Esc 编码为 `\x1b` 发送给远端 PTY

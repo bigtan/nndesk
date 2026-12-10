@@ -1,8 +1,7 @@
-//! 全部设备 / 收藏设备分组清单视图（`电脑 N`）与设备规格元数据格式化辅助函数。
+//! 全部设备分组清单视图（`电脑 N`）与设备规格元数据格式化辅助函数。
 //!
-//! - `全部设备`（`!favorites_only`）：`电脑 N` 计数包含本机（`1 + 远端设备数`），首行固定渲染 `[本机]`
-//!   （支持一键点击铅笔图标修改本机名称，无 `›` 箭头且不跳转远控详情）；
-//! - `收藏设备`（`favorites_only`）：仅展示已收藏的远端设备。
+//! `全部设备` 计数包含本机（`1 + 远端设备数`），首行固定渲染 `[本机]` 且严格绑定 `node_status.ready`
+//! （支持一键点击铅笔图标修改本机名称，无 `›` 箭头且不跳转远控详情）。
 //!
 //! @author kongweiguang
 
@@ -27,108 +26,80 @@ use crate::{
     session::input_bridge::current_local_os,
     theme::{
         ThemeTokens,
-        ui_surface::{empty_state, os_badge, soft_tag, status_dot},
+        ui_surface::{os_badge, soft_tag, status_dot},
     },
 };
 
-/// 渲染`全部设备`或`收藏设备`分组设备清单视图（`电脑 N`）。
+/// 渲染`全部设备`分组设备清单视图（`电脑 N`），本机行在线态与在线汇总严格绑定 `node_status.ready`。
 pub fn render_device_grid(
     view: &MainConsoleView,
-    favorites_only: bool,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let local_endpoint = &view.node_status.endpoint_id;
-    let filtered: Vec<&Device> = view
+    let local_ready = view.node_status.ready;
+    let remote_devices: Vec<&Device> = view
         .devices
         .iter()
         .filter(|device| &device.endpoint_id != local_endpoint)
-        .filter(|device| !favorites_only || device.favorite)
         .collect();
-    let title = if favorites_only {
-        "收藏设备"
-    } else {
-        "全部设备"
-    };
-    let remote_online = filtered
+    let remote_online = remote_devices
         .iter()
         .filter(|item| item.status == DeviceStatus::Online)
         .count();
-    let remote_offline = filtered.len().saturating_sub(remote_online);
-    let total_computers = if favorites_only {
-        filtered.len()
-    } else {
-        1 + filtered.len()
-    };
-    let total_online = if favorites_only {
-        remote_online
-    } else {
-        1 + remote_online
-    };
+    let remote_offline = remote_devices.len().saturating_sub(remote_online);
+    let total_computers = 1 + remote_devices.len();
+    let total_online = usize::from(local_ready) + remote_online;
+    let total_offline = usize::from(!local_ready) + remote_offline;
     let subtitle =
-        format!("共 {total_computers} 台电脑（{total_online} 在线 / {remote_offline} 离线）");
+        format!("共 {total_computers} 台电脑（{total_online} 在线 / {total_offline} 离线）");
     let card_bg = if theme.is_dark() {
         theme.surface
     } else {
         theme.surface_subtle
     };
 
-    let body: AnyElement = if favorites_only && filtered.is_empty() {
-        div()
-            .rounded(theme.radius_panel)
-            .border_1()
-            .border_color(theme.border)
-            .bg(card_bg)
-            .child(empty_state(
-                theme,
-                IconName::Star,
-                "暂无收藏设备",
-                Some(SharedString::from(
-                    "可在设备详情右上角“⋮”菜单或“开始协助 → 最近连接”星标中将常用主机加入收藏",
-                )),
-            ))
-            .into_any_element()
-    } else {
-        let mut list = div()
-            .rounded(theme.radius_panel)
-            .border_1()
-            .border_color(if theme.is_dark() {
-                theme.border_strong
-            } else {
-                theme.border
-            })
-            .bg(card_bg)
-            .overflow_hidden()
-            .flex()
-            .flex_col();
+    let mut list = div()
+        .rounded(theme.radius_panel)
+        .border_1()
+        .border_color(if theme.is_dark() {
+            theme.border_strong
+        } else {
+            theme.border
+        })
+        .bg(card_bg)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(render_local_self_row(
+            view,
+            local_ready,
+            remote_devices.is_empty(),
+            theme,
+            cx,
+        ));
 
-        if !favorites_only {
-            list = list.child(render_local_self_row(view, filtered.is_empty(), theme, cx));
-        }
+    for (idx, device) in remote_devices.iter().enumerate() {
+        let is_last = idx + 1 == remote_devices.len();
+        list = list.child(render_device_list_row(device, is_last, theme, cx));
+    }
 
-        for (idx, device) in filtered.iter().enumerate() {
-            let is_last = idx + 1 == filtered.len();
-            list = list.child(render_device_list_row(device, is_last, theme, cx));
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_size(theme.text_sm)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child(Icon::new(IconName::Monitor).small().text_color(theme.muted))
-                    .child(format!("电脑 {total_computers}")),
-            )
-            .child(list)
-            .into_any_element()
-    };
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(theme.text_sm)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(Icon::new(IconName::Monitor).small().text_color(theme.muted))
+                .child(format!("电脑 {total_computers}")),
+        )
+        .child(list);
 
     div()
         .id("console-pane-device-grid")
@@ -151,7 +122,7 @@ pub fn render_device_grid(
                     div()
                         .text_size(theme.text_title)
                         .font_weight(FontWeight::BOLD)
-                        .child(title),
+                        .child("全部设备"),
                 )
                 .child(
                     div()
@@ -164,9 +135,10 @@ pub fn render_device_grid(
         .into_any_element()
 }
 
-/// 渲染「全部设备」固定首行 `[本机]`：在线绿点 + 本机 OS 徽标 + 本机名称 + `本机` 轻标签 + 修改名称铅笔按钮 + `在线`（无 `›` 且点击不跳转）。
+/// 渲染「全部设备」固定首行 `[本机]`：状态点、OS 徽标与右侧文案严格由 `local_ready` 驱动，不伪造在线绿点。
 fn render_local_self_row(
     view: &MainConsoleView,
+    local_ready: bool,
     is_last: bool,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
@@ -196,8 +168,8 @@ fn render_local_self_row(
                 .items_center()
                 .gap(px(10.0))
                 .min_w_0()
-                .child(status_dot(theme, true))
-                .child(os_badge(theme, local_os, true))
+                .child(status_dot(theme, local_ready))
+                .child(os_badge(theme, local_os, local_ready))
                 .child(
                     div()
                         .flex()
@@ -249,8 +221,16 @@ fn render_local_self_row(
                 .child(
                     div()
                         .text_size(theme.text_xs)
-                        .text_color(theme.success)
-                        .child("在线"),
+                        .text_color(if local_ready {
+                            theme.success
+                        } else {
+                            theme.subtle
+                        })
+                        .child(if local_ready {
+                            "在线"
+                        } else {
+                            "初始化中"
+                        }),
                 ),
         )
         .into_any_element()
@@ -325,9 +305,6 @@ fn render_device_list_row(
                 .items_center()
                 .gap(px(10.0))
                 .flex_shrink_0()
-                .when(device.favorite, |right| {
-                    right.child(Icon::new(IconName::Star).small().text_color(theme.accent))
-                })
                 .child(
                     div()
                         .text_size(theme.text_xs)
@@ -343,7 +320,7 @@ fn render_device_list_row(
         .into_any_element()
 }
 
-/// 生成设备顶部右侧路径状态轻徽标文本。
+/// 生成设备路径状态轻徽标文本。
 pub fn device_path_badge(device: &Device) -> String {
     if device.status != DeviceStatus::Online {
         return match device.last_seen_at {
@@ -359,7 +336,7 @@ pub fn device_path_badge(device: &Device) -> String {
     }
 }
 
-/// 生成设备顶部右侧编解码能力轻徽标文本。
+/// 生成设备编解码能力轻徽标文本。
 pub fn device_codec_badge(device: &Device) -> String {
     if device.status != DeviceStatus::Online {
         return if device.wol.is_some() {
@@ -380,7 +357,7 @@ pub fn device_codec_badge(device: &Device) -> String {
     format!("{codec} {depth} · {}Hz", device.default_profile.target_fps)
 }
 
-/// 生成 Hero 左上角硬件/连接规格摘要，展示可读系统与串流参数而非原始十六进制节点哈希。
+/// 生成设备硬件/连接规格摘要，展示可读系统与串流参数而非原始十六进制节点哈希。
 pub fn device_spec_summary(device: &Device) -> String {
     if device.status != DeviceStatus::Online {
         return if let Some(wol) = &device.wol {

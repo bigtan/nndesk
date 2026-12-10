@@ -56,11 +56,18 @@ pub(crate) fn render_keyboard_tab(
                     .icon(IconName::RotateCw)
                     .label("还原默认按键")
                     .on_click(cx.listener(|view, _, _, cx| {
-                        view.commit_ui_prefs_change(
+                        if view.commit_ui_prefs_change(
                             |p| p.mac_key_mapping = MacKeyMapping::default(),
                             cx,
-                        );
-                        view.show_notice(NoticeKind::Info, "已还原默认快捷键与 macOS 键位映射", cx);
+                        ) {
+                            view.show_notice(
+                                NoticeKind::Info,
+                                "已还原默认快捷键与 macOS 键位映射",
+                                cx,
+                            );
+                        } else if let Some(err) = view.settings_save_error.clone() {
+                            view.show_notice(NoticeKind::Error, format!("还原失败：{err}"), cx);
+                        }
                     })),
             ),
     );
@@ -109,16 +116,19 @@ pub(crate) fn render_keyboard_tab(
                         } else {
                             MacKeyMapping::ctrl_command_swap()
                         };
-                        view.commit_ui_prefs_change(|p| p.mac_key_mapping = next, cx);
-                        view.show_notice(
-                            NoticeKind::Info,
-                            if swap_active {
-                                "已恢复直觉映射（Win → ⌘、Ctrl → ⌃）"
-                            } else {
-                                "已启用智能互换（Ctrl ↔ ⌘，保持复制粘贴肌肉记忆）"
-                            },
-                            cx,
-                        );
+                        if view.commit_ui_prefs_change(|p| p.mac_key_mapping = next, cx) {
+                            view.show_notice(
+                                NoticeKind::Info,
+                                if swap_active {
+                                    "已恢复直觉映射（Win → ⌘、Ctrl → ⌃）"
+                                } else {
+                                    "已启用智能互换（Ctrl ↔ ⌘，保持复制粘贴肌肉记忆）"
+                                },
+                                cx,
+                            );
+                        } else if let Some(err) = view.settings_save_error.clone() {
+                            view.show_notice(NoticeKind::Error, format!("切换失败：{err}"), cx);
+                        }
                     }),
                 )),
         )

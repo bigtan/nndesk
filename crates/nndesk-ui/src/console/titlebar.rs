@@ -1,7 +1,8 @@
-//! 主控制台 `40px` 自定义无框极简标题栏：2B 陶瓷白·苹果蓝品牌图标 + `nnDesk`、拖动区、按需 `[更新]`、`[账号]` 与原生窗口控制。
+//! 主控制台 `40px` 自定义无框极简标题栏：2B 陶瓷白·苹果蓝品牌图标 + `nnDesk`、拖动区、
+//! 按需 `[更新]`、`[账号]`、`[设置]` 工具图标簇与原生窗口控制。
 //!
-//! 左侧彻底去除冗余技术状态胶囊，右侧常驻「账号与同步」快捷图标，并在检测到新版本、下载/待安装或更新异常时
-//! 于账号图标紧左侧按需展示带语义圆点的「更新」图标（对齐 `GMark` 零噪点策略）；应用设置统一收敛至左侧导航栏底部入口。
+//! 应用设置与账号同步统一收口于标题栏右侧工具簇，让左侧边栏纯粹聚焦设备与连接；
+//! 仅在检测到新版本、下载/待安装或更新异常时于账号图标左侧按需展示带语义圆点的「更新」图标，确保日常零噪点。
 //!
 //! @author kongweiguang
 
@@ -27,6 +28,9 @@ use crate::{
     },
 };
 
+/// 标题栏右侧常驻工具按钮稳定标识顺序（按需 `[更新]` 图标位于其左侧），供外置测试核验顶栏设置入口契约。
+pub const TITLEBAR_FIXED_TOOL_IDS: [&str; 2] = ["titlebar-account", "titlebar-settings"];
+
 /// 渲染主控制台顶部 `40px` 自定义无框极简标题栏，保证拖动区与可交互按钮互不遮挡，
 /// 并在 macOS 上左侧预留 `76px` 红绿灯安全区、右侧隐藏 Windows 三键。
 pub fn render(
@@ -37,6 +41,7 @@ pub fn render(
 ) -> AnyElement {
     let height = theme.metrics.titlebar_height;
     let account_active = view.active_nav == ConsoleNav::Account;
+    let settings_active = view.active_nav == ConsoleNav::Settings;
     let show_update = view.update_status.has_titlebar_indicator();
     let update_active = show_update && view.update_panel.is_open();
     let update_is_error = view.update_status.is_error();
@@ -129,6 +134,20 @@ pub fn render(
                         view.toggle_account_nav(cx);
                     }),
                 ))
+                .child(titlebar_icon_button(
+                    TitlebarIconButtonSpec {
+                        id: "titlebar-settings",
+                        icon: IconName::Settings,
+                        tooltip: SharedString::from("应用设置"),
+                        active: settings_active,
+                        active_color: theme.accent,
+                        badge_dot_color: None,
+                    },
+                    theme,
+                    cx.listener(|view, _, _, cx| {
+                        view.toggle_settings_nav(cx);
+                    }),
+                ))
                 .when(budget.show_right_window_controls, |right| {
                     right
                         .child(titlebar_separator(theme))
@@ -153,13 +172,17 @@ struct TitlebarIconButtonSpec {
     badge_dot_color: Option<Hsla>,
 }
 
-/// 渲染标题栏右侧 `32×30` 图标功能按钮，激活态采用选中底色与语义色，悬停保持中性叠层，可选右上角状态圆点。
+/// 渲染标题栏右侧 `32×30` 图标功能按钮：
+/// 激活态保持清晰的选中底色与语义色，悬停时维持语义前景与柔和强调底色而不退化为中性灰。
 fn titlebar_icon_button(
     spec: TitlebarIconButtonSpec,
     theme: ThemeTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
     let tip = spec.tooltip.clone();
+    let active_color = spec.active_color;
+    let active_hover_bg = active_color.opacity(if theme.is_dark() { 0.22 } else { 0.14 });
+
     div()
         .id(spec.id)
         .role(Role::Button)
@@ -168,16 +191,22 @@ fn titlebar_icon_button(
         .w(px(32.0))
         .h(px(30.0))
         .rounded(theme.radius_ctrl)
+        .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
         .text_color(if spec.active {
-            spec.active_color
+            active_color
         } else {
             theme.muted
         })
-        .when(spec.active, |btn| btn.bg(theme.selected))
-        .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
+        .when(spec.active, |btn| {
+            btn.bg(theme.selected)
+                .hover(move |style| style.bg(active_hover_bg).text_color(active_color))
+        })
+        .when(!spec.active, |btn| {
+            btn.hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
+        })
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
