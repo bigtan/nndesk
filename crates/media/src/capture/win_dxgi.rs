@@ -769,6 +769,9 @@ impl DxgiScreenCapturer {
             match unsafe { duplicate_output_bgra_only(&output, &device) } {
                 Ok(new_dup) => {
                     self.duplication = Some(new_dup);
+                    // 重建 BGRA8 桌面复制会话后需重置首帧门控与光标形状指纹，避免静止桌面新会话首帧被跳过。
+                    self.has_presented_initial_frame = false;
+                    self.metadata.reset_for_display_change();
                     return AcquiredStep::Unchanged;
                 }
                 Err(redup_err) => {

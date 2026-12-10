@@ -194,40 +194,31 @@ impl InputBridge {
     /// 识别严格 `Ctrl+Alt+<Key>`（macOS 即 `⌃⌥<Key>`）与 `Alt+Shift+V` 本地保留组合键；
     /// 存在无关额外修饰键时不误拦。
     ///
+    /// 设计原因：直接经 `resolve_key_name_to_hid`（USB HID Usage Page 0x07 唯一真值源）判定物理按键，
+    /// 彻底消灭平行字符串别名表，自动覆盖 `【`/`「`/`『`/`〔`/`［` 与全角字母等所有输入法变体：
     /// - 兼容 MacBook 无物理 `End`/`Break`：额外支持 `Backspace` / `Delete` 发送 `Ctrl+Alt+Del`；
     /// - 兼容 Linux 桌面占用 `Ctrl+Alt+←/→` 切工作区：额外支持 `[` / `]` 切换上一个 / 下一个屏幕；
     /// - 支持 `Ctrl+Alt+U` 切换紧凑小窗模式、`Alt+Shift+V` 切换只读观看模式。
     pub fn match_local_shortcut(keystroke: &Keystroke) -> Option<LocalShortcutAction> {
         let m = keystroke.modifiers;
-        let key = keystroke.key.to_ascii_lowercase();
+        let raw_hid = resolve_key_name_to_hid(&keystroke.key)?;
         if !m.control && m.alt && m.shift && !m.platform && !m.function {
-            return match key.as_str() {
-                "v" => Some(LocalShortcutAction::ToggleViewOnly),
-                _ => None,
-            };
+            return (raw_hid == 0x19).then_some(LocalShortcutAction::ToggleViewOnly);
         }
         if !(m.control && m.alt && !m.shift && !m.platform && !m.function) {
             return None;
         }
-        match key.as_str() {
-            "f" => Some(LocalShortcutAction::ToggleFullscreen),
-            "left" | "arrowleft" | "[" | "bracketleft" | "【" | "「" | "［" => {
-                Some(LocalShortcutAction::PrevDisplay)
-            }
-            "right" | "arrowright" | "]" | "bracketright" | "】" | "」" | "］" => {
-                Some(LocalShortcutAction::NextDisplay)
-            }
-            "m" => Some(LocalShortcutAction::ToggleControlCenter),
-            "enter" | "return" | "kp_enter" | "numpadenter" => {
-                Some(LocalShortcutAction::ToggleCursorMode)
-            }
-            "g" => Some(LocalShortcutAction::ToggleHideFullscreenStrip),
-            "h" => Some(LocalShortcutAction::ToggleTelemetryHud),
-            "u" => Some(LocalShortcutAction::ToggleMiniWindow),
-            "t" => Some(LocalShortcutAction::OpenRemoteTerminal),
-            "end" | "break" | "pause" | "backspace" | "delete" | "del" | "forwarddelete" => {
-                Some(LocalShortcutAction::SendCtrlAltDel)
-            }
+        match raw_hid {
+            0x09 => Some(LocalShortcutAction::ToggleFullscreen), // F
+            0x50 | 0x2F => Some(LocalShortcutAction::PrevDisplay), // Left / [
+            0x4F | 0x30 => Some(LocalShortcutAction::NextDisplay), // Right / ]
+            0x10 => Some(LocalShortcutAction::ToggleControlCenter), // M
+            0x28 | 0x58 => Some(LocalShortcutAction::ToggleCursorMode), // Enter / NumpadEnter
+            0x0A => Some(LocalShortcutAction::ToggleHideFullscreenStrip), // G
+            0x0B => Some(LocalShortcutAction::ToggleTelemetryHud), // H
+            0x18 => Some(LocalShortcutAction::ToggleMiniWindow), // U
+            0x17 => Some(LocalShortcutAction::OpenRemoteTerminal), // T
+            0x4D | 0x48 | 0x2A | 0x4C => Some(LocalShortcutAction::SendCtrlAltDel), // End / Pause / Backspace / Delete
             _ => None,
         }
     }

@@ -13,7 +13,7 @@ use gpui_kit::Keystroke;
 use nndesk_application::{MacKeyMapping, ModifierFlags, ModifierMappingPolicy};
 use nndesk_domain::DeviceOs;
 
-use crate::session::input_bridge::to_modifier_flags;
+use crate::session::input_bridge::{resolve_key_name_to_hid, to_modifier_flags};
 
 /// 触发跨机虚拟文件原生 Drag-Out 的画布边缘感应带宽（逻辑像素）。
 pub const EDGE_DRAG_OUT_BAND_PX: f32 = 8.0;
@@ -32,7 +32,7 @@ pub fn is_remote_paste_keystroke(
     local_os: DeviceOs,
     mac_mapping: MacKeyMapping,
 ) -> bool {
-    if !keystroke.key.eq_ignore_ascii_case("v") || keystroke.modifiers.function {
+    if resolve_key_name_to_hid(&keystroke.key) != Some(0x19) || keystroke.modifiers.function {
         return false;
     }
     let target_os = remote_os.unwrap_or(DeviceOs::Windows);

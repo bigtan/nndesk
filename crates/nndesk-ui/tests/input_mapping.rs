@@ -779,13 +779,23 @@ fn macos_cjk_ime_punctuation_and_shifted_release_work_without_stuck_keys() {
         KeyDispatchOutcome::Ignored
     );
 
-    // 4. 中文输入法下 `Ctrl+Alt+【` / `Ctrl+Alt+】` 仍能命中切屏本地快捷键
+    // 4. 中文/全角输入法下 `Ctrl+Alt+【/『/〔`、`Ctrl+Alt+】/』/〕` 及全角 `Ctrl+Alt+Ｆ` 均经 HID 唯一真值源命中本地快捷键
+    for prev_key in ["【", "「", "『", "〔", "［"] {
+        assert_eq!(
+            InputBridge::match_local_shortcut(&ctrl_alt_key(prev_key)),
+            Some(LocalShortcutAction::PrevDisplay),
+            "键 {prev_key:?} 应命中 PrevDisplay"
+        );
+    }
+    for next_key in ["】", "」", "』", "〕", "］"] {
+        assert_eq!(
+            InputBridge::match_local_shortcut(&ctrl_alt_key(next_key)),
+            Some(LocalShortcutAction::NextDisplay),
+            "键 {next_key:?} 应命中 NextDisplay"
+        );
+    }
     assert_eq!(
-        InputBridge::match_local_shortcut(&ctrl_alt_key("【")),
-        Some(LocalShortcutAction::PrevDisplay)
-    );
-    assert_eq!(
-        InputBridge::match_local_shortcut(&ctrl_alt_key("】")),
-        Some(LocalShortcutAction::NextDisplay)
+        InputBridge::match_local_shortcut(&ctrl_alt_key("Ｆ")),
+        Some(LocalShortcutAction::ToggleFullscreen)
     );
 }
