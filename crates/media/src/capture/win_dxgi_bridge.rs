@@ -16,7 +16,7 @@ use nndesk_application::{
     AppError,
     ports::media::{CapturedFrame, DisplayInfo, PixelFormat},
 };
-use tracing::debug;
+use tracing::{debug, info, warn};
 use windows::{
     Win32::Graphics::{
         Direct3D11::{
@@ -28,9 +28,9 @@ use windows::{
         Dxgi::{
             Common::{
                 DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-                DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+                DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
             },
-            IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
+            IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication,
         },
         Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
@@ -41,10 +41,19 @@ use windows::{
     core::Interface,
 };
 
-use crate::{capture::win_dxgi_enum::now_unix_micros, frame_pool::FrameBufferPool};
+use crate::{
+    capture::{win_dxgi_enum::now_unix_micros, win_dxgi_hdr::is_hdr_tonemap_unavailable},
+    frame_pool::FrameBufferPool,
+};
 
-/// 桌面复制优先请求的 BGRA8 像素格式列表（兼容 sRGB 与标准 UNORM 桌面合成表面）。
-const PREFERRED_DUPLICATION_FORMATS: [DXGI_FORMAT; 2] =
+/// 具备 `IDXGIOutput6`（Win10 1703+）且 HDR 着色器可用时优先请求的格式列表（与微软官方示例及 RustDesk #16033 严格一致）：
+/// 仅传入扫描输出合法格式 `[R16G16B16A16_FLOAT, B8G8R8A8_UNORM]`，避免 `_SRGB` 触发部分驱动 `E_INVALIDARG` 回退；
+/// HDR / WCG 桌面将返回线性 scRGB `R16G16B16A16_FLOAT` 供 GPU 归一化，普通 SDR 桌面仍直接返回 BGRA8 零额外开销。
+const PREFERRED_HDR_DUPLICATION_FORMATS: [DXGI_FORMAT; 2] =
+    [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
+
+/// 纯 BGRA8 桌面复制回退格式列表（用于 HDR 归一化不可用或失败降级场景）。
+const PREFERRED_BGRA_DUPLICATION_FORMATS: [DXGI_FORMAT; 2] =
     [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB];
 
 /// 桌面复制握手失败详情：保留底层 `HRESULT` 以便上层区分瞬态息屏/桌面切换与不可恢复错误。
@@ -53,18 +62,47 @@ pub(crate) struct DxgiDuplicateFailure {
     pub(crate) hresult: Option<i32>,
 }
 
-/// 优先通过 `IDXGIOutput5::DuplicateOutput1` 建立显式 BGRA8 格式桌面复制会话（更好兼容 Win11 HDR/WCG 及 IddCx 虚拟屏），
-/// 当系统或驱动不支持 `DuplicateOutput1` 时平滑回退至 `IDXGIOutput1::DuplicateOutput`，并保留真实 Win32 `HRESULT`。
+/// 优先通过 `IDXGIOutput5::DuplicateOutput1` 请求 `[R16G16B16A16_FLOAT, B8G8R8A8_UNORM, B8G8R8A8_UNORM_SRGB]`
+/// （仅在系统支持 `IDXGIOutput6` 且进程级 HDR 归一化可用时启用 FP16，以便后续精确区分 HDR 与 WCG）；
+/// 失败或不支持时平滑回退至纯 BGRA8 `DuplicateOutput1` 及标准 `IDXGIOutput1::DuplicateOutput`。
 pub(crate) unsafe fn duplicate_output_prefer_v5(
     output: &IDXGIOutput,
     device: &ID3D11Device,
 ) -> Result<IDXGIOutputDuplication, DxgiDuplicateFailure> {
+    if !is_hdr_tonemap_unavailable()
+        && output.cast::<IDXGIOutput6>().is_ok()
+        && let Ok(output5) = output.cast::<IDXGIOutput5>()
+    {
+        // SAFETY: `device` 有效，传入含 FP16 与 BGRA8 的格式切片；SDR 桌面自动协商为 BGRA8，HDR/WCG 返回 FP16。
+        match unsafe { output5.DuplicateOutput1(device, 0, &PREFERRED_HDR_DUPLICATION_FORMATS) } {
+            Ok(dup) => {
+                info!("已通过 IDXGIOutput5::DuplicateOutput1(FP16/BGRA8) 建立桌面复制会话");
+                return Ok(dup);
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "HDR DuplicateOutput1(FP16) 握手失败，自动回退纯 BGRA8 桌面复制"
+                );
+            }
+        }
+    }
+    // SAFETY: 遵循与调用方相同的 `output` / `device` 有效性前提。
+    unsafe { duplicate_output_bgra_only(output, device) }
+}
+
+/// 仅请求 BGRA8 格式建立桌面复制会话（优先 `DuplicateOutput1`，不支持时回退 `IDXGIOutput1::DuplicateOutput`），
+/// 供 HDR 归一化不可用或运行期降级时复用。
+pub(crate) unsafe fn duplicate_output_bgra_only(
+    output: &IDXGIOutput,
+    device: &ID3D11Device,
+) -> Result<IDXGIOutputDuplication, DxgiDuplicateFailure> {
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-        // SAFETY: `device` 有效，传入非空 `PREFERRED_DUPLICATION_FORMATS` 切片请求 DWM 自动色调映射为 BGRA8。
+        // SAFETY: `device` 有效，仅请求 BGRA8 格式与旧版行为一致。
         if let Ok(dup) =
-            unsafe { output5.DuplicateOutput1(device, 0, &PREFERRED_DUPLICATION_FORMATS) }
+            unsafe { output5.DuplicateOutput1(device, 0, &PREFERRED_BGRA_DUPLICATION_FORMATS) }
         {
-            debug!("已通过 IDXGIOutput5::DuplicateOutput1 建立桌面复制会话");
+            debug!("已通过 IDXGIOutput5::DuplicateOutput1(BGRA8) 建立桌面复制会话");
             return Ok(dup);
         }
     }

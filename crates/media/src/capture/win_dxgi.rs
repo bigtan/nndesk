@@ -16,7 +16,7 @@ use nndesk_application::{
         ScreenCapturer,
     },
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use windows::{
     Win32::Graphics::{
         Direct3D11::{
@@ -24,7 +24,10 @@ use windows::{
             ID3D11Texture2D,
         },
         Dxgi::{
-            Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB},
+            Common::{
+                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+            },
             CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1,
             IDXGIFactory1, IDXGIOutput, IDXGIOutputDuplication,
         },
@@ -34,6 +37,7 @@ use windows::{
 
 use crate::{
     capture::{
+        hdr_policy::should_mark_hdr_tonemap_unavailable,
         win_desktop_wake::{
             HRESULT_DXGI_ERROR_UNSUPPORTED, is_current_process_system_privilege,
             is_recoverable_dxgi_capture_hresult, should_trigger_wake_pulse,
@@ -42,14 +46,16 @@ use crate::{
         },
         win_dxgi_bridge::{
             CrossAdapterTextureBridge, DxgiDuplicateFailure, StagingTextureCache,
-            capture_gdi_desktop_snapshot_bgra, duplicate_output_prefer_v5,
-            readback_desktop_via_staging, upload_bgra_frame_to_d3d11_texture,
+            capture_gdi_desktop_snapshot_bgra, duplicate_output_bgra_only,
+            duplicate_output_prefer_v5, readback_desktop_via_staging,
+            upload_bgra_frame_to_d3d11_texture,
         },
         win_dxgi_enum::{collect_output_bindings, now_unix_micros},
         win_dxgi_gpu::{
             DxgiMetadataExtractor, GpuCaptureOutcome, GpuCapturedFrame, GpuCopyTextureCache,
             create_adapter_d3d11_device, device_matches_adapter,
         },
+        win_dxgi_hdr::{DxgiHdrToSdrConverter, HdrTonemapError, mark_hdr_tonemap_unavailable},
     },
     frame_pool::FrameBufferPool,
 };
@@ -146,7 +152,10 @@ pub struct DxgiScreenCapturer {
     uses_shared_device: bool,
     device: Option<ID3D11Device>,
     context: Option<ID3D11DeviceContext>,
+    output: Option<IDXGIOutput>,
+    output_device_name: [u16; 32],
     duplication: Option<IDXGIOutputDuplication>,
+    hdr_converter: Option<DxgiHdrToSdrConverter>,
     staging_cache: StagingTextureCache,
     gpu_copy_cache: GpuCopyTextureCache,
     cross_adapter_bridge: CrossAdapterTextureBridge,
@@ -254,7 +263,10 @@ impl DxgiScreenCapturer {
             uses_shared_device: false,
             device: None,
             context: None,
+            output: None,
+            output_device_name: [0; 32],
             duplication: None,
+            hdr_converter: None,
             staging_cache: StagingTextureCache::new(),
             gpu_copy_cache: GpuCopyTextureCache::new(),
             cross_adapter_bridge: CrossAdapterTextureBridge::new(),
@@ -302,7 +314,10 @@ impl DxgiScreenCapturer {
             uses_shared_device: false,
             device: None,
             context: None,
+            output: None,
+            output_device_name: [0; 32],
             duplication: None,
+            hdr_converter: None,
             staging_cache: StagingTextureCache::new(),
             gpu_copy_cache: GpuCopyTextureCache::new(),
             cross_adapter_bridge: CrossAdapterTextureBridge::new(),
@@ -449,10 +464,13 @@ impl DxgiScreenCapturer {
 
     /// 主动释放全部 D3D11 / DXGI 句柄，为切换显示器或 `ACCESS_LOST` 重建做好准备。
     fn reset_duplication(&mut self) {
+        self.hdr_converter = None;
         self.staging_cache.reset();
         self.gpu_copy_cache.reset();
         self.cross_adapter_bridge.reset();
         self.duplication = None;
+        self.output = None;
+        self.output_device_name = [0; 32];
         self.context = None;
         self.device = None;
         self.uses_shared_device = false;
@@ -529,6 +547,8 @@ impl DxgiScreenCapturer {
                 }
             };
 
+            let output_device_name = output.GetDesc().map_or([0u16; 32], |d| d.DeviceName);
+
             if self.selected_display_id != binding.info.id {
                 self.metadata.reset_for_display_change();
             }
@@ -536,6 +556,8 @@ impl DxgiScreenCapturer {
             self.selected_display_info = binding.info.clone();
             self.device = Some(device);
             self.context = Some(context);
+            self.output = Some(output);
+            self.output_device_name = output_device_name;
             self.duplication = Some(duplication);
             self.uses_shared_device = shared_flag;
             debug!(
@@ -641,21 +663,122 @@ impl DxgiScreenCapturer {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `desktop_tex` 有效。
         unsafe { desktop_tex.GetDesc(&mut desc) };
-        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
-            && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-        {
-            return Err(AppError::Media(format!(
-                "DXGI 桌面纹理格式 {:?} 非 BGRA8，拒绝误解析",
-                desc.Format
-            )));
+        if !self.has_presented_initial_frame {
+            info!(
+                format = ?desc.Format,
+                width = desc.Width,
+                height = desc.Height,
+                "DXGI 首帧桌面纹理格式已确认"
+            );
         }
+
+        let effective_tex = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            match self.tonemap_hdr_frame(&desktop_tex, &desc) {
+                Ok((converted_tex, converted_desc)) => {
+                    desc = converted_desc;
+                    converted_tex
+                }
+                Err(hdr_err) => {
+                    // 必须先释放当前已获取帧与 duplication 克隆，再重建 BGRA8 桌面复制会话。
+                    drop(desktop_tex);
+                    drop(_release_guard);
+                    drop(duplication);
+                    return Ok(self.abandon_hdr_tonemap(hdr_err));
+                }
+            }
+        } else {
+            if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            {
+                return Err(AppError::Media(format!(
+                    "DXGI 桌面纹理格式 {:?} 非 BGRA8/FP16，拒绝误解析",
+                    desc.Format
+                )));
+            }
+            desktop_tex
+        };
 
         let dirty_rects =
             self.metadata
                 .extract_dirty_rects(&duplication, &frame_info, desc.Width, desc.Height);
-        let value = on_frame(self, &desktop_tex, &desc, dirty_rects)?;
+        let value = on_frame(self, &effective_tex, &desc, dirty_rects)?;
         self.has_presented_initial_frame = true;
         Ok(AcquiredStep::Ready(value))
+    }
+
+    /// 惰性初始化并将 `R16G16B16A16_FLOAT`（HDR / WCG scRGB）桌面纹理归一化渲染为 `B8G8R8A8_UNORM`。
+    fn tonemap_hdr_frame(
+        &mut self,
+        source: &ID3D11Texture2D,
+        desc: &D3D11_TEXTURE2D_DESC,
+    ) -> Result<(ID3D11Texture2D, D3D11_TEXTURE2D_DESC), HdrTonemapError> {
+        if self.hdr_converter.is_none() {
+            let device = self
+                .device
+                .as_ref()
+                .ok_or_else(|| HdrTonemapError {
+                    kind: crate::capture::hdr_policy::HdrTonemapFailureKind::DeviceScoped,
+                    error: AppError::Media("DXGI 采集器尚未初始化 D3D11 设备".to_owned()),
+                })?
+                .clone();
+            let context = self
+                .context
+                .as_ref()
+                .ok_or_else(|| HdrTonemapError {
+                    kind: crate::capture::hdr_policy::HdrTonemapFailureKind::DeviceScoped,
+                    error: AppError::Media("DXGI 采集上下文缺失".to_owned()),
+                })?
+                .clone();
+            let output = self.output.as_ref().ok_or_else(|| HdrTonemapError {
+                kind: crate::capture::hdr_policy::HdrTonemapFailureKind::DeviceScoped,
+                error: AppError::Media("DXGI 输出句柄缺失，无法初始化 HDR 归一化".to_owned()),
+            })?;
+            let converter =
+                DxgiHdrToSdrConverter::new(device, context, output, self.output_device_name)?;
+            self.hdr_converter = Some(converter);
+        }
+        match self.hdr_converter.as_mut() {
+            Some(converter) => converter.convert(source, desc),
+            None => Err(HdrTonemapError {
+                kind: crate::capture::hdr_policy::HdrTonemapFailureKind::DeviceScoped,
+                error: AppError::Media("HDR 归一化转换器未就绪".to_owned()),
+            }),
+        }
+    }
+
+    /// 当 HDR 着色器初始化或渲染失败时安全丢弃转换器并原地重建纯 BGRA8 桌面复制会话：
+    /// - 永久性故障（如缺少 `d3dcompiler_47.dll`）同步置位进程级禁用标记，避免后续采集器重复踩坑；
+    /// - 重建成功返回 `Unchanged` 让下一帧无缝切入 BGRA8，重建失败则重置会话交由上层 `AccessLost` 恢复。
+    fn abandon_hdr_tonemap<T>(&mut self, err: HdrTonemapError) -> AcquiredStep<T> {
+        let permanent = should_mark_hdr_tonemap_unavailable(err.kind);
+        if permanent {
+            mark_hdr_tonemap_unavailable();
+        }
+        warn!(
+            permanent,
+            error = %err.error,
+            "DXGI HDR 归一化失败，降级重建纯 BGRA8 桌面复制会话"
+        );
+        self.hdr_converter = None;
+        self.duplication = None;
+
+        if let (Some(output), Some(device)) = (self.output.clone(), self.device.clone()) {
+            // SAFETY: 当前已先释放旧 `duplication`，可在同设备与输出上重建纯 BGRA8 桌面复制。
+            match unsafe { duplicate_output_bgra_only(&output, &device) } {
+                Ok(new_dup) => {
+                    self.duplication = Some(new_dup);
+                    return AcquiredStep::Unchanged;
+                }
+                Err(redup_err) => {
+                    warn!(
+                        error = %redup_err.error,
+                        "降级重建 BGRA8 桌面复制失败，转入 AccessLost 完整恢复流程"
+                    );
+                }
+            }
+        }
+        self.reset_duplication();
+        AcquiredStep::AccessLost
     }
 
     /// 确保采集设备侧的 CPU 可读 staging 纹理与当前桌面纹理尺寸及像素格式完全一致。

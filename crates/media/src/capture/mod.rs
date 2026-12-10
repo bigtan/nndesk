@@ -3,6 +3,7 @@
 //! @author kongweiguang
 
 pub mod cursor;
+pub mod hdr_policy;
 #[cfg(target_os = "linux")]
 pub mod linux_pipewire_dl;
 pub mod linux_session;
@@ -22,6 +23,8 @@ pub mod win_dxgi_bridge;
 pub mod win_dxgi_enum;
 #[cfg(windows)]
 pub mod win_dxgi_gpu;
+#[cfg(windows)]
+pub mod win_dxgi_hdr;
 #[cfg(windows)]
 pub mod win_gdi;
 
