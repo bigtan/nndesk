@@ -230,7 +230,10 @@ async fn desktop_runtime_persists_identity_and_settings_in_isolated_root() {
         Vec::new(),
         layout.root().join("downloads"),
     );
-    assert_eq!(prod_deps.prefer_vram_zero_copy, cfg!(windows));
+    assert_eq!(
+        prod_deps.prefer_vram_zero_copy,
+        cfg!(any(windows, target_os = "macos"))
+    );
     let id1 = rt1.endpoint.local_endpoint_id();
     let pin1 = rt1.temporary_pin();
     assert_eq!(pin1.len(), 6);
