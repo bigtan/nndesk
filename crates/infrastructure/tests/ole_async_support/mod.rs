@@ -3,10 +3,12 @@
 //! @author kongweiguang
 
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc,
     atomic::{AtomicUsize, Ordering},
-    mpsc,
 };
+#[cfg(windows)]
+use std::sync::{Condvar, Mutex, mpsc};
+#[cfg(windows)]
 use std::time::Duration;
 
 use nndesk_infrastructure::platform::virtual_file_source::{

@@ -23,8 +23,7 @@ use crate::{
         },
         virtual_display::{
             DisplayTopologySnapshot, VirtualDisplayDriverBackend, VirtualDisplayOwnerKind,
-            VirtualDisplayProbeReport, WindowsDisplayBackend, device_name_from_token,
-            probe_from_adapters,
+            VirtualDisplayProbeReport, device_name_from_token, probe_from_adapters,
         },
         virtual_display_state::*,
         virtual_display_topology::validate_virtual_display_spec,
@@ -78,7 +77,7 @@ impl SystemVirtualDisplayPort {
         #[cfg(target_os = "macos")]
         return Arc::new(crate::platform::mac_virtual_display::MacVirtualDisplayBackend::new());
         #[cfg(not(target_os = "macos"))]
-        Arc::new(WindowsDisplayBackend::new())
+        Arc::new(crate::platform::virtual_display::WindowsDisplayBackend::new())
     }
 
     /// 注入自定义驱动后端。
