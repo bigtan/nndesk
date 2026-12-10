@@ -19,15 +19,24 @@ pub mod probe;
 #[cfg(feature = "desktop")]
 pub mod sw_openh264;
 #[cfg(all(feature = "desktop", windows))]
+pub mod win_d3d11_ayuv_shader;
+#[cfg(all(feature = "desktop", windows))]
 pub mod win_d3d11_shader;
 #[cfg(all(feature = "desktop", windows))]
 pub mod win_d3d11_vp;
+#[cfg(all(feature = "desktop", windows))]
+pub mod win_d3d11va_hevc;
+pub mod win_hevc_dpb;
+pub mod win_hevc_dxva;
+pub mod win_hevc_syntax;
 #[cfg(all(feature = "desktop", windows))]
 pub mod win_mf_common;
 #[cfg(all(feature = "desktop", windows))]
 pub mod win_mf_d3d;
 #[cfg(all(feature = "desktop", windows))]
 pub mod win_mf_dec;
+#[cfg(all(feature = "desktop", windows))]
+pub mod win_mf_dec_format;
 #[cfg(all(feature = "desktop", windows))]
 pub mod win_mf_enc;
 #[cfg(all(feature = "desktop", windows))]
@@ -173,7 +182,25 @@ impl DecoderFactory {
                     return Ok((backend, Box::new(hw)));
                 }
                 Err(err) => {
-                    warn!(?codec, "硬件解码器初始化失败，尝试优雅降级：{err}");
+                    warn!(
+                        ?codec,
+                        "MF 硬件解码器初始化未命中，尝试原生 D3D11VA / 优雅降级：{err}"
+                    );
+                }
+            }
+            if codec == VideoCodecKind::Hevc {
+                match win_d3d11va_hevc::WinD3d11vaHevcDecoder::new() {
+                    Ok(va) => {
+                        info!(
+                            ?codec,
+                            backend = ?CodecBackendKind::D3d11vaNative,
+                            "已启用零扩展依赖原生 D3D11VA HEVC 硬件视频解码器"
+                        );
+                        return Ok((CodecBackendKind::D3d11vaNative, Box::new(va)));
+                    }
+                    Err(err) => {
+                        warn!(?codec, "原生 D3D11VA HEVC 解码器初始化失败：{err}");
+                    }
                 }
             }
         }

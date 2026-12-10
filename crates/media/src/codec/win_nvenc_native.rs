@@ -1,11 +1,18 @@
 //! Windows 原生 NVIDIA NVENC DirectX 11 超低延迟零拷贝视频编码器：
 //! 通过运行时动态加载 `nvEncodeAPI64.dll` 直接绑定 `ID3D11Texture2D`，配置低延迟零 B 帧模式，
-//! 真正解锁 **YUV 4:4:4（AYUV + HLSL 着色器）** 锐利文字与 **10-bit HDR（P010）** 硬件编码，
-//! 并在流中途分辨率/DPI 变化时复用同一 NVIDIA `ID3D11Device` 平滑热重建且强制输出新鲜 IDR。
+//! 解锁 **YUV 4:4:4（AYUV + HLSL 着色器）** 与 **10-bit HDR（P010）** 硬件编码；
+//! 热重建时严格遵循「先彻底销毁旧 NVENC 会话与已注册资源，再在同一 `ID3D11Device` 上开新会话」生命周期顺序。
 //!
 //! @author kongweiguang
 
-use std::time::Instant;
+#[path = "win_nvenc_helpers.rs"]
+mod helpers;
+
+use std::{
+    ptr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
 
 use nndesk_application::{
     AppError,
@@ -16,13 +23,8 @@ use nndesk_application::{
 use nndesk_domain::VideoCodecKind;
 use tracing::{debug, warn};
 use windows::{
-    Win32::Graphics::{
-        Direct3D11::{
-            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
-            D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
-            ID3D11Texture2D,
-        },
-        Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+    Win32::Graphics::Direct3D11::{
+        ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
     },
     core::Interface,
 };
@@ -36,29 +38,35 @@ use crate::{
         win_mf_tuning::{D3d11VideoScalingConverter, NegotiatedInputFormat},
         win_nvenc_config::{
             NvencBuildSpec, NvencSessionHandle, NvencTuningProfile, build_nvenc_configs,
-            compute_rate_control_budget, create_nvidia_d3d11_device,
-            create_registered_input_texture, negotiate_nvenc_format, open_nvenc_session,
-            query_encode_cap, session_supports_codec_guid,
+            create_nvidia_d3d11_device, create_registered_input_texture, negotiate_nvenc_format,
+            open_nvenc_session, query_encode_cap, session_supports_codec_guid,
         },
         win_nvenc_ffi::{
             NV_ENC_CAPS_HEIGHT_MAX, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE, NV_ENC_CAPS_SUPPORT_CABAC,
             NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE,
             NV_ENC_CAPS_WIDTH_MAX, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID,
             NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_INPUT_IMAGE,
-            NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, NV_ENC_RECONFIGURE_PARAMS_VER,
-            NV_ENC_REGISTER_RESOURCE_VER, NV_ENC_SUCCESS, NvEncBuf, NvEncodeApi, load_nvenc_api,
-            nvenc_err,
+            NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, NV_ENC_REGISTER_RESOURCE_VER, NV_ENC_SUCCESS,
+            NvEncBuf, NvEncodeApi, load_nvenc_api, nvenc_err,
         },
     },
     frame_pool::{DEFAULT_FRAME_POOL_MAX_BYTES, FrameBufferPool},
 };
+pub(crate) use helpers::validate_bgra_input_bounds;
+use helpers::{create_upload_bgra_texture, reconfigure_nvenc_rate_control_in_place};
 
 pub use crate::codec::win_nvenc_config::{
     NativeNvencCapabilities, probe_native_nvenc_capabilities,
 };
 
+static NVENC_TEARDOWN_BEFORE_REBUILD_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// 返回进程启动以来原生 NVENC 热重建执行「先拆旧会话、后建新会话」的累计完成次数（供生命周期测试核验）。
+pub fn nvenc_teardown_before_rebuild_count() -> u64 {
+    NVENC_TEARDOWN_BEFORE_REBUILD_COUNT.load(Ordering::Acquire)
+}
+
 /// Windows 原生 NVIDIA NVENC DirectX 11 超低延迟硬件编码器。
-/// 字段顺序严格保证 NVENC 会话与 GPU 转换/缩放器先于 `context` 与 `device` 析构。
 pub struct NvencNativeEncoder {
     pub(crate) handle: NvencSessionHandle,
     pub(crate) ayuv_shader: Option<D3d11Yuv444ShaderConverter>,
@@ -97,8 +105,7 @@ impl NvencNativeEncoder {
         Self::new_with_profile_hint(codec, config, H264ProfileHint::High)
     }
 
-    /// 以指定 `H264ProfileHint` 初始化原生 NVENC DirectX 11 编码器；
-    /// 当对端声明 `ConstrainedBaseline` 时自动切换 Baseline + CAVLC 零 8x8 DCT 配置，兼容 OpenH264 软解。
+    /// 以指定 `H264ProfileHint` 初始化原生 NVENC DirectX 11 编码器。
     pub fn new_with_profile_hint(
         codec: VideoCodecKind,
         config: EncoderConfig,
@@ -114,7 +121,7 @@ impl NvencNativeEncoder {
         self.h264_profile_hint
     }
 
-    /// 返回绑定到当前原生 NVENC 会话的 NVIDIA `ID3D11Device`（供同设备 DXGI 采集共享零拷贝）。
+    /// 返回绑定到当前原生 NVENC 会话的 NVIDIA `ID3D11Device`。
     pub fn d3d11_device(&self) -> &ID3D11Device {
         &self.device
     }
@@ -138,34 +145,36 @@ impl NvencNativeEncoder {
         }
     }
 
+    /// 先彻底反注册并销毁当前旧 NVENC 会话及关联着色器/VideoProcessor 视图，冲刷 D3D11 上下文引用。
+    fn teardown_active_session_before_rebuild(&mut self) {
+        self.ayuv_shader = None;
+        self.vp_converter = None;
+        self.vp_scaler = None;
+        self.registered_ayuv_rtv = None;
+        self.upload_bgra_tex = None;
+        let api = self.handle.api;
+        let old_handle = std::mem::replace(
+            &mut self.handle,
+            NvencSessionHandle::new(api, ptr::null_mut()),
+        );
+        let had_live_session = !old_handle.session.is_null();
+        drop(old_handle);
+        // SAFETY: 清理即时上下文绑定的残留视图并刷空命令队列，确保旧会话显存表面立即解绑。
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+        if had_live_session {
+            NVENC_TEARDOWN_BEFORE_REBUILD_COUNT.fetch_add(1, Ordering::Release);
+        }
+    }
+
     /// 确保存在用于 CPU `CapturedFrame` 上传的同尺寸默认 BGRA8 显存纹理。
     pub(crate) fn ensure_upload_bgra_texture(&mut self) -> Result<ID3D11Texture2D, AppError> {
         if let Some(tex) = &self.upload_bgra_tex {
             return Ok(tex.clone());
         }
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: self.config.width,
-            Height: self.config.height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let mut created = None;
-        // SAFETY: 在所属 NVIDIA 设备创建标准 BGRA8 默认纹理用于 `UpdateSubresource`。
-        unsafe {
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut created))
-                .map_err(|err| AppError::Media(format!("创建 NVENC CPU 上传纹理失败：{err}")))?;
-        }
-        let tex = created.ok_or_else(|| AppError::Media("创建上传纹理返回空句柄".to_owned()))?;
+        let tex = create_upload_bgra_texture(&self.device, self.config.width, self.config.height)?;
         self.upload_bgra_tex = Some(tex.clone());
         Ok(tex)
     }
@@ -184,7 +193,7 @@ impl NvencNativeEncoder {
             VideoCodecKind::Hevc => NV_ENC_CODEC_HEVC_GUID,
             VideoCodecKind::Av1 => {
                 return Err(AppError::Media(
-                    "原生 NVENC 管线当前聚焦 H.264 / HEVC".to_owned(),
+                    "原生 NVENC 当前聚焦 H.264 / HEVC".to_owned(),
                 ));
             }
         };
@@ -207,29 +216,23 @@ impl NvencNativeEncoder {
             )));
         }
 
-        let max_w = query_encode_cap(api, session, encode_guid, NV_ENC_CAPS_WIDTH_MAX) as u32;
-        let max_h = query_encode_cap(api, session, encode_guid, NV_ENC_CAPS_HEIGHT_MAX) as u32;
+        let cap = |id| query_encode_cap(api, session, encode_guid, id);
+        let (max_w, max_h) = (
+            cap(NV_ENC_CAPS_WIDTH_MAX) as u32,
+            cap(NV_ENC_CAPS_HEIGHT_MAX) as u32,
+        );
         if (max_w > 0 && config.width > max_w) || (max_h > 0 && config.height > max_h) {
             return Err(AppError::Media(format!(
-                "请求分辨率 {}x{} 超出 NVENC 上限 {}x{}",
-                config.width, config.height, max_w, max_h
+                "请求分辨率 {}x{} 超出 NVENC 上限 {max_w}x{max_h}",
+                config.width, config.height
             )));
         }
         let max_hw_width = if max_w > 0 { max_w & !1 } else { 4096 };
         let max_hw_height = if max_h > 0 { max_h & !1 } else { 4096 };
-
-        let caps_444 =
-            query_encode_cap(api, session, encode_guid, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE) != 0;
-        let caps_10bit =
-            query_encode_cap(api, session, encode_guid, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE) != 0;
-        let caps_cabac =
-            query_encode_cap(api, session, encode_guid, NV_ENC_CAPS_SUPPORT_CABAC) != 0;
-        let caps_custom_vbv = query_encode_cap(
-            api,
-            session,
-            encode_guid,
-            NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE,
-        ) != 0;
+        let caps_444 = cap(NV_ENC_CAPS_SUPPORT_YUV444_ENCODE) != 0;
+        let caps_10bit = cap(NV_ENC_CAPS_SUPPORT_10BIT_ENCODE) != 0;
+        let caps_cabac = cap(NV_ENC_CAPS_SUPPORT_CABAC) != 0;
+        let caps_custom_vbv = cap(NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE) != 0;
 
         let (negotiated, nv_buffer_format) =
             negotiate_nvenc_format(codec, &config, h264_profile_hint, caps_444, caps_10bit);
@@ -246,21 +249,19 @@ impl NvencNativeEncoder {
         let (mut enc_cfg, mut init_params) = build_nvenc_configs(api, session, &spec)?;
         init_params.write_ptr(88, enc_cfg.as_ptr());
 
-        // SAFETY: `init_params` 与 `enc_cfg` 版本、尺寸与对齐均严格符合 NVENC v12.0 ABI。
+        // SAFETY: `init_params` 与 `enc_cfg` 版本、尺寸与对齐严格符合 NVENC v12.0 ABI。
         let mut init_status =
             unsafe { (api.initialize_encoder)(session, init_params.as_mut_ptr()) };
         if init_status != NV_ENC_SUCCESS {
             warn!(
                 ?codec,
                 status = init_status,
-                "原生 NVENC P3 单遍超低延迟锐度档初始化被驱动拒绝，自动回退通用 P1 单遍无 AQ 兼容档重试"
+                "NVENC P3 锐度档被拒绝，回退 P1 兼容档重试"
             );
             spec.tuning_profile = NvencTuningProfile::UniversalCompatUltraLowLatency;
-            let (compat_cfg, mut compat_params) = build_nvenc_configs(api, session, &spec)?;
-            compat_params.write_ptr(88, compat_cfg.as_ptr());
-            init_status = unsafe { (api.initialize_encoder)(session, compat_params.as_mut_ptr()) };
-            enc_cfg = compat_cfg;
-            init_params = compat_params;
+            (enc_cfg, init_params) = build_nvenc_configs(api, session, &spec)?;
+            init_params.write_ptr(88, enc_cfg.as_ptr());
+            init_status = unsafe { (api.initialize_encoder)(session, init_params.as_mut_ptr()) };
         }
         if init_status != NV_ENC_SUCCESS {
             return Err(nvenc_err(
@@ -303,17 +304,12 @@ impl NvencNativeEncoder {
             return Err(nvenc_err(api, session, "nvEncRegisterResource", reg_status));
         }
         handle.registered_resource = reg.read_ptr(32);
-
         debug!(
             ?codec,
-            width = config.width,
-            height = config.height,
-            max_hw_width,
-            max_hw_height,
-            negotiated = ?negotiated,
-            "原生 NVENC DirectX 11 超低延迟硬件编码器初始化完成"
+            w = config.width,
+            h = config.height,
+            "NVENC 初始化完成"
         );
-
         Ok(Self {
             handle,
             ayuv_shader: None,
@@ -344,164 +340,124 @@ impl NvencNativeEncoder {
         })
     }
 
-    /// 连续编码异常或 GPU 设备丢失后彻底重建全新 D3D11 上下文与原生 NVENC 会话，恢复正常推流。
+    /// 连续编码异常或 GPU 设备丢失后，先彻底销毁旧 NVENC 会话再重建全新 D3D11 上下文与会话。
     pub(crate) fn reset_hardware_session(&mut self) -> Result<(), AppError> {
         let preserved_index = self.frame_index;
-        let mut rebuilt =
-            Self::new_with_profile_hint(self.codec, self.config.clone(), self.h264_profile_hint)?;
+        let next_cfg = self.config.clone();
+        let hint = self.h264_profile_hint;
+        self.teardown_active_session_before_rebuild();
+        let mut rebuilt = Self::new_with_profile_hint(self.codec, next_cfg, hint)?;
         rebuilt.frame_index = preserved_index;
         rebuilt.force_next_keyframe = true;
         *self = rebuilt;
         Ok(())
     }
+
+    /// 先销毁当前旧 NVENC 会话释放槽位与设备引用，再在复用的同一 `ID3D11Device` 上打开新会话。
+    fn rebuild_on_reused_device(
+        &mut self,
+        next_cfg: EncoderConfig,
+        next_hint: H264ProfileHint,
+    ) -> Result<(), AppError> {
+        let (api, dev, ctx) = (self.handle.api, self.device.clone(), self.context.clone());
+        let (prev_cfg, prev_hint, idx) = (
+            self.config.clone(),
+            self.h264_profile_hint,
+            self.frame_index,
+        );
+        self.teardown_active_session_before_rebuild();
+        let created = Self::new_with_device(
+            api,
+            self.codec,
+            next_cfg.clone(),
+            next_hint,
+            dev.clone(),
+            ctx.clone(),
+        )
+        .or_else(|_| Self::new_with_profile_hint(self.codec, next_cfg, next_hint));
+        match created {
+            Ok(mut rebuilt) => {
+                (rebuilt.frame_index, rebuilt.force_next_keyframe) = (idx, true);
+                *self = rebuilt;
+                Ok(())
+            }
+            Err(err) => {
+                if let Ok(mut restored) =
+                    Self::new_with_device(api, self.codec, prev_cfg, prev_hint, dev, ctx)
+                {
+                    (restored.frame_index, restored.force_next_keyframe) = (idx, true);
+                    *self = restored;
+                }
+                Err(err)
+            }
+        }
+    }
 }
 
 impl VideoEncoder for NvencNativeEncoder {
+    /// 返回当前原生 NVENC 编码器对应的视频编码协议类型。
     fn kind(&self) -> VideoCodecKind {
         self.codec
     }
 
+    /// 标识原生 NVENC 编码器为硬件加速实现。
     fn is_hardware(&self) -> bool {
         true
     }
 
+    /// 仅变更码率/帧率时原地热调速率控制，分辨率或色度变化时先销毁旧会话再在复用设备上重建。
     fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
         let same_pipeline = self.config.width == cfg.width
             && self.config.height == cfg.height
             && self.config.chroma == cfg.chroma
             && self.config.color_depth == cfg.color_depth;
-        if same_pipeline {
-            let (mean_bps, max_bps, vbv_bits) = compute_rate_control_budget(cfg);
-            let fps = u32::from(cfg.target_fps.clamp(1, 240));
-            self.enc_cfg.write_u32(60, mean_bps);
-            self.enc_cfg.write_u32(64, max_bps);
-            if self.caps_custom_vbv {
-                self.enc_cfg.write_u32(68, vbv_bits);
-                self.enc_cfg.write_u32(72, vbv_bits);
-            }
-            self.init_params.write_u32(52, fps);
-            self.init_params.write_ptr(88, self.enc_cfg.as_ptr());
-
-            let mut reconf = NvEncBuf::<1824>::with_version(NV_ENC_RECONFIGURE_PARAMS_VER);
-            reconf.as_bytes_mut()[8..8 + 1808].copy_from_slice(self.init_params.as_bytes());
-            reconf.update_bits_u32(1816, 0x3, 0x0);
-            // SAFETY: 热更新当前活跃 NVENC 会话码率与帧率参数（零重建 D3D11 设备）。
-            let mut status = unsafe {
-                (self.handle.api.reconfigure_encoder)(self.handle.session, reconf.as_mut_ptr())
-            };
-            if status != NV_ENC_SUCCESS {
-                debug!(
-                    status,
-                    bitrate_kbps = cfg.bitrate_kbps,
-                    target_fps = cfg.target_fps,
-                    "NVENC 无重置热重配被驱动拒绝，自动以 resetEncoder+forceIDR 兜底生效"
-                );
-                reconf.update_bits_u32(1816, 0x3, 0x3);
-                // SAFETY: 与上方相同已验证缓冲区，仅置位 resetEncoder/forceIDR 重试。
-                status = unsafe {
-                    (self.handle.api.reconfigure_encoder)(self.handle.session, reconf.as_mut_ptr())
-                };
-            }
-            if status != NV_ENC_SUCCESS {
-                return Err(nvenc_err(
-                    self.handle.api,
-                    self.handle.session,
-                    "nvEncReconfigureEncoder",
-                    status,
-                ));
-            }
+        if same_pipeline && !self.handle.session.is_null() {
+            reconfigure_nvenc_rate_control_in_place(
+                &self.handle,
+                &mut self.enc_cfg,
+                &mut self.init_params,
+                self.caps_custom_vbv,
+                cfg,
+            )?;
             self.config = cfg.clone();
             return Ok(());
         }
 
-        // 分辨率/色度/位深变化时优先在现有 NVIDIA D3D11Device 上平滑重建 NVENC 会话，
-        // 避免更换 ID3D11Device 指针打断共享设备的 DXGI Desktop Duplication 会话。
-        let api = self.handle.api;
-        let reused_device = self.device.clone();
-        let reused_context = self.context.clone();
-        let hint = self.h264_profile_hint;
-        let preserved_index = self.frame_index;
         let mut aligned = cfg.clone();
         aligned.width = (aligned.width & !1).max(2).min(self.max_hw_width);
         aligned.height = (aligned.height & !1).max(2).min(self.max_hw_height);
-        let mut rebuilt = Self::new_with_device(
-            api,
-            self.codec,
-            aligned.clone(),
-            hint,
-            reused_device,
-            reused_context,
-        )
-        .or_else(|_| Self::new_with_profile_hint(self.codec, aligned, hint))?;
-        rebuilt.frame_index = preserved_index;
-        rebuilt.force_next_keyframe = true;
-        *self = rebuilt;
-        Ok(())
+        self.rebuild_on_reused_device(aligned, self.h264_profile_hint)
     }
 
+    /// 更新 H.264 档次提示；对 H.264 会话立即在复用设备上重建以生效。
     fn set_h264_profile_hint(&mut self, hint: H264ProfileHint) {
         if self.h264_profile_hint == hint {
             return;
         }
-        self.h264_profile_hint = hint;
         if self.codec == VideoCodecKind::H264 {
-            match Self::new_with_profile_hint(self.codec, self.config.clone(), hint) {
-                Ok(rebuilt) => *self = rebuilt,
-                Err(err) => {
-                    warn!(
-                        ?hint,
-                        "切换原生 NVENC H.264 档次提示失败，保持现有会话：{err}"
-                    );
-                }
+            if let Err(err) = self.rebuild_on_reused_device(self.config.clone(), hint) {
+                warn!(?hint, "切换原生 NVENC H.264 档次提示失败：{err}");
             }
+        } else {
+            self.h264_profile_hint = hint;
         }
     }
 
+    /// 标记下一帧强制输出 IDR 关键帧与内联参数集。
     fn request_keyframe(&mut self) {
         self.force_next_keyframe = true;
     }
 
+    /// 将 CPU 内存采集帧上传至 D3D11 表面并经原生 NVENC 硬编输出。
     fn encode(
         &mut self,
         frame: &CapturedFrame,
         out: &mut Vec<u8>,
     ) -> Result<EncodedPacketMeta, AppError> {
+        if self.handle.session.is_null() {
+            self.reset_hardware_session()?;
+        }
         let started = Instant::now();
         self.encode_cpu_frame_internal(frame, started, out)
     }
-}
-
-/// 严格校验 CPU BGRA8 输入帧的行步长与缓冲字节长度，杜绝 `UpdateSubresource` 越界内存读 UB。
-pub(crate) fn validate_bgra_input_bounds(
-    width: u32,
-    height: u32,
-    stride: u32,
-    bytes: &[u8],
-) -> Result<(), AppError> {
-    if width == 0 || height == 0 {
-        return Err(AppError::Media(format!(
-            "BGRA8 输入帧尺寸非法：{width}x{height}"
-        )));
-    }
-    let row_bytes = (width as usize)
-        .checked_mul(4)
-        .ok_or_else(|| AppError::Media("BGRA8 行字节数计算溢出".to_owned()))?;
-    let stride_usize = stride as usize;
-    if stride_usize < row_bytes {
-        return Err(AppError::Media(format!(
-            "BGRA8 输入帧 stride ({stride}) 小于最小行宽 ({row_bytes})"
-        )));
-    }
-    let required_bytes = (height as usize)
-        .saturating_sub(1)
-        .checked_mul(stride_usize)
-        .and_then(|v| v.checked_add(row_bytes))
-        .ok_or_else(|| AppError::Media("BGRA8 总字节数计算溢出".to_owned()))?;
-    if bytes.len() < required_bytes {
-        return Err(AppError::Media(format!(
-            "BGRA8 输入帧缓冲长度不足：actual={}, required={required_bytes} ({width}x{height}, stride={stride})",
-            bytes.len()
-        )));
-    }
-    Ok(())
 }

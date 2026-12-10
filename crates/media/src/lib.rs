@@ -61,8 +61,9 @@ pub use capture::{
         should_defer_dxgi_startup_recovery, should_defer_dxgi_startup_recovery_for_hresult,
     },
     win_dxgi_gpu::{
-        D3d11CaptureDeviceTier, GpuCaptureOutcome, GpuCapturedFrame,
-        d3d11_capture_device_creation_tiers, d3d11_capture_feature_level_values,
+        D3d11CaptureDeviceTier, GPU_COPY_TEXTURE_RING_SLOTS, GpuCaptureOutcome, GpuCapturedFrame,
+        GpuCopyTextureCache, d3d11_capture_device_creation_tiers,
+        d3d11_capture_feature_level_values,
     },
     win_gdi::{WinGdiScreenCapturer, enumerate_gdi_displays},
 };
@@ -76,6 +77,7 @@ pub use codec::{
 };
 #[cfg(all(feature = "desktop", windows))]
 pub use codec::{
+    win_d3d11_ayuv_shader::D3d11AyuvToBgraConverter,
     win_d3d11_shader::{
         D3d11Yuv444ShaderConverter, create_ayuv_render_target_texture, create_ayuv_rtv,
     },
@@ -83,15 +85,26 @@ pub use codec::{
         D3d11VideoColorConverter, create_dxgi_surface_sample, readback_texture_to_captured_frame,
         texture_belongs_to_device,
     },
+    win_d3d11va_hevc::{
+        D3d11vaHevcProbe, WinD3d11vaHevcDecoder, is_dxgi_device_lost_hresult,
+        probe_d3d11va_hevc_support,
+    },
+    win_mf_dec::MfHardwareDecoder,
+    win_mf_dec_format::{
+        DecoderPixelFormat, StreamFormatHint, choose_best_decoder_output_index,
+        preferred_decoder_output_order, sniff_packet_stream_format,
+    },
     win_mf_enc::{
         MF_HARDWARE_DEFAULT_MAX_HEIGHT, MF_HARDWARE_DEFAULT_MAX_WIDTH, MfHardwareEncoder,
+        mf_enc_teardown_before_rebuild_count,
     },
     win_mf_tuning::{
         HardwareFormatSupport, NegotiatedInputFormat, probe_hardware_encoder_format_support,
     },
     win_nvenc_ffi::is_native_nvenc_dll_available,
     win_nvenc_native::{
-        NativeNvencCapabilities, NvencNativeEncoder, probe_native_nvenc_capabilities,
+        NativeNvencCapabilities, NvencNativeEncoder, nvenc_teardown_before_rebuild_count,
+        probe_native_nvenc_capabilities,
     },
 };
 #[cfg(feature = "desktop")]
@@ -121,8 +134,8 @@ pub use nndesk_application::ports::media::{
 #[cfg(feature = "desktop")]
 pub use pipeline::{
     DECODER_REBUILD_ERROR_THRESHOLD, DEFAULT_STILL_KEEPALIVE_INTERVAL, DecoderRebuilder,
-    HostMediaConfig, HostMediaRunner, HostMediaStats, HostPipelineCommand,
-    STILL_FRAME_REFINEMENT_COUNT, STILL_FRAME_REFINEMENT_INTERVAL,
+    HostEncodeBackpressureHook, HostMediaConfig, HostMediaRunner, HostMediaStats,
+    HostPipelineCommand, STILL_FRAME_REFINEMENT_COUNT, STILL_FRAME_REFINEMENT_INTERVAL,
     STILL_REFINEMENT_CONVERGED_BYTES, StillPacingTracker, UnchangedEncodeAction,
     VIEWER_IDR_STALL_RETRY_INTERVAL, ViewerIdrNeededCallback, ViewerMediaRunner, ViewerMediaStats,
 };

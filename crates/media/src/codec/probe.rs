@@ -13,6 +13,7 @@ pub enum CodecBackendKind {
     VideoToolbox,
     MfNvenc,
     LinuxNvencNative,
+    D3d11vaNative,
     LinuxVaapi,
     MfAmf,
     MfQsv,
@@ -26,13 +27,14 @@ impl CodecBackendKind {
         !matches!(self, Self::OpenH264Software)
     }
 
-    /// 返回固定优先级分值（原生 NVENC > VideoToolbox > MF/Linux NVENC > Linux VA-API / AMD AMF > Intel QSV > 通用硬件 MFT > 软编解）。
+    /// 返回固定优先级分值（原生 NVENC > VideoToolbox > MF/Linux NVENC > 原生 D3D11VA > Linux VA-API / AMD AMF > Intel QSV > 通用硬件 MFT > 软编解）。
     pub const fn priority_score(self) -> u16 {
         match self {
             Self::NvencNative => 1100,
             Self::VideoToolbox => 1050,
             Self::MfNvenc => 1000,
             Self::LinuxNvencNative => 1000,
+            Self::D3d11vaNative => 950,
             Self::LinuxVaapi => 900,
             Self::MfAmf => 900,
             Self::MfQsv => 850,
@@ -226,6 +228,20 @@ pub fn probe_local_codecs() -> CodecProbeReport {
         if let Ok((hw_enc, hw_dec)) = crate::codec::win_mf_common::enumerate_hardware_mfts() {
             encoders.extend(hw_enc);
             decoders.extend(hw_dec);
+        }
+        let d3d_hevc = crate::codec::win_d3d11va_hevc::probe_d3d11va_hevc_support();
+        if d3d_hevc.main_nv12 || d3d_hevc.main_444_ayuv {
+            decoders.push(CodecDescriptor {
+                codec: VideoCodecKind::Hevc,
+                backend: CodecBackendKind::D3d11vaNative,
+                friendly_name: if d3d_hevc.main_444_ayuv {
+                    "Windows Native D3D11VA HEVC Hardware Decoder (Main + 4:4:4 RExt)".to_owned()
+                } else {
+                    "Windows Native D3D11VA HEVC Hardware Decoder (Main)".to_owned()
+                },
+                is_hardware: true,
+                score: CodecBackendKind::D3d11vaNative.priority_score(),
+            });
         }
     }
 

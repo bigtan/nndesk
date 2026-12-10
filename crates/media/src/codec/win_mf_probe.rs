@@ -32,6 +32,9 @@ use windows::{
 
 use crate::codec::{
     probe::CodecBackendKind,
+    win_d3d11va_hevc::{
+        PROFILE_HEVC_VLD_MAIN_444, check_decoder_profile_and_config, probe_d3d11va_hevc_support,
+    },
     win_mf_common::{
         ActivatedMftGuard, MfRuntimeGuard, build_video_media_type, codec_to_mf_subtype,
         find_hardware_mfts, pack_u64, unlock_and_query_async,
@@ -46,14 +49,6 @@ const D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_GUID: GUID = GUID::from_values(
     0xef1a,
     0x4d19,
     [0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13],
-);
-
-/// Intel / NVIDIA D3D11VA HEVC Range Extension 4:4:4 硬解常见 GUID 前缀核验（配合 MFT AYUV 输出实测）。
-const D3D11_DECODER_PROFILE_HEVC_VLD_MAIN_444_GUID: GUID = GUID::from_values(
-    0x4008_018f,
-    0xf537,
-    0x4b36,
-    [0x98, 0xcf, 0x61, 0xaf, 0x8a, 0x2c, 0x1a, 0x33],
 );
 
 /// 硬件编解码器支持的高保真像素格式探测结果（进程内缓存）。
@@ -173,19 +168,23 @@ fn probe_encoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
     agg
 }
 
-/// 对硬件解码 MFT 结合静态注册属性、Main10 输入媒体类型输出枚举与 D3D11VideoDevice Profile 核验解码能力。
+/// 对硬件解码 MFT 结合静态注册属性、Main10 输入媒体类型输出枚举与 D3D11VideoDevice Profile/Config 核验解码能力。
 fn probe_decoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
+    let mut agg = HardwareFormatSupport::default();
+    if codec == VideoCodecKind::Hevc {
+        // 原生 `WinD3d11vaHevcDecoder` + HLSL `D3d11AyuvToBgraConverter` 无需系统 HEVC MFT 即可硬解 4:4:4 AYUV。
+        agg.supports_ayuv |= probe_d3d11va_hevc_support().main_444_ayuv;
+    }
     let Ok(_rt) = MfRuntimeGuard::acquire() else {
-        return HardwareFormatSupport::default();
+        return agg;
     };
     let Ok(candidates) = find_hardware_mfts(codec, false) else {
-        return HardwareFormatSupport::default();
+        return agg;
     };
     let Ok(subtype) = codec_to_mf_subtype(codec) else {
-        return HardwareFormatSupport::default();
+        return agg;
     };
 
-    let mut agg = HardwareFormatSupport::default();
     for cand in candidates {
         let static_sup =
             probe_mft_format_support_attr(&cand.activate, &MFT_OUTPUT_TYPES_Attributes);
@@ -292,23 +291,30 @@ unsafe fn query_d3d11_video_decoder_support(
         let Ok(video_dev) = device.cast::<ID3D11VideoDevice>() else {
             return sup;
         };
-        let count = video_dev.GetVideoDecoderProfileCount();
-        for idx in 0..count {
-            let Ok(guid) = video_dev.GetVideoDecoderProfile(idx) else {
-                continue;
-            };
-            if codec == VideoCodecKind::Hevc {
-                if guid == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_GUID && p010_fmt_ok {
-                    sup.supports_p010 = true;
-                }
-                if guid == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN_444_GUID
-                    && ayuv_fmt_ok
-                    && video_dev
-                        .CheckVideoDecoderFormat(&guid, DXGI_FORMAT_AYUV)
-                        .is_ok()
-                {
-                    sup.supports_ayuv = true;
-                }
+        if codec == VideoCodecKind::Hevc {
+            if p010_fmt_ok
+                && check_decoder_profile_and_config(
+                    &video_dev,
+                    D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_GUID,
+                    DXGI_FORMAT_P010,
+                    1920,
+                    1080,
+                )
+                .is_ok()
+            {
+                sup.supports_p010 = true;
+            }
+            if ayuv_fmt_ok
+                && check_decoder_profile_and_config(
+                    &video_dev,
+                    PROFILE_HEVC_VLD_MAIN_444,
+                    DXGI_FORMAT_AYUV,
+                    1920,
+                    1080,
+                )
+                .is_ok()
+            {
+                sup.supports_ayuv = true;
             }
         }
     }

@@ -5,17 +5,26 @@
 
 pub mod host_runner;
 pub mod still_keepalive;
+mod viewer_codec_switch;
 mod viewer_recovery;
 pub mod viewer_runner;
 #[cfg(windows)]
 pub mod win_vram_host;
 
 use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-use nndesk_application::{AppError, ShutdownDeadline, ports::media::EncoderConfig};
+use nndesk_application::{
+    AppError, ShutdownDeadline, ports::media::EncoderConfig,
+    ports::transport::VideoSendBackpressureToken,
+};
 
 pub use host_runner::{HostMediaRunner, HostMediaStats};
 pub use still_keepalive::{
@@ -27,6 +36,34 @@ pub use viewer_runner::{
     DECODER_REBUILD_ERROR_THRESHOLD, DecoderRebuilder, VIEWER_IDR_STALL_RETRY_INTERVAL,
     ViewerIdrNeededCallback, ViewerMediaRunner, ViewerMediaStats,
 };
+
+/// 被控端可选编码背压探针钩子：当下游网络发送队列拥塞时返回 `true`，提示采集环暂缓冗余 P 帧编码。
+#[derive(Clone)]
+pub struct HostEncodeBackpressureHook(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl fmt::Debug for HostEncodeBackpressureHook {
+    /// 输出背压探测钩子的简短调试摘要，避免闭包无法自动派生 `Debug`。
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HostEncodeBackpressureHook(..)")
+    }
+}
+
+impl HostEncodeBackpressureHook {
+    /// 由任意线程安全布尔探测闭包构造背压钩子。
+    pub fn new(probe: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(probe))
+    }
+
+    /// 由共享 `AtomicBool` 标志位构造零分配背压钩子。
+    pub fn from_atomic_flag(flag: Arc<AtomicBool>) -> Self {
+        Self::new(move || flag.load(Ordering::Acquire))
+    }
+
+    /// 查询当前下游发送通道是否处于背压拥塞状态。
+    pub fn is_backpressured(&self) -> bool {
+        (self.0)()
+    }
+}
 
 /// 被控端媒体管线启动参数。
 #[derive(Clone, Debug)]
@@ -40,9 +77,12 @@ pub struct HostMediaConfig {
     pub initial_frame_seq: u64,
     /// 画面细化收敛后的静态保活重复 P 帧间隔（默认 `750ms` ≈ `1.33fps`）。
     pub keepalive_interval: Duration,
+    /// 可选下游发送背压抑制钩子（供传输层 `VideoSendBackpressureToken` 或测试注入接入）。
+    pub backpressure_hook: Option<HostEncodeBackpressureHook>,
 }
 
 impl Default for HostMediaConfig {
+    /// 构建 60fps、16ms 采集超时与 750ms 静态保活周期的默认被控端媒体配置。
     fn default() -> Self {
         Self {
             initial_display_id: 0,
@@ -52,6 +92,7 @@ impl Default for HostMediaConfig {
             cursor_queue_depth: 16,
             initial_frame_seq: 1,
             keepalive_interval: DEFAULT_STILL_KEEPALIVE_INTERVAL,
+            backpressure_hook: None,
         }
     }
 }
@@ -67,6 +108,31 @@ impl HostMediaConfig {
     pub fn with_keepalive_interval(mut self, interval: Duration) -> Self {
         self.keepalive_interval = interval;
         self
+    }
+
+    /// 挂载自定义下游发送背压抑制探测钩子。
+    pub fn with_backpressure_hook(mut self, hook: HostEncodeBackpressureHook) -> Self {
+        self.backpressure_hook = Some(hook);
+        self
+    }
+
+    /// 挂载基于共享 `AtomicBool` 的下游发送背压标志。
+    pub fn with_backpressure_flag(self, flag: Arc<AtomicBool>) -> Self {
+        self.with_backpressure_hook(HostEncodeBackpressureHook::from_atomic_flag(flag))
+    }
+
+    /// 挂载传输层共享 `VideoSendBackpressureToken` 无锁背压令牌。
+    pub fn with_backpressure_token(self, token: VideoSendBackpressureToken) -> Self {
+        self.with_backpressure_hook(HostEncodeBackpressureHook::new(move || {
+            token.is_backpressured()
+        }))
+    }
+
+    /// 查询当前配置是否触发下游发送背压抑制。
+    pub fn is_backpressured(&self) -> bool {
+        self.backpressure_hook
+            .as_ref()
+            .is_some_and(HostEncodeBackpressureHook::is_backpressured)
     }
 }
 
@@ -110,6 +176,7 @@ impl HighResTimerGuard {
 }
 
 impl Drop for HighResTimerGuard {
+    /// 线程退出时配对归还 `timeEndPeriod(1)` 系统时钟分辨率。
     fn drop(&mut self) {
         #[cfg(windows)]
         if self.active {

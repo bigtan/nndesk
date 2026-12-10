@@ -1,14 +1,11 @@
 //! Windows 原生 Media Foundation 硬件低延迟视频编码器（H.264 / HEVC）：
-//! - 默认放开硬件真实分辨率上限（4K `3840×2160`），彻底根除建链初始尺寸锁死 1080P 的底层 Bug；
-//! - 采集分辨率变化时优先复用同一 `MfD3d11Context`（`ID3D11Device`）平滑热重建 MFT，零中断 DXGI 采集；
-//! - 支持 1~500 Mbps 动态码率热调、零 B 帧超低延迟与每个 IDR 自动内联参数集。
+//! 默认放开 4K 真实硬件分辨率上限，热重建时严格先排空并销毁旧 MFT 会话（释放 RTWorkQ 对
+//! `IMFDXGIDeviceManager` 的占用），再在复用的同一 `ID3D11Device` 上建立新会话。
 //!
 //! @author kongweiguang
 
-use std::{
-    mem::ManuallyDrop,
-    time::{Duration, Instant},
-};
+#[path = "win_mf_enc_session.rs"]
+mod session;
 
 use nndesk_application::{
     AppError,
@@ -23,10 +20,8 @@ use windows::{
             Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010},
         },
         Media::MediaFoundation::{
-            ICodecAPI, IMFActivate, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
-            MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-            MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-            MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+            ICodecAPI, IMFActivate, IMFSample, IMFTransform, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+            MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         },
     },
     core::Interface,
@@ -38,37 +33,32 @@ use crate::{
         probe::CodecBackendKind,
         win_d3d11_vp::{D3d11VideoColorConverter, ReadbackStagingCache},
         win_mf_common::{
-            ActivatedMftGuard, AsyncMftEvents, MfRuntimeGuard, allocate_output_sample,
-            find_hardware_mfts, query_output_stream_requirements, read_encoded_sample_into_vec,
-            unlock_and_query_async,
+            ActivatedMftGuard, AsyncMftEvents, MfRuntimeGuard, find_hardware_mfts,
+            query_output_stream_requirements, unlock_and_query_async,
         },
         win_mf_d3d::{MfD3d11Context, try_attach_or_reuse_d3d11_manager},
         win_mf_tuning::{
             D3d11VideoScalingConverter, NegotiatedInputFormat,
             apply_low_latency_codec_api_with_hint, configure_encoder_types_with_hint,
-            renegotiate_encoder_output_type,
         },
     },
     frame_pool::{DEFAULT_FRAME_POOL_MAX_BYTES, FrameBufferPool},
 };
+pub use session::mf_enc_teardown_before_rebuild_count;
+use session::{ActiveMftEncoderSession, record_mf_enc_rebuild_teardown};
 
-/// 单帧异步硬件编码输入/输出事件等待超时（毫秒），杜绝驱动异常引起无限阻塞。
-const ASYNC_ENCODE_EVENT_TIMEOUT_MS: u64 = 400;
-/// 硬件编码器默认允许的真实 4K 宽度上限（不再被建链初始 1080P 锁死）。
+/// 硬件编码器默认允许的真实 4K 宽度上限。
 pub const MF_HARDWARE_DEFAULT_MAX_WIDTH: u32 = 3840;
 /// 硬件编码器默认允许的真实 4K 高度上限。
 pub const MF_HARDWARE_DEFAULT_MAX_HEIGHT: u32 = 2160;
 
 /// Windows Media Foundation 硬件视频编码器（支持 NVENC / AMF / QSV 的 H.264 与 HEVC）。
-/// 字段声明顺序严格保证析构时先释放事件生成器/VideoProcessor/编解码器/MFT，再释放 D3D11 设备，最后执行 `MFShutdown`。
 pub struct MfHardwareEncoder {
-    pub(crate) events: AsyncMftEvents,
+    pub(crate) session: Option<ActiveMftEncoderSession>,
     pub(crate) vp_converter: Option<D3d11VideoColorConverter>,
     pub(crate) vp_scaler: Option<D3d11VideoScalingConverter>,
     pub(crate) readback_staging: ReadbackStagingCache,
     pub(crate) codec_api: Option<ICodecAPI>,
-    pub(crate) transform: IMFTransform,
-    pub(crate) activate: IMFActivate,
     pub(crate) d3d11: Option<MfD3d11Context>,
     pub(crate) codec: VideoCodecKind,
     pub(crate) backend: CodecBackendKind,
@@ -96,7 +86,7 @@ pub struct MfHardwareEncoder {
 unsafe impl Send for MfHardwareEncoder {}
 
 impl MfHardwareEncoder {
-    /// 按优先顺序尝试激活本机最高分硬件 MFT 编码器并完成超低延迟与格式协商配置。
+    /// 按优先顺序激活本机最高分硬件 MFT 编码器并完成超低延迟配置。
     pub fn new(codec: VideoCodecKind, config: EncoderConfig) -> Result<Self, AppError> {
         Self::new_with_profile_hint(codec, config, H264ProfileHint::High)
     }
@@ -110,7 +100,7 @@ impl MfHardwareEncoder {
         Self::new_internal(codec, config, h264_profile_hint, None)
     }
 
-    /// 内部构造入口：可选复用既有 `MfD3d11Context`，实现分辨率热切时零更换 `ID3D11Device`。
+    /// 枚举本机硬件编码 MFT 候选并按优先级激活，支持复用已有 `MfD3d11Context` 避免重复建设备。
     fn new_internal(
         codec: VideoCodecKind,
         config: EncoderConfig,
@@ -124,7 +114,6 @@ impl MfHardwareEncoder {
                 "本机未检测到支持 {codec:?} 的 Media Foundation 硬件编码器"
             )));
         }
-
         let mut last_error = String::new();
         for cand in candidates {
             match Self::activate_candidate(
@@ -158,14 +147,14 @@ impl MfHardwareEncoder {
         (self.max_width, self.max_height)
     }
 
-    /// 显式限定协商分辨率上限（如对端仅支持 1080P 软解时下发，超出该上限的采集帧将自动按比例缩降）。
+    /// 显式限定协商分辨率上限。
     pub fn set_resolution_cap(&mut self, max_width: u32, max_height: u32) {
         self.max_width = max_width.max(2) & !1;
         self.max_height = max_height.max(2) & !1;
         self.explicit_cap_set = true;
     }
 
-    /// 计算对当前输入尺寸生效的分辨率钳位上限：未显式收紧时放开至 4K（或超宽带鱼屏实测尺寸）。
+    /// 计算对当前输入尺寸生效的分辨率钳位上限。
     pub(crate) fn effective_resolution_cap(&self, src_w: u32, src_h: u32) -> (u32, u32) {
         if self.explicit_cap_set {
             (self.max_width, self.max_height)
@@ -193,12 +182,12 @@ impl MfHardwareEncoder {
         &self.friendly_name
     }
 
-    /// 返回绑定到当前硬件 MFT 的 `ID3D11Device`，供同设备 DXGI 采集器实现纯 VRAM 零拷贝直通。
+    /// 返回绑定到当前硬件 MFT 的 `ID3D11Device`。
     pub fn d3d11_device(&self) -> Option<&ID3D11Device> {
         self.d3d11.as_ref().map(|ctx| &ctx.device)
     }
 
-    /// 判断当前硬件编码器是否处于可接受同设备 VRAM 纹理零拷贝输入的状态。
+    /// 判断当前硬件编码器是否可接受同设备 VRAM 纹理零拷贝输入。
     pub fn supports_vram_input(&self) -> bool {
         self.d3d11.is_some()
             && !self.vram_input_disabled
@@ -208,74 +197,117 @@ impl MfHardwareEncoder {
             )
     }
 
-    /// 返回当前硬件编码器最终协商落地的输入表面格式、色深与色度采样信息。
+    /// 返回当前硬件编码器最终协商落地的输入表面格式元信息。
     pub fn negotiated_format(&self) -> NegotiatedInputFormat {
         self.negotiated
     }
 
-    /// 针对新的输入目标尺寸平滑热重建底层 MFT：优先复用现有 `MfD3d11Context` 避免更换 `ID3D11Device`，
-    /// 保留分辨率上限策略与单调时间戳并在首帧强制输出带新 SPS/PPS/VPS 的 IDR。
+    /// 先排空并彻底关闭当前活动 MFT 会话、冲刷 D3D11 上下文，保证新会话绝不与旧会话争抢设备管理器。
+    fn teardown_session_before_rebuild(&mut self, count_for_rebuild: bool) {
+        self.codec_api = None;
+        self.vp_converter = None;
+        self.vp_scaler = None;
+        if let Some(old_session) = self.session.take() {
+            old_session.drain_and_shutdown(self.provides_output_samples, self.output_sample_size);
+            if let Some(d3d) = &self.d3d11 {
+                // SAFETY: 排空关闭旧 MFT 后冲刷 D3D11 即时上下文，确保旧表面引用彻底清零。
+                unsafe {
+                    d3d.context.ClearState();
+                    d3d.context.Flush();
+                }
+            }
+            if count_for_rebuild {
+                record_mf_enc_rebuild_teardown();
+            }
+        }
+    }
+
+    /// 将重建出的编码器实例继承原有分辨率上限与单调时间戳并原子替换当前实例。
+    fn apply_rebuilt_caps(
+        &mut self,
+        mut rebuilt: Self,
+        cap_w: u32,
+        cap_h: u32,
+        explicit_cap: bool,
+        preserved_time: i64,
+    ) {
+        if explicit_cap {
+            (
+                rebuilt.max_width,
+                rebuilt.max_height,
+                rebuilt.explicit_cap_set,
+            ) = (cap_w, cap_h, true);
+        } else {
+            rebuilt.max_width = cap_w.max(MF_HARDWARE_DEFAULT_MAX_WIDTH);
+            rebuilt.max_height = cap_h.max(MF_HARDWARE_DEFAULT_MAX_HEIGHT);
+            rebuilt.explicit_cap_set = false;
+        }
+        rebuilt.next_sample_time_100ns = preserved_time;
+        rebuilt.force_next_keyframe = true;
+        *self = rebuilt;
+    }
+
+    /// 针对新的输入目标尺寸平滑热重建底层 MFT。
     pub(crate) fn reconfigure_preserving_cap(
         &mut self,
         target_w: u32,
         target_h: u32,
     ) -> Result<(), AppError> {
         let mut next_cfg = self.config.clone();
-        next_cfg.width = target_w.max(2) & !1;
-        next_cfg.height = target_h.max(2) & !1;
+        (next_cfg.width, next_cfg.height) = (target_w.max(2) & !1, target_h.max(2) & !1);
         self.rebuild_with_config(next_cfg)
     }
 
-    /// 执行保持 `ID3D11Device`、分辨率上限策略与时间戳连续性的编码器热重建。
+    /// 严格先排空并销毁旧 MFT 会话，再在复用的同一 `MfD3d11Context`（`ID3D11Device`）上建立新会话。
     pub(crate) fn rebuild_with_config(&mut self, next_cfg: EncoderConfig) -> Result<(), AppError> {
-        let cap_w = self.max_width.max(next_cfg.width) & !1;
-        let cap_h = self.max_height.max(next_cfg.height) & !1;
-        let explicit_cap = self.explicit_cap_set;
-        let hint = self.h264_profile_hint;
-        let preserved_time = self.next_sample_time_100ns;
-        let reused_d3d = self.d3d11.clone();
+        let (cap_w, cap_h) = (
+            self.max_width.max(next_cfg.width) & !1,
+            self.max_height.max(next_cfg.height) & !1,
+        );
+        let (explicit_cap, hint, preserved_time) = (
+            self.explicit_cap_set,
+            self.h264_profile_hint,
+            self.next_sample_time_100ns,
+        );
+        let (prev_cfg, reused_d3d) = (self.config.clone(), self.d3d11.clone());
 
-        let mut rebuilt = Self::new_internal(self.codec, next_cfg.clone(), hint, reused_d3d)
-            .or_else(|_| Self::new_internal(self.codec, next_cfg, hint, None))?;
-        if explicit_cap {
-            rebuilt.max_width = cap_w;
-            rebuilt.max_height = cap_h;
-            rebuilt.explicit_cap_set = true;
-        } else {
-            rebuilt.max_width = cap_w.max(MF_HARDWARE_DEFAULT_MAX_WIDTH);
-            rebuilt.max_height = cap_h.max(MF_HARDWARE_DEFAULT_MAX_HEIGHT);
-            rebuilt.explicit_cap_set = false;
+        self.teardown_session_before_rebuild(true);
+        let created = Self::new_internal(self.codec, next_cfg.clone(), hint, reused_d3d.clone())
+            .or_else(|_| Self::new_internal(self.codec, next_cfg, hint, None));
+        match created {
+            Ok(rebuilt) => {
+                self.apply_rebuilt_caps(rebuilt, cap_w, cap_h, explicit_cap, preserved_time);
+                Ok(())
+            }
+            Err(err) => {
+                if let Ok(restored) = Self::new_internal(self.codec, prev_cfg, hint, reused_d3d) {
+                    self.apply_rebuilt_caps(restored, cap_w, cap_h, explicit_cap, preserved_time);
+                }
+                Err(err)
+            }
         }
-        rebuilt.next_sample_time_100ns = preserved_time;
-        rebuilt.force_next_keyframe = true;
-        *self = rebuilt;
-        Ok(())
     }
 
-    /// 连续编码异常或 GPU 设备丢失后彻底重建全新 D3D11 上下文与 MFT 会话，恢复正常推流。
+    /// 连续编码异常或 GPU 设备丢失后，先销毁旧 MFT 会话再重建全新 D3D11 上下文与会话。
     pub(crate) fn reset_hardware_session(&mut self) -> Result<(), AppError> {
-        let cap_w = self.max_width.max(self.config.width) & !1;
-        let cap_h = self.max_height.max(self.config.height) & !1;
-        let explicit_cap = self.explicit_cap_set;
-        let hint = self.h264_profile_hint;
-        let preserved_time = self.next_sample_time_100ns;
-        let mut rebuilt = Self::new_internal(self.codec, self.config.clone(), hint, None)?;
-        if explicit_cap {
-            rebuilt.max_width = cap_w;
-            rebuilt.max_height = cap_h;
-            rebuilt.explicit_cap_set = true;
-        } else {
-            rebuilt.max_width = cap_w.max(MF_HARDWARE_DEFAULT_MAX_WIDTH);
-            rebuilt.max_height = cap_h.max(MF_HARDWARE_DEFAULT_MAX_HEIGHT);
-            rebuilt.explicit_cap_set = false;
-        }
-        rebuilt.next_sample_time_100ns = preserved_time;
-        rebuilt.force_next_keyframe = true;
-        *self = rebuilt;
+        let (cap_w, cap_h) = (
+            self.max_width.max(self.config.width) & !1,
+            self.max_height.max(self.config.height) & !1,
+        );
+        let (explicit_cap, hint, preserved_time, cfg) = (
+            self.explicit_cap_set,
+            self.h264_profile_hint,
+            self.next_sample_time_100ns,
+            self.config.clone(),
+        );
+        self.d3d11 = None;
+        self.teardown_session_before_rebuild(true);
+        let rebuilt = Self::new_internal(self.codec, cfg, hint, None)?;
+        self.apply_rebuilt_caps(rebuilt, cap_w, cap_h, explicit_cap, preserved_time);
         Ok(())
     }
 
-    /// 激活单个候选 `IMFActivate`，配置低延迟输出/输入媒体类型并启动流式会话。
+    /// 激活单个候选硬件编码 MFT，挂接或复用 D3D11 管理器并配置低延迟参数与输入输出媒体类型。
     fn activate_candidate(
         activate: IMFActivate,
         codec: VideoCodecKind,
@@ -286,14 +318,13 @@ impl MfHardwareEncoder {
         reused_d3d11: Option<MfD3d11Context>,
     ) -> Result<Self, AppError> {
         let runtime = MfRuntimeGuard::acquire()?;
-        // SAFETY: 激活 COM 硬件 MFT，并立即交由 `ActivatedMftGuard` 保护防止中途失败泄漏。
+        // SAFETY: 激活 COM 硬件 MFT，并立即交由 `ActivatedMftGuard` 保护防泄漏。
         let transform: IMFTransform = unsafe {
             activate.ActivateObject().map_err(|err| {
                 AppError::Media(format!("ActivateObject({friendly_name}) 失败：{err}"))
             })?
         };
         let guard = ActivatedMftGuard::new(activate);
-
         let is_async = unlock_and_query_async(&transform)?;
         let d3d11 = try_attach_or_reuse_d3d11_manager(&transform, backend, reused_d3d11);
         let codec_api = transform.cast::<ICodecAPI>().ok();
@@ -322,39 +353,25 @@ impl MfHardwareEncoder {
         let (provides_output_samples, output_sample_size) =
             query_output_stream_requirements(&transform)?;
         let events = AsyncMftEvents::new(&transform, is_async)?;
-
         // SAFETY: 通知 MFT 预分配内部资源并启动流。
         unsafe {
             let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         }
-
-        // 根治原 L430-431 将 max_width/max_height 锁死在初始尺寸的 Bug：默认放开至 4K 真实硬件上限。
         let max_width = config.width.max(MF_HARDWARE_DEFAULT_MAX_WIDTH) & !1;
         let max_height = config.height.max(MF_HARDWARE_DEFAULT_MAX_HEIGHT) & !1;
-        debug!(
-            ?codec,
-            ?backend,
-            ?h264_profile_hint,
-            name = %friendly_name,
-            width = config.width,
-            height = config.height,
-            max_width,
-            max_height,
-            is_async,
-            d3d11 = d3d11.is_some(),
-            negotiated = ?negotiated,
-            "MF 硬件编码器启动完成"
-        );
+        debug!(?codec, ?backend, name = %friendly_name, width = config.width, height = config.height, "MF 硬件编码器启动完成");
 
         Ok(Self {
-            events,
+            session: Some(ActiveMftEncoderSession {
+                events,
+                transform,
+                activate: guard.into_inner(),
+            }),
             vp_converter: None,
             vp_scaler: None,
             readback_staging: ReadbackStagingCache::new(),
             codec_api,
-            transform,
-            activate: guard.into_inner(),
             d3d11,
             codec,
             backend,
@@ -379,47 +396,17 @@ impl MfHardwareEncoder {
         })
     }
 
-    /// 推送单个 `IMFSample` 进入硬件编码器，仅在 `ProcessInput` 成功后消耗异步 `need_input` 令牌。
+    /// 推送单个 `IMFSample` 进入硬件编码器。
     pub(crate) fn feed_input_sample(&mut self, sample: &IMFSample) -> Result<(), AppError> {
-        if self.events.is_async() {
-            self.events.drain_nonblocking()?;
-            let deadline = Instant::now() + Duration::from_millis(ASYNC_ENCODE_EVENT_TIMEOUT_MS);
-            while self.events.need_input == 0 {
-                if !self.events.wait_for_event_until(deadline)? {
-                    break;
-                }
-            }
-            if self.events.need_input == 0 {
-                return Err(AppError::Timeout(
-                    "异步硬件编码器未在有界时间内发出 METransformNeedInput".to_owned(),
-                ));
-            }
-        }
-
-        // SAFETY: `sample` 含完整帧数据，提交到输入流 0。
-        let res = unsafe { self.transform.ProcessInput(0, sample, 0) };
-        let accepted = match res {
-            Ok(()) => Ok(()),
-            Err(err) if err.code() == MF_E_NOTACCEPTING => {
-                let mut discard = Vec::new();
-                if matches!(self.poll_output_once(&mut discard), Ok((true, _)))
-                    && self.events.is_async()
-                {
-                    // 先同步刚刚到达的异步输出事件再扣减，避免 `METransformHaveOutput` 滞留队列导致计数虚增。
-                    let _ = self.events.drain_nonblocking();
-                    self.events.have_output = self.events.have_output.saturating_sub(1);
-                }
-                unsafe { self.transform.ProcessInput(0, sample, 0) }
-                    .map_err(|e| AppError::Media(format!("MF 编码器 ProcessInput 失败：{e}")))
-            }
-            Err(err) => Err(AppError::Media(format!(
-                "MF 编码器 ProcessInput 失败：{err}"
-            ))),
-        };
-        if accepted.is_ok() && self.events.is_async() {
-            self.events.need_input = self.events.need_input.saturating_sub(1);
-        }
-        accepted
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| AppError::Media("MF 编码会话未就绪".to_owned()))?;
+        session.feed_input_sample(
+            sample,
+            &mut self.provides_output_samples,
+            &mut self.output_sample_size,
+        )
     }
 
     /// 拉取硬件编码器输出比特流。
@@ -427,80 +414,21 @@ impl MfHardwareEncoder {
         &mut self,
         out: &mut Vec<u8>,
     ) -> Result<(bool, bool), AppError> {
-        out.clear();
-        if self.events.is_async() {
-            let deadline = Instant::now() + Duration::from_millis(ASYNC_ENCODE_EVENT_TIMEOUT_MS);
-            self.events.drain_nonblocking()?;
-            while self.events.have_output == 0 {
-                if !self.events.wait_for_event_until(deadline)? {
-                    break;
-                }
-            }
-            if self.events.have_output == 0 {
-                return Ok((false, false));
-            }
-            self.events.have_output -= 1;
-        }
-        self.poll_output_once(out)
-    }
-
-    /// 执行单次 `ProcessOutput`，遇到 `MF_E_TRANSFORM_STREAM_CHANGE` 时自动刷新输出媒体类型并重试。
-    fn poll_output_once(&mut self, out: &mut Vec<u8>) -> Result<(bool, bool), AppError> {
-        for _ in 0..3 {
-            let preallocated = if self.provides_output_samples {
-                None
-            } else {
-                Some(allocate_output_sample(
-                    self.output_sample_size.max(512 * 1024),
-                )?)
-            };
-            let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(preallocated),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            }];
-            let mut status = 0u32;
-            // SAFETY: 调用 `ProcessOutput` 后立即将 `ManuallyDrop` 字段移出释放。
-            let res = unsafe { self.transform.ProcessOutput(0, &mut buffers, &mut status) };
-            let sample = unsafe { ManuallyDrop::take(&mut buffers[0].pSample) };
-            let _events = unsafe { ManuallyDrop::take(&mut buffers[0].pEvents) };
-
-            match res {
-                Ok(()) => {
-                    let Some(out_sample) = sample else {
-                        return Ok((false, false));
-                    };
-                    let clean_point = read_encoded_sample_into_vec(&out_sample, out)?;
-                    return Ok((true, clean_point));
-                }
-                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                    return Ok((false, false));
-                }
-                Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    debug!("MF 硬件编码器触发 STREAM_CHANGE，重新协商输出媒体类型");
-                    renegotiate_encoder_output_type(&self.transform)?;
-                    let (provides, size) = query_output_stream_requirements(&self.transform)?;
-                    self.provides_output_samples = provides;
-                    self.output_sample_size = size;
-                }
-                Err(err) => {
-                    return Err(AppError::Media(format!(
-                        "MF 硬件编码器 ProcessOutput 失败：{err}"
-                    )));
-                }
-            }
-        }
-        Ok((false, false))
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| AppError::Media("MF 编码会话未就绪".to_owned()))?;
+        session.pull_encoded_output(
+            &mut self.provides_output_samples,
+            &mut self.output_sample_size,
+            out,
+        )
     }
 }
 
 impl Drop for MfHardwareEncoder {
+    /// 析构前先排空并关闭底层 MFT 会话，彻底释放 RTWorkQ 对 D3D11 设备管理器的占用。
     fn drop(&mut self) {
-        // SAFETY: 退出前冲刷并关闭激活对象，确保 GPU 硬件编码会话槽位立即归还。
-        unsafe {
-            let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-            let _ = self.activate.ShutdownObject();
-        }
+        self.teardown_session_before_rebuild(false);
     }
 }

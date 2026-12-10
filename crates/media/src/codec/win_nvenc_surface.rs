@@ -50,6 +50,9 @@ impl NvencNativeEncoder {
         capture_timestamp_us: u64,
         out: &mut Vec<u8>,
     ) -> Result<EncodedPacketMeta, AppError> {
+        if self.handle.session.is_null() {
+            self.reset_hardware_session()?;
+        }
         let started = Instant::now();
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `texture` 为有效 COM 引用。
@@ -221,6 +224,14 @@ impl NvencNativeEncoder {
     ) -> Result<EncodedPacketMeta, AppError> {
         let api = self.handle.api;
         let session = self.handle.session;
+        if session.is_null()
+            || self.handle.registered_resource.is_null()
+            || self.handle.bitstream.is_null()
+        {
+            return Err(AppError::Media(
+                "原生 NVENC 会话或显存输入/比特流句柄为空，拒绝调用编码 FFI".to_owned(),
+            ));
+        }
 
         let mut map_req = NvEncBuf::<1544>::with_version(NV_ENC_MAP_INPUT_RESOURCE_VER);
         map_req.write_ptr(16, self.handle.registered_resource);
@@ -238,6 +249,7 @@ impl NvencNativeEncoder {
             mapped: *mut c_void,
         }
         impl Drop for UnmapGuard {
+            /// 退出作用域时配对解除已映射的 NVENC 输入显存资源。
             fn drop(&mut self) {
                 // SAFETY: 与 `nvEncMapInputResource` 严格配对。
                 let _ = unsafe { (self.api.unmap_input_resource)(self.session, self.mapped) };
@@ -303,6 +315,7 @@ impl NvencNativeEncoder {
             bitstream: *mut c_void,
         }
         impl Drop for UnlockBitstreamGuard {
+            /// 在解除输入映射前优先配对解锁 NVENC 输出比特流缓冲。
             fn drop(&mut self) {
                 // SAFETY: 声明在 `_unmap_guard` 之后，严格保证先 `UnlockBitstream` 再 `UnmapInputResource`。
                 let status = unsafe { (self.api.unlock_bitstream)(self.session, self.bitstream) };
@@ -389,6 +402,7 @@ impl NvencNativeEncoder {
         self.encode_registered_surface(started, out)
     }
 
+    /// 校验 CPU 帧像素格式与边界后上传至临时 D3D11 纹理，再经 GPU 色彩转换写入已注册表面。
     fn upload_and_stage_cpu_frame(
         &mut self,
         frame: &CapturedFrame,
