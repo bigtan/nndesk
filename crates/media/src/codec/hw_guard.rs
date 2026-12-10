@@ -162,6 +162,38 @@ pub fn is_hardware_codec_allowed() -> bool {
         && !is_hardware_codec_driver_fault_tripped()
 }
 
+/// 当进程级硬件编解码护盾禁止启用硬件加速时，返回面向用户的清晰中文拒绝原因；放行时返回 `None`。
+/// 供被控端处理远端 `SetHardwareCodec(true)` 时诚实回执，避免底层强落软编却假回报成功。
+pub fn hardware_codec_block_reason() -> Option<String> {
+    if is_hardware_codec_allowed() {
+        return None;
+    }
+    match current_guard_state_snapshot() {
+        HardwareCodecGuardState::DisabledByEnv => {
+            Some("被控端已通过环境变量（NNDESK_DISABLE_HW_CODEC）禁用硬件编解码".to_owned())
+        }
+        HardwareCodecGuardState::DisabledByCli => {
+            Some("被控端已通过启动参数（--disable-hw-codec）禁用硬件编解码".to_owned())
+        }
+        HardwareCodecGuardState::DisabledByUser => {
+            Some("被控端已在「设置 → 常规」关闭硬件编解码加速".to_owned())
+        }
+        HardwareCodecGuardState::TrippedByDriverFault(fault) => {
+            let code = fault
+                .exit_code_hex
+                .as_deref()
+                .map(|c| format!("（{c}）"))
+                .unwrap_or_default();
+            Some(format!(
+                "被控端显卡驱动异常{code}，已启用软件编解码防崩溃保护，请更新驱动后重新检测"
+            ))
+        }
+        HardwareCodecGuardState::Active { .. } | HardwareCodecGuardState::SoftwareOnlyNoHardware => {
+            Some("被控端当前硬件编解码不可用，已保持软件编解码".to_owned())
+        }
+    }
+}
+
 /// 更新进程级硬件编解码护盾运行态快照，供桌面端设置页与诊断面板直接读取。
 pub fn set_guard_state_snapshot(state: HardwareCodecGuardState) {
     *guard_state_slot().lock().unwrap_or_else(|p| p.into_inner()) = state;

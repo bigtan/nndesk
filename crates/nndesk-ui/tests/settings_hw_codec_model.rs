@@ -19,7 +19,7 @@ fn hardware_codec_setting_presentation_covers_all_modes_accurately() {
         fault_reason: None,
         freshly_tripped_fault: false,
     };
-    let active_view = describe_hardware_codec_setting(&active, true);
+    let active_view = describe_hardware_codec_setting(&active, true, false);
     assert_eq!(active_view.status_label, "已就绪");
     assert_eq!(active_view.tone, HardwareCodecTone::Success);
     assert!(active_view.subtitle.contains("硬编 / 硬解"));
@@ -37,7 +37,7 @@ fn hardware_codec_setting_presentation_covers_all_modes_accurately() {
         fault_reason: Some("硬件编解码探测异常退出：0xC0000094（显卡驱动整数除零异常）".to_owned()),
         freshly_tripped_fault: true,
     };
-    let fault_view = describe_hardware_codec_setting(&fault, true);
+    let fault_view = describe_hardware_codec_setting(&fault, true, false);
     assert_eq!(fault_view.status_label, "已保护降级");
     assert_eq!(fault_view.tone, HardwareCodecTone::Warning);
     assert!(fault_view.subtitle.contains("0xC0000094"));
@@ -65,12 +65,19 @@ fn hardware_codec_setting_presentation_covers_all_modes_accurately() {
         fault_reason: None,
         freshly_tripped_fault: false,
     };
-    let user_off_view = describe_hardware_codec_setting(&user_off, false);
+    let user_off_view = describe_hardware_codec_setting(&user_off, false, false);
     assert_eq!(user_off_view.status_label, "软件模式");
     assert_eq!(user_off_view.tone, HardwareCodecTone::Muted);
     assert!(!user_off_view.switch_checked);
     assert!(!user_off_view.switch_disabled);
     assert!(!user_off_view.show_reprobe_button);
+
+    // 3b. 从软件模式切回开启后的后台重测态：开关立即保持 checked=true 绝不回弹闪烁，同时禁用防连点
+    let reprobing_view = describe_hardware_codec_setting(&user_off, true, true);
+    assert_eq!(reprobing_view.status_label, "检测中…");
+    assert!(reprobing_view.switch_checked);
+    assert!(reprobing_view.switch_disabled);
+    assert!(reprobing_view.subtitle.contains("正在隔离检测"));
 
     // 4. 外部环境变量或 CLI 强制禁用（开关必须置灰只读）
     let env_off = HardwareCodecStatusSnapshot {
@@ -81,7 +88,7 @@ fn hardware_codec_setting_presentation_covers_all_modes_accurately() {
         fault_reason: None,
         freshly_tripped_fault: false,
     };
-    let env_off_view = describe_hardware_codec_setting(&env_off, true);
+    let env_off_view = describe_hardware_codec_setting(&env_off, true, false);
     assert_eq!(env_off_view.status_label, "外部禁用");
     assert!(!env_off_view.switch_checked);
     assert!(env_off_view.switch_disabled);
@@ -96,7 +103,7 @@ fn hardware_codec_setting_presentation_covers_all_modes_accurately() {
         fault_reason: None,
         freshly_tripped_fault: false,
     };
-    let no_hw_view = describe_hardware_codec_setting(&no_hw, true);
+    let no_hw_view = describe_hardware_codec_setting(&no_hw, true, false);
     assert_eq!(no_hw_view.status_label, "软件兜底");
     assert!(no_hw_view.show_reprobe_button);
 }

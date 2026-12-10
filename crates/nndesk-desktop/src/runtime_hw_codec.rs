@@ -170,7 +170,7 @@ impl DesktopRuntime {
             .hardware_codec_status
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = snapshot.clone();
-        if let Some(ref svc) = self.service_host {
+        if force_reprobe && let Some(ref svc) = self.service_host {
             svc.reprobe_hardware_codecs_async();
         }
         snapshot

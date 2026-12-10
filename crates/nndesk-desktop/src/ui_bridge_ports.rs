@@ -318,11 +318,13 @@ impl DesktopUiBridge {
             .map_err(|err| format!("发送打开远程终端窗口指令失败：{err}"))
     }
 
-    /// 保存 UI 扩展偏好并立即同步被控端鉴权模式、文件传输开关、同账号免密策略与首选虚拟外设驱动偏好。
+    /// 保存 UI 扩展偏好并立即同步被控端鉴权模式、文件传输开关、同账号免密策略、硬件编解码开关与首选虚拟外设驱动偏好。
     pub(super) fn save_ui_preferences_impl(
         &self,
         prefs: nndesk_ui::UiExtraPreferences,
     ) -> Result<(), String> {
+        let prev_hw_enabled = self.runtime.prefs.ui_preferences().hardware_codec_enabled;
+        let hw_changed = prev_hw_enabled != prefs.hardware_codec_enabled;
         self.runtime.prefs.save_ui_preferences(prefs.clone())?;
         self.runtime
             .host_orchestrator
@@ -333,8 +335,10 @@ impl DesktopUiBridge {
             prefs.preferred_virtual_display_driver.clone(),
             prefs.preferred_virtual_audio_driver.clone(),
         );
-        self.runtime
-            .apply_hardware_codec_preference(prefs.hardware_codec_enabled);
+        if hw_changed {
+            self.runtime
+                .apply_hardware_codec_preference(prefs.hardware_codec_enabled);
+        }
         self.runtime
             .account_sync
             .set_allow_same_account_control(prefs.allow_same_account_control)?;
@@ -345,7 +349,7 @@ impl DesktopUiBridge {
                 )),
                 allow_file_transfer: Some(prefs.allow_assist_file_transfer),
                 allow_same_account: Some(prefs.allow_same_account_control),
-                hardware_codec_enabled: Some(prefs.hardware_codec_enabled),
+                hardware_codec_enabled: hw_changed.then_some(prefs.hardware_codec_enabled),
                 ..nndesk_infrastructure::HostServiceConfigPatch::default()
             });
         }

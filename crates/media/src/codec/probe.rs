@@ -131,32 +131,35 @@ impl CodecProbeReport {
 
         #[cfg(windows)]
         {
-            if self
+            let nv_caps = if self
                 .encoders
                 .iter()
                 .any(|entry| entry.backend == CodecBackendKind::NvencNative)
-                && let Some(nv_caps) =
-                    crate::codec::win_nvenc_native::probe_native_nvenc_capabilities()
             {
-                caps.supports_yuv444 |= nv_caps.h264_yuv444 || nv_caps.hevc_yuv444;
-                caps.supports_hdr10 |= nv_caps.hevc_10bit;
+                crate::codec::win_nvenc_native::probe_native_nvenc_capabilities()
+            } else {
+                None
+            };
+            if let Some(nv) = nv_caps {
+                caps.supports_yuv444 |= nv.h264_yuv444 || nv.hevc_yuv444;
+                caps.supports_hdr10 |= nv.hevc_10bit;
             }
-            if self.encoders.iter().any(|entry| {
-                entry.is_hardware
-                    && entry.backend != CodecBackendKind::NvencNative
-                    && entry.codec == VideoCodecKind::Hevc
-            }) {
+            // 双卡环境下若原生 NVENC 已是对应格式首选硬件编码器，不再额外激活低优先级核显 MFT（如 AMD 核显），
+            // 既避免核显能力误混入主独显声明，也彻底消除闲置核显老驱动拖崩主独显路径的隐患。
+            let hevc_uses_mf = self.best_encoder(VideoCodecKind::Hevc).is_some_and(|best| {
+                best.is_hardware && best.backend != CodecBackendKind::NvencNative
+            });
+            if hevc_uses_mf {
                 let mf_hevc = crate::codec::win_mf_tuning::probe_hardware_encoder_format_support(
                     VideoCodecKind::Hevc,
                 );
                 caps.supports_hdr10 |= mf_hevc.supports_p010;
                 caps.supports_yuv444 |= mf_hevc.supports_ayuv;
             }
-            if self.encoders.iter().any(|entry| {
-                entry.is_hardware
-                    && entry.backend != CodecBackendKind::NvencNative
-                    && entry.codec == VideoCodecKind::H264
-            }) {
+            let h264_uses_mf = self.best_encoder(VideoCodecKind::H264).is_some_and(|best| {
+                best.is_hardware && best.backend != CodecBackendKind::NvencNative
+            });
+            if h264_uses_mf {
                 let mf_h264 = crate::codec::win_mf_tuning::probe_hardware_encoder_format_support(
                     VideoCodecKind::H264,
                 );

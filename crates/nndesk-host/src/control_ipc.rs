@@ -360,6 +360,7 @@ async fn apply_config_patch(
 
     // 持久化不在 `settings.toml` 中的安全开关与驱动偏好，确保重启或未登录开机态策略不回退。
     let mut prefs_dirty = false;
+    let mut hw_pref_changed = false;
     let prefs_snapshot = {
         let mut prefs = host.runtime_prefs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(allow_ft) = patch.allow_file_transfer {
@@ -410,13 +411,14 @@ async fn apply_config_patch(
         {
             prefs.hardware_codec_enabled = hw_enabled;
             prefs_dirty = true;
+            hw_pref_changed = true;
         }
         prefs.clone()
     };
     if prefs_dirty {
         prefs_snapshot.save_atomic(host.layout.root())?;
     }
-    if let Some(hw_enabled) = patch.hardware_codec_enabled {
+    if hw_pref_changed && let Some(hw_enabled) = patch.hardware_codec_enabled {
         if !host.loopback_only {
             nndesk_media::set_hardware_codec_user_enabled(hw_enabled);
         }

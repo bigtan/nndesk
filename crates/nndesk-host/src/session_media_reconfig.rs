@@ -109,6 +109,22 @@ pub(crate) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlContext>, enabled: 
         if ctx.cancel.is_cancelled() {
             return;
         }
+        if enabled && let Some(block_reason) = nndesk_media::hardware_codec_block_reason() {
+            warn!(
+                session_id = %ctx.session_id,
+                reason = %block_reason,
+                "系统服务被控端硬件编解码受全局护盾拦截，诚实拒绝远端开启硬件编解码请求"
+            );
+            send_system_control_ack(
+                &ctx.peer,
+                &ctx.webrtc_slot,
+                SystemControlKind::HardwareCodec,
+                false,
+                Some(block_reason),
+            )
+            .await;
+            return;
+        }
         let st = &ctx.control_state;
         let prev_prefer_hw = st.prefer_hardware_codec.swap(enabled, Ordering::SeqCst);
         let prev_codec = *ctx.active_codec.lock().unwrap_or_else(|p| p.into_inner());

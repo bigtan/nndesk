@@ -45,11 +45,23 @@ pub struct HardwareCodecRowPresentation {
     pub show_reprobe_button: bool,
 }
 
-/// 纯函数：根据当前本机硬件编解码快照与用户开关偏好推导清晰、克制、诚实的设置行文案与控件态。
+/// 纯函数：根据当前本机硬件编解码快照、用户开关偏好与后台重测态推导清晰、克制、无闪烁的设置行文案与控件态。
 pub fn describe_hardware_codec_setting(
     status: &HardwareCodecStatusSnapshot,
     user_enabled: bool,
+    reprobe_busy: bool,
 ) -> HardwareCodecRowPresentation {
+    if reprobe_busy {
+        return HardwareCodecRowPresentation {
+            subtitle: "正在隔离检测本机 GPU 硬件编解码能力，不会影响界面稳定性…".to_owned(),
+            status_label: "检测中…",
+            tone: HardwareCodecTone::Muted,
+            switch_checked: user_enabled,
+            switch_disabled: true,
+            show_reprobe_button: status.mode == HardwareCodecMode::DriverFaultFallback
+                || status.mode == HardwareCodecMode::NoHardwareDetected,
+        };
+    }
     match status.mode {
         HardwareCodecMode::DisabledByEnvOrCli => HardwareCodecRowPresentation {
             subtitle: "已由启动参数或环境变量（NNDESK_DISABLE_HW_CODEC）禁用，当前使用软件编解码"
@@ -140,9 +152,12 @@ pub(crate) fn render_hardware_codec_row(
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let presentation =
-        describe_hardware_codec_setting(&view.hardware_codec_status, view.ui_prefs.hardware_codec_enabled);
     let busy = view.hardware_codec_reprobe_busy;
+    let presentation = describe_hardware_codec_setting(
+        &view.hardware_codec_status,
+        view.ui_prefs.hardware_codec_enabled,
+        busy,
+    );
     let dot_color = match presentation.tone {
         HardwareCodecTone::Success => theme.success,
         HardwareCodecTone::Warning => theme.warning,

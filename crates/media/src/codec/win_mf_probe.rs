@@ -23,8 +23,9 @@ use windows::{
             IMFActivate, IMFMediaType, IMFTransform, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
             MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
             MF_MT_SUBTYPE, MFCreateMediaType, MFMediaType_Video, MFT_INPUT_TYPES_Attributes,
-            MFT_OUTPUT_TYPES_Attributes, MFT_REGISTER_TYPE_INFO, MFVideoFormat_AYUV,
-            MFVideoFormat_P010, MFVideoInterlace_Progressive, eAVEncH265VProfile_Main_420_10,
+            MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_TYPES_Attributes, MFT_REGISTER_TYPE_INFO,
+            MFVideoFormat_AYUV, MFVideoFormat_P010, MFVideoInterlace_Progressive,
+            eAVEncH265VProfile_Main_420_10,
         },
     },
     core::{GUID, Interface},
@@ -111,10 +112,13 @@ fn probe_encoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
                 VideoCodecKind::Hevc => nv.hevc_yuv444,
                 VideoCodecKind::Av1 => false,
             };
-            continue;
+            // 候选已按厂商优先级降序排列；命中最高优先级 NVENC 后直接采纳，绝不继续激活用不到的次级核显 MFT。
+            break;
         }
 
-        // SAFETY: 激活 MFT 仅做轻量 SetOutputType/SetInputType 验证，`ActivatedMftGuard` 确保退出即 ShutdownObject。
+        // SAFETY: 激活 MFT 仅做轻量 SetOutputType/SetInputType 验证；退出前严格按
+        // `SET_D3D_MANAGER(0)` -> `drop(transform)` -> `ShutdownObject` -> `drop(d3d)` 逆序安全释放，
+        // 避免先销毁 D3D11 设备管理器再关闭 MFT 导致驱动 UAF 或异常。
         let live_sup = unsafe {
             let Ok(transform) = cand.activate.ActivateObject::<IMFTransform>() else {
                 agg.supports_p010 |= static_sup.supports_p010 && codec == VideoCodecKind::Hevc;
@@ -123,9 +127,9 @@ fn probe_encoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
                 }
                 continue;
             };
-            let _guard = ActivatedMftGuard::new(cand.activate);
+            let guard = ActivatedMftGuard::new(cand.activate);
             let _ = unlock_and_query_async(&transform);
-            let _d3d = try_attach_d3d11_manager(&transform, backend);
+            let d3d = try_attach_d3d11_manager(&transform, backend);
 
             let mut p010_ok = false;
             if codec == VideoCodecKind::Hevc {
@@ -153,6 +157,13 @@ fn probe_encoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
                 ayuv_ok = transform.SetInputType(0, &ayuv_in, 0).is_ok();
             }
 
+            if d3d.is_some() {
+                let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
+            drop(transform);
+            drop(guard);
+            drop(d3d);
+
             HardwareFormatSupport {
                 supports_p010: p010_ok,
                 supports_ayuv: ayuv_ok,
@@ -161,9 +172,8 @@ fn probe_encoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
 
         agg.supports_p010 |= live_sup.supports_p010;
         agg.supports_ayuv |= live_sup.supports_ayuv;
-        if agg.supports_p010 && agg.supports_ayuv {
-            break;
-        }
+        // 主选硬件编码 MFT 已成功激活实测，直接采用该主编码器真值，避免混入或误激活次要核显驱动。
+        break;
     }
     agg
 }
@@ -196,12 +206,13 @@ fn probe_decoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
         }
 
         let backend = cand.descriptor.backend;
-        // SAFETY: 短暂激活解码 MFT 检查输出媒体类型及底层 D3D11VideoDevice 解码 Profile，`ActivatedMftGuard` 保证释放。
+        // SAFETY: 短暂激活解码 MFT 检查输出媒体类型及底层 D3D11VideoDevice 解码 Profile；
+        // 退出前严格按 `SET_D3D_MANAGER(0)` -> `drop(transform)` -> `ShutdownObject` -> `drop(d3d)` 顺序释放。
         unsafe {
             let Ok(transform) = cand.activate.ActivateObject::<IMFTransform>() else {
                 continue;
             };
-            let _guard = ActivatedMftGuard::new(cand.activate);
+            let guard = ActivatedMftGuard::new(cand.activate);
             let _ = unlock_and_query_async(&transform);
             let d3d = try_attach_d3d11_manager(&transform, backend);
 
@@ -224,6 +235,13 @@ fn probe_decoder_mfts_live(codec: VideoCodecKind) -> HardwareFormatSupport {
                 agg.supports_p010 |= d3d_sup.supports_p010;
                 agg.supports_ayuv |= d3d_sup.supports_ayuv;
             }
+
+            if d3d.is_some() {
+                let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            }
+            drop(transform);
+            drop(guard);
+            drop(d3d);
         }
     }
     agg

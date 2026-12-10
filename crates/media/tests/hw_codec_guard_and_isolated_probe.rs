@@ -15,7 +15,8 @@ use nndesk_media::{
     CodecProbeReport, DecoderFactory, EncoderFactory, HardwareCodecFaultRecord,
     HardwareCodecGuardState, PreprobedFormatSupport, build_capabilities_from_descriptors,
     current_gpu_driver_fingerprint, describe_probe_exit_code, driver_fault_guard_path,
-    format_exit_code_hex, is_codec_probe_child_args, is_hardware_codec_allowed,
+    format_exit_code_hex, hardware_codec_block_reason, is_codec_probe_child_args,
+    is_hardware_codec_allowed,
     load_driver_fault_record, parse_last_probe_stage, parse_truthy_env_flag,
     probe_local_codecs_isolated_with_executable, save_driver_fault_record,
     score_dxgi_hardware_adapter_candidate, set_hardware_codec_disabled_by_cli,
@@ -270,6 +271,8 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
     assert!(!crash_outcome.report.has_hardware_encoder());
     assert!(!crash_outcome.report.has_hardware_decoder());
     assert!(!is_hardware_codec_allowed());
+    let fault_block_reason = hardware_codec_block_reason().expect("熔断态应返回明确拒绝原因");
+    assert!(fault_block_reason.contains("防崩溃保护"));
     let fault = match &crash_outcome.guard_state {
         HardwareCodecGuardState::TrippedByDriverFault(record) => record.clone(),
         other => panic!("期望自动进入驱动异常熔断态，实际为 {other:?}"),
@@ -339,6 +342,8 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
 
     // 5. CLI / 用户禁用开关优先级与软编解报告一致性
     set_hardware_codec_user_enabled(false);
+    let user_block_reason = hardware_codec_block_reason().expect("用户关闭态应返回明确拒绝原因");
+    assert!(user_block_reason.contains("设置 → 常规"));
     let user_disabled = run_simulated_ok_probe(&ok_json_path, state_dir, true);
     assert_eq!(
         user_disabled.guard_state,
@@ -348,6 +353,8 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
     set_hardware_codec_user_enabled(true);
 
     set_hardware_codec_disabled_by_cli(true);
+    let cli_block_reason = hardware_codec_block_reason().expect("CLI 禁用态应返回明确拒绝原因");
+    assert!(cli_block_reason.contains("--disable-hw-codec"));
     let cli_disabled = run_simulated_ok_probe(&ok_json_path, state_dir, true);
     assert_eq!(
         cli_disabled.guard_state,
