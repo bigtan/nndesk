@@ -39,6 +39,14 @@ pub use audio::{
     player::CpalAudioPlayer,
     probe_paired_virtual_mic, probe_virtual_mic_render_device, resolve_paired_virtual_mic_devices,
 };
+#[cfg(feature = "desktop")]
+pub use capture::hdr_policy::{
+    DISPLAYCONFIG_SDR_WHITE_LEVEL_DEFAULT, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020_RAW,
+    HDR_OUTPUT_STATE_REFRESH_INTERVAL, HdrOutputState, HdrTonemapFailureKind,
+    SRGB_LINEAR_THRESHOLD, evaluate_hdr_output_state_transition, hdr_tonemap_cbuffer_params,
+    is_hdr10_dxgi_color_space, linear_scrgb_to_srgb_channel, sdr_white_level_to_inv_scale,
+    should_mark_hdr_tonemap_unavailable, tonemap_scrgb_pixel_to_bgra8,
+};
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub use capture::mac_sck::{
     MacSckScreenCapturer, MacZeroCopyFrame, MacZeroCopyOutcome, global_active_filter_epoch,
