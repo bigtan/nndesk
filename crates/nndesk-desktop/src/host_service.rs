@@ -6,6 +6,8 @@
 
 #[path = "host_service_controllers.rs"]
 mod controllers;
+#[path = "host_headless_display.rs"]
+pub mod headless_display;
 #[path = "host_service_media.rs"]
 mod media_bootstrap;
 
@@ -36,7 +38,7 @@ use nndesk_media::{
     CaptureFactory, FrameBufferPool, InputInjectorFactory, has_audio_playback_endpoint,
     has_paired_virtual_mic_endpoint,
 };
-use nndesk_transport::{IrohPeerTransport, IrohTransportEndpoint};
+use nndesk_transport::{IrohPeerTransport, IrohTransportEndpoint, VideoDisplayBackpressureHub};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -47,7 +49,7 @@ use crate::{
     shared_peer::{SharedPeerTransport, format_media_start_failure},
 };
 
-const SESSION_RECLAIM_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const SESSION_RECLAIM_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 允许测试注入自定义屏幕采集器工厂，生产环境默认使用真实 DXGI 屏幕采集。
 pub type CapturerBuilder =
@@ -111,7 +113,7 @@ impl HostRuntimeDeps {
             download_dir_resolver: Arc::new(move || dir_for_resolver.clone()),
             allow_file_transfer: Arc::new(AtomicBool::new(true)),
             prefer_hardware_encoder: true,
-            prefer_vram_zero_copy: cfg!(windows),
+            prefer_vram_zero_copy: cfg!(any(windows, target_os = "macos")),
             enable_audio_capture: true,
             use_paired_capture_and_input: true,
             capturer_builder: Arc::new(|display_id, pool| {
@@ -126,7 +128,9 @@ impl HostRuntimeDeps {
 /// 后台运行中的被控端监听与多会话媒体服务。
 pub struct HostRuntimeService {
     pub(super) deps: HostRuntimeDeps,
-    cancel: CancellationToken,
+    video_backpressure_hub: Arc<VideoDisplayBackpressureHub>,
+    pub(super) headless_display: headless_display::HeadlessDisplayCoordinator,
+    pub(super) cancel: CancellationToken,
     accept_task: AsyncMutex<Option<JoinHandle<()>>>,
     pub(super) active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
     pub(super) starting_peers: StdMutex<HashMap<SessionId, Arc<IrohPeerTransport>>>,
@@ -158,6 +162,8 @@ impl HostRuntimeService {
         let active_sessions = Arc::new(AsyncMutex::new(HashMap::new()));
         let service = Arc::new(Self {
             deps,
+            video_backpressure_hub: VideoDisplayBackpressureHub::new(),
+            headless_display: headless_display::HeadlessDisplayCoordinator::new(),
             cancel,
             accept_task: AsyncMutex::new(None),
             active_sessions,
@@ -188,6 +194,8 @@ impl HostRuntimeService {
     pub fn start_inactive(deps: HostRuntimeDeps) -> Arc<Self> {
         Arc::new(Self {
             deps,
+            video_backpressure_hub: VideoDisplayBackpressureHub::new(),
+            headless_display: headless_display::HeadlessDisplayCoordinator::new(),
             cancel: CancellationToken::new(),
             accept_task: AsyncMutex::new(None),
             active_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -245,7 +253,7 @@ impl HostRuntimeService {
 
         let handshake_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(10));
         let shared = Box::new(SharedPeerTransport::new(Arc::clone(&peer)));
-        let record = match self
+        let mut record = match self
             .deps
             .orchestrator
             .handle_incoming_peer(shared, Utc::now(), handshake_deadline)
@@ -274,6 +282,9 @@ impl HostRuntimeService {
 
         let pump_hooks = self.snapshot_pump_hooks();
         let is_video_session = !record.peer_capabilities.supported_codecs.is_empty();
+        if is_video_session {
+            peer.set_video_backpressure_hub(Arc::clone(&self.video_backpressure_hub));
+        }
         // 对桌面视频会话，在建立 DXGI 采集前提前启用防休眠并主动发送亮屏唤醒脉冲，
         // 避免显示器处于熄屏低功耗态时首帧 DuplicateOutput 直接返回 0x80070005。
         if is_video_session && self.deps.sleep_inhibitor.is_some() {
@@ -288,8 +299,18 @@ impl HostRuntimeService {
             let _ = tokio::task::spawn_blocking(nndesk_media::wake_windows_display).await;
         }
 
+        let mut effective_deps = self.deps.clone();
+        if is_video_session {
+            self.prepare_headless_display_after_auth(
+                &mut record,
+                &mut effective_deps,
+                peer.as_ref(),
+            )
+            .await;
+        }
+
         match spawn_session_pumps(
-            &self.deps,
+            &effective_deps,
             &self.cancel,
             record.clone(),
             Arc::clone(&peer),
@@ -330,6 +351,7 @@ impl HostRuntimeService {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&record.session_id);
+                self.release_headless_display_for_session(record.session_id);
                 if is_video_session {
                     let desktop_count = self
                         .active_sessions
@@ -379,6 +401,7 @@ impl HostRuntimeService {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&session_id);
         self.sync_sleep_inhibition(desktop_count);
+        self.release_headless_display_for_session(session_id);
         if let Some(session) = removed {
             let was_video_free = session.is_video_free();
             session
@@ -403,45 +426,6 @@ impl HostRuntimeService {
         }
     }
 
-    /// 清理已不在编排器活跃表或已触发取消令牌的历史会话句柄。
-    async fn reap_stale_sessions(&self) {
-        let orchestrator_ids: HashSet<SessionId> = self
-            .deps
-            .orchestrator
-            .active_sessions()
-            .into_iter()
-            .map(|rec| rec.session_id)
-            .collect();
-        let (stale, desktop_count): (Vec<RunningHostSession>, usize) = {
-            let mut guard = self.active_sessions.lock().await;
-            self.starting_peers
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .retain(|sid, _| orchestrator_ids.contains(sid));
-            let stale_ids: Vec<SessionId> = guard
-                .iter()
-                .filter(|(sid, sess)| !orchestrator_ids.contains(sid) || sess.is_cancelled())
-                .map(|(sid, _)| *sid)
-                .collect();
-            let drained = stale_ids
-                .into_iter()
-                .filter_map(|sid| guard.remove(&sid))
-                .collect();
-            let count = guard.values().filter(|s| !s.is_video_free()).count();
-            (drained, count)
-        };
-        self.sync_sleep_inhibition(desktop_count);
-        let had_stale = !stale.is_empty();
-        for session in stale {
-            session
-                .shutdown_for_reconnect(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
-                .await;
-        }
-        if had_stale {
-            self.notify_sessions_changed();
-        }
-    }
-
     /// 按统一绝对截止时间关闭入站监听、释放防休眠、回收全部会话与虚拟显示器及默认麦克风。
     pub async fn shutdown(&self, deadline: ShutdownDeadline) -> Result<(), AppError> {
         self.cancel.cancel();
@@ -460,6 +444,7 @@ impl HostRuntimeService {
                 .clear();
             guard.drain().map(|(_, sess)| sess).collect()
         };
+        self.headless_display.clear_all();
         self.sync_sleep_inhibition(0);
         for session in sessions {
             session.shutdown(deadline).await;

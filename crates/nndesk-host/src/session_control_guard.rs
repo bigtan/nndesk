@@ -13,6 +13,7 @@ use std::{
 use nndesk_application::{
     ControlMessage, StreamNegotiation,
     ports::system::{ClipboardPort, HostPowerControlPort},
+    tools::VirtualClipboardShelf,
 };
 use nndesk_domain::{AccessMode, ChromaSubsampling, ColorDepth, PrivacyScreenMode, VideoCodecKind};
 use nndesk_infrastructure::SystemClipboardPort;
@@ -199,6 +200,7 @@ pub(crate) struct ClipboardTxArgs {
     pub peer: Arc<IrohPeerTransport>,
     pub webrtc_slot: crate::host_ext_handlers::WebRtcSessionSlot,
     pub file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
+    pub virtual_clip_shelf: Arc<VirtualClipboardShelf>,
     pub orchestrator: Arc<nndesk_application::HostSessionOrchestrator>,
     pub session_id: nndesk_domain::SessionId,
     pub allow_file_transfer: bool,
@@ -207,7 +209,9 @@ pub(crate) struct ClipboardTxArgs {
     pub cancel: CancellationToken,
 }
 
-/// 生成 250ms 周期的被控端本地剪贴板增量轮询发送泵（同时向声明 `FEAT_REMOTE_FILE_OFFER` 的主控端下发 `RemoteFilesOffered`）。
+/// 生成 250ms 周期的被控端本地剪贴板增量轮询发送泵：
+/// - 对端声明 `FEAT_BIDIR_VIRTUAL_FILE_TREE` 时经 `VirtualClipboardShelf`（1.5s 枚举预算）下发 `ClipboardVirtualFilesOffer`；
+/// - 旧对端仅声明 `FEAT_REMOTE_FILE_OFFER` 时自动沿用既有 `RemoteFilesOffered` 顶层普通文件兼容路径。
 pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
@@ -229,30 +233,61 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                         continue;
                     }
                     if args.allow_file_transfer
-                        && args.orchestrator.peer_capabilities_ext(args.session_id)
-                            .is_some_and(|ext| ext.supports(nndesk_protocol::FEAT_REMOTE_FILE_OFFER))
+                        && let Some(peer_caps) = args.orchestrator.peer_capabilities_ext(args.session_id)
                     {
-                        let sc = Arc::clone(&args.clipboard);
-                        let fg = Arc::clone(&args.file_guard);
-                        if let Ok(Some(files)) = tokio::task::spawn_blocking(move || {
-                            crate::host_net_diag::collect_offered_clipboard_files(&sc, Some(&fg))
-                        }).await {
-                            let offer_id = next_offer_id;
-                            next_offer_id = next_offer_id.saturating_add(1);
-                            if args.webrtc_slot
-                                .send_control_prefer_p2p(&args.peer, &ControlMessage::RemoteFilesOffered { offer_id, files })
-                                .await
-                                .is_err()
+                        if peer_caps.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE) {
+                            let sc = Arc::clone(&args.clipboard);
+                            let fg = Arc::clone(&args.file_guard);
+                            let shelf = Arc::clone(&args.virtual_clip_shelf);
+                            let caps = peer_caps.clone();
+                            if let Ok(Some(offer_msg)) = tokio::task::spawn_blocking(move || {
+                                crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer(
+                                    &sc, &fg, &shelf, &caps,
+                                )
+                            })
+                            .await
                             {
-                                break;
+                                if args
+                                    .webrtc_slot
+                                    .send_control_prefer_p2p(&args.peer, &offer_msg)
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                last_polled_seq = seq_before;
+                                continue;
                             }
-                            last_polled_seq = seq_before;
-                            continue;
+                        } else if peer_caps.supports(nndesk_protocol::FEAT_REMOTE_FILE_OFFER) {
+                            let sc = Arc::clone(&args.clipboard);
+                            let fg = Arc::clone(&args.file_guard);
+                            if let Ok(Some(files)) = tokio::task::spawn_blocking(move || {
+                                crate::host_net_diag::collect_offered_clipboard_files(&sc, Some(&fg))
+                            })
+                            .await
+                            {
+                                let offer_id = next_offer_id;
+                                next_offer_id = next_offer_id.saturating_add(1);
+                                if args
+                                    .webrtc_slot
+                                    .send_control_prefer_p2p(
+                                        &args.peer,
+                                        &ControlMessage::RemoteFilesOffered { offer_id, files },
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                last_polled_seq = seq_before;
+                                continue;
+                            }
                         }
                     }
                     match args.clipboard.read().await {
                         Ok(Some(payload)) => {
                             args.file_guard.clear_clipboard_offered_files();
+                            let _ = args.virtual_clip_shelf.clear_and_withdraw();
                             let mut hasher = blake3::Hasher::new();
                             match &payload {
                                 ClipboardPayload::Text(text) => {

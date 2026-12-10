@@ -1,0 +1,281 @@
+//! 桌面端组合根（`nndesk-desktop`）Phase B.4 回归测试：
+//! 1. 无物理屏入站鉴权通过后自动申请无头虚拟主屏（有物理屏时零副作用不触发）；
+//! 2. 多认证会话并发共享引用计数，末个会话断开后按宽限期延迟回收并二次原子核验 `active_sessions == 0`；
+//! 3. 宽限期内新会话重连自动作废旧回收代际，绝不误拆正在使用的虚拟屏；
+//! 4. `--state-watchdog <pid> <state_dir>` 命令行参数契约与目录配置路径校验。
+//!
+//! @author kongweiguang
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use nndesk_application::ports::media::{VirtualDisplayHandle, VirtualDisplaySpec};
+use nndesk_desktop::host_service::headless_display::HeadlessDisplayCoordinator;
+use nndesk_domain::{SessionId, VirtualDisplayMode};
+use nndesk_infrastructure::{
+    DisplayAdapterInfo, DisplayTopologySnapshot, InfraError, PluggedIddSlot,
+    STATE_WATCHDOG_CLI_FLAG, SystemVirtualDisplayPort, VirtualDisplayDriverBackend,
+    VirtualDisplayMountMode, VirtualDisplayOwnerKind, parse_state_watchdog_args,
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct FakeHeadlessBackend {
+    create_calls: AtomicUsize,
+    destroy_calls: AtomicUsize,
+    active_handles: Mutex<Vec<VirtualDisplayHandle>>,
+}
+
+impl VirtualDisplayDriverBackend for FakeHeadlessBackend {
+    /// 模拟无头宿主机：无任何物理显示器在线。
+    fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
+        Ok(Vec::new())
+    }
+
+    /// 模拟无头宿主机拓扑快照：活跃物理屏数量恒为 0。
+    fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, InfraError> {
+        Ok(DisplayTopologySnapshot::default())
+    }
+
+    /// 模拟单槽虚拟屏创建。
+    fn create_virtual_display(
+        &self,
+        spec: VirtualDisplaySpec,
+    ) -> Result<VirtualDisplayHandle, InfraError> {
+        let n = self.create_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let handle = VirtualDisplayHandle::with_slot_mode(
+            n as u16,
+            spec.slot,
+            VirtualDisplayMode::Extend,
+            format!("slot={};device=\\\\.\\DISPLAY9", spec.slot),
+        );
+        self.active_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(handle.clone());
+        Ok(handle)
+    }
+
+    /// 模拟显式槽位挂载虚拟屏。
+    fn create_virtual_display_in_slot(
+        &self,
+        slot: u8,
+        spec: VirtualDisplaySpec,
+        _mode: VirtualDisplayMountMode,
+        _claimed_devices: &[String],
+    ) -> Result<(VirtualDisplayHandle, Option<PluggedIddSlot>), InfraError> {
+        let mut s = spec;
+        s.slot = slot;
+        Ok((self.create_virtual_display(s)?, None))
+    }
+
+    /// 模拟卸载虚拟屏。
+    fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
+        self.destroy_calls.fetch_add(1, Ordering::SeqCst);
+        self.active_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|h| h != handle);
+        Ok(())
+    }
+}
+
+/// 验证无头桌面协调器仅在无活跃显示器时鉴权后自动挂载虚拟主屏，末个会话断开宽限期满且 `active == 0` 后自动回收。
+#[tokio::test]
+async fn headless_coordinator_mounts_only_when_no_displays_and_reclaims_after_grace() {
+    let backend = Arc::new(FakeHeadlessBackend::default());
+    let port = Arc::new(SystemVirtualDisplayPort::with_backend(backend.clone()));
+    let coordinator = HeadlessDisplayCoordinator::with_reclaim_grace(Duration::from_millis(60));
+    coordinator.set_port(Arc::clone(&port));
+
+    let s1 = SessionId::new();
+    let s2 = SessionId::new();
+
+    // 有物理显示器时绝不触发自动挂载。
+    let mounted_with_physical = coordinator
+        .ensure_display_after_auth(s1, 1920, 1080, 60, true)
+        .await
+        .expect("has_active_displays skip");
+    assert!(!mounted_with_physical);
+    assert_eq!(backend.create_calls.load(Ordering::SeqCst), 0);
+
+    // 无物理显示器且鉴权通过：首次自动创建，第二会话复用同一槽位不重复创建。
+    assert!(
+        coordinator
+            .ensure_display_after_auth(s1, 1920, 1080, 60, false)
+            .await
+            .expect("mount s1")
+    );
+    assert!(
+        coordinator
+            .ensure_display_after_auth(s2, 1920, 1080, 60, false)
+            .await
+            .expect("reuse s2")
+    );
+    assert_eq!(backend.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(port.headless_session_ref_count().expect("refs"), 2);
+    assert_eq!(
+        port.slot_owner(0).expect("owner"),
+        Some(VirtualDisplayOwnerKind::HeadlessPrimary)
+    );
+
+    let cancel = CancellationToken::new();
+    let active_counter = Arc::new(AtomicUsize::new(1));
+    // s1 断开时仍有 s2 活跃，不调度回收。
+    let counter_for_s1 = Arc::clone(&active_counter);
+    coordinator.release_session_and_schedule_reclaim(s1, cancel.clone(), move || {
+        counter_for_s1.load(Ordering::SeqCst)
+    });
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 0);
+
+    // s2 断开且活跃会话归零，宽限期满后自动回收。
+    active_counter.store(0, Ordering::SeqCst);
+    let counter_for_s2 = Arc::clone(&active_counter);
+    coordinator.release_session_and_schedule_reclaim(s2, cancel, move || {
+        counter_for_s2.load(Ordering::SeqCst)
+    });
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 1);
+    assert!(port.active_handles().expect("handles").is_empty());
+}
+
+/// 验证宽限期内重连入站会话时自动作废旧回收代际，绝不误拆正在使用的无头虚拟屏。
+#[tokio::test]
+async fn headless_coordinator_cancels_reclaim_when_peer_reconnects_within_grace() {
+    let backend = Arc::new(FakeHeadlessBackend::default());
+    let port = Arc::new(SystemVirtualDisplayPort::with_backend(backend.clone()));
+    let coordinator = HeadlessDisplayCoordinator::with_reclaim_grace(Duration::from_millis(90));
+    coordinator.set_port(Arc::clone(&port));
+
+    let s1 = SessionId::new();
+    let s2 = SessionId::new();
+    assert!(
+        coordinator
+            .ensure_display_after_auth(s1, 1920, 1080, 60, false)
+            .await
+            .expect("mount s1")
+    );
+
+    let cancel = CancellationToken::new();
+    coordinator.release_session_and_schedule_reclaim(s1, cancel, || 0);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // 宽限期内新认证会话重连，推进 headless_generation 并恢复引用计数。
+    assert!(
+        coordinator
+            .ensure_display_after_auth(s2, 1920, 1080, 60, false)
+            .await
+            .expect("reconnect s2")
+    );
+    tokio::time::sleep(Duration::from_millis(140)).await;
+
+    assert_eq!(backend.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(port.headless_session_ref_count().expect("refs"), 1);
+}
+
+/// 验证桌面端 `main.rs` 接入的 `--state-watchdog` 命令行契约解析行为。
+#[test]
+fn state_watchdog_cli_contract_parses_valid_and_rejects_normal_launch() {
+    assert!(parse_state_watchdog_args(["nndesk.exe"]).is_none());
+    assert!(parse_state_watchdog_args(["nndesk.exe", "--version"]).is_none());
+    let parsed = parse_state_watchdog_args([
+        "nndesk.exe",
+        STATE_WATCHDOG_CLI_FLAG,
+        "4242",
+        r"C:\Temp\nndesk-state",
+    ])
+    .expect("valid watchdog args");
+    assert_eq!(parsed.parent_pid, 4242);
+    assert_eq!(
+        parsed.state_dir,
+        std::path::PathBuf::from(r"C:\Temp\nndesk-state")
+    );
+}
+
+/// 验证 Phase B.1 背压令牌透传契约：`VideoDisplayBackpressureHub` → `HostMediaConfig::with_backpressure_token`
+/// 实时反射多订阅者聚合背压状态，无订阅或快慢混合时不误触发背压。
+#[test]
+fn host_media_config_backpressure_token_reflects_shared_hub_state() {
+    let hub =
+        nndesk_transport::VideoDisplayBackpressureHub::with_threshold(Duration::from_millis(25));
+    let token = hub.token_for_display(7);
+    let media_cfg = nndesk_media::HostMediaConfig::default().with_backpressure_token(token.clone());
+    assert!(!media_cfg.is_backpressured());
+
+    // 模拟传输层背压置位/清除后，采集端 `HostMediaConfig::is_backpressured()` 无锁实时感知。
+    token.set_backpressured(true);
+    assert!(media_cfg.is_backpressured());
+    token.set_backpressured(false);
+    assert!(!media_cfg.is_backpressured());
+}
+
+/// 验证桌面端 `DesktopVirtualClipboardMount` 跨会话归属令牌隔离与 `withdraw()` 全量中止在途数据源。
+#[test]
+fn desktop_vclip_mount_isolates_owner_tokens_and_cancels_active_source_on_withdraw() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let mount_a = nndesk_desktop::virtual_clip_bridge::DesktopVirtualClipboardMount::new();
+    let mount_b = nndesk_desktop::virtual_clip_bridge::DesktopVirtualClipboardMount::new();
+    assert_ne!(
+        mount_a.owner_token(),
+        mount_b.owner_token(),
+        "不同会话挂载控制器必须分配互不相同的单调 owner_token"
+    );
+
+    let (_, files) = nndesk_desktop::virtual_clip_bridge::build_tree_virtual_descriptors(&[
+        nndesk_protocol::VirtualClipboardTreeEntry {
+            relative_path: "demo.bin".to_owned(),
+            remote_path: "/remote/demo.bin".to_owned(),
+            is_dir: false,
+            size_bytes: 1024,
+            modified_unix_secs: None,
+        },
+    ]);
+    let src_a = Arc::new(
+        nndesk_desktop::virtual_clip_bridge::WindowedVirtualFileChunkSource::new(
+            rt.handle().clone(),
+            Arc::new(|| None),
+            files,
+        ),
+    );
+    mount_a.attach_source_for_test(Arc::clone(&src_a));
+
+    // 会话 B 退出撤回绝不影响会话 A 的活跃拉流源。
+    mount_b.withdraw();
+    assert!(
+        matches!(
+            nndesk_infrastructure::platform::virtual_file_source::VirtualFileChunkSource::read_chunk(
+                src_a.as_ref(),
+                0,
+                0,
+                64,
+            ),
+            Err(nndesk_infrastructure::platform::virtual_file_source::VirtualFileError::Disconnected { .. })
+        ),
+        "会话 B 撤回不得取消会话 A 的拉流源"
+    );
+
+    // 会话 A 自身撤回后，必须立即触发 `cancel_all()` 使后续读返回 `Cancelled`。
+    mount_a.withdraw();
+    assert!(
+        matches!(
+            nndesk_infrastructure::platform::virtual_file_source::VirtualFileChunkSource::read_chunk(
+                src_a.as_ref(),
+                0,
+                0,
+                64,
+            ),
+            Err(nndesk_infrastructure::platform::virtual_file_source::VirtualFileError::Cancelled { .. })
+        ),
+        "会话 A 撤回必须立即触发 cancel_all 中止全部在途文件"
+    );
+}

@@ -212,7 +212,8 @@ impl SubordinateDisplayMap {
             encoded_queue_depth: 4,
             cursor_queue_depth: 4,
             ..HostMediaConfig::default()
-        };
+        }
+        .with_backpressure_token(peer.video_send_backpressure_token(display_id));
         let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
         let runner = start_host_media_runner(
             &effective_deps,

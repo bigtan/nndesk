@@ -39,6 +39,7 @@ use nndesk_application::{
         system::{ClipboardPort, HostPowerControlPort},
         transport::PeerTransport,
     },
+    tools::VirtualClipboardShelf,
 };
 use nndesk_domain::{AccessMode, ChromaSubsampling, ColorDepth, SessionId, VideoCodecKind};
 use nndesk_media::HostMediaRunner;
@@ -68,9 +69,12 @@ pub(crate) struct ControlRxArgs {
     pub webrtc_ctrl_rx: mpsc::Receiver<ControlMessage>,
     pub drop_target_resolver: Option<DropTargetDirResolver>,
     pub file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
+    pub local_clip_shelf: Arc<VirtualClipboardShelf>,
+    pub vclip_mount: Arc<crate::virtual_clip_bridge::DesktopVirtualClipboardMount>,
     pub ext_replied: AtomicBool,
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub clipboard: Option<Arc<dyn ClipboardPort>>,
+    pub system_clipboard: Option<Arc<nndesk_infrastructure::SystemClipboardPort>>,
     pub system_control: Arc<dyn HostPowerControlPort>,
     pub power_guard: HostPowerSessionGuard,
     pub runner_for_ctrl: Arc<Mutex<Option<HostMediaRunner>>>,
@@ -112,9 +116,12 @@ pub(crate) struct ControlRxContext {
     pub webrtc_slot: WebRtcSessionSlot,
     pub drop_target_resolver: Option<DropTargetDirResolver>,
     pub file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
+    pub local_clip_shelf: Arc<VirtualClipboardShelf>,
+    pub vclip_mount: Arc<crate::virtual_clip_bridge::DesktopVirtualClipboardMount>,
     pub ext_replied: AtomicBool,
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub clipboard: Option<Arc<dyn ClipboardPort>>,
+    pub system_clipboard: Option<Arc<nndesk_infrastructure::SystemClipboardPort>>,
     pub system_control: Arc<dyn HostPowerControlPort>,
     pub power_guard: HostPowerSessionGuard,
     pub runner_for_ctrl: Arc<Mutex<Option<HostMediaRunner>>>,
@@ -167,9 +174,12 @@ impl From<ControlRxArgs> for ControlRxContext {
             webrtc_slot: args.webrtc_slot,
             drop_target_resolver: args.drop_target_resolver,
             file_guard: args.file_guard,
+            local_clip_shelf: args.local_clip_shelf,
+            vclip_mount: args.vclip_mount,
             ext_replied: args.ext_replied,
             orchestrator: args.orchestrator,
             clipboard: args.clipboard,
+            system_clipboard: args.system_clipboard,
             system_control: args.system_control,
             power_guard: args.power_guard,
             runner_for_ctrl: args.runner_for_ctrl,
@@ -362,6 +372,8 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
         if let Some((_, handle)) = clip_writer {
             handle.abort();
         }
+        ctx.vclip_mount.withdraw();
+        ctx.local_clip_shelf.clear_and_withdraw();
 
         cleanup_voice_state_on_disconnect(
             &ctx.cancel_ctrl,

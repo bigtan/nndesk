@@ -13,7 +13,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use nndesk_application::{AppError, ports::transport::BulkStream};
+use nndesk_application::{
+    AppError, FileTransferService, ports::transport::BulkStream, tools::VirtualClipboardShelf,
+};
 use nndesk_domain::TransferId;
 use nndesk_infrastructure::{FileAccessOperation, HostFileAccessGuard};
 use nndesk_protocol::{BulkFrame, FileTransferFrame};
@@ -121,14 +123,15 @@ pub(crate) async fn dispatch_file_transfer_stream(
     download_dir: &Path,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
-    dispatch_file_transfer_stream_with_guard(stream, download_dir, None, cancel).await
+    dispatch_file_transfer_stream_with_shelf(stream, download_dir, None, None, cancel).await
 }
 
-/// 分流单条 `BulkChannelKind::FileTransfer` 子流：强制经 `HostFileAccessGuard` 校验上传/下载路径边界。
-pub(crate) async fn dispatch_file_transfer_stream_with_guard(
+/// 分流单条 `BulkChannelKind::FileTransfer` 子流：支持上传 `Offer`、旧版下载 `DownloadRequest` 与双向虚拟剪贴板 `StreamRangeRequest`。
+pub(crate) async fn dispatch_file_transfer_stream_with_shelf(
     stream: &dyn BulkStream,
     download_dir: &Path,
     file_guard: Option<&HostFileAccessGuard>,
+    shelf_ctx: Option<(&FileTransferService, &VirtualClipboardShelf)>,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
     let first_frame = tokio::select! {
@@ -175,8 +178,30 @@ pub(crate) async fn dispatch_file_transfer_stream_with_guard(
             )
             .await
         }
+        Some(BulkFrame::FileTransfer(FileTransferFrame::StreamRangeRequest {
+            transfer_id,
+            remote_path,
+            offset,
+            max_bytes,
+        })) => {
+            let Some((file_transfer, shelf)) = shelf_ctx else {
+                let reason = "当前会话未启用双向虚拟文件剪贴板窗口拉流服务".to_owned();
+                send_file_reject(stream, transfer_id, reason.clone()).await;
+                return Err(AppError::PermissionDenied(reason));
+            };
+            crate::session_vclip_bridge::serve_stream_range_request_with_cancel(
+                file_transfer,
+                shelf,
+                stream,
+                transfer_id,
+                remote_path,
+                (offset, max_bytes),
+                cancel,
+            )
+            .await
+        }
         other => Err(AppError::Transport(format!(
-            "期望 FileTransferFrame::Offer 或 DownloadRequest，收到 {other:?}"
+            "期望 FileTransferFrame::Offer、DownloadRequest 或 StreamRangeRequest，收到 {other:?}"
         ))),
     }
 }

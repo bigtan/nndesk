@@ -39,6 +39,11 @@ pub use audio::{
     player::CpalAudioPlayer,
     probe_paired_virtual_mic, probe_virtual_mic_render_device, resolve_paired_virtual_mic_devices,
 };
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub use capture::mac_sck::{
+    MacSckScreenCapturer, MacZeroCopyFrame, MacZeroCopyOutcome, global_active_filter_epoch,
+    set_global_excluded_windows,
+};
 #[cfg(feature = "desktop")]
 pub use capture::win_desktop_wake::{
     CaptureRetryBudget, HRESULT_DXGI_ERROR_ACCESS_LOST, HRESULT_DXGI_ERROR_INVALID_CALL,
@@ -69,6 +74,10 @@ pub use capture::{
 };
 pub use codec::annex_b::{
     ANNEX_B_START_CODE, AccessUnitSummary, AnnexBNal, ParameterSetCache, ParameterSetUpdate,
+};
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub use codec::mac_vt_enc::{
+    MacVtEncoder, MacVtZeroCopyEncoder, ZeroCopyEncodedOutput, ZeroCopyEncoderWakeFn,
 };
 #[cfg(feature = "desktop")]
 pub use codec::{
@@ -131,6 +140,8 @@ pub use nndesk_application::ports::media::{
     InputInjector, PixelFormat, ScreenCapturer, VideoDecoder, VideoEncoder, VirtualDisplayHandle,
     VirtualDisplayPort, VirtualDisplaySpec,
 };
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub use pipeline::mac_vram_host::MacEncodeBackpressureProbe;
 #[cfg(feature = "desktop")]
 pub use pipeline::{
     DECODER_REBUILD_ERROR_THRESHOLD, DEFAULT_STILL_KEEPALIVE_INTERVAL, DecoderRebuilder,

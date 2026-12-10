@@ -18,6 +18,7 @@ use std::{
 use nndesk_application::{
     AppError, BulkChannelKind, FileTransferService, PersistentTerminalPort,
     ports::transport::{BulkStream, PeerTransport},
+    tools::VirtualClipboardShelf,
 };
 use nndesk_domain::AccessMode;
 use nndesk_infrastructure::HostFileAccessGuard;
@@ -31,7 +32,7 @@ use terminal_stream::{handle_persistent_terminal_stream, reject_remote_terminal_
 
 use crate::{
     host_file_transfer_io::{
-        dispatch_file_transfer_stream, dispatch_file_transfer_stream_with_guard, send_file_reject,
+        dispatch_file_transfer_stream, dispatch_file_transfer_stream_full, send_file_reject,
     },
     host_fs_browser::{handle_file_browser_stream_with_guard, reject_file_browser_request},
     port_forward_runtime::handle_host_port_forward_stream,
@@ -60,6 +61,7 @@ pub struct BulkRxConfig {
     pub drop_target_resolver: Option<DropTargetDirResolver>,
     pub allow_file_transfer: Arc<AtomicBool>,
     pub file_guard: Option<Arc<HostFileAccessGuard>>,
+    pub local_clip_shelf: Option<Arc<VirtualClipboardShelf>>,
     pub terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
     pub granted_mode: AccessMode,
     pub cancel: CancellationToken,
@@ -132,6 +134,7 @@ pub fn spawn_bulk_rx_task(cfg: BulkRxConfig) -> JoinHandle<()> {
                 drop_target_resolver: cfg.drop_target_resolver.clone(),
                 allow_file_transfer: cfg.allow_file_transfer.load(Ordering::Relaxed),
                 file_guard: cfg.file_guard.clone(),
+                local_clip_shelf: cfg.local_clip_shelf.clone(),
                 terminal_port: cfg.terminal_port.clone(),
                 granted_mode: cfg.granted_mode,
                 cancel: cfg.cancel.child_token(),
@@ -149,11 +152,13 @@ pub(crate) struct BulkStreamTaskCtx {
     pub(crate) drop_target_resolver: Option<DropTargetDirResolver>,
     pub(crate) allow_file_transfer: bool,
     pub(crate) file_guard: Option<Arc<HostFileAccessGuard>>,
+    pub(crate) local_clip_shelf: Option<Arc<VirtualClipboardShelf>>,
     pub(crate) terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
     pub(crate) granted_mode: AccessMode,
     pub(crate) cancel: CancellationToken,
 }
 
+/// 分发单条 Plane 3 批量子流（QUIC 与 WebRTC `nndesk-bulk` 共用），当 `ctx.local_clip_shelf` 存在时自动支持 `StreamRangeRequest` 8 MiB 窗口拉流。
 pub(crate) async fn handle_bulk_stream(
     kind: BulkChannelKind,
     stream: Box<dyn BulkStream>,
@@ -178,11 +183,16 @@ pub(crate) async fn handle_bulk_stream(
                 let _ = stream.close().await;
                 return;
             }
-            if let Err(err) = dispatch_file_transfer_stream_with_guard(
+            let shelf_ctx = ctx
+                .local_clip_shelf
+                .as_deref()
+                .map(|shelf| (ctx.file_transfer.as_ref(), shelf));
+            if let Err(err) = dispatch_file_transfer_stream_full(
                 &*stream,
                 &ctx.download_dir,
                 ctx.drop_target_resolver,
                 ctx.file_guard.as_deref(),
+                shelf_ctx,
                 ctx.cancel,
             )
             .await
@@ -234,7 +244,8 @@ async fn reject_unauthorized_bulk_stream(
         BulkChannelKind::FileTransfer => {
             if let Ok(Some(BulkFrame::FileTransfer(
                 FileTransferFrame::Offer { transfer_id, .. }
-                | FileTransferFrame::DownloadRequest { transfer_id, .. },
+                | FileTransferFrame::DownloadRequest { transfer_id, .. }
+                | FileTransferFrame::StreamRangeRequest { transfer_id, .. },
             ))) = stream.recv_frame().await
             {
                 send_file_reject(stream, transfer_id, reason.to_owned()).await;

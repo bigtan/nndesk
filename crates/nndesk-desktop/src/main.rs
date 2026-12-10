@@ -7,9 +7,10 @@
     windows_subsystem = "windows"
 )]
 
-/// 启动 NNDesk 桌面客户端与内置 P2P 被控端组合根；在进程入口幂等锁定 `PerMonitorV2` DPI 感知，
-/// 并支持 `--version`/`-V` 快速输出版本供安装冒烟验证。
+/// 启动 NNDesk 桌面客户端与内置 P2P 被控端组合根；首行接入状态自愈看门狗早退入口，
+/// 随后幂等锁定 `PerMonitorV2` DPI 感知并支持 `--version`/`-V` 快速输出版本供安装冒烟验证。
 fn main() {
+    nndesk_infrastructure::run_state_watchdog_and_exit_if_matched();
     nndesk_infrastructure::enable_per_monitor_dpi_awareness();
 
     match std::env::args().nth(1).as_deref() {

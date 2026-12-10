@@ -1,14 +1,8 @@
 //! 主控端进程级单调时钟基准、32 样本最小 RTT 抗抖动对钟滤波器与多源编码耗时无污染解耦跟踪器。
 //!
-//! 设计原因与约束：
-//! - **消除墙钟跳变污染**：`MonotonicUnixClock` 在进程启动首次采样时将 `Instant` 与初始 `UNIX_EPOCH` 墙钟一次性锚定，
-//!   后续所有 `Ping/Pong` 往返测距与交互看门狗计时均严格单调递增，彻底根除系统 NTP 校时回拨把 RTT 截断归零
-//!   （霸占最小 RTT 槽位）或向前跳变制造数百毫秒虚假 RTT 尖峰；
-//! - **最小 RTT 对钟滤波**：根据网络排队延迟非负原理，单向队头阻塞（Plane 0 大消息）或 Wi-Fi AWDL `~90ms` 周期离信道
-//!   必然抬高当次往返 RTT 并引入高达 `RTT / 2` 的非对称中心点误差。`ClockSyncFilter` 保留最近 32 个有效样本，
-//!   始终选取窗口内 **最小 RTT 样本对应的 `offset_us`**，将非对称排队噪声拒之门外；
-//! - **编码耗时多源优先级解耦**：`EncodeTimingTracker` 将视频帧头权威 `header.encode_time_us`、`TelemetryPong.host_encode_us`
-//!   带外兜底值与已对钟跨机单向延迟回退估算值物理隔离存储，确保帧头有效值永远优先且绝不被迟到的 `TelemetryPong` 覆盖。
+//! 设计约束：进程启动以 `Instant` 锚定 `UNIX_EPOCH` 消除 NTP 墙钟回拨/跳变；`ClockSyncFilter` 保留最近 32 个
+//! 有效样本并取最小 RTT 对应的 `offset_us` 免疫 Plane 0 队头阻塞与 Wi-Fi AWDL 离信道误差；`EncodeTimingTracker`
+//! 物理隔离帧头 `header.encode_time_us`、`TelemetryPong.host_encode_us` 兜底与时钟差估算，杜绝迟到包覆写。
 //!
 //! @author kongweiguang
 
@@ -21,16 +15,16 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// 抗抖动时钟同步滑动窗口样本容量（500ms 遥测周期下覆盖最近约 16 秒，兼顾抗突发阻塞与跟踪慢速晶振漂移）。
+/// 抗抖动时钟同步滑动窗口样本容量（500ms 采样周期下约覆盖 16 秒，兼顾抗突发抖动与跟踪晶振漂移）。
 pub const CLOCK_SYNC_WINDOW_CAP: usize = 32;
 
-/// 单次应用层 `Ping/Pong` 采纳的最大合法往返延迟（10 秒），用于过滤系统休眠唤醒或极端断流后的离群废样本。
+/// 单次应用层 `Ping/Pong` 采纳的最大合法往返延迟（10 秒），过滤休眠唤醒后的离群废样本。
 pub const MAX_VALID_PING_RTT_US: u64 = 10_000_000;
 
 /// 无帧头精确编码耗时且无 `TelemetryPong` 时，跨机单向延迟回退估算的最大合法窗口（500 毫秒）。
 pub const MAX_CLOCK_ESTIMATED_CAPTURE_TO_RX_US: i64 = 500_000;
 
-/// 由单调 `Instant` 锚定初始 `UNIX_EPOCH` 墙钟的微秒时钟源，彻底免疫运行期系统时间回拨或阶跃跳变。
+/// 由单调 `Instant` 锚定初始 `UNIX_EPOCH` 墙钟的微秒时钟源，免疫运行期系统时间回拨或阶跃跳变。
 #[derive(Clone, Copy, Debug)]
 pub struct MonotonicUnixClock {
     base_instant: Instant,
@@ -38,7 +32,7 @@ pub struct MonotonicUnixClock {
 }
 
 impl MonotonicUnixClock {
-    /// 采样当前系统墙钟与单调 `Instant` 建立锚定基准（每个进程仅需在首次调用时初始化一次）。
+    /// 采样当前系统墙钟与单调 `Instant` 建立锚定基准（每进程首次调用初始化一次）。
     pub fn capture_system_anchor() -> Self {
         let base_instant = Instant::now();
         let base_unix_us = SystemTime::now()
@@ -51,7 +45,7 @@ impl MonotonicUnixClock {
         }
     }
 
-    /// 使用指定锚点构造确定性单调时钟（供外置回归测试在无需真实 `sleep` 的前提下验证单调推进与边界行为）。
+    /// 使用指定锚点构造确定性单调时钟，供外置回归测试无 `sleep` 验证单调推进与边界行为。
     pub const fn from_anchor(base_instant: Instant, base_unix_us: u64) -> Self {
         Self {
             base_instant,
@@ -59,7 +53,7 @@ impl MonotonicUnixClock {
         }
     }
 
-    /// 将给定单调 `Instant` 转换为锚定后的单调 UNIX 微秒时间戳（若 `now` 早于基准点则钳制在 `base_unix_us`）。
+    /// 将给定单调 `Instant` 转换为锚定后的单调 UNIX 微秒时间戳（早于基准点钳制在 `base_unix_us`）。
     pub fn at_instant(&self, now: Instant) -> u64 {
         let elapsed_us = now
             .saturating_duration_since(self.base_instant)
@@ -74,7 +68,7 @@ impl MonotonicUnixClock {
     }
 }
 
-/// 返回进程级全局锚定的单调 UNIX 微秒时间戳，替代裸 `SystemTime::now()` 以消除 NTP 校时引发的 RTT 归零与暴涨。
+/// 返回进程级全局锚定的单调 UNIX 微秒时间戳，替代裸 `SystemTime::now()` 以消除 NTP 校时污染。
 pub fn monotonic_unix_us() -> u64 {
     static PROCESS_CLOCK: OnceLock<MonotonicUnixClock> = OnceLock::new();
     PROCESS_CLOCK
@@ -82,7 +76,7 @@ pub fn monotonic_unix_us() -> u64 {
         .now_us()
 }
 
-/// 保留最近 32 个有效 `Ping/Pong` 样本并选取最小 RTT 样本对应时钟偏差（`host_us - local_us`）的抗抖动对钟滤波器。
+/// 保留最近 32 个有效 `Ping/Pong` 样本并选取最小 RTT 对应偏差（`host_us - local_us`）的对钟滤波器。
 #[derive(Debug)]
 pub struct ClockSyncFilter {
     last_rtt_us: AtomicU64,
@@ -111,12 +105,7 @@ impl ClockSyncFilter {
         }
     }
 
-    /// 录入一次 `TelemetryPong` 或 `ControlMessage::Pong` 往返样本并返回校验通过的当次 `rtt_us`。
-    ///
-    /// 约束与取舍：
-    /// - 若 `client_ts_us == 0`、`local_rx_us < client_ts_us`（外部非单调源发生时间倒流或非法未来时戳）
-    ///   或 `rtt_us > MAX_VALID_PING_RTT_US`，直接拒绝样本并返回 `None`，严禁将负差值截断为 `0` 污染最小 RTT 窗口；
-    /// - 当 `host_rx_us > 0` 时写入 32 样本环形滑窗，以窗口内最小 RTT（并列最小优先取最新样本）更新 `offset_us`。
+    /// 录入一次 `Pong` 往返样本并返回校验通过的当次 `rtt_us`；拒绝倒流与超界离群样本以防 `0` RTT 污染窗口。
     pub fn record_pong(&self, client_ts_us: u64, host_rx_us: u64, local_rx_us: u64) -> Option<u64> {
         if client_ts_us == 0 || local_rx_us < client_ts_us {
             return None;
@@ -126,7 +115,6 @@ impl ClockSyncFilter {
             return None;
         }
         self.last_rtt_us.store(rtt_us, Ordering::Relaxed);
-
         if host_rx_us > 0 {
             let midpoint = client_ts_us.saturating_add(rtt_us / 2);
             let sample_offset = (i128::from(host_rx_us) - i128::from(midpoint))
@@ -137,7 +125,6 @@ impl ClockSyncFilter {
                 guard.pop_front();
             }
             guard.push_back((rtt_us, sample_offset));
-
             let mut best: Option<(u64, i64)> = None;
             for &(r, off) in guard.iter() {
                 if best.is_none_or(|(best_r, _)| r <= best_r) {
@@ -158,7 +145,7 @@ impl ClockSyncFilter {
         self.synced.load(Ordering::Acquire)
     }
 
-    /// 返回当前经最小 RTT 滤波后的跨机时钟偏差（`host_clock_us - local_clock_us`）；未对钟前返回 `None`。
+    /// 返回经最小 RTT 滤波后的跨机时钟偏差（`host_clock_us - local_clock_us`）；未对钟返回 `None`。
     pub fn clock_offset_us(&self) -> Option<i64> {
         self.is_synced()
             .then(|| self.offset_us.load(Ordering::Acquire))
@@ -169,7 +156,7 @@ impl ClockSyncFilter {
         self.last_rtt_us.load(Ordering::Relaxed)
     }
 
-    /// 返回当前 32 样本窗口内的最小往返微秒延迟；未对钟前返回 `None`。
+    /// 返回当前 32 样本窗口内的最小往返微秒延迟；未对钟返回 `None`。
     pub fn window_min_rtt_us(&self) -> Option<u64> {
         self.is_synced()
             .then(|| self.min_rtt_us.load(Ordering::Relaxed))
@@ -180,33 +167,23 @@ impl ClockSyncFilter {
         self.samples.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
-    /// 传输路径类型（如 `DirectLan <-> Relay`）切换时清零旧路径瞬时 RTT，保留已校准的两机物理时钟偏差。
+    /// 传输路径切换时清零旧路径瞬时 RTT，保留已校准的两机物理时钟偏差。
     pub fn clear_last_rtt(&self) {
         self.last_rtt_us.store(0, Ordering::Relaxed);
     }
 
     /// 将被控端时间戳映射为主控端本地单调时间轴（`local_us = host_us - offset_us`）。
     pub fn host_to_local_us(&self, host_us: u64) -> Option<u64> {
-        let offset = self.clock_offset_us()?;
-        let mapped = i128::from(host_us) - i128::from(offset);
-        (0..=i128::from(u64::MAX))
-            .contains(&mapped)
-            .then_some(mapped as u64)
+        u64::try_from(i128::from(host_us) - i128::from(self.clock_offset_us()?)).ok()
     }
 
     /// 将主控端本地单调时间戳映射为被控端时间轴（`host_us = local_us + offset_us`）。
     pub fn local_to_host_us(&self, local_us: u64) -> Option<u64> {
-        let offset = self.clock_offset_us()?;
-        let mapped = i128::from(local_us) + i128::from(offset);
-        (0..=i128::from(u64::MAX))
-            .contains(&mapped)
-            .then_some(mapped as u64)
+        u64::try_from(i128::from(local_us) + i128::from(self.clock_offset_us()?)).ok()
     }
 }
 
-/// 主控端多源编码耗时无锁优先级解耦跟踪器：
-/// 严格按 `视频帧头 encode_time_us > TelemetryPong.host_encode_us 兜底 > 已对钟单向延迟估算` 优先级输出，
-/// 彻底根除迟到或静屏滞留的 `TelemetryPong` 覆写帧头精确硬件编码耗时的污染缺陷。
+/// 主控端多源编码耗时无锁优先级解耦跟踪器：按 `帧头 > TelemetryPong 兜底 > 已对钟估算` 输出。
 #[derive(Debug, Default)]
 pub struct EncodeTimingTracker {
     frame_header_encode_us: AtomicU32,
@@ -220,9 +197,7 @@ impl EncodeTimingTracker {
         Self::default()
     }
 
-    /// 在收到 Plane 2 视频帧时更新帧级编码耗时：
-    /// - 帧头 `header_encode_us > 0` 时写入最高优先级权威槽位；
-    /// - 帧头 `header_encode_us == 0`（旧协议或无扩展头路径）时清空权威槽位，并在已完成对钟时更新时钟差回退估算槽位。
+    /// 收到 Plane 2 视频帧时更新权威帧头槽位；帧头为 `0` 时清空权威槽并仅在已对钟下更新回退估算槽。
     pub fn on_video_frame(
         &self,
         header_encode_us: u32,
@@ -244,15 +219,14 @@ impl EncodeTimingTracker {
                 let rtt_ref = clock_sync
                     .window_min_rtt_us()
                     .unwrap_or_else(|| clock_sync.last_rtt_us());
-                let half_rtt = i128::from(rtt_ref / 2);
-                let estimated = (capture_to_rx - half_rtt).clamp(0, i128::from(u32::MAX)) as u32;
-                self.clock_estimated_encode_us
-                    .store(estimated, Ordering::Release);
+                let est =
+                    (capture_to_rx - i128::from(rtt_ref / 2)).clamp(0, i128::from(u32::MAX)) as u32;
+                self.clock_estimated_encode_us.store(est, Ordering::Release);
             }
         }
     }
 
-    /// 在收到 Plane 1 `TelemetryPong` 时独立更新带外兜底编码耗时槽位（绝不覆盖有效帧头槽位）。
+    /// 收到 Plane 1 `TelemetryPong` 时仅写入独立兜底槽位，绝不覆盖有效帧头槽位。
     pub fn on_telemetry_pong(&self, host_encode_us: u32) {
         if host_encode_us > 0 {
             self.pong_fallback_encode_us
@@ -260,7 +234,7 @@ impl EncodeTimingTracker {
         }
     }
 
-    /// 按 `帧头精确值 > TelemetryPong 兜底值 > 已对钟时钟差估算值` 严格优先级读取当前有效编码微秒耗时。
+    /// 按 `帧头精确值 > TelemetryPong 兜底值 > 已对钟时钟差估算值` 严格优先级读取当前有效编码耗时。
     pub fn effective_encode_us(&self) -> u32 {
         let header_us = self.frame_header_encode_us.load(Ordering::Acquire);
         if header_us > 0 {

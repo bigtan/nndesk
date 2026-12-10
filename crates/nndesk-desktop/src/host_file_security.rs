@@ -127,7 +127,18 @@ pub fn create_desktop_power_and_viewport_control(
             ledger_path,
         ));
         let adapter = nndesk_infrastructure::MacPowerControl::new()
-            .with_viewport_fit_controller(Arc::clone(&ctrl));
+            .with_viewport_fit_controller(Arc::clone(&ctrl))
+            .with_privacy_exclusion_synchronizer(
+                Arc::new(|window_ids| {
+                    nndesk_media::set_global_excluded_windows(window_ids)
+                        .map(|_| ())
+                        .map_err(|err| nndesk_infrastructure::InfraError::InvalidInput {
+                            field: "privacy_exclusion",
+                            reason: err.to_string(),
+                        })
+                }),
+                true,
+            );
         (Arc::new(adapter), ctrl)
     };
 
@@ -143,8 +154,11 @@ pub fn create_desktop_power_and_viewport_control(
         (create_host_power_control(), ctrl)
     };
 
-    if !loopback_only && let Err(err) = controller.startup_self_heal() {
-        warn!("启动自检恢复历史活动窗口视口自适应账本失败：{err}");
+    if !loopback_only {
+        nndesk_infrastructure::configure_global_state_watchdog_dir(config_root.to_path_buf());
+        if let Err(err) = controller.startup_self_heal() {
+            warn!("启动自检恢复历史活动窗口视口自适应账本失败：{err}");
+        }
     }
     let _ = create_host_power_control;
     (power, controller)

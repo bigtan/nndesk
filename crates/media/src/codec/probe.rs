@@ -138,6 +138,8 @@ impl CodecProbeReport {
             {
                 caps.max_width = caps.max_width.max(5120);
                 caps.max_height = caps.max_height.max(2880);
+                let vt = crate::codec::mac_vt_ffi::probe_macos_vt_codecs();
+                caps.supports_yuv444 |= vt.hevc_444_encoder;
             }
         }
         // D3D11 / VideoToolbox 硬件管线在 8-bit AYUV (4:4:4) 与 10-bit P010 (HDR10) 表面格式间严格互斥。
@@ -191,6 +193,8 @@ impl CodecProbeReport {
             {
                 caps.max_width = caps.max_width.max(5120);
                 caps.max_height = caps.max_height.max(2880);
+                let vt = crate::codec::mac_vt_ffi::probe_macos_vt_codecs();
+                caps.supports_yuv444 |= vt.hevc_444_decoder;
             }
         }
         caps.yuv444_hdr_mutually_exclusive = true;

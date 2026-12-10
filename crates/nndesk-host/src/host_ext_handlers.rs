@@ -12,6 +12,7 @@
 #[path = "host_ext_ops.rs"]
 mod ext_ops;
 
+use ext_ops::is_valid_bulk_opening_frame;
 pub(crate) use ext_ops::{spawn_list_apps_catalog_v2_op, spawn_mobile_viewport_fit_op};
 
 use std::{
@@ -22,13 +23,11 @@ use std::{
 use nndesk_application::{
     AppError, BulkChannelKind, ControlMessage,
     ports::transport::{BulkStream, PeerTransport},
+    tools::VirtualClipboardShelf,
 };
 use nndesk_infrastructure::HostFileAccessGuard;
 use nndesk_media::HostMediaRunner;
-use nndesk_protocol::{
-    BulkFrame, DatagramPacket, FileBrowserFrame, FileTransferFrame, PortForwardFrame,
-    RemoteTerminalFrame, WebRtcSignalKind,
-};
+use nndesk_protocol::{BulkFrame, DatagramPacket, WebRtcSignalKind};
 use nndesk_transport::{
     AbrLinkActivity, AbrSample, DisplayIdrNeededCallback, IrohPeerTransport, WebRtcHostBridge,
     WebRtcHostBridgeConfig, WebRtcInboundEvent,
@@ -68,37 +67,6 @@ impl BoundedStreamTombstones {
         }
         self.order.push_back(stream_id);
     }
-}
-
-fn is_valid_bulk_opening_frame(kind: BulkChannelKind, frame: &BulkFrame) -> bool {
-    matches!(
-        (kind, frame),
-        (
-            BulkChannelKind::FileTransfer,
-            BulkFrame::FileTransfer(
-                FileTransferFrame::Offer { .. } | FileTransferFrame::DownloadRequest { .. },
-            ),
-        ) | (
-            BulkChannelKind::FileBrowser,
-            BulkFrame::FileBrowser(
-                FileBrowserFrame::ListRoots
-                    | FileBrowserFrame::ListDir { .. }
-                    | FileBrowserFrame::CreateDir { .. },
-            ),
-        ) | (
-            BulkChannelKind::PortForward,
-            BulkFrame::PortForward(PortForwardFrame::Open { .. }),
-        ) | (
-            BulkChannelKind::RemoteTerminal,
-            BulkFrame::RemoteTerminal(
-                RemoteTerminalFrame::Open { .. }
-                    | RemoteTerminalFrame::Attach { .. }
-                    | RemoteTerminalFrame::ListSessions
-                    | RemoteTerminalFrame::Rename { .. }
-                    | RemoteTerminalFrame::Kill { .. },
-            ),
-        )
-    )
 }
 
 type SubstreamCloseHook = Arc<dyn Fn(u32) + Send + Sync>;
@@ -370,6 +338,7 @@ impl WebRtcSessionSlot {
         let sub_fallback = deps.subordinate_runners;
         let host_deps = deps.host_deps;
         let file_guard = deps.file_guard;
+        let virtual_clip_shelf = deps.virtual_clip_shelf;
         let granted_mode = deps.granted_mode;
         let peer_bulk = deps.peer;
 
@@ -457,6 +426,7 @@ impl WebRtcSessionSlot {
                             file_transfer: Arc::clone(&host_deps.file_transfer),
                             download_dir: host_deps.download_dir.clone(),
                             file_guard: Some(Arc::clone(&file_guard)),
+                            virtual_clip_shelf: Some(Arc::clone(&virtual_clip_shelf)),
                             terminal_backend: host_deps.terminal_backend.clone(),
                             granted_mode,
                             allow_file_transfer: host_deps.allow_file_transfer,
@@ -490,6 +460,7 @@ pub(crate) struct WebRtcOfferDeps {
     pub peer: Arc<IrohPeerTransport>,
     pub host_deps: SessionPumpDeps,
     pub file_guard: Arc<HostFileAccessGuard>,
+    pub virtual_clip_shelf: Arc<VirtualClipboardShelf>,
     pub primary_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     pub subordinate_runners: SubordinateDisplayMap,
     pub granted_mode: nndesk_domain::AccessMode,

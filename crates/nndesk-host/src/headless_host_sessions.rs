@@ -101,7 +101,7 @@ impl HeadlessHostRuntime {
 
         let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(10));
         let shared = Box::new(SharedPeerTransport::new(Arc::clone(&peer)));
-        let record = match self
+        let mut record = match self
             .orchestrator
             .handle_incoming_peer(shared, Utc::now(), deadline)
             .await
@@ -114,6 +114,17 @@ impl HeadlessHostRuntime {
                 return;
             }
         };
+
+        let is_video_session = !record.peer_capabilities.supported_codecs.is_empty();
+        if is_video_session {
+            peer.set_video_backpressure_hub(Arc::clone(&self.video_backpressure_hub));
+            self.prepare_headless_display_after_auth(
+                &mut record,
+                &mut effective_deps,
+                peer.as_ref(),
+            )
+            .await;
+        }
 
         self.reap_stale_sessions().await;
         match spawn_session_pumps(
@@ -144,6 +155,7 @@ impl HeadlessHostRuntime {
                 });
             }
             Err(err) => {
+                self.release_headless_display_for_session(record.session_id);
                 let count = self.active_sessions.lock().await.len();
                 self.sync_sleep_inhibition(count);
                 let readable_reason = format_media_start_failure(&err);
@@ -174,6 +186,7 @@ impl HeadlessHostRuntime {
             (r, guard.len())
         };
         self.sync_sleep_inhibition(count);
+        self.release_headless_display_for_session(session_id);
         if let Some(session) = removed {
             session
                 .shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
@@ -203,10 +216,82 @@ impl HeadlessHostRuntime {
         };
         self.sync_sleep_inhibition(count);
         for session in stale {
+            let sid = session.session_id();
             session
                 .shutdown_for_reconnect(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
                 .await;
+            self.release_headless_display_for_session(sid);
         }
+    }
+
+    /// 仅在入站视频会话鉴权通过后核验是否存在活跃显示器；若为无头主机（且无测试覆盖）则自动挂载虚拟主屏并同步拓扑。
+    async fn prepare_headless_display_after_auth(
+        &self,
+        record: &mut nndesk_application::HostSessionRecord,
+        effective_deps: &mut crate::session_pumps::SessionPumpDeps,
+        peer: &dyn PeerTransport,
+    ) {
+        if effective_deps.displays_override.is_some() || !effective_deps.displays.is_empty() {
+            return;
+        }
+        let live_before = tokio::task::spawn_blocking(CaptureFactory::enumerate_displays)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        if !live_before.is_empty() {
+            self.orchestrator
+                .update_displays(display_infos_to_descriptors(&live_before));
+            effective_deps.displays = live_before;
+            return;
+        }
+        match self
+            .headless_display
+            .ensure_display_after_auth(
+                record.session_id,
+                record.negotiated.width,
+                record.negotiated.height,
+                record.negotiated.target_fps,
+                false,
+            )
+            .await
+        {
+            Ok(true) => {
+                let latest = crate::headless_display_guard::wait_and_publish_headless_displays(
+                    &self.orchestrator,
+                    peer,
+                    &effective_deps.displays,
+                )
+                .await;
+                if let Some(first) = latest.first() {
+                    record.negotiated.display_id = first.id;
+                    effective_deps.displays = latest;
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                warn!(
+                    session_id = %record.session_id,
+                    "无头被控端鉴权后自动挂载虚拟主屏失败：{err}"
+                );
+            }
+        }
+    }
+
+    /// 会话断开或媒体启动失败时释放无头虚拟主屏引用，末个会话归零后按 15 秒宽限延迟核验回收。
+    fn release_headless_display_for_session(&self, session_id: SessionId) {
+        let orchestrator = Arc::clone(&self.orchestrator);
+        self.headless_display.release_session_and_schedule_reclaim(
+            session_id,
+            self.cancel.clone(),
+            move || {
+                orchestrator
+                    .active_sessions()
+                    .into_iter()
+                    .filter(|r| !r.peer_capabilities.supported_codecs.is_empty())
+                    .count()
+            },
+        );
     }
 
     pub async fn shutdown(&self, deadline: ShutdownDeadline) -> Result<(), AppError> {
@@ -223,6 +308,7 @@ impl HeadlessHostRuntime {
             let mut guard = self.active_sessions.lock().await;
             guard.drain().map(|(_, sess)| sess).collect()
         };
+        self.headless_display.clear_all();
         self.sync_sleep_inhibition(0);
         for session in sessions {
             session.shutdown(deadline).await;

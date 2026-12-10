@@ -52,7 +52,7 @@ use nndesk_infrastructure::{
     create_permission_checker, create_persistent_terminal_port, virtual_display_state_path,
 };
 use nndesk_media::{CaptureFactory, CodecProbeReport, probe_local_codecs};
-use nndesk_transport::{EndpointConfig, IrohTransportEndpoint, MdnsLanDiscovery};
+use nndesk_transport::{IrohTransportEndpoint, MdnsLanDiscovery};
 use nndesk_ui::{HostServiceStatusSnapshot, PeripheralDriverSnapshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -60,8 +60,9 @@ use uuid::Uuid;
 
 use bootstrap::{
     HostServiceStartParams, ServiceHostBootstrapArgs, build_and_start_host_service,
-    connect_service_host_and_select_seed, init_lan_discovery, init_transfer_and_port_forward,
-    probe_drivers_and_apply_host_capabilities, spawn_temporary_pin_watchdog,
+    build_startup_endpoint_config, connect_service_host_and_select_seed, init_lan_discovery,
+    init_transfer_and_port_forward, probe_drivers_and_apply_host_capabilities,
+    spawn_temporary_pin_watchdog,
 };
 
 use crate::{
@@ -79,7 +80,6 @@ use crate::{
     viewer_session::LiveViewerSession,
 };
 
-const STARTUP_RELAY_WARMUP: Duration = Duration::from_secs(4);
 pub(crate) const VIEWER_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 pub(super) const PIN_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -285,19 +285,13 @@ impl DesktopRuntime {
             "本机编解码器与显示器能力探测完成"
         );
 
-        let mut ep_config = if loopback_only {
-            EndpointConfig::loopback().with_secret_key(*endpoint_seed)
-        } else {
-            EndpointConfig::default()
-                .with_secret_key(*endpoint_seed)
-                .with_relay_policy(settings.relay_policy.clone())
-                .with_custom_relay_hint(startup_relay_hint)
-                .with_mdns(false)
-                .with_online_timeout(STARTUP_RELAY_WARMUP)
-        };
-        if service_host.is_some() {
-            ep_config.accept_incoming = false;
-        }
+        let ep_config = build_startup_endpoint_config(
+            loopback_only,
+            *endpoint_seed,
+            settings.relay_policy.clone(),
+            startup_relay_hint,
+            service_host.is_some(),
+        );
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 
         let lan_discovery = init_lan_discovery(
@@ -368,6 +362,7 @@ impl DesktopRuntime {
         let cached_settings = Arc::new(Mutex::new(settings.clone()));
         let host_service = build_and_start_host_service(HostServiceStartParams {
             config_root: layout.root().to_path_buf(),
+            virtual_display: Arc::clone(&virtual_display),
             viewport_fit_controller,
             runtime_handle: runtime_handle.clone(),
             loopback_only,

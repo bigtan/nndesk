@@ -440,7 +440,8 @@ async fn rebuild_media_runner(
         cursor_queue_depth: 16,
         ..HostMediaConfig::default()
     }
-    .with_initial_frame_seq(carry_seq);
+    .with_initial_frame_seq(carry_seq)
+    .with_backpressure_token(ctx.peer.video_send_backpressure_token(display_id));
     let pool = FrameBufferPool::new(4, nndesk_media::DEFAULT_FRAME_POOL_MAX_BYTES);
     let mut started = start_host_media_runner_with_meta(
         &effective_deps,

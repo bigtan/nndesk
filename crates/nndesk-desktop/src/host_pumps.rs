@@ -3,8 +3,12 @@
 //!
 //! @author kongweiguang
 
+#[path = "host_pumps_running.rs"]
+mod running;
 #[path = "host_pumps_subordinate.rs"]
 pub(crate) mod subordinate;
+
+pub use running::RunningHostSession;
 
 use std::{
     path::PathBuf,
@@ -12,27 +16,22 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 use crossbeam_channel::bounded;
 use nndesk_application::{
-    AppError, AudioEndpointPort, ControlMessage, HostSessionRecord, ShutdownDeadline,
+    AppError, ControlMessage, HostSessionRecord,
     ports::{
         media::{AudioPlayer, EncoderConfig, InputInjector},
         transport::PeerTransport,
     },
     resolve_h264_profile_hint,
+    tools::VirtualClipboardShelf,
 };
-use nndesk_domain::{AccessMode, SessionId};
-use nndesk_media::{
-    DEFAULT_FRAME_POOL_MAX_BYTES, FrameBufferPool, HostMediaConfig, HostMediaRunner,
-};
+use nndesk_domain::AccessMode;
+use nndesk_media::{DEFAULT_FRAME_POOL_MAX_BYTES, FrameBufferPool, HostMediaConfig};
 use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport, initial_bitrate_for_path};
-use tokio::{
-    sync::{Mutex as AsyncMutex, Notify},
-    task::JoinHandle,
-};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -45,7 +44,7 @@ use crate::{
     host_bulk::{BulkRxConfig, DropTargetDirResolver, spawn_bulk_rx_task},
     host_control::{
         ControlRxArgs, HostPowerSessionGuard, build_clamped_stream_profile,
-        enforce_software_codec_clamp, restore_power_guard_bounded, spawn_control_rx_task,
+        enforce_software_codec_clamp, spawn_control_rx_task,
     },
     host_ext_handlers::WebRtcSessionSlot,
     host_net_diag::{
@@ -54,115 +53,6 @@ use crate::{
     },
     host_service::{HostRuntimeDeps, start_host_media_runner_with_meta},
 };
-
-/// 单个入站会话后台运行句柄，保证断开、顶替或整机退出时彻底回收主/副屏媒体线程、默认麦克风与系统安全守卫。
-pub struct RunningHostSession {
-    session_id: SessionId,
-    granted_mode: AccessMode,
-    video_free: bool,
-    peer: Arc<IrohPeerTransport>,
-    webrtc_slot: WebRtcSessionSlot,
-    cancel: CancellationToken,
-    reclaim_notify: CancellationToken,
-    media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
-    subordinate_runners: SubordinateDisplayMap,
-    injector: Arc<Mutex<Box<dyn InputInjector>>>,
-    power_guard: HostPowerSessionGuard,
-    audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
-    mic_passthrough_enabled: Arc<AtomicBool>,
-    voice_intercom_enabled: Arc<AtomicBool>,
-    mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
-    voice_op_lock: Arc<AsyncMutex<()>>,
-    tasks: Vec<JoinHandle<()>>,
-}
-
-impl RunningHostSession {
-    pub fn session_id(&self) -> SessionId {
-        self.session_id
-    }
-    pub fn is_video_free(&self) -> bool {
-        self.video_free
-    }
-    pub fn peer(&self) -> &Arc<IrohPeerTransport> {
-        &self.peer
-    }
-    pub fn cancel_token(&self) -> CancellationToken {
-        self.cancel.clone()
-    }
-    /// 返回控制泵完成有序清理（释放超级屏并按 `handled_closing` 恢复账本/显示）后才触发的回收通知令牌。
-    pub fn reclaim_token(&self) -> CancellationToken {
-        self.reclaim_notify.clone()
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
-    }
-
-    /// 在给定截止时间内停止该会话的主/从属媒体线程、还原默认麦克风、释放修饰键并有界回收全部任务。
-    pub async fn shutdown(self, deadline: ShutdownDeadline) {
-        self.shutdown_inner(deadline, true).await;
-    }
-
-    /// 同对端重连顶替旧会话时回收旧管线：保留视口账本交由新会话继承并调用 `on_session_reconnected`，避免闪退还原窗口。
-    pub async fn shutdown_for_reconnect(self, deadline: ShutdownDeadline) {
-        self.power_guard.suppress_viewport_restore_for_reconnect();
-        self.shutdown_inner(deadline, false).await;
-    }
-
-    async fn shutdown_inner(self, deadline: ShutdownDeadline, active_client_exit: bool) {
-        self.cancel.cancel();
-        self.reclaim_notify.cancel();
-        self.webrtc_slot.shutdown();
-        let voice_wait = deadline.remaining().min(Duration::from_secs(2));
-        let _voice_guard = if voice_wait.is_zero() {
-            None
-        } else {
-            tokio::time::timeout(voice_wait, self.voice_op_lock.lock())
-                .await
-                .ok()
-        };
-        self.mic_passthrough_enabled.store(false, Ordering::SeqCst);
-        self.voice_intercom_enabled.store(false, Ordering::SeqCst);
-        *self.mic_player.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        if let Some(ref ep) = self.audio_endpoint {
-            let _ = ep.restore_original_default_mic();
-        }
-        drop(_voice_guard);
-        if self.granted_mode == AccessMode::FullControl {
-            let _ = self
-                .injector
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .release_all_modifiers();
-            restore_power_guard_bounded(self.power_guard.clone(), active_client_exit).await;
-        }
-        self.subordinate_runners.shutdown_all(deadline).await;
-        let runner = self
-            .media_runner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        if let Some(mut runner) = runner {
-            let remaining = deadline.remaining();
-            let stop_task = tokio::task::spawn_blocking(move || {
-                let _ = runner.shutdown(deadline);
-            });
-            if !remaining.is_zero() {
-                let _ = tokio::time::timeout(remaining, stop_task).await;
-            }
-        }
-        for mut handle in self.tasks {
-            let grace = deadline.remaining().min(Duration::from_millis(250));
-            if !grace.is_zero() && tokio::time::timeout(grace, &mut handle).await.is_ok() {
-                continue;
-            }
-            handle.abort();
-            let remaining = deadline.remaining();
-            if !remaining.is_zero() {
-                let _ = tokio::time::timeout(remaining, handle).await;
-            }
-        }
-    }
-}
 
 /// 单会话入站管线共享的桌面宿主回调与跨会话并发守卫参数包（避免超长参数列表并保持调用点自解释）。
 pub struct SessionPumpHooks {
@@ -259,7 +149,8 @@ pub async fn spawn_session_pumps(
             encoded_queue_depth: 4,
             cursor_queue_depth: 16,
             ..HostMediaConfig::default()
-        };
+        }
+        .with_backpressure_token(peer.video_send_backpressure_token(record.negotiated.display_id));
         let started = start_host_media_runner_with_meta(
             deps,
             record.negotiated.selected_codec,
@@ -376,6 +267,8 @@ pub async fn spawn_session_pumps(
     }
 
     let input_uipi_blocked = Arc::new(AtomicBool::new(false));
+    let local_clip_shelf = Arc::new(VirtualClipboardShelf::new());
+    let vclip_mount = Arc::new(crate::virtual_clip_bridge::DesktopVirtualClipboardMount::new());
     let reclaim_notify = CancellationToken::new();
     tasks.push(spawn_control_rx_task(ControlRxArgs {
         deps: deps.clone(),
@@ -384,9 +277,12 @@ pub async fn spawn_session_pumps(
         webrtc_ctrl_rx,
         drop_target_resolver: drop_target_resolver.clone(),
         file_guard: Arc::clone(&file_guard),
+        local_clip_shelf: Arc::clone(&local_clip_shelf),
+        vclip_mount: Arc::clone(&vclip_mount),
         ext_replied: AtomicBool::new(push_initial_ext),
         orchestrator: Arc::clone(&deps.orchestrator),
         clipboard: deps.clipboard.clone(),
+        system_clipboard: system_clipboard.clone(),
         system_control: Arc::clone(&deps.system_control),
         power_guard: power_guard.clone(),
         runner_for_ctrl: Arc::clone(&media_runner),
@@ -443,6 +339,7 @@ pub async fn spawn_session_pumps(
         drop_target_resolver,
         allow_file_transfer: Arc::clone(&deps.allow_file_transfer),
         file_guard: Some(Arc::clone(&file_guard)),
+        local_clip_shelf: Some(Arc::clone(&local_clip_shelf)),
         terminal_port: deps.terminal_port.clone(),
         granted_mode: record.granted_mode,
         cancel: session_cancel.clone(),
@@ -465,6 +362,7 @@ pub async fn spawn_session_pumps(
                 clipboard,
                 system_clipboard,
                 file_guard: Arc::clone(&file_guard),
+                local_clip_shelf: Arc::clone(&local_clip_shelf),
                 orchestrator: Arc::clone(&deps.orchestrator),
                 session_id: record.session_id,
                 allow_file_transfer: Arc::clone(&deps.allow_file_transfer),
@@ -505,6 +403,8 @@ pub async fn spawn_session_pumps(
         voice_intercom_enabled,
         mic_player,
         voice_op_lock,
+        local_clip_shelf,
+        vclip_mount,
         tasks,
     })
 }

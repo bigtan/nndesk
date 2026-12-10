@@ -57,6 +57,12 @@ mod win_nvenc_surface;
 pub use annex_b::{
     ANNEX_B_START_CODE, AccessUnitSummary, AnnexBNal, ParameterSetCache, ParameterSetUpdate,
 };
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub use mac_vt_enc::{
+    MacVtZeroCopyEncoder, ZeroCopyEncodedOutput, ZeroCopyEncoderWakeFn, mac_vt_zero_copy,
+};
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub use mac_vt_ffi::mac_vt_ffi_pixel;
 #[cfg(feature = "desktop")]
 use nndesk_application::{
     AppError,

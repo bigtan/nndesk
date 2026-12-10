@@ -187,8 +187,33 @@ pub(super) fn dispatch_authorized_side_effects(
             if ctx.granted_mode == AccessMode::FullControl
                 && ctx.clipboard_sync.load(Ordering::Relaxed) =>
         {
+            ctx.vclip_mount.withdraw();
             if let Some(writer) = clip_writer {
                 writer.submit(payload);
+            }
+        }
+        ControlMessage::ClipboardVirtualFilesOffer {
+            withdrawn, entries, ..
+        } if ctx.granted_mode == AccessMode::FullControl
+            && ctx.clipboard_sync.load(Ordering::Relaxed) =>
+        {
+            if withdrawn || entries.is_empty() {
+                ctx.vclip_mount.withdraw();
+            } else {
+                let weak_peer = Arc::downgrade(&ctx.peer_ctrl);
+                let provider: crate::viewer_virtual_files::TransportProviderFn =
+                    Arc::new(move || {
+                        weak_peer.upgrade().map(|peer| {
+                            Arc::new(crate::shared_peer::SharedPeerTransport::new(peer))
+                                as Arc<dyn nndesk_application::ports::transport::PeerTransport>
+                        })
+                    });
+                ctx.vclip_mount.mount_tree(
+                    tokio::runtime::Handle::current(),
+                    provider,
+                    &entries,
+                    ctx.system_clipboard.clone(),
+                );
             }
         }
         ControlMessage::PowerAction(action) if ctx.granted_mode == AccessMode::FullControl => {
@@ -306,6 +331,7 @@ pub(super) fn dispatch_authorized_side_effects(
                     host_deps: ctx.deps.clone(),
                     drop_target_resolver: ctx.drop_target_resolver.clone(),
                     file_guard: Arc::clone(&ctx.file_guard),
+                    local_clip_shelf: Arc::clone(&ctx.local_clip_shelf),
                     primary_runner: Arc::clone(&ctx.runner_for_ctrl),
                     subordinate_runners: ctx.subordinate_runners.clone(),
                     granted_mode: ctx.granted_mode,

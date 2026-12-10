@@ -2,6 +2,9 @@
 //!
 //! @author kongweiguang
 
+#[path = "session_pumps_vram.rs"]
+mod vram;
+
 use std::{
     sync::{
         Arc, Mutex,
@@ -28,8 +31,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
-#[cfg(windows)]
-use tracing::{info, warn};
 
 use super::{SessionPumpDeps, subordinate::SubordinateDisplayMap};
 use crate::{
@@ -86,93 +87,21 @@ pub(crate) async fn start_host_media_runner_with_meta(
     peer_capabilities: &CodecCapabilities,
 ) -> Result<StartedHostMedia, AppError> {
     let prefer_hw = deps.prefer_hardware_encoder;
-    #[cfg(windows)]
     let prefer_vram = deps.prefer_vram_zero_copy;
     let capturer_factory = Arc::clone(&deps.capturer_factory);
     let h264_hint = resolve_h264_profile_hint(peer_capabilities);
 
     tokio::task::spawn_blocking(move || {
-        #[cfg(windows)]
-        if prefer_vram && prefer_hw && !nndesk_media::is_windows_remote_session() {
-            let mut skip_mf_vram = false;
-            if nndesk_media::is_native_nvenc_dll_available() {
-                match nndesk_media::NvencNativeEncoder::new_with_profile_hint(
-                    codec,
-                    enc_cfg.clone(),
-                    h264_hint,
-                ) {
-                    Ok(native_encoder) => {
-                        match HostMediaRunner::spawn_native_nvenc_zero_copy(
-                            native_encoder,
-                            media_config.clone(),
-                            pool.clone(),
-                        ) {
-                            Ok(runner) => {
-                                info!(
-                                    ?codec,
-                                    width = enc_cfg.width,
-                                    height = enc_cfg.height,
-                                    fps = enc_cfg.target_fps,
-                                    "无头被控端已启用原生 NVIDIA NVENC 显存零拷贝编码管线"
-                                );
-                                return Ok(StartedHostMedia {
-                                    runner,
-                                    hw_encode: true,
-                                    capture_backend: "DXGI",
-                                });
-                            }
-                            Err(err) => {
-                                if nndesk_media::is_dxgi_capture_unsupported_error(&err) {
-                                    skip_mf_vram = true;
-                                    warn!(
-                                        "原生 NVENC 显存零拷贝因 DXGI 采集不支持失败，直接回退标准采集编码路径：{err}"
-                                    );
-                                } else {
-                                    warn!(
-                                        "原生 NVENC 显存零拷贝管线启动失败，回退 MF 硬件零拷贝：{err}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => warn!("原生 NVENC 初始化失败，回退 MF 硬件零拷贝：{err}"),
-                }
-            }
-
-            if !skip_mf_vram {
-                match nndesk_media::MfHardwareEncoder::new_with_profile_hint(
-                    codec,
-                    enc_cfg.clone(),
-                    h264_hint,
-                ) {
-                    Ok(hw_encoder) => {
-                        match HostMediaRunner::spawn_vram_zero_copy(
-                            hw_encoder,
-                            media_config.clone(),
-                            pool.clone(),
-                        ) {
-                            Ok(runner) => {
-                                info!(
-                                    ?codec,
-                                    width = enc_cfg.width,
-                                    height = enc_cfg.height,
-                                    fps = enc_cfg.target_fps,
-                                    "无头被控端已启用 Windows MF 硬件 MFT 显存零拷贝编码管线"
-                                );
-                                return Ok(StartedHostMedia {
-                                    runner,
-                                    hw_encode: true,
-                                    capture_backend: "DXGI",
-                                });
-                            }
-                            Err(err) => {
-                                warn!("MF 硬件 MFT 零拷贝管线启动失败，回退标准采集编码路径：{err}");
-                            }
-                        }
-                    }
-                    Err(err) => warn!("Media Foundation 硬件编码器初始化失败，回退标准编码工厂：{err}"),
-                }
-            }
+        if let Some(started) = vram::try_spawn_zero_copy_host_runner(
+            prefer_vram,
+            prefer_hw,
+            codec,
+            &enc_cfg,
+            h264_hint,
+            &media_config,
+            &pool,
+        ) {
+            return Ok(started);
         }
 
         let (codec_backend, mut encoder) = EncoderFactory::create(codec, enc_cfg, prefer_hw)?;
@@ -292,6 +221,9 @@ pub(super) fn spawn_cursor_shape_tx_task(
 }
 
 /// 生成 250ms 静止感知 ABR 调节循环。
+///
+/// 设计约束：启动瞬间及每次码率决策落地后，同步调用 `IrohPeerTransport::set_video_target_bitrate_kbps`，
+/// 使传输层发送槽位按真实目标码率动态放宽大体积 4K IDR 传输预算，与桌面内嵌被控端组合根保持对称。
 pub(super) fn spawn_abr_task(
     peer: Arc<IrohPeerTransport>,
     webrtc_slot: WebRtcSessionSlot,
@@ -301,6 +233,11 @@ pub(super) fn spawn_abr_task(
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let initial_kbps = active_enc_cfg
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .bitrate_kbps;
+        peer.set_video_target_bitrate_kbps(initial_kbps);
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         let mut last_abr_idr_at: Option<Instant> = None;
         loop {
@@ -329,6 +266,9 @@ pub(super) fn spawn_abr_task(
                             None
                         }
                     };
+                    if let Some(ref new_cfg) = maybe_cfg {
+                        peer.set_video_target_bitrate_kbps(new_cfg.bitrate_kbps);
+                    }
                     let trigger_idr = decision.should_request_idr
                         && last_abr_idr_at.is_none_or(|prev| {
                             prev.elapsed() >= Duration::from_millis(1_500)

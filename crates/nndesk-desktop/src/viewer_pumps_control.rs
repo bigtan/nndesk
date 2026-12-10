@@ -202,6 +202,25 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                         args.session.notify_all_session_windows();
                     }
                 }
+                ControlMessage::ClipboardVirtualFilesOffer {
+                    offer_id,
+                    withdrawn,
+                    entries,
+                    ..
+                } => {
+                    if args.session.clipboard_sync.load(Ordering::Relaxed) {
+                        if withdrawn || entries.is_empty() {
+                            crate::viewer_virtual_files::clear_offered_remote_files(&args.session);
+                        } else {
+                            crate::viewer_virtual_files::mount_offered_virtual_tree(
+                                &args.session,
+                                offer_id,
+                                entries,
+                            );
+                        }
+                        args.session.notify_all_session_windows();
+                    }
+                }
                 ControlMessage::AppsCatalogV2 { apps } => {
                     let mapped = apps
                         .into_iter()
@@ -359,6 +378,7 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
         if let Some((_, handle)) = clip_writer {
             handle.abort();
         }
+        crate::viewer_virtual_files::clear_offered_remote_files(&args.session);
         if let Some(reason) = remote_disconnect_reason
             && !args.cancel.is_cancelled()
         {

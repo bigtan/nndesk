@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, atomic::Ordering};
 
-use nndesk_application::ControlMessage;
+use nndesk_application::{ControlMessage, ports::transport::PeerTransport};
 use nndesk_domain::AccessMode;
 use nndesk_protocol::SystemControlKind;
 
@@ -24,6 +24,7 @@ use crate::{
         spawn_rebind_virtual_mic_op, spawn_subscribe_display_op, spawn_unsubscribe_display_op,
         spawn_voice_intercom_op,
     },
+    shared_peer::SharedPeerTransport,
 };
 
 /// 执行经 `HostSessionOrchestrator` 鉴权通过后的宿主机媒体、剪贴板、系统控制与拓扑副作用。
@@ -120,8 +121,30 @@ pub(super) fn dispatch_authorized_control_side_effects(
             if ctx.granted_mode == AccessMode::FullControl
                 && ctx.clipboard_sync_enabled.load(Ordering::SeqCst) =>
         {
+            ctx.vclip_mount.withdraw();
             if let Some(writer) = clip_writer {
                 writer.submit(payload);
+            }
+        }
+        ControlMessage::ClipboardVirtualFilesOffer {
+            offer_id,
+            withdrawn,
+            entries,
+            ..
+        } if ctx.granted_mode == AccessMode::FullControl
+            && ctx.clipboard_sync_enabled.load(Ordering::SeqCst) =>
+        {
+            if withdrawn || entries.is_empty() {
+                ctx.vclip_mount.withdraw();
+            } else {
+                let transport: Arc<dyn PeerTransport> =
+                    Arc::new(SharedPeerTransport::new(Arc::clone(&ctx.peer)));
+                ctx.vclip_mount.mount_tree_offer(
+                    &tokio::runtime::Handle::current(),
+                    transport,
+                    offer_id,
+                    entries,
+                );
             }
         }
         ControlMessage::PowerAction(action) if ctx.granted_mode == AccessMode::FullControl => {
@@ -241,6 +264,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
                     peer: Arc::clone(&ctx.peer),
                     host_deps: ctx.deps.clone(),
                     file_guard: Arc::clone(&ctx.file_guard),
+                    virtual_clip_shelf: Arc::clone(&ctx.virtual_clip_shelf),
                     primary_runner: Arc::clone(&ctx.media_runner),
                     subordinate_runners: ctx.subordinate_runners.clone(),
                     granted_mode: ctx.granted_mode,

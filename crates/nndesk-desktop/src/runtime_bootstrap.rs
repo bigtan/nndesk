@@ -28,14 +28,16 @@ use nndesk_application::{
 use nndesk_domain::{DeviceId, PortMappingRule};
 use nndesk_infrastructure::{
     DriverHealthReport, EncryptedSecretVault, HostServiceConfigPatch, NNDESK_SERVICE_NAME,
-    SystemClipboardPort, create_sleep_inhibitor, encode_host_secret_b64, probe_driver_health,
-    query_windows_service_status,
+    SystemClipboardPort, SystemVirtualDisplayPort, create_sleep_inhibitor, encode_host_secret_b64,
+    probe_driver_health, query_windows_service_status,
 };
 use nndesk_media::{
     CaptureFactory, has_audio_capture_endpoint, has_audio_playback_endpoint,
     has_paired_virtual_mic_endpoint,
 };
-use nndesk_transport::{IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery};
+use nndesk_transport::{
+    CustomRelayHint, EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
+};
 use nndesk_ui::{PeripheralDriverSnapshot, UiExtraPreferences};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -190,6 +192,7 @@ pub(super) async fn probe_drivers_and_apply_host_capabilities(
 /// 组装被控端宿主依赖并按委派状态启动 `HostRuntimeService`（同步注入 `window_cmd_tx` 以支持远程一键提权后无缝重启切入服务托管）。
 pub(super) struct HostServiceStartParams {
     pub(super) config_root: std::path::PathBuf,
+    pub(super) virtual_display: Arc<SystemVirtualDisplayPort>,
     pub(super) viewport_fit_controller: Arc<nndesk_infrastructure::HostViewportFitController>,
     pub(super) runtime_handle: tokio::runtime::Handle,
     pub(super) loopback_only: bool,
@@ -217,6 +220,11 @@ pub(super) fn build_and_start_host_service(
     params: HostServiceStartParams,
 ) -> Arc<HostRuntimeService> {
     let sys_clip = Arc::clone(&params.clipboard);
+    if !params.isolated_env {
+        nndesk_infrastructure::bind_privacy_virtual_display_port(Some(Arc::clone(
+            &params.virtual_display,
+        )));
+    }
     let clip_port: Option<Arc<dyn ClipboardPort>> = Some(params.clipboard);
     let endpoint_for_adopt = Arc::clone(&params.endpoint);
     let orchestrator_for_adopt = Arc::clone(&params.host_orchestrator);
@@ -255,6 +263,7 @@ pub(super) fn build_and_start_host_service(
         svc
     };
     host_service.set_config_root(params.config_root);
+    host_service.set_system_virtual_display(params.virtual_display);
     host_service.set_viewport_fit_controller(params.viewport_fit_controller);
     host_service.set_system_clipboard(sys_clip);
     host_service.set_window_command_sender(tx_for_service);
@@ -334,6 +343,30 @@ pub(super) fn build_and_start_host_service(
         ));
     }
     host_service
+}
+
+/// 构造桌面端 Iroh P2P 端点启动配置（服务委派模式下关闭本进程入站监听防双监听脑裂）。
+pub(super) fn build_startup_endpoint_config(
+    loopback_only: bool,
+    endpoint_seed: [u8; 32],
+    relay_policy: nndesk_application::ports::transport::RelayPolicy,
+    startup_relay_hint: CustomRelayHint,
+    is_service_delegated: bool,
+) -> EndpointConfig {
+    let mut ep_config = if loopback_only {
+        EndpointConfig::loopback().with_secret_key(endpoint_seed)
+    } else {
+        EndpointConfig::default()
+            .with_secret_key(endpoint_seed)
+            .with_relay_policy(relay_policy)
+            .with_custom_relay_hint(startup_relay_hint)
+            .with_mdns(false)
+            .with_online_timeout(Duration::from_secs(4))
+    };
+    if is_service_delegated {
+        ep_config.accept_incoming = false;
+    }
+    ep_config
 }
 
 /// 初始化局域网 mDNS 发现：委派模式下仅做被动发现，内嵌模式下按配置广播本机被控节点。

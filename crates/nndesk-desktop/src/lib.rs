@@ -39,6 +39,7 @@ pub mod viewer_pumps;
 pub mod viewer_session;
 pub mod viewer_virtual_files;
 pub mod viewer_wire_seq;
+pub mod virtual_clip_bridge;
 pub mod win_cursor_lock;
 pub mod win_key_hook;
 pub mod win_taskbar_identity;

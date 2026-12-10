@@ -12,6 +12,7 @@
 #[path = "host_ext_ops.rs"]
 mod ext_ops;
 
+use ext_ops::is_valid_bulk_opening_frame;
 pub(crate) use ext_ops::{spawn_list_apps_catalog_v2_op, spawn_mobile_viewport_fit_op};
 
 use std::{
@@ -22,13 +23,11 @@ use std::{
 use nndesk_application::{
     AppError, BulkChannelKind, ControlMessage,
     ports::transport::{BulkStream, PeerTransport},
+    tools::VirtualClipboardShelf,
 };
 use nndesk_infrastructure::HostFileAccessGuard;
 use nndesk_media::HostMediaRunner;
-use nndesk_protocol::{
-    BulkFrame, DatagramPacket, FileBrowserFrame, FileTransferFrame, PortForwardFrame,
-    RemoteTerminalFrame, WebRtcSignalKind,
-};
+use nndesk_protocol::{BulkFrame, DatagramPacket, WebRtcSignalKind};
 use nndesk_transport::{
     AbrLinkActivity, AbrSample, DisplayIdrNeededCallback, IrohPeerTransport, WebRtcHostBridge,
     WebRtcHostBridgeConfig, WebRtcInboundEvent,
@@ -69,38 +68,6 @@ impl BoundedStreamTombstones {
         }
         self.order.push_back(stream_id);
     }
-}
-
-/// 判定入站 `nndesk-bulk` 帧是否为合法的新子流首帧，拦截异常关闭子流的残余 `Chunk`/`Complete` 误拉起野流任务。
-fn is_valid_bulk_opening_frame(kind: BulkChannelKind, frame: &BulkFrame) -> bool {
-    matches!(
-        (kind, frame),
-        (
-            BulkChannelKind::FileTransfer,
-            BulkFrame::FileTransfer(
-                FileTransferFrame::Offer { .. } | FileTransferFrame::DownloadRequest { .. },
-            ),
-        ) | (
-            BulkChannelKind::FileBrowser,
-            BulkFrame::FileBrowser(
-                FileBrowserFrame::ListRoots
-                    | FileBrowserFrame::ListDir { .. }
-                    | FileBrowserFrame::CreateDir { .. },
-            ),
-        ) | (
-            BulkChannelKind::PortForward,
-            BulkFrame::PortForward(PortForwardFrame::Open { .. }),
-        ) | (
-            BulkChannelKind::RemoteTerminal,
-            BulkFrame::RemoteTerminal(
-                RemoteTerminalFrame::Open { .. }
-                    | RemoteTerminalFrame::Attach { .. }
-                    | RemoteTerminalFrame::ListSessions
-                    | RemoteTerminalFrame::Rename { .. }
-                    | RemoteTerminalFrame::Kill { .. },
-            ),
-        )
-    )
 }
 
 type SubstreamCloseHook = Arc<dyn Fn(u32) + Send + Sync>;
@@ -380,6 +347,7 @@ impl WebRtcSessionSlot {
         let host_deps = deps.host_deps;
         let drop_resolver = deps.drop_target_resolver;
         let file_guard = deps.file_guard;
+        let local_clip_shelf = deps.local_clip_shelf;
         let granted_mode = deps.granted_mode;
 
         tokio::spawn(async move {
@@ -469,6 +437,7 @@ impl WebRtcSessionSlot {
                                 .allow_file_transfer
                                 .load(std::sync::atomic::Ordering::Relaxed),
                             file_guard: Some(Arc::clone(&file_guard)),
+                            local_clip_shelf: Some(Arc::clone(&local_clip_shelf)),
                             terminal_port: host_deps.terminal_port.clone(),
                             granted_mode,
                             cancel: cancel_in.child_token(),
@@ -504,6 +473,7 @@ pub(crate) struct WebRtcOfferDeps {
     pub host_deps: HostRuntimeDeps,
     pub drop_target_resolver: Option<crate::host_bulk::DropTargetDirResolver>,
     pub file_guard: Arc<HostFileAccessGuard>,
+    pub local_clip_shelf: Arc<VirtualClipboardShelf>,
     pub primary_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     pub subordinate_runners: SubordinateDisplayMap,
     pub granted_mode: nndesk_domain::AccessMode,

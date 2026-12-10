@@ -201,7 +201,8 @@ fn run_headless_until_signal(
     {
         warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
     }
-    let virtual_display: Arc<dyn VirtualDisplayPort> = sys_vdisp;
+    let virtual_display: Arc<dyn VirtualDisplayPort> =
+        Arc::clone(&sys_vdisp) as Arc<dyn VirtualDisplayPort>;
     let audio_endpoint = create_audio_endpoint_port(layout.root());
     if !options.loopback_only {
         let _ = audio_endpoint.recover_stale_endpoint_on_startup();
@@ -248,6 +249,7 @@ fn run_headless_until_signal(
             )));
         }
         cfg.virtual_display = Some(Arc::clone(&virtual_display));
+        cfg.system_virtual_display = Some(Arc::clone(&sys_vdisp));
         cfg.audio_endpoint = (!options.loopback_only).then(|| Arc::clone(&audio_endpoint));
         cfg.terminal_backend = terminal_backend;
         cfg.follow_input_desktop = is_service_worker;
@@ -319,7 +321,8 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
     {
         warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
     }
-    let virtual_display: Arc<dyn VirtualDisplayPort> = sys_vdisp;
+    let virtual_display: Arc<dyn VirtualDisplayPort> =
+        Arc::clone(&sys_vdisp) as Arc<dyn VirtualDisplayPort>;
     let audio_endpoint = create_audio_endpoint_port(layout.root());
     let _ = audio_endpoint.recover_stale_endpoint_on_startup();
     let helper_spawner: Arc<dyn TerminalHelperSpawner> = Arc::new(

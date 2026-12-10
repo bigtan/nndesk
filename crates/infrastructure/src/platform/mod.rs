@@ -31,6 +31,8 @@ pub mod linux_service;
 #[cfg(feature = "desktop")]
 pub mod mac_file_promise_drop;
 #[cfg(feature = "desktop")]
+pub mod mac_pasteboard_promise;
+#[cfg(feature = "desktop")]
 pub mod mac_power;
 #[cfg(feature = "desktop")]
 pub mod mac_privacy_curtain;
@@ -151,6 +153,11 @@ pub use mac_file_promise_drop::{
     MacFilePromiseSession, MacFilePromiseSpec, PromisedFileWriteReport,
     build_mac_file_promise_specs, infer_macos_uti, write_promised_file,
     write_promised_file_to_path, write_promised_file_with_cancel,
+};
+#[cfg(feature = "desktop")]
+pub use mac_pasteboard_promise::{
+    MAC_PASTEBOARD_FILE_URL_UTI, MAC_PASTEBOARD_ORIGIN_UTI, MAC_PASTEBOARD_TRANSIENT_UTI,
+    MacPasteboardPromiseManager, MacPasteboardTreeEntry, read_mac_pasteboard_local_files,
 };
 #[cfg(feature = "desktop")]
 pub use mac_power::{

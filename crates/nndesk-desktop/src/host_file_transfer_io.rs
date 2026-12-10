@@ -7,24 +7,23 @@
 
 #[path = "host_file_transfer_download.rs"]
 mod download;
+#[path = "host_file_transfer_resume.rs"]
+mod resume;
 
-use std::{
-    io::SeekFrom,
-    path::{Component, Path, PathBuf},
+use std::path::{Component, Path, PathBuf};
+
+use nndesk_application::{
+    AppError, FileTransferService, ports::transport::BulkStream, tools::VirtualClipboardShelf,
 };
-
-use nndesk_application::{AppError, ports::transport::BulkStream};
 use nndesk_domain::TransferId;
 use nndesk_infrastructure::{FileAccessOperation, HostFileAccessGuard};
 use nndesk_protocol::{BulkFrame, FileTransferFrame};
-use tokio::{
-    fs::{File, OpenOptions},
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter},
-};
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use download::send_file_reject;
 pub use download::{send_file_for_download_request, send_file_for_download_request_with_guard};
+use resume::{finalize_failed_upload, prepare_part_file_for_resume};
 
 use crate::host_bulk::{
     DropTargetDirResolver, STREAMING_FILE_CHUNK_BYTES, sanitize_safe_file_name,
@@ -167,6 +166,26 @@ pub(crate) async fn dispatch_file_transfer_stream_with_guard(
     file_guard: Option<&HostFileAccessGuard>,
     cancel: CancellationToken,
 ) -> Result<PathBuf, AppError> {
+    dispatch_file_transfer_stream_full(
+        stream,
+        download_dir,
+        drop_target_resolver,
+        file_guard,
+        None,
+        cancel,
+    )
+    .await
+}
+
+/// 分流处理单条 `BulkChannelKind::FileTransfer` 流（支持 `Offer`、`DownloadRequest` 与 `8 MiB` 窗口 `StreamRangeRequest`）。
+pub(crate) async fn dispatch_file_transfer_stream_full(
+    stream: &dyn BulkStream,
+    download_dir: &Path,
+    drop_target_resolver: Option<DropTargetDirResolver>,
+    file_guard: Option<&HostFileAccessGuard>,
+    shelf_ctx: Option<(&FileTransferService, &VirtualClipboardShelf)>,
+    cancel: CancellationToken,
+) -> Result<PathBuf, AppError> {
     let _ = dispatch_file_transfer_stream;
     let first_frame = tokio::select! {
         _ = cancel.cancelled() => return Err(AppError::Cancelled("会话已取消".to_owned())),
@@ -214,8 +233,32 @@ pub(crate) async fn dispatch_file_transfer_stream_with_guard(
             )
             .await
         }
+        Some(BulkFrame::FileTransfer(FileTransferFrame::StreamRangeRequest {
+            transfer_id,
+            remote_path,
+            offset,
+            max_bytes,
+        })) => {
+            let Some((file_transfer, shelf)) = shelf_ctx else {
+                let reason = "当前会话未挂载虚拟剪贴板文件货架".to_owned();
+                send_file_reject(stream, transfer_id, reason.clone()).await;
+                return Err(AppError::PermissionDenied(reason));
+            };
+            let cancel_rx = crate::virtual_clip_bridge::bridge_cancel_token_to_watch(cancel);
+            file_transfer
+                .serve_shelf_stream_range_request(
+                    shelf,
+                    stream,
+                    transfer_id,
+                    remote_path,
+                    (offset, max_bytes),
+                    Some(cancel_rx),
+                )
+                .await?;
+            Ok(PathBuf::new())
+        }
         other => Err(AppError::Transport(format!(
-            "期望 FileTransferFrame::Offer 或 DownloadRequest，收到 {other:?}"
+            "期望 FileTransferFrame::Offer、DownloadRequest 或 StreamRangeRequest，收到 {other:?}"
         ))),
     }
 }
@@ -429,79 +472,4 @@ pub(crate) async fn receive_file_from_offer(
         }))
         .await?;
     Ok(dest_path)
-}
-
-/// 统一收尾失败或中断的上传流：按需冲刷保留 `.part` 供断点续传，或清理损坏临时文件。
-async fn finalize_failed_upload(
-    mut writer: BufWriter<File>,
-    part_path: &Path,
-    keep_part: bool,
-    err: AppError,
-) -> Result<PathBuf, AppError> {
-    if keep_part {
-        let _ = writer.flush().await;
-    }
-    drop(writer);
-    if !keep_part {
-        let _ = tokio::fs::remove_file(part_path).await;
-    }
-    Err(err)
-}
-
-/// 准备 `.{transfer_id}.nndesk.part` 临时文件：存在有效前缀时按 64 KiB 重算前缀 BLAKE3 并定位到末尾实现断点续传。
-async fn prepare_part_file_for_resume(
-    part_path: &Path,
-    total_bytes: u64,
-    cancel: &CancellationToken,
-) -> Result<(File, u64, blake3::Hasher), AppError> {
-    let mut hasher = blake3::Hasher::new();
-    if let Ok(meta) = tokio::fs::metadata(part_path).await
-        && meta.is_file()
-        && meta.len() > 0
-        && meta.len() <= total_bytes
-    {
-        let existing_len = meta.len();
-        let mut existing = File::open(part_path)
-            .await
-            .map_err(|err| AppError::Storage(format!("打开续传临时文件失败：{err}")))?;
-        let mut buf = vec![0u8; STREAMING_FILE_CHUNK_BYTES];
-        let mut hashed = 0u64;
-        while hashed < existing_len {
-            if cancel.is_cancelled() {
-                return Err(AppError::Cancelled("计算续传前缀哈希被取消".to_owned()));
-            }
-            let n = existing
-                .read(&mut buf)
-                .await
-                .map_err(|err| AppError::Storage(format!("读取续传临时文件失败：{err}")))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            hashed = hashed.saturating_add(n as u64);
-        }
-        drop(existing);
-
-        if hashed == existing_len {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .open(part_path)
-                .await
-                .map_err(|err| AppError::Storage(format!("打开续传临时文件写入失败：{err}")))?;
-            file.seek(SeekFrom::Start(existing_len))
-                .await
-                .map_err(|err| AppError::Storage(format!("定位续传写入偏移失败：{err}")))?;
-            return Ok((file, existing_len, hasher));
-        }
-        hasher = blake3::Hasher::new();
-    }
-
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(part_path)
-        .await
-        .map_err(|err| AppError::Storage(format!("创建流式接收临时文件失败：{err}")))?;
-    Ok((file, 0, hasher))
 }

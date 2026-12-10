@@ -22,6 +22,7 @@ use std::{
 use nndesk_application::{
     AppError, ControlMessage, IdrReason, ViewerSessionSnapshot,
     ports::media::{AudioFrame, EncodedFrame},
+    tools::VirtualClipboardShelf,
 };
 use nndesk_domain::AccessMode;
 use nndesk_media::ViewerMediaRunner;
@@ -351,6 +352,15 @@ pub(crate) async fn start_viewer_pipelines(
     if let Some(clipboard) = session.clipboard.clone()
         && snapshot.access_mode == AccessMode::FullControl
     {
+        let local_clip_shelf = Arc::new(VirtualClipboardShelf::new());
+        tasks.push(
+            crate::virtual_clip_bridge::spawn_viewer_virtual_file_bulk_rx_task(
+                Arc::clone(&transport),
+                Arc::clone(&session.file_transfer),
+                Arc::clone(&local_clip_shelf),
+                cancel.clone(),
+            ),
+        );
         let t_clip = Arc::clone(&transport);
         let c_clip = cancel.clone();
         let sess_clip = Arc::clone(session);
@@ -365,9 +375,6 @@ pub(crate) async fn start_viewer_pipelines(
                         if !sess_clip.clipboard_sync.load(Ordering::Relaxed) {
                             continue;
                         }
-                        // 按会话独立维护 `last_polled_seq` 与 `last_sent_digest`：
-                        // 序列号未变时零开销跳过读取，同时避免共享单实例 `ClipboardPort` 提前消费序列号饿死其他并发会话；
-                        // 远端回环抑制仍由共享 `SystemClipboardPort::read()` 统一把关。
                         let seq_before = clipboard.change_sequence();
                         let fast_synced = sess_clip.last_synced_clipboard_seq.load(Ordering::Acquire);
                         if seq_before.is_some()
@@ -377,8 +384,38 @@ pub(crate) async fn start_viewer_pipelines(
                             last_polled_seq = seq_before;
                             continue;
                         }
+                        if let Some(sys_clip) = sess_clip.system_clipboard()
+                            && let Some(remote_ext) = sess_clip.orchestrator.remote_capabilities_ext()
+                            && remote_ext.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE)
+                        {
+                            let sc = Arc::clone(&sys_clip);
+                            let sh = Arc::clone(&local_clip_shelf);
+                            let ext_for_msg = remote_ext.clone();
+                            let maybe_offer = tokio::task::spawn_blocking(move || {
+                                let paths = sc.poll_changed_files().ok().flatten()?;
+                                if paths.is_empty() {
+                                    return None;
+                                }
+                                let snap = sh.offer_paths(&paths);
+                                snap.to_control_message_for_peer(&ext_for_msg, false)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(offer_msg) = maybe_offer {
+                                if t_clip.send_control(&offer_msg).await.is_err() {
+                                    break;
+                                }
+                                last_polled_seq = seq_before;
+                                if let Some(seq) = seq_before {
+                                    sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
+                                }
+                                continue;
+                            }
+                        }
                         match clipboard.read().await {
                             Ok(Some(payload)) => {
+                                local_clip_shelf.clear_and_withdraw();
                                 let digest = fast_clipboard_payload_hash(&payload);
                                 if Some(digest) == last_sent_digest {
                                     last_polled_seq = seq_before;

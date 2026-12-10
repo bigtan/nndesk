@@ -39,6 +39,7 @@ use nndesk_media::{
 };
 use nndesk_transport::{
     EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
+    VideoDisplayBackpressureHub,
 };
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -73,6 +74,8 @@ pub struct HeadlessHostRuntime {
     pub(crate) password_store: UnattendedPasswordStore,
     pub(crate) virtual_display: Arc<dyn VirtualDisplayPort>,
     pub(crate) system_virtual_display: Option<Arc<SystemVirtualDisplayPort>>,
+    pub(super) headless_display: crate::headless_display_guard::HeadlessDisplayGuard,
+    pub(super) video_backpressure_hub: Arc<VideoDisplayBackpressureHub>,
     audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
     pub(super) sleep_inhibitor: Option<Arc<dyn SleepInhibitPort>>,
     pub(super) system_control: Arc<dyn HostPowerControlPort>,
@@ -133,13 +136,19 @@ impl HeadlessHostRuntime {
         let seed = identity_store.load_or_create_seed().await?;
 
         let persisted_prefs = HostRuntimePrefs::load_from_root(config.layout.root());
-        let has_virtual_display = config.virtual_display.is_some() || cfg!(target_os = "windows");
+        let has_virtual_display = config.virtual_display.is_some()
+            || config.system_virtual_display.is_some()
+            || cfg!(any(target_os = "windows", target_os = "macos"));
         let (virtual_display, system_virtual_display): (
             Arc<dyn VirtualDisplayPort>,
             Option<Arc<SystemVirtualDisplayPort>>,
-        ) = match config.virtual_display {
-            Some(vdisp) => (vdisp, None),
-            None => {
+        ) = match (config.virtual_display, config.system_virtual_display) {
+            (Some(vdisp), maybe_sys) => (vdisp, maybe_sys),
+            (None, Some(sys_vdisp)) => {
+                let trait_vdisp: Arc<dyn VirtualDisplayPort> = sys_vdisp.clone();
+                (trait_vdisp, Some(sys_vdisp))
+            }
+            (None, None) => {
                 let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_state_file(
                     nndesk_infrastructure::virtual_display_state_path(config.layout.root()),
                 ));
@@ -153,6 +162,16 @@ impl HeadlessHostRuntime {
                 (trait_vdisp, Some(sys_vdisp))
             }
         };
+        if !config.loopback_only {
+            nndesk_infrastructure::configure_global_state_watchdog_dir(
+                config.layout.root().to_path_buf(),
+            );
+            if let Some(ref sys_vdisp) = system_virtual_display {
+                nndesk_infrastructure::bind_privacy_virtual_display_port(Some(Arc::clone(
+                    sys_vdisp,
+                )));
+            }
+        }
         let clipboard: Option<Arc<SystemClipboardPort>> = Some(
             config
                 .clipboard
@@ -395,6 +414,10 @@ impl HeadlessHostRuntime {
             identity_store,
             password_store,
             virtual_display,
+            headless_display: crate::headless_display_guard::HeadlessDisplayGuard::new(
+                system_virtual_display.clone(),
+            ),
+            video_backpressure_hub: VideoDisplayBackpressureHub::new(),
             system_virtual_display,
             audio_endpoint: config.audio_endpoint,
             sleep_inhibitor: config.sleep_inhibitor,

@@ -16,13 +16,16 @@ mod pull;
 #[path = "viewer_virtual_files_sta.rs"]
 mod sta_worker;
 
-pub use sta_worker::{
-    build_virtual_descriptors, clear_offered_remote_files, mount_offered_remote_files,
+pub use sta_worker::build_virtual_descriptors;
+pub(crate) use sta_worker::{
+    alloc_virtual_clipboard_owner_token, clear_virtual_clipboard_files_for_owner,
+    submit_virtual_clipboard_files_for_owner,
 };
 
 use std::{
+    collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc as std_mpsc,
     },
@@ -270,6 +273,158 @@ impl VirtualFileChunkSource for Plane3VirtualFileChunkSource {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take();
+        }
+    }
+}
+
+struct ViewerClipMountSlot {
+    owner_token: u64,
+    active_source: Option<(Arc<dyn VirtualFileChunkSource>, usize)>,
+}
+
+static VIEWER_CLIP_MOUNTS: OnceLock<Mutex<HashMap<usize, ViewerClipMountSlot>>> = OnceLock::new();
+
+/// 获取按 `LiveViewerSession` 指针索引的独立剪贴板归属与数据源追踪表。
+fn viewer_clip_mounts() -> &'static Mutex<HashMap<usize, ViewerClipMountSlot>> {
+    VIEWER_CLIP_MOUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 取消指定数据源覆盖的全部文件索引（用于新 Offer 替换或会话撤回时 `0ms` 中止在途拉流）。
+fn cancel_all_source_files(source: &dyn VirtualFileChunkSource, count: usize) {
+    for idx in 0..count {
+        source.cancel(idx);
+    }
+}
+
+/// 为指定主控会话登记新挂载数据源，自动取消旧数据源并复用或分配该会话唯一归属令牌。
+fn register_viewer_clip_source(
+    session: &Arc<LiveViewerSession>,
+    source: Arc<dyn VirtualFileChunkSource>,
+    file_count: usize,
+) -> u64 {
+    let key = Arc::as_ptr(session) as usize;
+    let (owner_token, prev) = {
+        let mut map = viewer_clip_mounts()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = map.entry(key).or_insert_with(|| ViewerClipMountSlot {
+            owner_token: alloc_virtual_clipboard_owner_token(),
+            active_source: None,
+        });
+        let prev = entry.active_source.replace((source, file_count));
+        (entry.owner_token, prev)
+    };
+    if let Some((old_src, old_count)) = prev {
+        cancel_all_source_files(old_src.as_ref(), old_count);
+    }
+    owner_token
+}
+
+/// 清空当前主控会话缓存的远端供给文件、中止在途拉流并按归属令牌条件撤回系统虚拟剪贴板（绝不误清他会话）。
+pub fn clear_offered_remote_files(session: &Arc<LiveViewerSession>) {
+    *session
+        .offered_remote_files
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = None;
+    let prev_drag = session
+        .active_drag_out
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(handle) = prev_drag {
+        handle.cancel();
+    }
+    let key = Arc::as_ptr(session) as usize;
+    let removed = viewer_clip_mounts()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&key);
+    if let Some(entry) = removed {
+        if let Some((src, count)) = entry.active_source {
+            cancel_all_source_files(src.as_ref(), count);
+        }
+        clear_virtual_clipboard_files_for_owner(entry.owner_token);
+    }
+}
+
+/// 收到被控端旧版 `RemoteFilesOffered` 后登记会话缓存，并按会话归属令牌提交系统虚拟文件剪贴板。
+pub fn mount_offered_remote_files(
+    session: &Arc<LiveViewerSession>,
+    offer_id: u64,
+    files: Vec<OfferedRemoteFile>,
+) {
+    let (descriptors, valid_offers) = build_virtual_descriptors(files);
+    if descriptors.is_empty() {
+        clear_offered_remote_files(session);
+        return;
+    }
+    *session
+        .offered_remote_files
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some((offer_id, valid_offers.clone()));
+    let count = descriptors.len();
+    let source: Arc<dyn VirtualFileChunkSource> = Arc::new(
+        Plane3VirtualFileChunkSource::for_session(session, valid_offers),
+    );
+    let owner_token = register_viewer_clip_source(session, Arc::clone(&source), count);
+    let sys_clip = session.system_clipboard();
+    submit_virtual_clipboard_files_for_owner(
+        owner_token,
+        descriptors,
+        source,
+        Box::new(move |seq| {
+            if let Some(ref clip) = sys_clip {
+                clip.note_external_clipboard_write(seq);
+            }
+        }),
+    );
+}
+
+/// 收到被控端新版 `ClipboardVirtualFilesOffer` 目录树后按会话归属令牌挂载至系统虚拟剪贴板（含空目录与 `8 MiB` 窗口按需拉流），
+/// 并同步刷新顶层普通文件摘要供会话顶缘胶囊拖出/保存继续兼容使用。
+pub fn mount_offered_virtual_tree(
+    session: &Arc<LiveViewerSession>,
+    offer_id: u64,
+    entries: Vec<nndesk_protocol::VirtualClipboardTreeEntry>,
+) {
+    if entries.is_empty() {
+        clear_offered_remote_files(session);
+        return;
+    }
+    let top_offers = crate::virtual_clip_bridge::top_level_offered_files(&entries);
+    *session
+        .offered_remote_files
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) =
+        (!top_offers.is_empty()).then_some((offer_id, top_offers));
+    let weak = Arc::downgrade(session);
+    let provider: TransportProviderFn =
+        Arc::new(move || weak.upgrade().and_then(|s| s.active_transport()));
+    let key = Arc::as_ptr(session) as usize;
+    let owner_token = {
+        let mut map = viewer_clip_mounts()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.entry(key)
+            .or_insert_with(|| ViewerClipMountSlot {
+                owner_token: alloc_virtual_clipboard_owner_token(),
+                active_source: None,
+            })
+            .owner_token
+    };
+    match crate::virtual_clip_bridge::submit_virtual_tree_for_owner(
+        owner_token,
+        session.runtime.clone(),
+        provider,
+        &entries,
+        session.system_clipboard(),
+    ) {
+        Some(source) => {
+            let file_count = source.file_count();
+            let _ = register_viewer_clip_source(session, source, file_count);
+        }
+        None => {
+            clear_offered_remote_files(session);
         }
     }
 }

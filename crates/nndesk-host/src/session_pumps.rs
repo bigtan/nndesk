@@ -4,6 +4,8 @@
 
 #[path = "session_pumps_media.rs"]
 mod media;
+#[path = "session_pumps_running.rs"]
+mod running;
 #[path = "session_pumps_subordinate.rs"]
 pub(crate) mod subordinate;
 
@@ -12,6 +14,7 @@ use media::{spawn_abr_task, spawn_audio_tx_task, spawn_cursor_shape_tx_task};
 pub(crate) use media::{
     spawn_runner_bridges, start_host_media_runner, start_host_media_runner_with_meta,
 };
+pub use running::RunningHostSession;
 pub(crate) use subordinate::{SubscribeDisplayRequest, SyncSubordinatesRequest};
 
 use std::{
@@ -20,26 +23,23 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 use nndesk_application::{
     AppError, AudioEndpointPort, ControlMessage, FileTransferService, HostSessionOrchestrator,
-    HostSessionRecord, ShutdownDeadline,
+    HostSessionRecord,
     ports::{
         media::{AudioPlayer, DisplayInfo, EncoderConfig, InputInjector, ScreenCapturer},
         system::HostPowerControlPort,
         transport::PeerTransport,
     },
+    tools::VirtualClipboardShelf,
 };
-use nndesk_domain::{AccessMode, SessionId, StreamProfile};
+use nndesk_domain::{AccessMode, StreamProfile};
 use nndesk_infrastructure::SystemClipboardPort;
-use nndesk_media::{FrameBufferPool, HostMediaConfig, HostMediaRunner};
+use nndesk_media::{FrameBufferPool, HostMediaConfig};
 use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport, initial_bitrate_for_path};
-use tokio::{
-    sync::{Mutex as AsyncMutex, Notify, mpsc},
-    task::JoinHandle,
-};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use subordinate::{
@@ -55,8 +55,9 @@ use crate::{
     },
     session_control::{
         ClipboardTxArgs, ControlRxArgs, SessionControlState, enforce_software_codec_clamp,
-        restore_system_control_bounded, spawn_clipboard_tx_task, spawn_control_rx_task,
+        spawn_clipboard_tx_task, spawn_control_rx_task,
     },
+    session_vclip_bridge::HostVirtualClipboardMount,
     terminal_ipc::RemoteTerminalBackend,
 };
 
@@ -91,118 +92,6 @@ pub struct SessionPumpDeps {
     pub enable_audio_capture: bool,
     pub capturer_factory: CapturerFactoryFn,
     pub injector_factory: InjectorFactoryFn,
-}
-
-/// 单个入站会话运行句柄。
-pub struct RunningHostSession {
-    session_id: SessionId,
-    peer: Arc<IrohPeerTransport>,
-    webrtc_slot: WebRtcSessionSlot,
-    granted_mode: AccessMode,
-    cancel: CancellationToken,
-    reclaim_notify: CancellationToken,
-    media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
-    subordinate_runners: SubordinateDisplayMap,
-    injector: Arc<Mutex<Box<dyn InputInjector>>>,
-    system_control: Arc<dyn HostPowerControlPort>,
-    audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
-    control_state: Arc<SessionControlState>,
-    mic_passthrough_enabled: Arc<AtomicBool>,
-    voice_intercom_enabled: Arc<AtomicBool>,
-    mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
-    voice_op_lock: Arc<AsyncMutex<()>>,
-    tasks: Vec<JoinHandle<()>>,
-}
-
-impl RunningHostSession {
-    pub fn session_id(&self) -> SessionId {
-        self.session_id
-    }
-    pub fn peer(&self) -> &Arc<IrohPeerTransport> {
-        &self.peer
-    }
-    pub fn cancel_token(&self) -> CancellationToken {
-        self.cancel.clone()
-    }
-    /// 返回控制泵完成有序清理（释放超级屏并按 `handled_closing` 恢复账本/显示）后才触发的回收通知令牌。
-    pub fn reclaim_token(&self) -> CancellationToken {
-        self.reclaim_notify.clone()
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
-    }
-
-    pub async fn shutdown(self, deadline: ShutdownDeadline) {
-        self.shutdown_inner(deadline, true).await;
-    }
-
-    /// 同对端重连顶替旧会话时回收旧管线：保留视口账本交由新会话继承，避免闪退还原窗口。
-    pub async fn shutdown_for_reconnect(self, deadline: ShutdownDeadline) {
-        self.control_state
-            .viewport_fit_touched
-            .store(false, Ordering::SeqCst);
-        self.shutdown_inner(deadline, false).await;
-    }
-
-    async fn shutdown_inner(self, deadline: ShutdownDeadline, active_client_exit: bool) {
-        self.cancel.cancel();
-        self.reclaim_notify.cancel();
-        self.webrtc_slot.shutdown();
-        let voice_wait = deadline.remaining().min(Duration::from_secs(2));
-        let _voice_guard = if voice_wait.is_zero() {
-            None
-        } else {
-            tokio::time::timeout(voice_wait, self.voice_op_lock.lock())
-                .await
-                .ok()
-        };
-        self.mic_passthrough_enabled.store(false, Ordering::SeqCst);
-        self.voice_intercom_enabled.store(false, Ordering::SeqCst);
-        *self.mic_player.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        if let Some(ref ep) = self.audio_endpoint {
-            let _ = ep.restore_original_default_mic();
-        }
-        drop(_voice_guard);
-        if self.granted_mode == AccessMode::FullControl {
-            let _ = self
-                .injector
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .release_all_modifiers();
-            restore_system_control_bounded(
-                self.system_control.clone(),
-                Arc::clone(&self.control_state),
-                active_client_exit,
-            )
-            .await;
-        }
-        self.subordinate_runners.shutdown_all(deadline).await;
-        let runner = self
-            .media_runner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        if let Some(mut runner) = runner {
-            let remaining = deadline.remaining();
-            let stop_task = tokio::task::spawn_blocking(move || {
-                let _ = runner.shutdown(deadline);
-            });
-            if !remaining.is_zero() {
-                let _ = tokio::time::timeout(remaining, stop_task).await;
-            }
-        }
-        for mut handle in self.tasks {
-            let grace = deadline.remaining().min(Duration::from_millis(250));
-            if !grace.is_zero() && tokio::time::timeout(grace, &mut handle).await.is_ok() {
-                continue;
-            }
-            handle.abort();
-            let remaining = deadline.remaining();
-            if !remaining.is_zero() {
-                let _ = tokio::time::timeout(remaining, handle).await;
-            }
-        }
-    }
 }
 
 /// 为通过鉴权的单条入站连接拉起受管任务（自动识别 `supported_codecs.is_empty()` 免视频轻量会话）。
@@ -273,7 +162,8 @@ pub async fn spawn_session_pumps(
             encoded_queue_depth: 4,
             cursor_queue_depth: 16,
             ..HostMediaConfig::default()
-        };
+        }
+        .with_backpressure_token(peer.video_send_backpressure_token(record.negotiated.display_id));
         let started = start_host_media_runner_with_meta(
             deps,
             record.negotiated.selected_codec,
@@ -384,6 +274,8 @@ pub async fn spawn_session_pumps(
 
     let voice_op_lock = Arc::new(AsyncMutex::new(()));
     let input_uipi_blocked = Arc::new(AtomicBool::new(false));
+    let virtual_clip_shelf = Arc::new(VirtualClipboardShelf::new());
+    let vclip_mount = Arc::new(HostVirtualClipboardMount::new(deps.clipboard.clone()));
     let reclaim_notify = CancellationToken::new();
     tasks.push(spawn_control_rx_task(ControlRxArgs {
         deps: deps.clone(),
@@ -391,6 +283,8 @@ pub async fn spawn_session_pumps(
         webrtc_slot: webrtc_slot.clone(),
         webrtc_ctrl_rx,
         file_guard: Arc::clone(&file_guard),
+        virtual_clip_shelf: Arc::clone(&virtual_clip_shelf),
+        vclip_mount: Arc::clone(&vclip_mount),
         ext_replied: AtomicBool::new(push_initial_ext),
         orchestrator: Arc::clone(&deps.orchestrator),
         clipboard: deps.clipboard.clone(),
@@ -432,6 +326,7 @@ pub async fn spawn_session_pumps(
             peer: Arc::clone(&peer),
             webrtc_slot: webrtc_slot.clone(),
             file_guard: Arc::clone(&file_guard),
+            virtual_clip_shelf: Arc::clone(&virtual_clip_shelf),
             orchestrator: Arc::clone(&deps.orchestrator),
             session_id: record.session_id,
             allow_file_transfer: deps.allow_file_transfer,
@@ -460,6 +355,7 @@ pub async fn spawn_session_pumps(
         file_transfer: Arc::clone(&deps.file_transfer),
         download_dir: deps.download_dir.clone(),
         file_guard: Some(file_guard),
+        virtual_clip_shelf: Some(Arc::clone(&virtual_clip_shelf)),
         terminal_backend: deps.terminal_backend.clone(),
         granted_mode: record.granted_mode,
         allow_file_transfer: deps.allow_file_transfer,
@@ -501,6 +397,8 @@ pub async fn spawn_session_pumps(
         system_control: Arc::clone(&deps.system_control),
         audio_endpoint: deps.audio_endpoint.clone(),
         control_state,
+        virtual_clip_shelf,
+        vclip_mount,
         mic_passthrough_enabled,
         voice_intercom_enabled,
         mic_player,

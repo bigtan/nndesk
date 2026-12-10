@@ -4,6 +4,8 @@
 //! @author kongweiguang
 
 pub mod host_runner;
+#[cfg(target_os = "macos")]
+pub mod mac_vram_host;
 pub mod still_keepalive;
 mod viewer_codec_switch;
 mod viewer_recovery;

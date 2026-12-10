@@ -37,6 +37,90 @@ impl HostRuntimeService {
         *self.config_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(root);
     }
 
+    /// 绑定具象 `SystemVirtualDisplayPort`，供无头主机入站鉴权通过后按需自动挂载并 15 秒延迟回收主虚拟屏。
+    pub fn set_system_virtual_display(
+        &self,
+        port: Arc<nndesk_infrastructure::SystemVirtualDisplayPort>,
+    ) {
+        self.headless_display.set_port(port);
+    }
+
+    /// 仅在入站视频会话鉴权通过后核验是否存在活跃显示器；若为无头主机则自动挂载虚拟主屏并同步拓扑。
+    pub(super) async fn prepare_headless_display_after_auth(
+        &self,
+        record: &mut nndesk_application::HostSessionRecord,
+        effective_deps: &mut super::HostRuntimeDeps,
+        peer: &dyn PeerTransport,
+    ) {
+        super::headless_display::prepare_headless_display_after_auth(
+            &self.headless_display,
+            &self.deps.orchestrator,
+            record,
+            effective_deps,
+            peer,
+        )
+        .await;
+    }
+
+    /// 会话断开或媒体启动失败时释放无头虚拟主屏引用，末个会话归零后调度 15 秒延迟核验回收。
+    pub(super) fn release_headless_display_for_session(&self, session_id: SessionId) {
+        let orchestrator = Arc::clone(&self.deps.orchestrator);
+        self.headless_display.release_session_and_schedule_reclaim(
+            session_id,
+            self.cancel.clone(),
+            move || {
+                orchestrator
+                    .active_sessions()
+                    .into_iter()
+                    .filter(|r| !r.peer_capabilities.supported_codecs.is_empty())
+                    .count()
+            },
+        );
+    }
+
+    /// 清理已不在编排器活跃表或已触发取消令牌的历史会话句柄。
+    pub(super) async fn reap_stale_sessions(&self) {
+        let orchestrator_ids: HashSet<SessionId> = self
+            .deps
+            .orchestrator
+            .active_sessions()
+            .into_iter()
+            .map(|rec| rec.session_id)
+            .collect();
+        let (stale, desktop_count): (Vec<crate::host_pumps::RunningHostSession>, usize) = {
+            let mut guard = self.active_sessions.lock().await;
+            self.starting_peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|sid, _| orchestrator_ids.contains(sid));
+            let stale_ids: Vec<SessionId> = guard
+                .iter()
+                .filter(|(sid, sess)| !orchestrator_ids.contains(sid) || sess.is_cancelled())
+                .map(|(sid, _)| *sid)
+                .collect();
+            let drained = stale_ids
+                .into_iter()
+                .filter_map(|sid| guard.remove(&sid))
+                .collect();
+            let count = guard.values().filter(|s| !s.is_video_free()).count();
+            (drained, count)
+        };
+        self.sync_sleep_inhibition(desktop_count);
+        let had_stale = !stale.is_empty();
+        for session in stale {
+            let sid = session.session_id();
+            session
+                .shutdown_for_reconnect(ShutdownDeadline::from_timeout(
+                    super::SESSION_RECLAIM_TIMEOUT,
+                ))
+                .await;
+            self.release_headless_display_for_session(sid);
+        }
+        if had_stale {
+            self.notify_sessions_changed();
+        }
+    }
+
     /// 绑定跨进程共享视口自适应控制器（支持网络闪断 120s 宽限期与提权移交系统服务平滑续接）。
     pub fn set_viewport_fit_controller(
         &self,

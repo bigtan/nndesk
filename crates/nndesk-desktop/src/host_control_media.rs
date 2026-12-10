@@ -441,7 +441,8 @@ async fn rebuild_desktop_media_runner(
         cursor_queue_depth: 16,
         ..HostMediaConfig::default()
     }
-    .with_initial_frame_seq(carry_seq);
+    .with_initial_frame_seq(carry_seq)
+    .with_backpressure_token(ctx.peer_ctrl.video_send_backpressure_token(display_id));
     let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
     let h264_hint = resolve_h264_profile_hint(&ctx.peer_capabilities);
     let mut started = start_host_media_runner_with_meta(

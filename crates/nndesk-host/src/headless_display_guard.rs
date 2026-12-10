@@ -1,0 +1,188 @@
+//! 无头被控端（`nndesk-host`）无物理屏自动虚拟主屏挂载与 15 秒延迟回收协调器。
+//!
+//! 设计原因与约束：
+//! - 严格遵守先鉴权后挂屏红线：仅在 `HostSessionOrchestrator::handle_incoming_peer` 鉴权通过后的视频会话
+//!   且当前无任何活跃显示器（且未设置 `displays_override`）时调用 `acquire_headless_session`；
+//! - 末个引用会话断开或启动失败时，调用 `release_headless_session` 并在 `HEADLESS_RECLAIM_GRACE`（15s）后
+//!   二次原子核验 `active_sessions == 0`，仅当仍空闲且无重连新代际时才精准卸载 `HeadlessPrimary` 虚拟屏。
+//!
+//! @author kongweiguang
+
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+
+use nndesk_application::{
+    AppError, ControlMessage, HostSessionOrchestrator,
+    ports::{media::DisplayInfo, transport::PeerTransport},
+};
+use nndesk_domain::SessionId;
+use nndesk_infrastructure::{HEADLESS_RECLAIM_GRACE, SystemVirtualDisplayPort};
+use nndesk_media::CaptureFactory;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::shared_peer::display_infos_to_descriptors;
+
+const HEADLESS_DISPLAY_POLL_STEP: Duration = Duration::from_millis(100);
+const HEADLESS_DISPLAY_POLL_ATTEMPTS: usize = 15;
+
+/// 管理无头被控端在认证会话生命周期内的无头主虚拟屏按需申请与 15 秒延迟回收。
+pub struct HeadlessDisplayGuard {
+    port: Option<Arc<SystemVirtualDisplayPort>>,
+    held_sessions: StdMutex<HashSet<SessionId>>,
+    reclaim_grace: Duration,
+}
+
+impl HeadlessDisplayGuard {
+    /// 使用默认 15 秒宽限期（`HEADLESS_RECLAIM_GRACE`）构造无头虚拟屏生命周期守卫。
+    pub fn new(port: Option<Arc<SystemVirtualDisplayPort>>) -> Self {
+        Self {
+            port,
+            held_sessions: StdMutex::new(HashSet::new()),
+            reclaim_grace: HEADLESS_RECLAIM_GRACE,
+        }
+    }
+
+    /// 使用自定义回收宽限期构造无头虚拟屏生命周期守卫（供外置测试毫秒级验证宽限期与重连防抖）。
+    pub fn with_reclaim_grace(
+        port: Option<Arc<SystemVirtualDisplayPort>>,
+        reclaim_grace: Duration,
+    ) -> Self {
+        Self {
+            port,
+            held_sessions: StdMutex::new(HashSet::new()),
+            reclaim_grace,
+        }
+    }
+
+    /// 仅在入站会话鉴权通过后调用：若无活跃显示器则自动挂载/复用无头主虚拟屏并记录该会话所有权。
+    pub async fn ensure_display_after_auth(
+        &self,
+        session_id: SessionId,
+        width: u32,
+        height: u32,
+        refresh_hz: u16,
+        has_active_displays: bool,
+    ) -> Result<bool, AppError> {
+        if has_active_displays {
+            return Ok(false);
+        }
+        let Some(port) = self.port.clone() else {
+            return Ok(false);
+        };
+        let w = width.clamp(640, 3840);
+        let h = height.clamp(480, 2160);
+        let hz = refresh_hz.clamp(30, 120);
+        let acquired = tokio::task::spawn_blocking(move || port.acquire_headless_session(w, h, hz))
+            .await
+            .map_err(|err| AppError::Internal(format!("申请无头虚拟主屏任务异常：{err}")))??;
+        if acquired.is_some() {
+            self.held_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// 认证会话退出或媒体启动失败时释放引用；末个会话归零后调度 `reclaim_grace` 延迟二次原子核验回收。
+    pub fn release_session_and_schedule_reclaim<F>(
+        &self,
+        session_id: SessionId,
+        cancel: CancellationToken,
+        active_sessions_count: F,
+    ) where
+        F: Fn() -> usize + Send + Sync + 'static,
+    {
+        let removed = self
+            .held_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&session_id);
+        if !removed {
+            return;
+        }
+        let Some(port) = self.port.clone() else {
+            return;
+        };
+        let epoch = match port.release_headless_session() {
+            Ok(Some(epoch)) => epoch,
+            Ok(None) => return,
+            Err(err) => {
+                warn!(%session_id, "无头被控端释放虚拟主屏引用失败：{err}");
+                return;
+            }
+        };
+        let grace = self.reclaim_grace;
+        debug!(
+            %session_id,
+            epoch,
+            grace_secs = grace.as_secs(),
+            "末个无头认证会话已断开，已调度无头虚拟主屏延迟回收"
+        );
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(grace) => {}
+            }
+            let active_now = active_sessions_count();
+            let res = tokio::task::spawn_blocking(move || {
+                port.reclaim_headless_if_idle(epoch, active_now)
+            })
+            .await;
+            match res {
+                Ok(Ok(true)) => info!(epoch, "无头被控端自动虚拟主屏宽限期满且空闲，已自动回收"),
+                Ok(Ok(false)) => {
+                    debug!(epoch, active_now, "无头被控端延迟回收被重连或活跃会话取消")
+                }
+                Ok(Err(err)) => warn!(epoch, "无头被控端延迟回收虚拟主屏失败：{err}"),
+                Err(err) => warn!(epoch, "无头被控端延迟回收阻塞任务异常：{err}"),
+            }
+        });
+    }
+
+    /// 清空全部已登记无头会话引用（整机停机时调用）。
+    pub fn clear_all(&self) {
+        self.held_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+}
+
+/// 等待刚挂载的无头主虚拟屏在系统采集枚举中可见，并刷新编排器与对端显示拓扑。
+pub(crate) async fn wait_and_publish_headless_displays(
+    orchestrator: &HostSessionOrchestrator,
+    peer: &dyn PeerTransport,
+    fallback_displays: &[DisplayInfo],
+) -> Vec<DisplayInfo> {
+    let mut latest = Vec::new();
+    for step in 0..HEADLESS_DISPLAY_POLL_ATTEMPTS {
+        if step > 0 {
+            tokio::time::sleep(HEADLESS_DISPLAY_POLL_STEP).await;
+        }
+        if let Ok(found) = tokio::task::spawn_blocking(CaptureFactory::enumerate_displays).await
+            && let Ok(list) = found
+            && !list.is_empty()
+        {
+            latest = list;
+            break;
+        }
+    }
+    if latest.is_empty() {
+        return fallback_displays.to_vec();
+    }
+    let descriptors = display_infos_to_descriptors(&latest);
+    orchestrator.update_displays(descriptors.clone());
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        peer.send_control(&ControlMessage::DisplayTopology(descriptors)),
+    )
+    .await;
+    latest
+}

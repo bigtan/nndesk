@@ -10,7 +10,10 @@
 //!
 //! @author kongweiguang
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use nndesk_infrastructure::platform::virtual_file_source::{
     VirtualFileChunkSource, VirtualFileDescriptor,
@@ -18,9 +21,14 @@ use nndesk_infrastructure::platform::virtual_file_source::{
 use nndesk_protocol::OfferedRemoteFile;
 use nndesk_ui::OfferedRemoteFilesSummary;
 
-use crate::viewer_session::LiveViewerSession;
-
 pub(crate) type ClipboardPlacedSeqHook = Box<dyn FnOnce(Option<u64>) + Send + 'static>;
+
+static NEXT_CLIPBOARD_OWNER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// 分配进程内全局唯一且单调递增的系统虚拟文件剪贴板归属令牌，防止多会话退出时误清他会话剪贴板。
+pub(crate) fn alloc_virtual_clipboard_owner_token() -> u64 {
+    NEXT_CLIPBOARD_OWNER_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
 
 #[cfg(windows)]
 mod imp {
@@ -49,9 +57,13 @@ mod imp {
 
     enum StaClipboardCmd {
         Place {
+            owner_token: u64,
             descriptors: Vec<VirtualFileDescriptor>,
             source: Arc<dyn VirtualFileChunkSource>,
             on_placed: ClipboardPlacedSeqHook,
+        },
+        Clear {
+            owner_token: u64,
         },
     }
 
@@ -93,25 +105,35 @@ mod imp {
     }
 
     fn run_sta_message_loop(cmd_rx: crossbeam_channel::Receiver<StaClipboardCmd>) {
-        let mut active_session: Option<VirtualFileClipboardSession> = None;
+        let mut active_session: Option<(u64, VirtualFileClipboardSession)> = None;
         loop {
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     StaClipboardCmd::Place {
+                        owner_token,
                         descriptors,
                         source,
                         on_placed,
                     } => {
-                        if let Some(mut prev) = active_session.take() {
+                        if let Some((_, mut prev)) = active_session.take() {
                             let _ = prev.clear();
                         }
                         match place_virtual_files_on_clipboard(descriptors, source) {
                             Ok(session) => {
                                 let seq = session.clipboard_sequence_after_place();
                                 on_placed(seq);
-                                active_session = Some(session);
+                                active_session = Some((owner_token, session));
                             }
                             Err(err) => warn!("挂载远端虚拟文件至 Windows OLE 剪贴板失败：{err}"),
+                        }
+                    }
+                    StaClipboardCmd::Clear { owner_token } => {
+                        if active_session
+                            .as_ref()
+                            .is_some_and(|(tok, _)| *tok == owner_token)
+                            && let Some((_, mut prev)) = active_session.take()
+                        {
+                            let _ = prev.clear();
                         }
                     }
                 }
@@ -134,17 +156,39 @@ mod imp {
         drop(active_session);
     }
 
-    pub(super) fn submit_to_sta_clipboard(
+    /// 按归属令牌向常驻 STA 线程发送条件撤回指令：仅当剪贴板仍归属 `owner_token` 时才清空，绝不误清他会话。
+    pub(super) fn clear_sta_clipboard_for_owner(owner_token: u64) {
+        let Some(worker) = STA_WORKER.get().and_then(|slot| slot.as_ref()) else {
+            return;
+        };
+        if worker
+            .tx
+            .send(StaClipboardCmd::Clear { owner_token })
+            .is_ok()
+        {
+            // SAFETY: `worker.thread_id` 已在启动阶段建立 Win32 消息队列。
+            unsafe {
+                PostThreadMessageW(worker.thread_id, WM_VFILE_CLIPBOARD_CMD, 0, 0);
+            }
+        }
+    }
+
+    pub(super) fn submit_to_sta_clipboard_for_owner(
+        owner_token: u64,
         descriptors: Vec<VirtualFileDescriptor>,
         source: Arc<dyn VirtualFileChunkSource>,
         on_placed: ClipboardPlacedSeqHook,
     ) {
+        if !crate::virtual_clip_bridge::is_interactive_desktop_session() {
+            return;
+        }
         let Some(worker) = ensure_sta_worker() else {
             return;
         };
         if worker
             .tx
             .send(StaClipboardCmd::Place {
+                owner_token,
                 descriptors,
                 source,
                 on_placed,
@@ -159,19 +203,44 @@ mod imp {
     }
 }
 
-/// 将一批远端虚拟文件非阻塞提交给后台 STA 线程注册到系统剪贴板，并在成功后通知推进剪贴板序列号游标。
-pub(crate) fn submit_virtual_clipboard_files(
+#[cfg(target_os = "macos")]
+#[path = "viewer_virtual_files_mac.rs"]
+mod mac_promise;
+
+/// 按归属令牌条件撤回系统剪贴板虚拟文件对象（Windows STA / macOS `NSPasteboard` 承诺，幂等防跨会话误清）。
+pub(crate) fn clear_virtual_clipboard_files_for_owner(owner_token: u64) {
+    #[cfg(windows)]
+    {
+        imp::clear_sta_clipboard_for_owner(owner_token);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac_promise::clear_mac_clipboard_for_owner(owner_token);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = owner_token;
+    }
+}
+
+/// 将一批远端虚拟文件按 `owner_token` 归属非阻塞提交给系统剪贴板（Windows STA / macOS 延迟承诺），成功后推进防回环游标。
+pub(crate) fn submit_virtual_clipboard_files_for_owner(
+    owner_token: u64,
     descriptors: Vec<VirtualFileDescriptor>,
     source: Arc<dyn VirtualFileChunkSource>,
     on_placed: ClipboardPlacedSeqHook,
 ) {
     #[cfg(windows)]
     {
-        imp::submit_to_sta_clipboard(descriptors, source, on_placed);
+        imp::submit_to_sta_clipboard_for_owner(owner_token, descriptors, source, on_placed);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (descriptors, source, on_placed);
+        mac_promise::submit_to_mac_clipboard_for_owner(owner_token, descriptors, source, on_placed);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (owner_token, descriptors, source, on_placed);
     }
 }
 
@@ -385,50 +454,4 @@ pub fn build_virtual_descriptors(
         }
     }
     (descriptors, valid_offers)
-}
-
-/// 清空当前会话缓存的远端供给文件（收到新的非文件 `ClipboardUpdate` 或会话断开时调用，杜绝旧文件供给残留）。
-pub fn clear_offered_remote_files(session: &Arc<LiveViewerSession>) {
-    *session
-        .offered_remote_files
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = None;
-    let prev_drag = session
-        .active_drag_out
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
-    if let Some(handle) = prev_drag {
-        handle.cancel();
-    }
-}
-
-/// 收到被控端 `RemoteFilesOffered` 后登记会话缓存，并异步提交至 STA 剪贴板工作线程以支持本地 Explorer 直接 `Ctrl+V`。
-pub fn mount_offered_remote_files(
-    session: &Arc<LiveViewerSession>,
-    offer_id: u64,
-    files: Vec<OfferedRemoteFile>,
-) {
-    let (descriptors, valid_offers) = build_virtual_descriptors(files);
-    if descriptors.is_empty() {
-        clear_offered_remote_files(session);
-        return;
-    }
-    *session
-        .offered_remote_files
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some((offer_id, valid_offers.clone()));
-    let source: Arc<dyn VirtualFileChunkSource> = Arc::new(
-        super::Plane3VirtualFileChunkSource::for_session(session, valid_offers),
-    );
-    let sys_clip = session.system_clipboard();
-    submit_virtual_clipboard_files(
-        descriptors,
-        source,
-        Box::new(move |seq| {
-            if let Some(ref clip) = sys_clip {
-                clip.note_external_clipboard_write(seq);
-            }
-        }),
-    );
 }

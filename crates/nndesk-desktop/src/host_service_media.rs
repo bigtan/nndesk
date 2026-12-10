@@ -12,9 +12,9 @@ use nndesk_domain::VideoCodecKind;
 use nndesk_media::{
     CaptureFactory, EncoderFactory, FrameBufferPool, HostMediaConfig, HostMediaRunner,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use tracing::info;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use tracing::warn;
 
 use super::HostRuntimeDeps;
@@ -39,7 +39,7 @@ pub(crate) async fn start_host_media_runner_with_meta(
     pair_injector: bool,
 ) -> Result<StartedHostMedia, AppError> {
     let prefer_hw = deps.prefer_hardware_encoder;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let prefer_vram = deps.prefer_vram_zero_copy;
     let use_paired = pair_injector && deps.use_paired_capture_and_input;
     let capturer_builder = Arc::clone(&deps.capturer_builder);
@@ -133,6 +133,42 @@ pub(crate) async fn start_host_media_runner_with_meta(
                     Err(err) => {
                         warn!("Media Foundation 硬件编码器初始化失败，回退标准编码工厂路径：{err}");
                     }
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if prefer_vram && prefer_hw {
+            let bp_probe: Option<nndesk_media::MacEncodeBackpressureProbe> =
+                media_config.backpressure_hook.clone().map(|hook| {
+                    Arc::new(move || hook.is_backpressured())
+                        as nndesk_media::MacEncodeBackpressureProbe
+                });
+            match HostMediaRunner::spawn_mac_zero_copy_with_backpressure(
+                codec,
+                enc_cfg.clone(),
+                h264_profile_hint,
+                media_config.clone(),
+                pool.clone(),
+                bp_probe,
+            ) {
+                Ok(runner) => {
+                    info!(
+                        ?codec,
+                        width = enc_cfg.width,
+                        height = enc_cfg.height,
+                        fps = enc_cfg.target_fps,
+                        "被控端已启用 macOS ScreenCaptureKit + VideoToolbox IOSurface 零拷贝硬编管线"
+                    );
+                    return Ok(StartedHostMedia {
+                        runner,
+                        paired_injector: None,
+                        hw_encode: true,
+                        capture_backend: "SCK",
+                    });
+                }
+                Err(err) => {
+                    warn!("macOS IOSurface 零拷贝管线启动失败，透明回退标准采集编码路径：{err}");
                 }
             }
         }

@@ -17,6 +17,7 @@ use std::{
 use nndesk_application::{
     AppError, BulkChannelKind, FileTransferService,
     ports::transport::{BulkStream, PeerTransport},
+    tools::VirtualClipboardShelf,
 };
 use nndesk_domain::AccessMode;
 use nndesk_infrastructure::HostFileAccessGuard;
@@ -27,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::{
-    file_transfer_io::{dispatch_file_transfer_stream, dispatch_file_transfer_stream_with_guard},
+    file_transfer_io::{dispatch_file_transfer_stream, dispatch_file_transfer_stream_with_shelf},
     fs_browser::{handle_file_browser_stream_with_guard, reject_file_browser_request},
     terminal_ipc::{
         RemoteTerminalBackend, handle_remote_terminal_bulk_stream, reject_remote_terminal_stream,
@@ -50,6 +51,7 @@ pub struct BulkRxDeps {
     pub file_transfer: Arc<FileTransferService>,
     pub download_dir: PathBuf,
     pub file_guard: Option<Arc<HostFileAccessGuard>>,
+    pub virtual_clip_shelf: Option<Arc<VirtualClipboardShelf>>,
     pub terminal_backend: RemoteTerminalBackend,
     pub granted_mode: AccessMode,
     pub allow_file_transfer: bool,
@@ -144,10 +146,15 @@ pub(crate) async fn handle_bulk_stream(
                 let _ = stream.close().await;
                 return;
             }
-            if let Err(err) = dispatch_file_transfer_stream_with_guard(
+            let shelf_ctx = deps
+                .virtual_clip_shelf
+                .as_deref()
+                .map(|shelf| (deps.file_transfer.as_ref(), shelf));
+            if let Err(err) = dispatch_file_transfer_stream_with_shelf(
                 &*stream,
                 &deps.download_dir,
                 deps.file_guard.as_deref(),
+                shelf_ctx,
                 deps.cancel,
             )
             .await
@@ -184,6 +191,25 @@ pub async fn receive_file_streaming(
     dispatch_file_transfer_stream(stream, download_dir, cancel).await
 }
 
+/// 分流处理带会话 `VirtualClipboardShelf` 的 Plane 3 文件传输流（支持 `StreamRangeRequest` 窗口拉流），供集成测试直接复验。
+pub async fn dispatch_file_transfer_with_shelf(
+    stream: &dyn BulkStream,
+    download_dir: &Path,
+    file_guard: Option<&HostFileAccessGuard>,
+    file_transfer: &FileTransferService,
+    shelf: &VirtualClipboardShelf,
+    cancel: CancellationToken,
+) -> Result<PathBuf, AppError> {
+    dispatch_file_transfer_stream_with_shelf(
+        stream,
+        download_dir,
+        file_guard,
+        Some((file_transfer, shelf)),
+        cancel,
+    )
+    .await
+}
+
 async fn reject_unauthorized_bulk_stream(
     kind: BulkChannelKind,
     stream: &dyn BulkStream,
@@ -193,7 +219,8 @@ async fn reject_unauthorized_bulk_stream(
         BulkChannelKind::FileTransfer => {
             if let Ok(Some(BulkFrame::FileTransfer(
                 FileTransferFrame::Offer { transfer_id, .. }
-                | FileTransferFrame::DownloadRequest { transfer_id, .. },
+                | FileTransferFrame::DownloadRequest { transfer_id, .. }
+                | FileTransferFrame::StreamRangeRequest { transfer_id, .. },
             ))) = stream.recv_frame().await
             {
                 let _ = stream
