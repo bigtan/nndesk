@@ -16,6 +16,8 @@ pub mod frame_pool;
 pub mod input;
 #[cfg(feature = "desktop")]
 pub mod pipeline;
+#[cfg(all(feature = "desktop", windows))]
+pub(crate) mod win_d3dcompiler;
 
 #[cfg(all(feature = "desktop", windows))]
 pub use audio::win_wasapi_notify::{
@@ -45,7 +47,7 @@ pub use capture::hdr_policy::{
     HDR_OUTPUT_STATE_REFRESH_INTERVAL, HdrOutputState, HdrTonemapFailureKind,
     SRGB_LINEAR_THRESHOLD, evaluate_hdr_output_state_transition, hdr_tonemap_cbuffer_params,
     is_hdr10_dxgi_color_space, linear_scrgb_to_srgb_channel, sdr_white_level_to_inv_scale,
-    should_mark_hdr_tonemap_unavailable, tonemap_scrgb_pixel_to_bgra8,
+    should_mark_hdr_tonemap_unavailable, tonemap_scrgb_pixel_to_bgra8, wide_device_name_eq,
 };
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub use capture::mac_sck::{

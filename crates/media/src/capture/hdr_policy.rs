@@ -119,3 +119,16 @@ pub fn evaluate_hdr_output_state_transition(
         sdr_white_level: next_level,
     })
 }
+
+/// 比较两个以 NUL 结尾的 UTF-16 固定设备名缓冲是否均非空且内容严格一致。
+///
+/// 设计原因：当 `IDXGIOutput::GetDesc()` 瞬态失败回退为全零 `[0u16; 32]` 时，
+/// 必须拒绝与空设备名发生误匹配，避免读取到错误的显示器 HDR / SDR 白电平状态。
+pub fn wide_device_name_eq(a: &[u16], b: &[u16]) -> bool {
+    fn trim(buf: &[u16]) -> &[u16] {
+        let end = buf.iter().position(|&ch| ch == 0).unwrap_or(buf.len());
+        &buf[..end]
+    }
+    let a = trim(a);
+    !a.is_empty() && a == trim(b)
+}

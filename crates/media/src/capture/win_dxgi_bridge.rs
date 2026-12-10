@@ -62,7 +62,7 @@ pub(crate) struct DxgiDuplicateFailure {
     pub(crate) hresult: Option<i32>,
 }
 
-/// 优先通过 `IDXGIOutput5::DuplicateOutput1` 请求 `[R16G16B16A16_FLOAT, B8G8R8A8_UNORM, B8G8R8A8_UNORM_SRGB]`
+/// 优先通过 `IDXGIOutput5::DuplicateOutput1` 请求 `[R16G16B16A16_FLOAT, B8G8R8A8_UNORM]`
 /// （仅在系统支持 `IDXGIOutput6` 且进程级 HDR 归一化可用时启用 FP16，以便后续精确区分 HDR 与 WCG）；
 /// 失败或不支持时平滑回退至纯 BGRA8 `DuplicateOutput1` 及标准 `IDXGIOutput1::DuplicateOutput`。
 pub(crate) unsafe fn duplicate_output_prefer_v5(

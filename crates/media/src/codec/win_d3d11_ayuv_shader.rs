@@ -7,16 +7,12 @@
 //!
 //! @author kongweiguang
 
-use std::{
-    ffi::{CStr, c_char, c_void},
-    ptr,
-    sync::OnceLock,
-};
+use std::sync::OnceLock;
 
 use nndesk_application::AppError;
 use windows::{
     Win32::Graphics::{
-        Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob},
+        Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D},
         Direct3D11::{
             D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
             D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SHADER_RESOURCE_VIEW_DESC,
@@ -30,10 +26,13 @@ use windows::{
             DXGI_SAMPLE_DESC,
         },
     },
-    core::{HRESULT, Interface},
+    core::Interface,
 };
 
-use crate::codec::win_d3d11_vp::texture_belongs_to_device;
+use crate::{
+    codec::win_d3d11_vp::texture_belongs_to_device,
+    win_d3dcompiler::{CompiledShaderPair, compile_hlsl},
+};
 
 const HLSL_FULLSCREEN_VS: &str = r#"
 float4 main_vs(uint id : SV_VertexID) : SV_Position {
@@ -59,30 +58,7 @@ float4 main_ps(float4 pos : SV_Position) : SV_Target {
 }
 "#;
 
-type FnD3DCompile = unsafe extern "system" fn(
-    p_src_data: *const c_void,
-    src_data_size: usize,
-    p_source_name: *const c_char,
-    p_defines: *const c_void,
-    p_include: *const c_void,
-    p_entrypoint: *const c_char,
-    p_target: *const c_char,
-    flags1: u32,
-    flags2: u32,
-    pp_code: *mut *mut c_void,
-    pp_error_msgs: *mut *mut c_void,
-) -> HRESULT;
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
-    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
-}
-
-/// 全局缓存的已编译全屏顶点着色器与 `AYUV -> BGRA8` 像素着色器 DXBC 字节码对。
-type CompiledShaderPair = (Vec<u8>, Vec<u8>);
-
-static D3D_COMPILE_FN: OnceLock<Result<FnD3DCompile, String>> = OnceLock::new();
+/// 进程级缓存全屏顶点着色器与 `AYUV -> BGRA8` 像素着色器 DXBC 字节码对。
 static COMPILED_AYUV_TO_BGRA: OnceLock<Result<CompiledShaderPair, String>> = OnceLock::new();
 
 struct AyuvReadbackSurfaces {
@@ -396,84 +372,16 @@ fn create_tex2d(
     out.ok_or_else(|| AppError::Media("CreateTexture2D 返回空句柄".to_owned()))
 }
 
-/// 进程内单次加载 `d3dcompiler_47.dll` 并编译缓存全屏 VS 与 BT.709 `AYUV -> BGRA8` PS 字节码。
+/// 进程内经统一安全 `win_d3dcompiler` 单次编译并缓存全屏 VS 与 BT.709 `AYUV -> BGRA8` PS 字节码。
 fn compiled_shader_bytecode() -> Result<(&'static [u8], &'static [u8]), AppError> {
     let cached = COMPILED_AYUV_TO_BGRA.get_or_init(|| {
-        let compile = D3D_COMPILE_FN
-            .get_or_init(|| {
-                let dll: Vec<u16> = "d3dcompiler_47.dll\0".encode_utf16().collect();
-                // SAFETY: 加载系统内置 `d3dcompiler_47.dll` 并解析 `D3DCompile` 导出符号。
-                unsafe {
-                    let m = LoadLibraryW(dll.as_ptr());
-                    if m.is_null() {
-                        return Err("无法加载系统内置 d3dcompiler_47.dll".to_owned());
-                    }
-                    let sym = GetProcAddress(m, c"D3DCompile".as_ptr());
-                    if sym.is_null() {
-                        return Err("d3dcompiler_47.dll 缺少 D3DCompile".to_owned());
-                    }
-                    Ok(std::mem::transmute::<*const c_void, FnD3DCompile>(sym))
-                }
-            })
-            .clone()?;
         Ok((
-            compile_hlsl(compile, HLSL_FULLSCREEN_VS, c"main_vs", c"vs_5_0")?,
-            compile_hlsl(compile, HLSL_AYUV_TO_BGRA_BT709_PS, c"main_ps", c"ps_5_0")?,
+            compile_hlsl(HLSL_FULLSCREEN_VS, c"main_vs", c"vs_5_0")?,
+            compile_hlsl(HLSL_AYUV_TO_BGRA_BT709_PS, c"main_ps", c"ps_5_0")?,
         ))
     });
     match cached {
         Ok((vs, ps)) => Ok((vs.as_slice(), ps.as_slice())),
         Err(msg) => Err(AppError::Media(msg.clone())),
-    }
-}
-
-/// 调用动态解析的 `D3DCompile` 将单段 HLSL 源码编译为 DXBC 字节码。
-fn compile_hlsl(
-    compile: FnD3DCompile,
-    src: &str,
-    entry: &CStr,
-    target: &CStr,
-) -> Result<Vec<u8>, String> {
-    let (mut code_raw, mut err_raw) = (ptr::null_mut(), ptr::null_mut());
-    // SAFETY: 调用 `D3DCompile` 并立即由 `ID3DBlob::from_raw` 接管输出 COM 指针生命周期。
-    let hr = unsafe {
-        compile(
-            src.as_ptr().cast(),
-            src.len(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            entry.as_ptr(),
-            target.as_ptr(),
-            1 << 15,
-            0,
-            &mut code_raw,
-            &mut err_raw,
-        )
-    };
-    let err_blob = (!err_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(err_raw) });
-    let code_blob = (!code_raw.is_null()).then(|| unsafe { ID3DBlob::from_raw(code_raw) });
-    if hr.is_err() {
-        let diag = err_blob
-            .as_ref()
-            .map(|b| unsafe {
-                let (p, n) = (b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
-                if p.is_null() || n == 0 {
-                    String::new()
-                } else {
-                    String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned()
-                }
-            })
-            .unwrap_or_default();
-        return Err(format!("HLSL({entry:?}) 编译失败：{hr:?} {diag}"));
-    }
-    let blob = code_blob.ok_or_else(|| "D3DCompile 未返回字节码 Blob".to_owned())?;
-    // SAFETY: 从 `ID3DBlob` 拷贝有效 DXBC 字节切片。
-    unsafe {
-        let (p, n) = (blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        if p.is_null() || n == 0 {
-            return Err("D3DCompile 返回空字节码".to_owned());
-        }
-        Ok(std::slice::from_raw_parts(p, n).to_vec())
     }
 }

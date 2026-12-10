@@ -695,6 +695,8 @@ impl DxgiScreenCapturer {
                     desc.Format
                 )));
             }
+            // 若输出已切回普通 BGRA8 桌面，及时释放闲置的 HDR 渲染目标纹理，避免无谓显存驻留。
+            self.hdr_converter = None;
             desktop_tex
         };
 

@@ -1,24 +1,26 @@
 //! Windows DXGI HDR / WCG（`R16G16B16A16_FLOAT` scRGB）→ SDR（`B8G8R8A8_UNORM` sRGB）GPU 归一化转换器。
 //!
-//! 移植自上游 RustDesk PR `#16033`（*Hdr tonemap*），并深度适配 NNDesk 的 `windows` crate、
-//! `DxgiScreenCapturer` 统一抓帧管线（同时覆盖 CPU staging 读回与同/跨 LUID VRAM 硬编路径）及优雅降级纪律：
+//! 设计原因、生命周期契约与实现取舍：
 //! 1. 开启 Windows HDR 时，DWM 以线性 scRGB（`R16G16B16A16_FLOAT`）合成桌面，SDR 白点位于用户设置的
 //!    “SDR 内容亮度”（`DISPLAYCONFIG_SDR_WHITE_LEVEL`，如 200 nits = scRGB 2.5）而非 `1.0`；
 //!    旧版仅请求 BGRA8 的 `DuplicateOutput` / `DuplicateOutput1` 会被 DXGI 直接裁切 >1.0 的高亮像素，
 //!    导致画面泛白、过曝、发灰。
-//! 2. 本模块使用系统内置 `d3dcompiler_47.dll` 编译轻量级全屏三角形 `vs_4_0` / `ps_4_0` 着色器，
-//!    按当前输出的 `DISPLAYCONFIG_SDR_WHITE_LEVEL` 归一化、钳位至 `[0, 1]` 并执行精确 sRGB 传递函数；
-//!    对 Win11 22H2+ 高级色彩 SDR（WCG，同样输出 FP16 但 1.0 即为参考白点）通过 `IDXGIOutput6::GetDesc1()`
-//!    精确区分，仅执行 scRGB → sRGB 传递而不额外缩放白点。
-//! 3. 每秒周期性检查 `IDXGIFactory1::IsCurrent()` 与 `DISPLAYCONFIG_SDR_WHITE_LEVEL`，动态跟踪用户拖动
-//!    Windows HDR 亮度滑块或切换 HDR 开关。
+//! 2. 经统一安全的 `win_d3dcompiler`（仅从 System32 加载 `d3dcompiler_47.dll`）编译轻量级全屏三角形
+//!    `vs_4_0` / `ps_4_0` 着色器，按当前输出的 `DISPLAYCONFIG_SDR_WHITE_LEVEL` 归一化、钳位至 `[0, 1]`
+//!    并执行精确 IEC 61966-2-1 sRGB OETF（`pow` 输入施加 `0.0031308` 下界保护杜绝 `0.0` 处跨驱动 NaN）；
+//!    对 Win11 22H2+ 高级色彩 SDR（WCG）通过 `IDXGIOutput6::GetDesc1()` 精确区分，不额外缩放白点。
+//! 3. 严格遵守 DXGI Desktop Duplication 生命周期契约：绝不跨 `ReleaseFrame()` 强持有 `AcquireNextFrame`
+//!    返回的桌面表面或其 SRV；每帧按需创建临时 `ID3D11ShaderResourceView`，绘制后立即解绑 SRV/CB/RTV 并释放。
+//! 4. 每秒周期性检查 `IDXGIFactory1::IsCurrent()` 与 `DISPLAYCONFIG_SDR_WHITE_LEVEL`，动态跟踪用户拖动
+//!    Windows HDR 亮度滑块或切换 HDR / WCG 状态。
 //!
 //! @author kongweiguang
 
+#[path = "win_dxgi_hdr_display.rs"]
+mod display;
+
 use std::{
-    ffi::{CStr, c_char, c_void},
-    mem::{size_of, size_of_val},
-    ptr,
+    mem::size_of_val,
     sync::{
         OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -29,45 +31,35 @@ use std::{
 use nndesk_application::AppError;
 use tracing::{info, warn};
 use windows::{
-    Win32::{
-        Devices::Display::{
-            DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
-            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-            DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
-            DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
-            GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+    Win32::Graphics::{
+        Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        Direct3D11::{
+            D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+            D3D11_BUFFER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+            ID3D11RenderTargetView, ID3D11Resource, ID3D11ShaderResourceView, ID3D11Texture2D,
+            ID3D11VertexShader,
         },
-        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
-        Graphics::{
-            Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob},
-            Direct3D11::{
-                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-                D3D11_BUFFER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device,
-                ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Resource,
-                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
-            },
-            Dxgi::{
-                Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
-                CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory1,
-                IDXGIOutput, IDXGIOutput6,
-            },
+        Dxgi::{
+            Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+            IDXGIFactory1, IDXGIOutput, IDXGIOutput6,
         },
     },
-    core::{HRESULT, Interface},
+    core::Interface,
 };
 
-use crate::capture::hdr_policy::{
-    HDR_OUTPUT_STATE_REFRESH_INTERVAL, HdrOutputState, HdrTonemapFailureKind,
-    evaluate_hdr_output_state_transition, hdr_tonemap_cbuffer_params, is_hdr10_dxgi_color_space,
+use crate::{
+    capture::hdr_policy::{
+        HDR_OUTPUT_STATE_REFRESH_INTERVAL, HdrOutputState, HdrTonemapFailureKind,
+        evaluate_hdr_output_state_transition, hdr_tonemap_cbuffer_params,
+    },
+    win_d3dcompiler::{CompiledShaderPair, compile_hlsl},
 };
+use display::{enumerate_output6, output_is_hdr, query_sdr_white_level};
 
 /// 进程级不可用标记：一旦确认本机缺少 `d3dcompiler_47.dll` 或 HLSL 编译失败，
 /// 后续 DXGI 采集器直接跳过 FP16 请求，退回标准 BGRA8 路径，避免反复重建抖动。
 static HDR_TONEMAP_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
-
-/// 仅从 System32 搜索加载系统内置 DLL，防止工作目录劫持。
-const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
 /// 全屏大三角形顶点着色器（`vs_4_0` 兼容 FL 10_0+，零顶点缓冲）。
 const HLSL_HDR_FULLSCREEN_VS: &str = r#"
@@ -78,47 +70,18 @@ float4 main(uint id : SV_VertexID) : SV_Position {
 "#;
 
 /// 线性 scRGB（FP16）→ sRGB（BGRA8）像素归一化着色器（`ps_4_0`）：
-/// 1:1 `Load` 采样避免双线性模糊，按 `inv_sdr_white` 归一化并钳位后执行 IEC 61966-2-1 sRGB OETF。
+/// 1:1 `Load` 采样避免双线性模糊，按 `inv_sdr_white` 归一化并钳位后执行 IEC 61966-2-1 sRGB OETF；
+/// `pow` 输入钳位至 `>= 0.0031308`（线性分支已覆盖 `<= 0.0031308`），数学等价且彻底规避 `pow(0, y)` 跨驱动 NaN。
 const HLSL_HDR_TO_SDR_PS: &str = r#"
 Texture2D<float4> src : register(t0);
 cbuffer Params : register(b0) { float inv_sdr_white; float3 pad; };
 float4 main(float4 pos : SV_Position) : SV_Target {
     float3 lin = saturate(src.Load(int3(pos.xy, 0)).rgb * inv_sdr_white);
     float3 lo = lin * 12.92;
-    float3 hi = 1.055 * pow(lin, 1.0 / 2.4) - 0.055;
+    float3 hi = 1.055 * pow(max(lin, 0.0031308), 1.0 / 2.4) - 0.055;
     return float4(lerp(hi, lo, step(lin, 0.0031308)), 1.0);
 }
 "#;
-
-type FnD3DCompile = unsafe extern "system" fn(
-    p_src_data: *const c_void,
-    src_data_size: usize,
-    p_source_name: *const c_char,
-    p_defines: *const c_void,
-    p_include: *const c_void,
-    p_entrypoint: *const c_char,
-    p_target: *const c_char,
-    flags1: u32,
-    flags2: u32,
-    pp_code: *mut *mut c_void,
-    pp_error_msgs: *mut *mut c_void,
-) -> HRESULT;
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryExW(
-        lp_lib_file_name: *const u16,
-        h_file: *mut c_void,
-        dw_flags: u32,
-    ) -> *mut c_void;
-    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
-}
-
-/// 进程级缓存 `d3dcompiler_47.dll` 的 `D3DCompile` 函数入口。
-static D3D_COMPILE_FN: OnceLock<Result<FnD3DCompile, String>> = OnceLock::new();
-
-/// 编译完成的（顶点着色器, 像素着色器）DXBC 字节码缓存对。
-type CompiledShaderPair = (Vec<u8>, Vec<u8>);
 
 /// 进程级缓存编译好的（VS, PS）DXBC 字节码，重建采集器时零重复编译开销。
 static COMPILED_HDR_SHADERS: OnceLock<Result<CompiledShaderPair, String>> = OnceLock::new();
@@ -157,13 +120,6 @@ impl HdrTonemapError {
     }
 }
 
-/// 缓存的上一次输入 FP16 SRV（同时强持有源纹理，杜绝 COM 地址复用引发的 ABA 视图错绑）。
-struct CachedSourceSrv {
-    source_raw: usize,
-    _source_texture: ID3D11Texture2D,
-    srv: ID3D11ShaderResourceView,
-}
-
 /// 已分配的输出 BGRA8 渲染目标纹理及对应 RTV。
 struct OutputTarget {
     texture: ID3D11Texture2D,
@@ -180,7 +136,6 @@ pub(crate) struct DxgiHdrToSdrConverter {
     pixel_shader: ID3D11PixelShader,
     params_buffer: ID3D11Buffer,
     target: Option<OutputTarget>,
-    cached_srv: Option<CachedSourceSrv>,
     device_name: [u16; 32],
     factory: Option<IDXGIFactory1>,
     output6: Option<IDXGIOutput6>,
@@ -276,7 +231,6 @@ impl DxgiHdrToSdrConverter {
             pixel_shader,
             params_buffer,
             target: None,
-            cached_srv: None,
             device_name,
             factory,
             output6,
@@ -290,6 +244,8 @@ impl DxgiHdrToSdrConverter {
 
     /// 将输入的 `R16G16B16A16_FLOAT` 桌面纹理归一化渲染至内部持有的 `B8G8R8A8_UNORM` 纹理，
     /// 并返回该输出纹理句柄及其最新 `D3D11_TEXTURE2D_DESC`（在下次 `convert` 调用前保持有效）。
+    ///
+    /// 约束：输入 SRV 仅在本次 `Draw` 调用期间临时存活并在返回前解绑释放，绝不跨 `ReleaseFrame()` 持有 DWM 表面。
     pub(crate) fn convert(
         &mut self,
         source: &ID3D11Texture2D,
@@ -297,7 +253,7 @@ impl DxgiHdrToSdrConverter {
     ) -> Result<(ID3D11Texture2D, D3D11_TEXTURE2D_DESC), HdrTonemapError> {
         self.refresh_output_state();
         self.ensure_target(desc.Width, desc.Height)?;
-        let srv = self.ensure_source_srv(source)?;
+        let srv = self.create_source_srv(source)?;
         let (target_tex, target_rtv, width, height) = match &self.target {
             Some(t) => (t.texture.clone(), t.rtv.clone(), t.width, t.height),
             None => {
@@ -314,14 +270,15 @@ impl DxgiHdrToSdrConverter {
             MaxDepth: 1.0,
         };
 
-        // SAFETY: 绑定全屏三角形归一化着色器并绘制 3 顶点，随后立即解绑 SRV/RTV，
-        // 确保后续 `CopyResource` / 硬件编码器绝不看到仍处于绑定状态的渲染目标或桌面纹理。
+        // SAFETY: 绑定全屏三角形归一化着色器并绘制 3 顶点，随后立即对称解绑 SRV/CB/RTV，
+        // 确保归还 DXGI 帧及后续同上下文 `CopyResource` / 硬件编码器不残留任何绑定引用。
         unsafe {
             let rtvs = [Some(target_rtv)];
             let srvs = [Some(srv)];
             let cbs = [Some(self.params_buffer.clone())];
             let null_rtvs: [Option<ID3D11RenderTargetView>; 1] = [None];
             let null_srvs: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            let null_cbs: [Option<ID3D11Buffer>; 1] = [None];
 
             self.context.OMSetRenderTargets(Some(&rtvs), None);
             self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
@@ -337,6 +294,7 @@ impl DxgiHdrToSdrConverter {
             self.context.PSSetShaderResources(0, Some(&srvs));
             self.context.Draw(3, 0);
             self.context.PSSetShaderResources(0, Some(&null_srvs));
+            self.context.PSSetConstantBuffers(0, Some(&null_cbs));
             self.context.OMSetRenderTargets(Some(&null_rtvs), None);
         }
 
@@ -406,19 +364,14 @@ impl DxgiHdrToSdrConverter {
         Ok(())
     }
 
-    /// 为输入 `R16G16B16A16_FLOAT` 纹理获取或缓存 `ID3D11ShaderResourceView`。
-    fn ensure_source_srv(
-        &mut self,
+    /// 为当帧输入的 `R16G16B16A16_FLOAT` 桌面纹理创建短期 `ID3D11ShaderResourceView`，
+    /// 用完即释以避免跨 `IDXGIOutputDuplication::ReleaseFrame()` 强持有 DWM 桌面表面。
+    fn create_source_srv(
+        &self,
         source: &ID3D11Texture2D,
     ) -> Result<ID3D11ShaderResourceView, HdrTonemapError> {
-        let source_raw = source.as_raw() as usize;
-        if let Some(cached) = &self.cached_srv
-            && cached.source_raw == source_raw
-        {
-            return Ok(cached.srv.clone());
-        }
         let mut srv = None;
-        // SAFETY: `source` 为有效 DXGI 桌面纹理，默认描述继承其 `R16G16B16A16_FLOAT` 格式。
+        // SAFETY: `source` 为当帧有效 DXGI 桌面纹理，默认描述继承其 `R16G16B16A16_FLOAT` 格式。
         unsafe {
             let res: ID3D11Resource = source.cast().map_err(|err| {
                 HdrTonemapError::device_scoped(format!("HDR 源纹理转 Resource 失败：{err}"))
@@ -431,15 +384,9 @@ impl DxgiHdrToSdrConverter {
                     ))
                 })?;
         }
-        let srv = srv.ok_or_else(|| {
+        srv.ok_or_else(|| {
             HdrTonemapError::device_scoped("CreateShaderResourceView(HDR Source) 返回空句柄")
-        })?;
-        self.cached_srv = Some(CachedSourceSrv {
-            source_raw,
-            _source_texture: source.clone(),
-            srv: srv.clone(),
-        });
-        Ok(srv)
+        })
     }
 
     /// 每秒刷新一次显示输出的高级色彩状态与 `DISPLAYCONFIG_SDR_WHITE_LEVEL`：
@@ -501,230 +448,20 @@ impl DxgiHdrToSdrConverter {
     }
 }
 
-/// 通过 `IDXGIOutput6::GetDesc1()` 判定输出当前是否处于 HDR10（`G2084_NONE_P2020`）色彩空间。
-fn output_is_hdr(output6: &IDXGIOutput6) -> Option<bool> {
-    // SAFETY: 只读查询 DXGI 1.6 输出描述符。
-    let desc = unsafe { output6.GetDesc1().ok()? };
-    Some(is_hdr10_dxgi_color_space(desc.ColorSpace.0))
-}
-
-/// 创建全新 `IDXGIFactory1` 并按 GDI `DeviceName` 重新枚举对应 `IDXGIOutput6`（避开陈旧工厂快照）。
-fn enumerate_output6(device_name: &[u16; 32]) -> Option<(IDXGIFactory1, IDXGIOutput6)> {
-    // SAFETY: 标准 DXGI 工厂与适配器/输出只读枚举。
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut adapter_index = 0u32;
-        loop {
-            let adapter: IDXGIAdapter1 = match factory.EnumAdapters1(adapter_index) {
-                Ok(a) => a,
-                Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
-                Err(_) => break,
-            };
-            adapter_index += 1;
-
-            let mut output_index = 0u32;
-            loop {
-                let output: IDXGIOutput = match adapter.EnumOutputs(output_index) {
-                    Ok(o) => o,
-                    Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
-                    Err(_) => break,
-                };
-                output_index += 1;
-
-                if let Ok(desc) = output.GetDesc()
-                    && wide_eq(&desc.DeviceName, device_name)
-                {
-                    let output6 = output.cast::<IDXGIOutput6>().ok()?;
-                    return Some((factory, output6));
-                }
-            }
-        }
-    }
-    None
-}
-
-/// 通过 Win32 CCD (`QueryDisplayConfig` + `DisplayConfigGetDeviceInfo`) 读取指定 GDI 设备的
-/// `DISPLAYCONFIG_SDR_WHITE_LEVEL`（1000 == 80 nits）；查询失败或为 0 时返回 `None`。
-fn query_sdr_white_level(device_name: &[u16; 32]) -> Option<u32> {
-    for attempt in 0..3 {
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        // SAFETY: 标准 Win32 CCD 活跃路径缓冲区尺寸只读查询。
-        let size_rc = unsafe {
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-        };
-        if size_rc != ERROR_SUCCESS || path_count == 0 {
-            return None;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        // SAFETY: `paths` 与 `modes` 容量严格匹配 `path_count` / `mode_count`。
-        let query_rc = unsafe {
-            QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut path_count,
-                paths.as_mut_ptr(),
-                &mut mode_count,
-                modes.as_mut_ptr(),
-                None,
-            )
-        };
-        if query_rc == ERROR_INSUFFICIENT_BUFFER && attempt < 2 {
-            continue;
-        }
-        if query_rc != ERROR_SUCCESS {
-            return None;
-        }
-
-        for path in &paths[..path_count as usize] {
-            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                    size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                    adapterId: path.sourceInfo.adapterId,
-                    id: path.sourceInfo.id,
-                },
-                ..Default::default()
-            };
-            // SAFETY: `source.header` 类型与尺寸均已精确初始化。
-            let src_ok =
-                unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } == ERROR_SUCCESS.0 as i32;
-            if !src_ok || !wide_eq(&source.viewGdiDeviceName, device_name) {
-                continue;
-            }
-
-            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
-                    size: size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
-                    adapterId: path.targetInfo.adapterId,
-                    id: path.targetInfo.id,
-                },
-                SDRWhiteLevel: 0,
-            };
-            // SAFETY: `white.header` 类型与尺寸均已精确初始化，指向当前匹配路径的显示目标。
-            let white_ok =
-                unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } == ERROR_SUCCESS.0 as i32;
-            if white_ok && white.SDRWhiteLevel != 0 {
-                return Some(white.SDRWhiteLevel);
-            }
-        }
-        return None;
-    }
-    None
-}
-
-/// 比较两个以 NUL 结尾的 UTF-16 固定缓冲内容是否相等。
-fn wide_eq(a: &[u16], b: &[u16]) -> bool {
-    let end = |s: &[u16]| s.iter().position(|&ch| ch == 0).unwrap_or(s.len());
-    a[..end(a)] == b[..end(b)]
+/// 导出已编译的 HDR 归一化（VS, PS）DXBC 字节码，供外置 D3D11/WARP 回归测试端到端验证 HLSL 编译与像素输出。
+pub fn hdr_tonemap_shader_bytecode() -> Result<(&'static [u8], &'static [u8]), AppError> {
+    compiled_hdr_shader_bytecode().map_err(|err| err.error)
 }
 
 /// 获取（并缓存）编译后的 HDR 归一化全屏 VS 与 PS DXBC 字节码。
 fn compiled_hdr_shader_bytecode() -> Result<(&'static [u8], &'static [u8]), HdrTonemapError> {
     let cached = COMPILED_HDR_SHADERS.get_or_init(|| {
-        let compile = load_d3d_compile()?;
-        let vs = compile_hlsl(compile, HLSL_HDR_FULLSCREEN_VS, c"main", c"vs_4_0")?;
-        let ps = compile_hlsl(compile, HLSL_HDR_TO_SDR_PS, c"main", c"ps_4_0")?;
+        let vs = compile_hlsl(HLSL_HDR_FULLSCREEN_VS, c"main", c"vs_4_0")?;
+        let ps = compile_hlsl(HLSL_HDR_TO_SDR_PS, c"main", c"ps_4_0")?;
         Ok((vs, ps))
     });
     match cached {
         Ok((vs, ps)) => Ok((vs.as_slice(), ps.as_slice())),
         Err(msg) => Err(HdrTonemapError::permanent(msg.clone())),
-    }
-}
-
-/// 从 System32 动态加载 `d3dcompiler_47.dll` 中的 `D3DCompile` 符号（仅在 HDR 桌面首次触发）。
-fn load_d3d_compile() -> Result<FnD3DCompile, String> {
-    let cached = D3D_COMPILE_FN.get_or_init(|| {
-        let dll_name: Vec<u16> = "d3dcompiler_47.dll\0".encode_utf16().collect();
-        // SAFETY: 仅从 System32 搜索加载系统内置 `d3dcompiler_47.dll`，常驻进程无需卸载。
-        let module = unsafe {
-            LoadLibraryExW(
-                dll_name.as_ptr(),
-                ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        };
-        if module.is_null() {
-            return Err("无法从 System32 加载 d3dcompiler_47.dll".to_owned());
-        }
-        // SAFETY: 查询标准导出函数 `D3DCompile`。
-        let sym = unsafe { GetProcAddress(module, c"D3DCompile".as_ptr()) };
-        if sym.is_null() {
-            return Err("d3dcompiler_47.dll 未导出 D3DCompile".to_owned());
-        }
-        // SAFETY: 函数签名严格匹配 Win32 `D3DCompile`。
-        Ok(unsafe { std::mem::transmute::<*const c_void, FnD3DCompile>(sym) })
-    });
-    cached.clone()
-}
-
-/// 调用 `D3DCompile` 编译内联 HLSL 源码并拷贝输出 DXBC 字节码，随后自动释放 `ID3DBlob`。
-fn compile_hlsl(
-    compile: FnD3DCompile,
-    source: &str,
-    entry: &CStr,
-    target: &CStr,
-) -> Result<Vec<u8>, String> {
-    let mut code_raw: *mut c_void = ptr::null_mut();
-    let mut err_raw: *mut c_void = ptr::null_mut();
-    // SAFETY: 传入有效源码切片与 NUL 结尾入口/目标串，返回 COM 指针立即移交 RAII `ID3DBlob`。
-    let hr = unsafe {
-        compile(
-            source.as_ptr().cast(),
-            source.len(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            entry.as_ptr(),
-            target.as_ptr(),
-            0,
-            0,
-            &mut code_raw,
-            &mut err_raw,
-        )
-    };
-    let err_blob = if err_raw.is_null() {
-        None
-    } else {
-        // SAFETY: `D3DCompile` 返回的非空错误对象为 `ID3DBlob`。
-        Some(unsafe { ID3DBlob::from_raw(err_raw) })
-    };
-    let code_blob = if code_raw.is_null() {
-        None
-    } else {
-        // SAFETY: `D3DCompile` 返回的非空字节码对象为 `ID3DBlob`。
-        Some(unsafe { ID3DBlob::from_raw(code_raw) })
-    };
-
-    if hr.is_err() {
-        let diag = err_blob
-            .as_ref()
-            .map(|b| {
-                // SAFETY: 读取 `ID3DBlob` 诊断缓冲区内容。
-                unsafe {
-                    let ptr = b.GetBufferPointer().cast::<u8>();
-                    let len = b.GetBufferSize();
-                    if ptr.is_null() || len == 0 {
-                        String::new()
-                    } else {
-                        String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
-                    }
-                }
-            })
-            .unwrap_or_default();
-        return Err(format!("HDR HLSL({target:?}) 编译失败：{hr:?} {diag}"));
-    }
-
-    let blob = code_blob.ok_or_else(|| "D3DCompile 成功但未返回字节码 Blob".to_owned())?;
-    // SAFETY: 读取编译成功的 DXBC 字节切片并拷贝为自有 `Vec<u8>`。
-    unsafe {
-        let ptr = blob.GetBufferPointer().cast::<u8>();
-        let len = blob.GetBufferSize();
-        if ptr.is_null() || len == 0 {
-            return Err("D3DCompile 返回空字节码缓冲区".to_owned());
-        }
-        Ok(std::slice::from_raw_parts(ptr, len).to_vec())
     }
 }
