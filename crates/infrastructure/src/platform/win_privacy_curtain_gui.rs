@@ -297,7 +297,7 @@ fn run_curtain_gui_loop(
         }
     }
 
-    hooks.teardown(None, &mut curtain_hwnds);
+    hooks.teardown(Some(cmd_hwnd), &mut curtain_hwnds);
 }
 
 /// 在防窥 GUI 线程上落地创建/刷新 `WDA_EXCLUDEFROMCAPTURE` 遮罩窗并同步真熄屏或物理光标隐藏。

@@ -9,11 +9,12 @@
 
 #![cfg(windows)]
 
-use std::{
-    ffi::c_void,
-    mem::size_of,
-    sync::atomic::{AtomicBool, Ordering},
-};
+#[path = "win_privacy_curtain_mag.rs"]
+mod mag;
+
+use std::mem::size_of;
+
+pub(crate) use mag::{force_show_windows_system_cursor, set_windows_system_cursor_hidden};
 
 use nndesk_domain::PrivacyScreenMode;
 use windows::{
@@ -31,12 +32,11 @@ use windows::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GetClientRect,
             GetSystemMetrics, GetTopWindow, GetWindow, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE,
             PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETCURSORS, SW_SHOWNOACTIVATE,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-            SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-            SystemParametersInfoW, WINDOW_DISPLAY_AFFINITY, WM_APP, WM_DISPLAYCHANGE,
-            WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos,
+            ShowWindow, WINDOW_DISPLAY_AFFINITY, WM_APP, WM_DISPLAYCHANGE, WM_ERASEBKGND,
+            WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
     core::PCWSTR,
@@ -53,15 +53,6 @@ use crate::{
 pub(crate) const WM_APP_CURTAIN_DISPLAY_CHANGE: u32 = WM_APP + 0x42;
 const WDA_EXCLUDE_FROM_CAPTURE: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0x0000_0011);
 const HTTRANSPARENT_RESULT: isize = -1;
-
-static SYSTEM_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
-    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
-    fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
-}
 
 /// 注册防窥幕布与隐藏控制窗口类并创建当前 GUI 线程专用的隐藏命令窗口。
 pub(crate) fn init_window_classes_and_cmd_hwnd() -> Result<(HINSTANCE, HWND), InfraError> {
@@ -242,78 +233,6 @@ pub(crate) fn destroy_curtain_windows(curtain_hwnds: &mut Vec<HWND>) {
         // SAFETY: 仅销毁当前线程创建的幕布窗口。
         let _ = unsafe { DestroyWindow(hwnd) };
     }
-}
-
-/// 动态调用 `Magnification.dll` 隐藏或恢复本机物理屏幕上的系统鼠标光标（`GetCursorInfo` 仍可被远端采屏读取）。
-pub(crate) fn set_windows_system_cursor_hidden(hide: bool) -> bool {
-    if hide && SYSTEM_CURSOR_HIDDEN.load(Ordering::Acquire) {
-        return true;
-    }
-    if !hide && !SYSTEM_CURSOR_HIDDEN.load(Ordering::Acquire) {
-        return true;
-    }
-    let ok = invoke_mag_show_system_cursor(!hide);
-    if ok {
-        SYSTEM_CURSOR_HIDDEN.store(hide, Ordering::Release);
-    }
-    ok
-}
-
-/// 无条件幂等恢复系统鼠标光标可见性（专供紧急退出、`--state-watchdog` 强杀自愈与冷启动调用）。
-pub(crate) fn force_show_windows_system_cursor() {
-    let _ = invoke_mag_show_system_cursor(true);
-    SYSTEM_CURSOR_HIDDEN.store(false, Ordering::Release);
-    // SAFETY: 通知桌面刷新标准系统光标集作为二次兜底。
-    let _ = unsafe {
-        SystemParametersInfoW(
-            SPI_SETCURSORS,
-            0,
-            None,
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-}
-
-/// 动态加载 `Magnification.dll` 并调用 `MagInitialize` / `MagShowSystemCursor` 控制物理光标显隐。
-fn invoke_mag_show_system_cursor(show: bool) -> bool {
-    type MagInitFn = unsafe extern "system" fn() -> i32;
-    type MagShowFn = unsafe extern "system" fn(i32) -> i32;
-    type MagUninitFn = unsafe extern "system" fn() -> i32;
-
-    let dll = to_wide_null("Magnification.dll");
-    // SAFETY: 动态加载系统 `Magnification.dll`，兼容无该 DLL 的精简系统。
-    let module = unsafe { LoadLibraryW(dll.as_ptr()) };
-    if module.is_null() {
-        return false;
-    }
-    let ok = unsafe {
-        let init_sym = GetProcAddress(module, c"MagInitialize".as_ptr().cast::<u8>());
-        let show_sym = GetProcAddress(module, c"MagShowSystemCursor".as_ptr().cast::<u8>());
-        let uninit_sym = GetProcAddress(module, c"MagUninitialize".as_ptr().cast::<u8>());
-        if !init_sym.is_null() && !show_sym.is_null() && !uninit_sym.is_null() {
-            let mag_init: MagInitFn = std::mem::transmute(init_sym);
-            let mag_show: MagShowFn = std::mem::transmute(show_sym);
-            let mag_uninit: MagUninitFn = std::mem::transmute(uninit_sym);
-            if mag_init() != 0 {
-                let applied = mag_show(i32::from(show)) != 0;
-                if show || !applied {
-                    let _ = mag_uninit();
-                }
-                applied
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    };
-    // SAFETY: 若为恢复显示或失败则释放动态库引用（隐藏期间保留已初始化计数，恢复时配对卸载）。
-    if show || !ok {
-        unsafe {
-            let _ = FreeLibrary(module);
-        }
-    }
-    ok
 }
 
 /// 枚举当前桌面所有活跃监视器的像素矩形（枚举为空时回退至虚拟屏幕总边界）。

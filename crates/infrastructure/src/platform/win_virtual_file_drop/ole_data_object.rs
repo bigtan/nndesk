@@ -283,16 +283,14 @@ impl IDataObject_Impl for DualVtableDataObjectBox<VirtualFileDataObject> {
         pformatectin: *const FORMATETC,
         pformatetcout: *mut FORMATETC,
     ) -> HRESULT {
-        if pformatetcout.is_null() {
+        if pformatectin.is_null() || pformatetcout.is_null() {
             return E_INVALIDARG;
         }
-        if !pformatectin.is_null() {
-            // SAFETY: 已验证输入输出指针均非空。
-            unsafe {
-                let mut canonical = ptr::read(pformatectin);
-                canonical.ptd = ptr::null_mut();
-                ptr::write(pformatetcout, canonical);
-            }
+        // SAFETY: 已验证输入输出指针均非空。
+        unsafe {
+            let mut canonical = ptr::read(pformatectin);
+            canonical.ptd = ptr::null_mut();
+            ptr::write(pformatetcout, canonical);
         }
         DATA_S_SAMEFORMATETC
     }

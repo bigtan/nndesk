@@ -295,7 +295,7 @@ impl DesktopRuntime {
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 
         let lan_discovery = init_lan_discovery(
-            loopback_only,
+            loopback_only || (isolated_env && !settings.enable_lan_discovery),
             settings.enable_lan_discovery,
             service_host.is_some(),
             &settings.device_name,
@@ -410,12 +410,13 @@ impl DesktopRuntime {
             }));
         }
 
-        if !isolated_env {
-            let sync_restore = Arc::clone(&account_sync);
-            runtime_handle.spawn(async move {
-                sync_restore.restore_saved_session().await;
-            });
-        }
+        // 无论是否处于 `isolated_env`，`self.vault` 均已按当前 `layout` 严格隔离：
+        // - 空临时目录中无账号记录时 `restore_saved_session` 立即返回零网络副作用；
+        // - 显式登录写入当前 `layout` 加密 Vault 的会话（含测试环回服与自定义 `NNDESK_CONFIG_DIR`）重启后必须正常恢复。
+        let sync_restore = Arc::clone(&account_sync);
+        runtime_handle.spawn(async move {
+            sync_restore.restore_saved_session().await;
+        });
 
         let current_pin = Arc::new(Mutex::new(initial_pin.code().to_owned()));
         let pin_watchdog_cancel = CancellationToken::new();

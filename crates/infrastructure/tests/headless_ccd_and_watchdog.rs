@@ -377,6 +377,37 @@ fn test_macos_hidpi_and_privacy_state_sync() -> TestResult {
     Ok(())
 }
 
+/// 并发压力回归：多组线程在 `Barrier` 同刻调用 `recover_lingering_global_state_on_startup`，
+/// 验证 Windows `Magnification.dll` 进程全局互斥与 RAII 配对释放绝不触发 `0xC0000374` 堆损坏。
+fn test_concurrent_startup_cursor_recovery_heap_safe() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = Arc::new(dir.path().to_path_buf());
+    let threads = 6usize;
+    let barrier = Arc::new(std::sync::Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let root_c = Arc::clone(&root);
+        let barrier_c = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || -> Result<(), String> {
+            barrier_c.wait();
+            for _ in 0..6 {
+                let had = recover_lingering_global_state_on_startup(&root_c)
+                    .map_err(|e| e.to_string())?;
+                if had {
+                    return Err("空目录不应命中残留清单".to_owned());
+                }
+            }
+            Ok(())
+        }));
+    }
+    for h in handles {
+        h.join()
+            .map_err(|_| "并发自愈线程 panic")?
+            .map_err(|e| format!("并发自愈返回错误：{e}"))?;
+    }
+    Ok(())
+}
+
 /// 自定义无内置 harness 入口：首行直接验证生产级 `maybe_run_state_watchdog_from_args()` 同二进制 `--state-watchdog` 契约。
 fn main() -> ExitCode {
     if let Some(code) = maybe_run_state_watchdog_from_args() {
@@ -393,7 +424,7 @@ fn main() -> ExitCode {
         }
     }
     type CaseFn = fn() -> TestResult;
-    let cases: [(&str, CaseFn); 5] = [
+    let cases: [(&str, CaseFn); 6] = [
         ("ccd_three_tier_restore", test_ccd_three_tier_restore),
         (
             "headless_privacy_isolation",
@@ -410,6 +441,10 @@ fn main() -> ExitCode {
         (
             "macos_hidpi_and_privacy_state_sync",
             test_macos_hidpi_and_privacy_state_sync,
+        ),
+        (
+            "concurrent_startup_cursor_recovery_heap_safe",
+            test_concurrent_startup_cursor_recovery_heap_safe,
         ),
     ];
     let args: Vec<String> = env::args().skip(1).collect();

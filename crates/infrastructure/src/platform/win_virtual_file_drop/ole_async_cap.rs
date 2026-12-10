@@ -303,9 +303,17 @@ impl IEnumFORMATETC_Impl for VirtualFileFormatEnumeratorBox {
             return E_INVALIDARG;
         }
 
-        let start = self.cursor.load(Ordering::Acquire);
-        let available = self.formats.len().saturating_sub(start);
-        let to_copy = available.min(celt as usize);
+        let mut start = 0usize;
+        let mut to_copy = 0usize;
+        let _ = self
+            .cursor
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let available = self.formats.len().saturating_sub(cur);
+                let step = available.min(celt as usize);
+                start = cur;
+                to_copy = step;
+                Some(cur + step)
+            });
 
         for idx in 0..to_copy {
             // SAFETY: COM 调用方为 `rgelt` 提供至少 `celt` 个连续 `FORMATETC` 槽位。
@@ -313,7 +321,6 @@ impl IEnumFORMATETC_Impl for VirtualFileFormatEnumeratorBox {
                 ptr::write(rgelt.add(idx), self.formats[start + idx]);
             }
         }
-        self.cursor.store(start + to_copy, Ordering::Release);
 
         if !pceltfetched.is_null() {
             // SAFETY: 已检查 `pceltfetched` 非空。
@@ -331,13 +338,22 @@ impl IEnumFORMATETC_Impl for VirtualFileFormatEnumeratorBox {
 
     /// 在格式枚举游标上向前跳过 `celt` 条记录。
     fn Skip(&self, celt: u32) -> WinResult<()> {
-        let start = self.cursor.load(Ordering::Acquire);
-        let target = start.saturating_add(celt as usize);
-        if target > self.formats.len() {
-            self.cursor.store(self.formats.len(), Ordering::Release);
+        let mut overflow = false;
+        let _ = self
+            .cursor
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let target = cur.saturating_add(celt as usize);
+                if target > self.formats.len() {
+                    overflow = true;
+                    Some(self.formats.len())
+                } else {
+                    overflow = false;
+                    Some(target)
+                }
+            });
+        if overflow {
             return Err(S_FALSE.into());
         }
-        self.cursor.store(target, Ordering::Release);
         Ok(())
     }
 

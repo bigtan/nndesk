@@ -199,11 +199,18 @@ impl VirtualFileClipboardSession {
             {
                 return false;
             }
-            // SAFETY: 在持有 `OleStaGuard` 的同一 STA 线程查询当前 OLE 剪贴板所有者。
-            let ole_match =
-                unsafe { windows::Win32::System::Ole::OleIsCurrentClipboard(&self.data_object) }
-                    .is_ok();
-            ole_match && system_clipboard_has_win_virtual_origin()
+            // 严禁使用 `windows::Win32::System::Ole::OleIsCurrentClipboard().is_ok()`：
+            // `windows-core` 对 `S_FALSE`（0x00000001）也会返回 `Ok(())`，必须直调底层 `HRESULT` 严格比对 `S_OK`。
+            #[link(name = "ole32")]
+            unsafe extern "system" {
+                fn OleIsCurrentClipboard(
+                    p_data_obj: *mut std::ffi::c_void,
+                ) -> windows::core::HRESULT;
+            }
+            use windows::core::Interface;
+            // SAFETY: 在持有 `OleStaGuard` 的同一 STA 线程查询当前 OLE 剪贴板所有者，`as_raw()` 返回有效 COM 指针。
+            let hr = unsafe { OleIsCurrentClipboard(self.data_object.as_raw()) };
+            hr == windows::Win32::Foundation::S_OK && system_clipboard_has_win_virtual_origin()
         }
         #[cfg(not(windows))]
         {

@@ -191,7 +191,7 @@ mod win_dual_vtable_and_async_cancel_tests {
     };
     use windows::{
         Win32::{
-            Foundation::{DV_E_LINDEX, E_ABORT, S_FALSE, S_OK, TRUE},
+            Foundation::{DV_E_LINDEX, E_ABORT, E_INVALIDARG, S_FALSE, S_OK, TRUE},
             Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
             System::{
                 Com::{
@@ -314,6 +314,11 @@ mod win_dual_vtable_and_async_cancel_tests {
             let cf_cont = RegisterClipboardFormatW(CFSTR_FILECONTENTS) as u16;
             let cf_orig = clipboard_format_virtual_origin().expect("cf_orig");
 
+            let mut canonical_out = FORMATETC::default();
+            assert_eq!(
+                obj.GetCanonicalFormatEtc(ptr::null(), &mut canonical_out),
+                E_INVALIDARG
+            );
             let enumerator = obj.EnumFormatEtc(DATADIR_GET.0 as u32).expect("enum");
             let (mut fmts, mut fetched) = ([FORMATETC::default(); 4], 0u32);
             assert_eq!(enumerator.Next(&mut fmts, Some(&mut fetched)), S_FALSE);

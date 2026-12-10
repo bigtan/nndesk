@@ -97,9 +97,13 @@ pub(super) fn signal_clean_disarm_and_reap(handle: &mut WatchdogChildHandle) {
 }
 
 /// 在 Windows 上通过 `OpenProcess(PROCESS_SYNCHRONIZE) + WaitForMultipleObjects` 监控父进程强杀或正常撤防。
+///
+/// 句柄生命周期安全约束：
+/// - `disarm_event` 经 `Arc<Mutex<Option<isize>>>` 托管，确保分离 `stdin` 线程的 `SetEvent` 与主等待线程的
+///   `CloseHandle` 严格互斥，彻底杜绝父进程强杀后 `SetEvent` 命中已关闭或内核已复用句柄的悬垂风险。
 #[cfg(windows)]
 pub(super) fn wait_for_parent_death_or_disarm(parent_pid: u32) -> bool {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
         System::Threading::{
@@ -112,7 +116,12 @@ pub(super) fn wait_for_parent_death_or_disarm(parent_pid: u32) -> bool {
     // SAFETY: 创建匿名手动重置事件供 stdin 撤防监听线程唤醒主等待线程。
     let disarm_event =
         unsafe { CreateEventW(None, true, false, windows::core::PCWSTR::null()).ok() };
-    let disarm_raw = disarm_event.map(|h| h.0 as isize).unwrap_or(0);
+    let shared_event = Arc::new(Mutex::new(
+        disarm_event
+            .filter(|h| !h.is_invalid())
+            .map(|h| h.0 as isize),
+    ));
+    let event_for_reader = Arc::clone(&shared_event);
     let flag_clone = Arc::clone(&clean_flag);
 
     std::thread::spawn(move || {
@@ -122,32 +131,37 @@ pub(super) fn wait_for_parent_death_or_disarm(parent_pid: u32) -> bool {
         {
             flag_clone.store(true, Ordering::Release);
         }
-        if disarm_raw != 0 {
-            // SAFETY: 唤醒主线程（正常撤防或管道 EOF 均触发事件避免死等）。
-            let _ = unsafe { SetEvent(HANDLE(disarm_raw as *mut std::ffi::c_void)) };
+        let guard = event_for_reader.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(raw) = *guard {
+            // SAFETY: 持有 `shared_event` 互斥锁确保主线程尚未 `CloseHandle`，安全触发事件唤醒等待。
+            let _ = unsafe { SetEvent(HANDLE(raw as *mut std::ffi::c_void)) };
         }
     });
 
     // SAFETY: 仅申请最小权限 `PROCESS_SYNCHRONIZE` 等待父进程终止信号。
     let parent_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid).ok() };
-    match (parent_handle, disarm_event) {
-        (Some(ph), Some(ev)) if !ph.is_invalid() && !ev.is_invalid() => {
+    let valid_ev = disarm_event.filter(|h| !h.is_invalid());
+    match (parent_handle.filter(|h| !h.is_invalid()), valid_ev) {
+        (Some(ph), Some(ev)) => {
             let handles = [ph, ev];
             let _ = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-            unsafe {
-                let _ = CloseHandle(ph);
-                let _ = CloseHandle(ev);
-            }
+            // SAFETY: `ph` 仅归主线程独占，等待结束后立即关闭。
+            let _ = unsafe { CloseHandle(ph) };
         }
-        (Some(ph), _) if !ph.is_invalid() => {
+        (Some(ph), None) => {
             let _ = unsafe { WaitForSingleObject(ph, INFINITE) };
             let _ = unsafe { CloseHandle(ph) };
         }
-        (_, Some(ev)) if !ev.is_invalid() => {
+        (None, Some(ev)) => {
             let _ = unsafe { WaitForSingleObject(ev, INFINITE) };
-            let _ = unsafe { CloseHandle(ev) };
         }
-        _ => {}
+        (None, None) => {}
+    }
+    // 在持有 `shared_event` 互斥锁期间唯一摘除并关闭事件句柄，确保后台线程此后绝不触碰已关闭句柄。
+    let mut guard = shared_event.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(raw) = guard.take() {
+        // SAFETY: `raw` 由本函数 `CreateEventW` 创建且仅此处唯一关闭一次。
+        let _ = unsafe { CloseHandle(HANDLE(raw as *mut std::ffi::c_void)) };
     }
     clean_flag.load(Ordering::Acquire)
 }

@@ -371,7 +371,7 @@ pub(crate) fn promote_virtual_to_primary_ccd(
     let (mut paths, mut modes) = query_ccd_buffers(QDC_ONLY_ACTIVE_PATHS)?;
     let shifts = compute_primary_switch_shifts(snapshot, virtual_device, virtual_width);
     let mut next_virtual_x = i32::try_from(virtual_width.max(640)).unwrap_or(1920);
-    let mut kept_virtual = 0usize;
+    let mut found_target_virtual = false;
     for path in &mut paths {
         let Some(gdi) = source_gdi_name(path) else {
             continue;
@@ -379,7 +379,7 @@ pub(crate) fn promote_virtual_to_primary_ccd(
         if gdi.eq_ignore_ascii_case(virtual_device) {
             path.flags |= CCD_PATH_ACTIVE_BIT;
             set_source_mode_position(&mut modes, path, 0, 0);
-            kept_virtual += 1;
+            found_target_virtual = true;
         } else if turn_off_physical {
             if preserved_virtual_devices
                 .iter()
@@ -393,7 +393,6 @@ pub(crate) fn promote_virtual_to_primary_ccd(
                     .find(|e| e.device_name.eq_ignore_ascii_case(&gdi))
                     .map_or(1920, |e| i32::try_from(e.width.max(640)).unwrap_or(1920));
                 next_virtual_x = next_virtual_x.saturating_add(w);
-                kept_virtual += 1;
             } else {
                 deactivate_ccd_path_entry(path);
             }
@@ -401,10 +400,9 @@ pub(crate) fn promote_virtual_to_primary_ccd(
             shifts.iter().find(|(d, _, _)| d.eq_ignore_ascii_case(&gdi))
         {
             set_source_mode_position(&mut modes, path, *sx, *sy);
-            kept_virtual += 1;
         }
     }
-    if kept_virtual == 0 {
+    if !found_target_virtual {
         return Err(vdd_err(format!(
             "虚拟显示器 {virtual_device} 未在活跃 CCD 拓扑中"
         )));
