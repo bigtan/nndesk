@@ -13,6 +13,8 @@ use crate::error::ProtocolError;
 
 /// Plane 3 单条批量流帧上限（8 MiB），覆盖最大 4 MiB 文件分块与 `1MB` 终端回放块。
 pub const MAX_BULK_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// 双向虚拟文件按需拉流的默认滑动请求窗口大小（8 MiB），防止慢速消费端阻塞流或无界读取占满发送缓冲。
+pub const DEFAULT_VIRTUAL_STREAM_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 const LENGTH_PREFIX_BYTES: usize = 4;
 
 /// Plane 3 独立 Bi-Stream 的业务子通道标识，写入流首字节以便接收端路由分发。
@@ -123,6 +125,14 @@ pub enum FileTransferFrame {
         transfer_id: TransferId,
         remote_path: String,
         resume_offset: u64,
+    },
+    /// 窗口化按需流范围请求（`FEAT_BIDIR_VIRTUAL_FILE_TREE` 协商后启用，单次默认请求 `8 MiB` 窗口）：
+    /// 发送端从 `offset` 起最多发送 `max_bytes` 字节后即发出本窗口 `Complete`，配合接收端滑动续窗与即时 `Cancel`。
+    StreamRangeRequest {
+        transfer_id: TransferId,
+        remote_path: String,
+        offset: u64,
+        max_bytes: u64,
     },
 }
 

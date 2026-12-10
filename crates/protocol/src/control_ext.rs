@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::control::ControlMessage;
+use crate::{control::ControlMessage, error::ProtocolError};
 
 /// 特性位：支持无感链路诊断探针 `DiagProbeRequest` / `DiagProbeResponse`。
 pub const FEAT_DIAG_PROBE: u64 = 1 << 0;
@@ -19,12 +19,18 @@ pub const FEAT_MOBILE_VIEWPORT_FIT: u64 = 1 << 2;
 pub const FEAT_APPS_CATALOG_V2: u64 = 1 << 3;
 /// 特性位：支持 WebRTC P2P 升级信令 `WebRtcSignal`。
 pub const FEAT_WEBRTC_SIGNAL: u64 = 1 << 4;
+/// 特性位：支持双向虚拟文件/文件夹目录树剪贴板供给 `ClipboardVirtualFilesOffer` 与 8 MiB 窗口流请求 `StreamRangeRequest`。
+pub const FEAT_BIDIR_VIRTUAL_FILE_TREE: u64 = 1 << 5;
 /// 当前版本已定义的全部特性位（未来新增位只许追加更高位）。
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER
     | FEAT_MOBILE_VIEWPORT_FIT
     | FEAT_APPS_CATALOG_V2
-    | FEAT_WEBRTC_SIGNAL;
+    | FEAT_WEBRTC_SIGNAL
+    | FEAT_BIDIR_VIRTUAL_FILE_TREE;
+
+/// 单次虚拟文件目录树供给允许携带的最大条目数，防止异常目录树撑爆 4 MiB 控制帧。
+pub const MAX_VIRTUAL_FILE_TREE_ENTRIES: usize = 32_768;
 
 /// 诊断探针单向测速填充上限（512 KiB），远低于 4 MiB 控制帧上限，避免挤占 Plane 0。
 pub const MAX_DIAG_PROBE_PAYLOAD_BYTES: usize = 512 * 1024;
@@ -37,6 +43,124 @@ pub struct OfferedRemoteFile {
     /// 被控端绝对路径，主控端经 Plane 3 `FileTransferFrame::DownloadRequest` 拉取时原样回传。
     pub remote_path: String,
     pub size_bytes: u64,
+}
+
+/// 双向虚拟文件剪贴板供给中的顶层条目摘要（供状态胶囊文案与 macOS `NSPasteboardItem` 槽位构建使用）。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct VirtualClipboardTopItem {
+    /// 经过单级文件名净化的顶层文件或文件夹名（不含任何路径分隔符）。
+    pub name: String,
+    /// `true` 表示顶层文件夹，`false` 表示顶层普通文件。
+    pub is_dir: bool,
+}
+
+/// 双向虚拟文件剪贴板目录树节点（目录先序排列，统一使用 `/` 分隔净化后的安全相对路径）。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct VirtualClipboardTreeEntry {
+    /// 相对于复制根目录的安全相对路径（`/` 分隔，严禁前导 `/`、`\`、`..`、盘符或 NUL）。
+    pub relative_path: String,
+    /// 发送端本地源路径（普通文件在接收端发起 `StreamRangeRequest` / `DownloadRequest` 时原样回传）。
+    pub remote_path: String,
+    /// `true` 表示文件夹（含空目录），`false` 表示普通文件。
+    pub is_dir: bool,
+    /// 普通文件声明字节数；目录恒为 `0`。
+    pub size_bytes: u64,
+    /// 最近修改时间（Unix 纪元秒，未知时为 `None`）。
+    pub modified_unix_secs: Option<u64>,
+}
+
+/// 校验线缆层虚拟剪贴板相对路径是否满足零穿越安全契约（编解码双侧共用）。
+///
+/// 设计原因：在协议编解码入口直接拦截 `..`、反斜杠、前导/尾随 `/`、盘符 `:` 与控制字符，
+/// 从源头保证任何通过解码的 `VirtualClipboardTreeEntry` 都不具备越出粘贴目标目录的路径成分。
+pub fn validate_wire_virtual_relative_path(relative_path: &str) -> Result<(), ProtocolError> {
+    if relative_path.is_empty()
+        || relative_path.starts_with('/')
+        || relative_path.ends_with('/')
+        || relative_path.contains('\\')
+        || relative_path.contains('\0')
+    {
+        return Err(ProtocolError::InvalidPayload {
+            reason: format!("虚拟文件目录树相对路径格式非法：{relative_path}"),
+        });
+    }
+    for segment in relative_path.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains(':')
+            || segment.chars().any(|ch| (ch as u32) < 0x20 || ch == '\x7f')
+        {
+            return Err(ProtocolError::InvalidPayload {
+                reason: format!("虚拟文件目录树相对路径包含禁止段：{relative_path}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 按对端协商能力将虚拟文件目录树供给自动协商或降级为对端可安全解码的 `ControlMessage`。
+///
+/// 取舍与兼容契约：
+/// - 对端声明 `FEAT_BIDIR_VIRTUAL_FILE_TREE` 时：直接生成支持文件夹、空目录与空列表撤回的 `ClipboardVirtualFilesOffer`；
+/// - 对端未声明该位但支持旧版 `FEAT_REMOTE_FILE_OFFER`（旧版主控端/移动端）且方向为 `host_to_viewer = true` 时：
+///   仅筛选**顶层普通文件**（`!is_dir` 且 `relative_path` 绝不含 `/` 或 `\`）降级为 `RemoteFilesOffered`，
+///   彻底杜绝向旧端发送未知枚举变体或注入带路径分隔符的 `file_name`；若仅含文件夹或无法安全降级则返回 `None`。
+pub fn negotiate_virtual_files_offer_for_peer(
+    peer_caps: &PeerCapabilitiesExtInfo,
+    host_to_viewer: bool,
+    offer_id: u64,
+    withdrawn: bool,
+    top_items: Vec<VirtualClipboardTopItem>,
+    entries: Vec<VirtualClipboardTreeEntry>,
+    stats: (Option<u32>, Option<u64>),
+) -> Option<ControlMessage> {
+    if peer_caps.supports(FEAT_BIDIR_VIRTUAL_FILE_TREE) {
+        let is_withdrawn = withdrawn || (top_items.is_empty() && entries.is_empty());
+        return Some(ControlMessage::ClipboardVirtualFilesOffer {
+            offer_id,
+            withdrawn: is_withdrawn,
+            top_items: if is_withdrawn { Vec::new() } else { top_items },
+            entries: if is_withdrawn { Vec::new() } else { entries },
+            total_file_count: if is_withdrawn { None } else { stats.0 },
+            total_bytes: if is_withdrawn { None } else { stats.1 },
+        });
+    }
+
+    if host_to_viewer && peer_caps.supports(FEAT_REMOTE_FILE_OFFER) {
+        if withdrawn || entries.is_empty() {
+            return Some(ControlMessage::RemoteFilesOffered {
+                offer_id,
+                files: Vec::new(),
+            });
+        }
+        let legacy_files: Vec<OfferedRemoteFile> = entries
+            .into_iter()
+            .filter(|entry| {
+                !entry.is_dir
+                    && !entry.relative_path.is_empty()
+                    && !entry.relative_path.contains('/')
+                    && !entry.relative_path.contains('\\')
+                    && entry.relative_path != "."
+                    && entry.relative_path != ".."
+                    && !entry.relative_path.contains(':')
+            })
+            .map(|entry| OfferedRemoteFile {
+                file_name: entry.relative_path,
+                remote_path: entry.remote_path,
+                size_bytes: entry.size_bytes,
+            })
+            .collect();
+        if legacy_files.is_empty() {
+            return None;
+        }
+        return Some(ControlMessage::RemoteFilesOffered {
+            offer_id,
+            files: legacy_files,
+        });
+    }
+
+    None
 }
 
 /// 增强应用目录条目（V2）：在 `InstalledAppDescriptor` 基础上补充英文名、运行态与可见窗口标题。

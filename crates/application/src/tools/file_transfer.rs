@@ -16,8 +16,16 @@ use nndesk_domain::{
     TransferTaskSpec,
 };
 use nndesk_protocol::{BulkFrame, FileTransferFrame, bulk::compute_blake3};
+use tokio::sync::watch;
 
-use crate::{error::AppError, ports::transport::BulkStream};
+use crate::{
+    error::AppError,
+    ports::transport::BulkStream,
+    tools::{
+        virtual_clip_stream::{StreamRangeServeParams, serve_virtual_stream_range},
+        virtual_clip_tree::VirtualClipboardShelf,
+    },
+};
 
 /// 可中断文件分块上传的参数集合，避免长参数列表造成的调用歧义。
 pub struct SendBytesOptions {
@@ -50,6 +58,54 @@ impl FileTransferService {
     pub fn get_task(&self, id: TransferId) -> Option<TransferTask> {
         let guard = self.tasks.lock().expect("transfer tasks mutex poisoned");
         guard.get(&id).cloned()
+    }
+
+    /// 经本地 `VirtualClipboardShelf` 校验授权后，按 `8 MiB` 滑动窗口响应对端 `StreamRangeRequest`
+    /// （内置 `tokio::select!` 并发监听对端 `Cancel` / 流重置，取消时 0ms 关闭本地文件句柄）。
+    pub async fn serve_shelf_stream_range_request(
+        &self,
+        shelf: &VirtualClipboardShelf,
+        stream: &dyn BulkStream,
+        transfer_id: TransferId,
+        remote_path: String,
+        range: (u64, u64),
+        local_cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<u64, AppError> {
+        let authorized_path = match shelf.authorize_stream_source(&remote_path) {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = stream
+                    .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Reject {
+                        transfer_id,
+                        reason: err.to_string(),
+                    }))
+                    .await;
+                let _ = stream.close().await;
+                return Err(err);
+            }
+        };
+        self.serve_authorized_stream_range(
+            stream,
+            StreamRangeServeParams {
+                transfer_id,
+                authorized_local_path: &authorized_path,
+                remote_path_label: remote_path,
+                offset: range.0,
+                max_bytes: range.1,
+            },
+            local_cancel,
+        )
+        .await
+    }
+
+    /// 对已完成上层安全守卫鉴权的本地文件响应 `8 MiB` 窗口 `StreamRangeRequest`。
+    pub async fn serve_authorized_stream_range(
+        &self,
+        stream: &dyn BulkStream,
+        params: StreamRangeServeParams<'_>,
+        local_cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<u64, AppError> {
+        serve_virtual_stream_range(stream, params, local_cancel).await
     }
 
     /// 通过 `BulkStream` 分块发送载荷并等待对端完成 BLAKE3 校验后的最终 `Ack`，任何故障均落入 `Failed` 终态。

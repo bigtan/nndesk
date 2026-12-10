@@ -1,30 +1,43 @@
-//! 跨机虚拟文件按需拉流平台无关核心：提供虚拟文件元数据描述、防路径穿越文件名净化、
-//! 上层拉流端口 Trait（供上层通过通道桥接 Plane 3）以及纯逻辑可测的顺序只读流状态机。
+//! 跨机虚拟文件按需拉流平台无关核心：提供虚拟文件/目录元数据描述、防路径穿越净化重导出、
+//! 与读取互斥锁解耦的无锁取消信号器 `VirtualFileCancelSignal`、上层拉流端口 Trait 及顺序流状态机。
 //!
 //! 设计约束：
-//! - 本模块位于 `nndesk-infrastructure`，严禁反向依赖 `protocol` / `transport` / `media` / `ui`；
+//! - 本模块位于 `nndesk-infrastructure`，严禁反向依赖 `nndesk-protocol` / `transport` / `media` / `ui`；
 //! - 单次向上游拉流严格按 `DEFAULT_VIRTUAL_FILE_CHUNK_BYTES`（64 KiB）分块，零临时目录落盘；
-//! - 顺序只读流在未到达 EOF 时被释放（如资源管理器取消复制）自动补发一次幂等 `cancel(file_index)`。
+//! - 兼容消费端在首读前执行 `Seek(0, STREAM_SEEK_END)` 后紧跟 `Seek(0, STREAM_SEEK_SET)` 的流大小探测习惯；
+//! - `VirtualFileCancelSignal` 仅依赖原子位，允许 `IStream::Drop`、`EndOperation(E_ABORT)` 或会话断连在不等待
+//!   阻塞 `read_chunk` 锁的前提下 0ms 触发 `source.cancel(file_index)`。
 //!
 //! @author kongweiguang
 
-use std::{fmt, sync::Arc};
+#[path = "virtual_file_promise_cache.rs"]
+pub mod promise_cache;
+#[path = "virtual_file_sanitize.rs"]
+mod virtual_file_sanitize;
+#[path = "virtual_file_seq_stream.rs"]
+mod virtual_file_seq_stream;
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use thiserror::Error;
+pub use virtual_file_sanitize::{
+    DIRECTORY_MIME_MARKER, MAX_VIRTUAL_FILE_NAME_UTF16_UNITS, VirtualClipboardWriteGuard,
+    WIN_VIRTUAL_CLIPBOARD_ORIGIN_FORMAT, is_own_virtual_clipboard_sequence,
+    is_placing_virtual_clipboard, is_virtual_clipboard_origin_format,
+    record_virtual_clipboard_sequence, sanitize_virtual_file_name,
+    sanitize_virtual_relative_descriptor_path, validate_virtual_file_descriptors,
+};
+pub use virtual_file_seq_stream::{
+    SequentialVirtualFileStream, VirtualSeekOrigin, VirtualStreamState,
+};
 
 use crate::error::InfraError;
 
 /// 跨机虚拟文件按需拉流的默认分块大小（64 KiB），与传输层背压窗口和原生拷贝进度粒度对齐。
 pub const DEFAULT_VIRTUAL_FILE_CHUNK_BYTES: usize = 64 * 1024;
-
-/// Windows `FILEDESCRIPTORW::cFileName` 可容纳的最大 UTF-16 码元数（固定数组 260 扣减 1 位 NUL）。
-pub const MAX_VIRTUAL_FILE_NAME_UTF16_UNITS: usize = 259;
-
-/// Windows 保留设备名列表（不区分大小写，即使带扩展名如 `CON.txt` 也不可直接创建）。
-const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
 
 /// 虚拟文件按需拉流与本地承诺落盘的强类型错误枚举。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -84,7 +97,7 @@ pub enum VirtualFileError {
 }
 
 impl From<VirtualFileError> for InfraError {
-    /// 将虚拟文件错误统一转换为基础设施层 `InfraError`，保持参数错误与运行期剪贴板/拖放错误清晰分离。
+    /// 将虚拟文件错误统一转换为基础设施层 `InfraError`。
     fn from(error: VirtualFileError) -> Self {
         match error {
             VirtualFileError::InvalidFileName { .. }
@@ -101,21 +114,21 @@ impl From<VirtualFileError> for InfraError {
     }
 }
 
-/// 单个待投放虚拟文件的元数据描述符（零本地路径，仅携带安全文件名与长度等元信息）。
+/// 单个待投放虚拟文件或文件夹（含空目录）的元数据描述符。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualFileDescriptor {
-    /// 已经过防路径穿越净化的单级文件名。
+    /// 已经过防路径穿越净化的单级文件名或安全相对路径。
     pub name: String,
-    /// 文件声明的精确字节长度，用于资源管理器进度条显示与 EOF 完整性校验。
+    /// 普通文件声明的精确字节长度；文件夹恒为 `0`。
     pub size: u64,
-    /// 可选的最近修改时间（Unix 纪元秒），Windows 下用于填充 `FILEDESCRIPTORW::ftLastWriteTime`。
+    /// 可选的最近修改时间（Unix 纪元秒），用于填充 `FILEDESCRIPTORW::ftLastWriteTime`。
     pub modified_unix_secs: Option<u64>,
-    /// 可选的 MIME 类型提示（如 `image/png`、`application/pdf`），用于 macOS UTI 推导。
+    /// 可选的 MIME 类型提示（文件夹固定为 `DIRECTORY_MIME_MARKER = "inode/directory"`）。
     pub mime_type: Option<String>,
 }
 
 impl VirtualFileDescriptor {
-    /// 构造虚拟文件描述符并立即执行防路径穿越与跨平台文件名净化校验。
+    /// 构造顶层单级虚拟文件描述符并立即执行防路径穿越校验。
     pub fn new(raw_name: impl AsRef<str>, size: u64) -> Result<Self, VirtualFileError> {
         Ok(Self {
             name: sanitize_virtual_file_name(raw_name.as_ref())?,
@@ -123,6 +136,36 @@ impl VirtualFileDescriptor {
             modified_unix_secs: None,
             mime_type: None,
         })
+    }
+
+    /// 构造目录树子路径下的普通虚拟文件描述符（如 `project/src/main.rs`）。
+    pub fn new_relative_file(
+        raw_relative_path: impl AsRef<str>,
+        size: u64,
+    ) -> Result<Self, VirtualFileError> {
+        Ok(Self {
+            name: sanitize_virtual_relative_descriptor_path(raw_relative_path.as_ref(), '\\')?,
+            size,
+            modified_unix_secs: None,
+            mime_type: None,
+        })
+    }
+
+    /// 构造虚拟文件夹描述符（支持空目录，Windows 下自动映射 `FILE_ATTRIBUTE_DIRECTORY`）。
+    pub fn new_directory(raw_relative_path: impl AsRef<str>) -> Result<Self, VirtualFileError> {
+        Ok(Self {
+            name: sanitize_virtual_relative_descriptor_path(raw_relative_path.as_ref(), '\\')?,
+            size: 0,
+            modified_unix_secs: None,
+            mime_type: Some(DIRECTORY_MIME_MARKER.to_owned()),
+        })
+    }
+
+    /// 判断当前描述符是否表示文件夹（含空目录）。
+    pub fn is_directory(&self) -> bool {
+        self.mime_type
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(DIRECTORY_MIME_MARKER))
     }
 
     /// 附加可选的最近修改时间戳（Unix 秒）。
@@ -142,8 +185,6 @@ impl VirtualFileDescriptor {
 }
 
 /// 虚拟文件按需拉流数据源 Trait：由上层组合根实现并通过通道桥接至 Plane 3 远端文件拉取。
-///
-/// 约束：实现须满足 `Send + Sync`，供 Windows OLE 消费线程或 macOS `NSOperationQueue` 顺序拉流与取消。
 pub trait VirtualFileChunkSource: Send + Sync {
     /// 按需同步拉取 `file_index` 对应文件在 `offset` 处至多 `max_len` 字节数据；空切片表示 EOF。
     fn read_chunk(
@@ -157,393 +198,52 @@ pub trait VirtualFileChunkSource: Send + Sync {
     fn cancel(&self, file_index: usize);
 }
 
-/// 顺序只读流定位基准（对应 COM `STREAM_SEEK` 语义，供平台无关纯逻辑测试）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VirtualSeekOrigin {
-    /// 从流起始位置（字节 0）起算。
-    Start,
-    /// 从当前已读位置起算。
-    Current,
-    /// 从流声明末尾位置起算。
-    End,
-}
-
-/// 顺序只读虚拟文件流的显式生命周期状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VirtualStreamState {
-    /// 尚未读取完声明字节，允许继续顺序读取。
-    Open,
-    /// 已读取完声明的全部字节，正常到达 EOF。
-    Eof,
-    /// 已被调用方或宿主显式取消，后续读取恒返回 `Cancelled`。
-    Cancelled,
-    /// 因远端错误、通道断开或长度校验失败进入终态。
-    Failed,
-}
-
-/// 平台无关的顺序只读虚拟文件流状态机。
+/// 与 `Read` 互斥锁彻底解耦的无锁幂等取消信号器。
 ///
-/// 设计取舍：将 64 KiB 拉流上限、小缓冲预取暂存（stash）、EOF/溢流校验、只读当前位置查询
-/// 与 `Drop` 自动取消收口在纯 Rust 状态机中，避免将复杂状态维护留在 `unsafe` COM 回调层。
-pub struct SequentialVirtualFileStream {
+/// 设计原因：当工作线程阻塞在 `source.read_chunk` 时，外部线程（Explorer 点击取消触发 `EndOperation(E_ABORT)`、
+/// `IStream::Drop` 或远控会话断开）无需抢占任何互斥锁即可 0ms 调用 `trigger()` 唤醒 `source.cancel(file_index)`。
+pub struct VirtualFileCancelSignal {
     file_index: usize,
-    descriptor: VirtualFileDescriptor,
     source: Arc<dyn VirtualFileChunkSource>,
-    chunk_size: usize,
-    delivered_offset: u64,
-    upstream_offset: u64,
-    stash: Vec<u8>,
-    stash_pos: usize,
-    state: VirtualStreamState,
-    cancel_notified: bool,
+    cancelled: AtomicBool,
+    notified: AtomicBool,
+    reached_eof: AtomicBool,
 }
 
-impl fmt::Debug for SequentialVirtualFileStream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SequentialVirtualFileStream")
-            .field("file_index", &self.file_index)
-            .field("name", &self.descriptor.name)
-            .field("declared_size", &self.descriptor.size)
-            .field("delivered_offset", &self.delivered_offset)
-            .field("upstream_offset", &self.upstream_offset)
-            .field("state", &self.state)
-            .finish()
-    }
-}
-
-impl SequentialVirtualFileStream {
-    /// 使用默认 64 KiB 拉流分块上限构造顺序只读流状态机。
+impl VirtualFileCancelSignal {
+    /// 创建绑定至指定文件索引与数据源的无锁取消信号器。
     pub fn new(
         file_index: usize,
-        descriptor: VirtualFileDescriptor,
+        initially_eof: bool,
         source: Arc<dyn VirtualFileChunkSource>,
-    ) -> Self {
-        Self::with_chunk_size(
+    ) -> Arc<Self> {
+        Arc::new(Self {
             file_index,
-            descriptor,
             source,
-            DEFAULT_VIRTUAL_FILE_CHUNK_BYTES,
-        )
+            cancelled: AtomicBool::new(false),
+            notified: AtomicBool::new(false),
+            reached_eof: AtomicBool::new(initially_eof),
+        })
     }
 
-    /// 使用自定义分块上限（至少 1 字节）构造顺序只读流；0 字节文件直接进入 `Eof` 避免释放误报取消。
-    pub fn with_chunk_size(
-        file_index: usize,
-        descriptor: VirtualFileDescriptor,
-        source: Arc<dyn VirtualFileChunkSource>,
-        chunk_size: usize,
-    ) -> Self {
-        let initial_state = if descriptor.size == 0 {
-            VirtualStreamState::Eof
-        } else {
-            VirtualStreamState::Open
-        };
-        Self {
-            file_index,
-            descriptor,
-            source,
-            chunk_size: chunk_size.max(1),
-            delivered_offset: 0,
-            upstream_offset: 0,
-            stash: Vec::new(),
-            stash_pos: 0,
-            state: initial_state,
-            cancel_notified: false,
-        }
+    /// 返回是否已被触发取消。
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
 
-    /// 返回当前流对应的文件索引。
-    pub fn file_index(&self) -> usize {
-        self.file_index
+    /// 标记对应文件流已正常读满 EOF，后续释放对象时不再补发取消信号。
+    pub fn mark_eof(&self) {
+        self.reached_eof.store(true, Ordering::Release);
     }
 
-    /// 返回虚拟文件元数据引用。
-    pub fn descriptor(&self) -> &VirtualFileDescriptor {
-        &self.descriptor
-    }
-
-    /// 返回元数据声明的文件总字节数。
-    pub fn declared_size(&self) -> u64 {
-        self.descriptor.size
-    }
-
-    /// 返回已交付给消费端的逻辑字节偏移（供 `IStream::Seek(0, CUR)` 查询）。
-    pub fn position(&self) -> u64 {
-        self.delivered_offset
-    }
-
-    /// 返回流当前所处生命周期状态。
-    pub fn state(&self) -> VirtualStreamState {
-        self.state
-    }
-
-    /// 顺序读取数据填充 `dst`，返回实际写入字节数（`0` 表示正常 EOF）。
-    ///
-    /// 约束：单次向上游 `read_chunk` 请求严格不超过 `min(chunk_size, remaining)`，并校验截断与溢流。
-    pub fn read_into(&mut self, dst: &mut [u8]) -> Result<usize, VirtualFileError> {
-        match self.state {
-            VirtualStreamState::Cancelled => {
-                return Err(VirtualFileError::Cancelled {
-                    file_index: self.file_index,
-                });
-            }
-            VirtualStreamState::Failed => {
-                return Err(VirtualFileError::RemoteIo {
-                    file_index: self.file_index,
-                    reason: "虚拟文件流已因前置错误进入失败终态".to_string(),
-                });
-            }
-            VirtualStreamState::Eof => return Ok(0),
-            VirtualStreamState::Open => {}
-        }
-
-        if dst.is_empty() {
-            return Ok(0);
-        }
-
-        let mut written = 0usize;
-        while written < dst.len() {
-            if self.stash_pos < self.stash.len() {
-                let to_copy = (self.stash.len() - self.stash_pos).min(dst.len() - written);
-                dst[written..written + to_copy]
-                    .copy_from_slice(&self.stash[self.stash_pos..self.stash_pos + to_copy]);
-                self.stash_pos += to_copy;
-                written += to_copy;
-                self.delivered_offset = self.delivered_offset.saturating_add(to_copy as u64);
-                if self.stash_pos == self.stash.len() {
-                    self.stash.clear();
-                    self.stash_pos = 0;
-                }
-                if self.delivered_offset >= self.descriptor.size {
-                    self.state = VirtualStreamState::Eof;
-                    break;
-                }
-                continue;
-            }
-
-            if self.upstream_offset >= self.descriptor.size {
-                self.state = VirtualStreamState::Eof;
-                break;
-            }
-
-            let request_len =
-                (self.descriptor.size - self.upstream_offset).min(self.chunk_size as u64) as usize;
-            let chunk =
-                match self
-                    .source
-                    .read_chunk(self.file_index, self.upstream_offset, request_len)
-                {
-                    Ok(bytes) => bytes,
-                    Err(err @ VirtualFileError::Cancelled { .. }) => {
-                        self.state = VirtualStreamState::Cancelled;
-                        self.notify_cancel_once();
-                        return Err(err);
-                    }
-                    Err(err) => {
-                        self.state = VirtualStreamState::Failed;
-                        return Err(err);
-                    }
-                };
-
-            if chunk.is_empty() {
-                self.state = VirtualStreamState::Failed;
-                return Err(VirtualFileError::UnexpectedEof {
-                    file_index: self.file_index,
-                    declared: self.descriptor.size,
-                    actual: self.upstream_offset,
-                });
-            }
-
-            let next_upstream = self.upstream_offset.saturating_add(chunk.len() as u64);
-            if next_upstream > self.descriptor.size {
-                self.state = VirtualStreamState::Failed;
-                return Err(VirtualFileError::SizeOverflow {
-                    file_index: self.file_index,
-                    declared: self.descriptor.size,
-                    actual: next_upstream,
-                });
-            }
-
-            self.upstream_offset = next_upstream;
-            self.stash = chunk;
-            self.stash_pos = 0;
-        }
-
-        if self.delivered_offset >= self.descriptor.size {
-            self.state = VirtualStreamState::Eof;
-        }
-        Ok(written)
-    }
-
-    /// 校验顺序流定位请求：仅允许查询当前位置（`Current + 0`、无位移 `Start` 或 EOF 处 `End + 0`）。
-    pub fn seek_query(
-        &self,
-        origin: VirtualSeekOrigin,
-        offset: i64,
-    ) -> Result<u64, VirtualFileError> {
-        let allowed = match origin {
-            VirtualSeekOrigin::Current => offset == 0,
-            VirtualSeekOrigin::Start => offset >= 0 && (offset as u64) == self.delivered_offset,
-            VirtualSeekOrigin::End => offset == 0 && self.delivered_offset == self.descriptor.size,
-        };
-        if allowed {
-            Ok(self.delivered_offset)
-        } else {
-            Err(VirtualFileError::UnsupportedSeek {
-                file_index: self.file_index,
-                current_offset: self.delivered_offset,
-                requested_offset: offset,
-            })
-        }
-    }
-
-    /// 显式取消当前虚拟文件流并幂等通知上游数据源停止传输。
-    pub fn cancel(&mut self) {
-        if self.state == VirtualStreamState::Eof {
+    /// 0ms 无锁触发幂等取消：若尚未到达 EOF，立即置位取消并仅调用一次 `source.cancel(file_index)`。
+    pub fn trigger(&self) {
+        if self.reached_eof.load(Ordering::Acquire) {
             return;
         }
-        self.state = VirtualStreamState::Cancelled;
-        self.stash.clear();
-        self.stash_pos = 0;
-        self.notify_cancel_once();
-    }
-
-    /// 确保 `source.cancel(file_index)` 对同一流实例最多触发一次。
-    fn notify_cancel_once(&mut self) {
-        if !self.cancel_notified {
-            self.cancel_notified = true;
+        self.cancelled.store(true, Ordering::Release);
+        if !self.notified.swap(true, Ordering::AcqRel) {
             self.source.cancel(self.file_index);
         }
     }
-}
-
-impl Drop for SequentialVirtualFileStream {
-    /// 流尚未到达 EOF 即释放时（例如 Explorer 取消复制释放 `IStream`），自动触发一次 `cancel`。
-    fn drop(&mut self) {
-        if self.state == VirtualStreamState::Open {
-            self.notify_cancel_once();
-        }
-    }
-}
-
-/// 净化远端虚拟文件名并防路径穿越：拒绝 NUL、`/`、`\`、`.`/`..` 与空名，替换跨平台非法字符、
-/// 中性化 Windows 保留设备名并按 259 UTF-16 码元上限保留扩展名截断。
-pub fn sanitize_virtual_file_name(raw: &str) -> Result<String, VirtualFileError> {
-    if raw.contains('\0') || raw.contains('/') || raw.contains('\\') {
-        return Err(VirtualFileError::InvalidFileName {
-            raw: raw.to_string(),
-            reason: "文件名不得包含 NUL 或路径分隔符（防路径穿越）".to_string(),
-        });
-    }
-
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        return Err(VirtualFileError::InvalidFileName {
-            raw: raw.to_string(),
-            reason: "文件名不得为空或相对目录引用（. / ..）".to_string(),
-        });
-    }
-
-    let replaced: String = trimmed
-        .chars()
-        .map(|ch| {
-            let illegal = (ch as u32) < 0x20
-                || ch == '\x7f'
-                || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*');
-            if illegal { '_' } else { ch }
-        })
-        .collect();
-
-    let stripped = replaced.trim_end_matches([' ', '.']).trim_start();
-    if stripped.is_empty() || stripped == "." || stripped == ".." {
-        return Err(VirtualFileError::InvalidFileName {
-            raw: raw.to_string(),
-            reason: "净化后文件名为空或仅剩句点".to_string(),
-        });
-    }
-
-    let neutralized = if is_windows_reserved_device_name(stripped) {
-        format!("_{stripped}")
-    } else {
-        stripped.to_string()
-    };
-
-    let truncated =
-        truncate_utf16_preserving_extension(&neutralized, MAX_VIRTUAL_FILE_NAME_UTF16_UNITS);
-    let candidate = truncated.trim_end_matches([' ', '.']).to_string();
-    if candidate.is_empty() || candidate == "." || candidate == ".." {
-        return Err(VirtualFileError::InvalidFileName {
-            raw: raw.to_string(),
-            reason: "截断后文件名为空或非法".to_string(),
-        });
-    }
-    Ok(candidate)
-}
-
-/// 校验并统一净化一批虚拟文件描述符，确保批次非空且每个文件名都满足防穿越约束。
-pub fn validate_virtual_file_descriptors(
-    descriptors: &[VirtualFileDescriptor],
-) -> Result<Vec<VirtualFileDescriptor>, VirtualFileError> {
-    if descriptors.is_empty() {
-        return Err(VirtualFileError::InvalidFileName {
-            raw: String::new(),
-            reason: "虚拟文件列表不能为空".to_string(),
-        });
-    }
-
-    descriptors
-        .iter()
-        .map(|desc| {
-            Ok(VirtualFileDescriptor {
-                name: sanitize_virtual_file_name(&desc.name)?,
-                size: desc.size,
-                modified_unix_secs: desc.modified_unix_secs,
-                mime_type: desc.mime_type.clone(),
-            })
-        })
-        .collect()
-}
-
-/// 判断给定单级文件名（含或不含扩展名）是否命中 Windows 保留设备名。
-fn is_windows_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).trim_end();
-    WINDOWS_RESERVED_DEVICE_NAMES
-        .iter()
-        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
-}
-
-/// 按 UTF-16 码元上限截断文件名，优先保留原始扩展名且不破坏字符边界。
-fn truncate_utf16_preserving_extension(name: &str, max_units: usize) -> String {
-    if name.encode_utf16().count() <= max_units {
-        return name.to_string();
-    }
-    if let Some(dot_idx) = name.rfind('.')
-        && dot_idx > 0
-        && dot_idx < name.len() - 1
-    {
-        let ext = &name[dot_idx..];
-        let ext_units = ext.encode_utf16().count();
-        if ext_units < max_units {
-            let stem = truncate_utf16_prefix(&name[..dot_idx], max_units - ext_units);
-            if !stem.is_empty() {
-                return format!("{stem}{ext}");
-            }
-        }
-    }
-    truncate_utf16_prefix(name, max_units)
-}
-
-/// 返回不超过 `max_units` 个 UTF-16 码元的最长合法字符前缀。
-fn truncate_utf16_prefix(input: &str, max_units: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in input.chars() {
-        let len = ch.len_utf16();
-        if used + len > max_units {
-            break;
-        }
-        out.push(ch);
-        used += len;
-    }
-    out
 }

@@ -1,0 +1,489 @@
+//! Wave 4 应用层双向虚拟文件目录树枚举（防符号链接逃逸 + 1.5s 预算 + 路径净化）与 8 MiB 窗口流取消回归测试。
+//!
+//! @author kongweiguang
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use nndesk_application::{
+    AppError, BulkFrame, FileTransferService,
+    ports::transport::BulkStream,
+    tools::{
+        MAX_VIRTUAL_CLIP_SHELF_SLOTS, StreamRangeServeParams, VIRTUAL_STREAM_WINDOW_BYTES,
+        VirtualClipboardShelf, VirtualStreamOpener, WindowedVirtualStreamReader,
+        enumerate_virtual_clipboard_tree_until, sanitize_virtual_relative_path,
+        serve_virtual_stream_range,
+    },
+};
+use nndesk_domain::TransferId;
+use nndesk_protocol::{
+    ControlMessage, FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_REMOTE_FILE_OFFER, FileTransferFrame,
+    PeerCapabilitiesExtInfo,
+};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use uuid::Uuid;
+
+/// 零外部依赖的临时测试目录守卫，析构时自动递归清理。
+struct ScopedTempDir(PathBuf);
+
+impl ScopedTempDir {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("nndesk-vclip-{tag}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).expect("create scoped temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 容量受限的背压模拟 `BulkStream`（单方向发送队列容量仅 1 帧），
+/// 用于精确复现“发送端阻塞在满载套接字/流控窗口中写出 `Chunk` 时，接收端发来 `Cancel`”的并发场景。
+struct BackpressuredBulkStream {
+    tx: mpsc::Sender<BulkFrame>,
+    rx: AsyncMutex<mpsc::Receiver<BulkFrame>>,
+}
+
+impl BackpressuredBulkStream {
+    fn pair(capacity: usize) -> (Arc<Self>, Arc<Self>) {
+        let (a_tx, b_rx) = mpsc::channel(capacity);
+        let (b_tx, a_rx) = mpsc::channel(capacity);
+        (
+            Arc::new(Self {
+                tx: a_tx,
+                rx: AsyncMutex::new(a_rx),
+            }),
+            Arc::new(Self {
+                tx: b_tx,
+                rx: AsyncMutex::new(b_rx),
+            }),
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl BulkStream for BackpressuredBulkStream {
+    async fn send_frame(&self, frame: &BulkFrame) -> Result<(), AppError> {
+        self.tx
+            .send(frame.clone())
+            .await
+            .map_err(|_| AppError::Transport("backpressured stream peer dropped".to_owned()))
+    }
+
+    async fn recv_frame(&self) -> Result<Option<BulkFrame>, AppError> {
+        let mut guard = self.rx.lock().await;
+        Ok(guard.recv().await)
+    }
+
+    async fn close(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn sanitize_virtual_relative_path_rejects_traversal_drives_and_windows_reserved_devices() {
+    for bad in [
+        "",
+        ".",
+        "..",
+        "...",
+        "../secret.txt",
+        "dir/../escape.bin",
+        "dir/./file.txt",
+        "/etc/passwd",
+        "\\Windows\\System32",
+        "C:\\Windows\\notepad.exe",
+        "D:/secret.key",
+        "file.txt:Zone.Identifier",
+        "dir//double.txt",
+        "CON",
+        "con.txt",
+        "sub/PRN.log",
+        "sub/NUL.tar.gz",
+        "COM1",
+        "dir/lpt9.dat",
+        "bad?name.txt",
+        "bad*name.txt",
+        "bad\0name.txt",
+    ] {
+        assert!(
+            matches!(
+                sanitize_virtual_relative_path(bad),
+                Err(AppError::PermissionDenied(_))
+            ),
+            "必须严格拦截非法或危险路径: {bad:?}"
+        );
+    }
+
+    assert_eq!(
+        sanitize_virtual_relative_path("project\\src\\main.rs").expect("valid win sep"),
+        "project/src/main.rs"
+    );
+    assert_eq!(
+        sanitize_virtual_relative_path("中文目录/报告 (1).pdf").expect("valid unicode"),
+        "中文目录/报告 (1).pdf"
+    );
+    // "COMPUTER" 首段并非保留设备名 COM1..9，必须正常放行
+    assert_eq!(
+        sanitize_virtual_relative_path("COMPUTER/config.toml").expect("valid prefix"),
+        "COMPUTER/config.toml"
+    );
+}
+
+#[test]
+fn tree_enumerator_preserves_empty_dirs_skips_symlinks_enforces_budget_and_shelf_auth() {
+    let tmp = ScopedTempDir::new("tree");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(project.join("empty_sub")).expect("empty_sub");
+    fs::create_dir_all(project.join("src")).expect("src");
+    fs::write(project.join("src/lib.rs"), b"pub fn ok() {}").expect("lib.rs");
+    let top_doc = tmp.path().join("notes.txt");
+    fs::write(&top_doc, b"hello-bidir").expect("notes.txt");
+
+    // 构造指向目录外的越界目录联接/符号链接，验证递归遍历严格跳过重解析点
+    let outside = ScopedTempDir::new("outside");
+    fs::write(outside.path().join(" leaked.key"), b"TOP_SECRET").expect("outside secret");
+    let link_created = create_dir_link_or_junction(outside.path(), &project.join("escape_link"));
+
+    let shelf = VirtualClipboardShelf::new();
+    let snap = shelf.offer_paths(&[project.clone(), top_doc.clone()]);
+
+    assert!(!snap.budget_exhausted);
+    assert_eq!(snap.top_items.len(), 2);
+    assert_eq!(snap.total_file_count, Some(2));
+    assert_eq!(snap.total_bytes, Some(14 + 11));
+    if link_created {
+        assert!(
+            snap.skipped_symlinks >= 1,
+            "必须跳过目录内的符号链接/重解析点"
+        );
+    }
+
+    let rels: Vec<(&str, bool)> = snap
+        .entries
+        .iter()
+        .map(|e| (e.relative_path.as_str(), e.is_dir))
+        .collect();
+    assert_eq!(
+        rels,
+        vec![
+            ("project", true),
+            ("project/empty_sub", true),
+            ("project/src", true),
+            ("project/src/lib.rs", false),
+            ("notes.txt", false),
+        ]
+    );
+
+    // 验证向新旧对端协商导出的控制消息
+    let modern_msg = snap
+        .to_control_message_for_peer(
+            &PeerCapabilitiesExtInfo {
+                feature_bits: FEAT_BIDIR_VIRTUAL_FILE_TREE | FEAT_REMOTE_FILE_OFFER,
+                ..Default::default()
+            },
+            false,
+        )
+        .expect("modern offer");
+    assert!(matches!(
+        modern_msg,
+        ControlMessage::ClipboardVirtualFilesOffer { .. }
+    ));
+
+    let legacy_msg = snap
+        .to_control_message_for_peer(
+            &PeerCapabilitiesExtInfo {
+                feature_bits: FEAT_REMOTE_FILE_OFFER,
+                ..Default::default()
+            },
+            true,
+        )
+        .expect("legacy downgrade");
+    match legacy_msg {
+        ControlMessage::RemoteFilesOffered { files, .. } => {
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].file_name, "notes.txt");
+        }
+        other => panic!("unexpected downgraded message: {other:?}"),
+    }
+
+    // 货架鉴权：已供给文件允许打开，未供给的宿主机敏感文件严格拒绝
+    assert!(
+        shelf
+            .authorize_stream_source(&top_doc.to_string_lossy())
+            .is_ok()
+    );
+    let unoffered = outside.path().join(" leaked.key");
+    assert!(matches!(
+        shelf.authorize_stream_source(&unoffered.to_string_lossy()),
+        Err(AppError::PermissionDenied(_))
+    ));
+
+    // 轮转超过 MAX_VIRTUAL_CLIP_SHELF_SLOTS (4) 次后，最早批次自动淘汰失效
+    for _ in 0..MAX_VIRTUAL_CLIP_SHELF_SLOTS {
+        shelf.offer_paths(std::slice::from_ref(&project));
+    }
+    assert!(
+        shelf
+            .authorize_stream_source(&top_doc.to_string_lossy())
+            .is_err()
+    );
+
+    // 模拟 1.5s 时间预算耗尽：顶层摘要完整保留，统计总数诚实置为 None 不阻塞调用方
+    let mut step = 0usize;
+    let partial = enumerate_virtual_clipboard_tree_until(99, &[project, top_doc], || {
+        step += 1;
+        step > 2
+    });
+    assert!(partial.budget_exhausted);
+    assert_eq!(partial.top_items.len(), 2);
+    assert_eq!(partial.total_file_count, None);
+    assert_eq!(partial.total_bytes, None);
+}
+
+#[tokio::test]
+async fn windowed_8mib_stream_reads_across_three_windows_with_per_window_blake3() {
+    let tmp = ScopedTempDir::new("stream8m");
+    let big_path = tmp.path().join("large_17mib.bin");
+    // 17 MiB + 321 字节 -> 跨越 8 MiB + 8 MiB + ~1 MiB 三个滑动窗口
+    let total_len = (VIRTUAL_STREAM_WINDOW_BYTES as usize) * 2 + (1024 * 1024) + 321;
+    let expected: Vec<u8> = (0..total_len)
+        .map(|i| ((i.wrapping_mul(17) ^ (i >> 9)) & 0xFF) as u8)
+        .collect();
+    fs::write(&big_path, &expected).expect("write 17 MiB file");
+
+    let shelf = Arc::new(VirtualClipboardShelf::new());
+    shelf.offer_paths(std::slice::from_ref(&big_path));
+    let svc = Arc::new(FileTransferService::new());
+    let window_opens = Arc::new(AtomicUsize::new(0));
+
+    let shelf_for_opener = Arc::clone(&shelf);
+    let svc_for_opener = Arc::clone(&svc);
+    let opens_counter = Arc::clone(&window_opens);
+    let opener: VirtualStreamOpener = Arc::new(move || {
+        let shelf = Arc::clone(&shelf_for_opener);
+        let svc = Arc::clone(&svc_for_opener);
+        let opens = Arc::clone(&opens_counter);
+        Box::pin(async move {
+            opens.fetch_add(1, Ordering::AcqRel);
+            let (client_half, server_half) = BackpressuredBulkStream::pair(256);
+            tokio::spawn(async move {
+                if let Ok(Some(BulkFrame::FileTransfer(FileTransferFrame::StreamRangeRequest {
+                    transfer_id,
+                    remote_path,
+                    offset,
+                    max_bytes,
+                }))) = server_half.recv_frame().await
+                {
+                    assert!(
+                        max_bytes <= VIRTUAL_STREAM_WINDOW_BYTES,
+                        "单窗口请求不得超过 8 MiB"
+                    );
+                    let _ = svc
+                        .serve_shelf_stream_range_request(
+                            &shelf,
+                            server_half.as_ref(),
+                            transfer_id,
+                            remote_path,
+                            (offset, max_bytes),
+                            None,
+                        )
+                        .await;
+                }
+            });
+            let stream: Arc<dyn BulkStream> = client_half;
+            Ok(stream)
+        })
+    });
+
+    let (mut reader, _cancel) = WindowedVirtualStreamReader::new(
+        opener,
+        big_path.to_string_lossy().into_owned(),
+        expected.len() as u64,
+        VIRTUAL_STREAM_WINDOW_BYTES,
+        Some(tokio::runtime::Handle::current()),
+    );
+
+    let mut received = Vec::with_capacity(expected.len());
+    loop {
+        let chunk = reader.read_chunk(128 * 1024).await.expect("read chunk");
+        if chunk.is_empty() {
+            break;
+        }
+        received.extend_from_slice(&chunk);
+    }
+
+    assert_eq!(window_opens.load(Ordering::Acquire), 3);
+    assert_eq!(received.len(), expected.len());
+    assert_eq!(received, expected);
+}
+
+#[tokio::test]
+async fn blocked_sender_aborts_and_closes_file_handle_immediately_on_cancel_frame() {
+    let tmp = ScopedTempDir::new("cancel0ms");
+    let src_path = tmp.path().join("locked_during_send.bin");
+    fs::write(&src_path, vec![0x5A_u8; 4 * 1024 * 1024]).expect("write 4 MiB");
+
+    // 容量仅 1 的背压流：发送端发出 Offer + 第 1 块 Chunk 后即在 send_frame 内阻塞等待流控窗口
+    let (client_stream, server_stream) = BackpressuredBulkStream::pair(1);
+    let src_for_server = src_path.clone();
+    let tid = TransferId::new();
+
+    let server_task = tokio::spawn(async move {
+        serve_virtual_stream_range(
+            server_stream.as_ref(),
+            StreamRangeServeParams {
+                transfer_id: tid,
+                authorized_local_path: &src_for_server,
+                remote_path_label: src_for_server.to_string_lossy().into_owned(),
+                offset: 0,
+                max_bytes: VIRTUAL_STREAM_WINDOW_BYTES,
+            },
+            None,
+        )
+        .await
+    });
+
+    // 接收端只取走首帧 Offer，故意不再消费后续 Chunk 让发送端阻塞在 send_frame(Chunk)
+    let first = client_stream
+        .recv_frame()
+        .await
+        .expect("recv")
+        .expect("offer");
+    assert!(matches!(
+        first,
+        BulkFrame::FileTransfer(FileTransferFrame::Offer { .. })
+    ));
+    tokio::task::yield_now().await;
+
+    // 此时通过独立反向流发送 Cancel，验证发送端 tokio::select! 在毫秒级唤醒并立即释放文件句柄
+    let cancel_sent_at = Instant::now();
+    client_stream
+        .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Cancel {
+            transfer_id: tid,
+            reason: "Explorer 用户点击取消".to_owned(),
+        }))
+        .await
+        .expect("send cancel");
+
+    let server_res = tokio::time::timeout(Duration::from_millis(500), server_task)
+        .await
+        .expect("sender must wake immediately on Cancel without waiting for blocked send")
+        .expect("join sender");
+    assert!(matches!(server_res, Err(AppError::Cancelled(_))));
+    assert!(cancel_sent_at.elapsed() < Duration::from_millis(250));
+
+    // Windows 下若 File 句柄未释放，remove_file 或重命名会被共享锁拦截；此处立即删除验证句柄已 0ms 关闭
+    fs::remove_file(&src_path).expect("local source File handle must already be closed");
+}
+
+#[tokio::test]
+async fn decoupled_cancel_handle_wakes_blocked_reader_without_waiting_for_read_mutex() {
+    let (client_stream, server_stream) = BackpressuredBulkStream::pair(4);
+    let client_for_opener: Arc<dyn BulkStream> = client_stream;
+    let opener: VirtualStreamOpener = Arc::new(move || {
+        let s = Arc::clone(&client_for_opener);
+        Box::pin(async move { Ok(s) })
+    });
+
+    let (mut reader, cancel_handle) = WindowedVirtualStreamReader::new(
+        opener,
+        "/remote/stalled.bin".to_owned(),
+        1024 * 1024,
+        VIRTUAL_STREAM_WINDOW_BYTES,
+        Some(tokio::runtime::Handle::current()),
+    );
+
+    // 服务端读取 StreamRangeRequest 并回发 Offer 后故意挂起不发任何 Chunk，使 reader.read_chunk 阻塞
+    let server_observer = tokio::spawn(async move {
+        let req = server_stream
+            .recv_frame()
+            .await
+            .expect("req")
+            .expect("frame");
+        let tid = match req {
+            BulkFrame::FileTransfer(FileTransferFrame::StreamRangeRequest {
+                transfer_id, ..
+            }) => transfer_id,
+            other => panic!("unexpected {other:?}"),
+        };
+        server_stream
+            .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Offer {
+                transfer_id: tid,
+                file_name: "stalled.bin".to_owned(),
+                remote_path: "/remote/stalled.bin".to_owned(),
+                total_bytes: 1024 * 1024,
+                chunk_size: 65536,
+                blake3_hash: [0; 32],
+            }))
+            .await
+            .expect("offer");
+        // 等待客户端 cancel_handle.cancel() 立即送达的 Cancel 帧
+        server_stream.recv_frame().await
+    });
+
+    let read_task = tokio::spawn(async move { reader.read_chunk(65536).await });
+    // 等待服务端已下发 Offer、客户端进入阻塞等 Chunk 状态后，无锁触发 cancel_handle.cancel()
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let t0 = Instant::now();
+    cancel_handle.cancel();
+
+    let read_res = tokio::time::timeout(Duration::from_millis(500), read_task)
+        .await
+        .expect("blocked read_chunk must wake immediately")
+        .expect("join read");
+    assert!(matches!(read_res, Err(AppError::Cancelled(_))));
+    assert!(t0.elapsed() < Duration::from_millis(250));
+
+    let peer_frame = tokio::time::timeout(Duration::from_millis(500), server_observer)
+        .await
+        .expect("Cancel frame must be delivered immediately")
+        .expect("join observer")
+        .expect("recv ok");
+    assert!(matches!(
+        peer_frame,
+        Some(BulkFrame::FileTransfer(FileTransferFrame::Cancel { .. }))
+    ));
+}
+
+/// 在测试目录下构造目录符号链接（Unix）或无需管理员权限的 NTFS 目录联接（Windows `mklink /J`）。
+fn create_dir_link_or_junction(target_dir: &Path, link_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target_dir, link_path).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_path.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target_dir, link_path);
+        false
+    }
+}

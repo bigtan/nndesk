@@ -211,7 +211,7 @@ impl RemoteWriteRecord {
     }
 }
 
-/// 纯逻辑剪贴板回环抑制状态机（容量 `32` 环形多指纹池）。
+/// 纯逻辑剪贴板回环抑制状态机（容量 `32` 环形多指纹池 + 最近 `16` 次虚拟文件挂载序列号环）。
 #[derive(Clone, Debug)]
 pub struct ClipboardLoopSuppressor {
     suppression_window: Duration,
@@ -219,10 +219,17 @@ pub struct ClipboardLoopSuppressor {
     armed: Option<RemoteWriteRecord>,
     /// 最近 32 次远端写入的历史环形池（含当前生效条目的副本）。
     history: VecDeque<RemoteWriteRecord>,
+    /// 最近 16 次本机挂载远端虚拟文件剪贴板产生的系统序列号，杜绝双向文件轮询回环。
+    virtual_offer_sequences: VecDeque<u64>,
+    /// 文本/图像通道的本地上次观测值（可被非载荷格式清空）。
     last_observed_local: Option<ClipboardFingerprintSet>,
+    /// 文件列表通道的本地上次观测摘要：与文本/图像槽物理隔离，
+    /// 本地复制 `CF_HDROP` 时文本读取触发的 `on_non_payload_format()` 绝不会清空它，根治每拍无限重发风暴。
+    last_observed_local_files: Option<blake3::Hash>,
 }
 
 impl Default for ClipboardLoopSuppressor {
+    /// 以默认 `1000ms` 空读保护窗口构造四重防回环状态机。
     fn default() -> Self {
         Self::new(CLIPBOARD_LOOP_SUPPRESSION_WINDOW)
     }
@@ -235,8 +242,34 @@ impl ClipboardLoopSuppressor {
             suppression_window,
             armed: None,
             history: VecDeque::with_capacity(CLIPBOARD_FINGERPRINT_POOL_CAPACITY),
+            virtual_offer_sequences: VecDeque::with_capacity(16),
             last_observed_local: None,
+            last_observed_local_files: None,
         }
+    }
+
+    /// 登记一次本机挂载或撤回远端虚拟文件剪贴板后的系统序列号（保留最近 16 条，严防 C↔H 乒乓风暴）。
+    pub fn record_virtual_offer_sequence(&mut self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        if self.virtual_offer_sequences.len() >= 16 {
+            let _ = self.virtual_offer_sequences.pop_front();
+        }
+        if !self.virtual_offer_sequences.contains(&seq) {
+            self.virtual_offer_sequences.push_back(seq);
+        }
+    }
+
+    /// 判断当前系统剪贴板序列号是否由本机自身的虚拟文件供给挂载产生。
+    pub fn is_virtual_offer_sequence(&self, seq: Option<u64>) -> bool {
+        seq.is_some_and(|s| s != 0 && self.virtual_offer_sequences.contains(&s))
+    }
+
+    /// 登记一次成功的远端文件列表写入：压入防回环池并同步标记文件通道本地观测值。
+    pub fn record_remote_file_write(&mut self, digest: blake3::Hash, now: Instant) {
+        self.record_remote_write(digest, now);
+        self.last_observed_local_files = Some(digest);
     }
 
     /// 登记一次成功的远端剪贴板写入单指纹（兼容旧接口，文件列表等无感知哈希场景使用）。
@@ -286,12 +319,48 @@ impl ClipboardLoopSuppressor {
         self.armed = None;
         self.history.clear();
         self.last_observed_local = None;
+        self.last_observed_local_files = None;
     }
 
-    /// 处理非文本/非图像自定义格式（如 `OleSetClipboard` 挂载虚拟文件或 Excel/图形应用私有格式）：
-    /// 仅清除本地上次观测值，**严格保留容量 32 的远端防回环历史指纹池与当前抑制态**，防止虚拟文件粘贴破坏防回环。
+    /// 处理非文本/非图像自定义格式（如 `OleSetClipboard` 挂载虚拟文件、`CF_HDROP` 或 Excel/图形应用私有格式）：
+    /// 仅清除文本/图像通道的本地上次观测值，**严格保留文件列表观测槽、容量 32 的远端防回环历史指纹池与当前抑制态**。
     pub fn on_non_payload_format(&mut self) {
         self.last_observed_local = None;
+    }
+
+    /// 剪贴板已不含文件列表时清空文件通道观测槽，使用户之后重新复制同一批文件仍作为新动作上报。
+    pub fn on_file_list_absent(&mut self) {
+        self.last_observed_local_files = None;
+    }
+
+    /// 评估一次读取到的本地文件列表规范摘要：先匹配远端回环，再与独立的文件通道观测槽去重。
+    pub fn evaluate_file_list_read(
+        &mut self,
+        digest: blake3::Hash,
+        now: Instant,
+    ) -> ClipboardReadDecision {
+        if self.matches_remote_echo(&ClipboardFingerprintSet::from_digest(digest), now) {
+            return ClipboardReadDecision::SuppressRemoteEcho;
+        }
+        self.armed = None;
+        if self.last_observed_local_files == Some(digest) {
+            return ClipboardReadDecision::SuppressUnchangedLocal;
+        }
+        self.last_observed_local_files = Some(digest);
+        ClipboardReadDecision::Emit
+    }
+
+    /// 判断读取结果是否命中当前生效条目（精确不限时）或环形池任一条目（精确 TTL / 感知限窗）。
+    fn matches_remote_echo(&mut self, read: &ClipboardFingerprintSet, now: Instant) -> bool {
+        if let Some(armed) = self.armed.as_mut()
+            && armed.matches_and_learn(read, now, true)
+        {
+            return true;
+        }
+        self.history
+            .iter_mut()
+            .rev()
+            .any(|record| record.matches_and_learn(read, now, false))
     }
 
     /// 评估一次读取到的单枚规范指纹（兼容旧接口）。
@@ -322,17 +391,7 @@ impl ClipboardLoopSuppressor {
         if read.exact.is_empty() && read.perceptual.is_none() {
             return ClipboardReadDecision::SuppressUnchangedLocal;
         }
-        if let Some(armed) = self.armed.as_mut()
-            && armed.matches_and_learn(read, now, true)
-        {
-            return ClipboardReadDecision::SuppressRemoteEcho;
-        }
-        if self
-            .history
-            .iter_mut()
-            .rev()
-            .any(|record| record.matches_and_learn(read, now, false))
-        {
+        if self.matches_remote_echo(read, now) {
             return ClipboardReadDecision::SuppressRemoteEcho;
         }
         self.armed = None;

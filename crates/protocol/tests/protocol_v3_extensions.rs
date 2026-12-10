@@ -35,12 +35,23 @@ fn existing_variant_wire_indices_and_frame_flags_remain_100_percent_frozen() {
         "既有末尾变体 RequestInputElevation 的 postcard 判别子必须严格保持 44"
     );
 
-    // 校验 `MAX_CONTROL_MESSAGE_DISCRIMINANT` 与当前最后一个扩展变体 `WebRtcSignal` 的真实判别子一致
-    let last_wire = encode_control_frame(&ControlMessage::WebRtcSignal {
+    // 校验既有 `WebRtcSignal` 判别子冻结为 53，且当前最后一个扩展变体 `ClipboardVirtualFilesOffer` 与 `MAX_CONTROL_MESSAGE_DISCRIMINANT` (54) 严格一致
+    let webrtc_wire = encode_control_frame(&ControlMessage::WebRtcSignal {
         kind: WebRtcSignalKind::FallbackRelay,
         payload: String::new(),
         mid: None,
         mline_index: None,
+    })
+    .expect("encode webrtc variant");
+    assert_eq!(u32::from(webrtc_wire[4]), 53);
+
+    let last_wire = encode_control_frame(&ControlMessage::ClipboardVirtualFilesOffer {
+        offer_id: 0,
+        withdrawn: true,
+        top_items: Vec::new(),
+        entries: Vec::new(),
+        total_file_count: None,
+        total_bytes: None,
     })
     .expect("encode last variant");
     assert_eq!(u32::from(last_wire[4]), MAX_CONTROL_MESSAGE_DISCRIMINANT);

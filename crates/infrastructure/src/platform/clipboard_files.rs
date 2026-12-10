@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -19,7 +19,10 @@ use nndesk_application::ports::system::ClipboardPayload;
 
 use crate::{
     error::InfraError,
-    platform::clipboard_codec::{decode_png_to_rgba, encode_rgba_to_png},
+    platform::{
+        clipboard_codec::{decode_png_to_rgba, encode_rgba_to_png},
+        win_virtual_file_drop::system_clipboard_has_virtual_origin_marker,
+    },
 };
 
 const FILES_DIGEST_DOMAIN: &[u8] = b"nndesk:clipboard:files:v1:";
@@ -66,6 +69,12 @@ pub trait ClipboardBackend: Send + Sync {
     fn has_non_empty_non_payload_format(&self) -> bool {
         false
     }
+
+    /// 探测当前剪贴板是否由本机挂载的远端虚拟文件占位（Windows `NNDeskVirtualClipboardOrigin` / 自有序号）；
+    /// 命中时本地轮询必须直接跳过，绝不把远端挂载的虚拟文件当成本地新复制文件回传对端。
+    fn is_virtual_clipboard_origin(&self) -> bool {
+        false
+    }
 }
 
 /// 专用剪贴板后台单线程内持有的单实例驱动抽象。
@@ -82,7 +91,7 @@ pub trait SingleThreadClipboardDriver {
     }
 }
 
-/// 进程内确定性内存剪贴板后端（支持文本、图像与文件列表模拟），不触碰宿主真实剪贴板。
+/// 进程内确定性内存剪贴板后端（支持文本、图像、文件列表、序列号与虚拟文件自回环标记模拟）。
 #[derive(Default)]
 pub struct MemoryClipboardBackend {
     slot: Mutex<Option<ClipboardPayload>>,
@@ -90,6 +99,8 @@ pub struct MemoryClipboardBackend {
     reencode_png_on_write: bool,
     privacy_marked: AtomicBool,
     non_payload_format: AtomicBool,
+    virtual_origin_marked: AtomicBool,
+    simulated_sequence: AtomicU64,
 }
 
 impl MemoryClipboardBackend {
@@ -116,6 +127,16 @@ impl MemoryClipboardBackend {
         self.non_payload_format.store(active, Ordering::SeqCst);
     }
 
+    /// 模拟系统剪贴板携带 `NNDeskVirtualClipboardOrigin` 私有虚拟文件自回环标记。
+    pub fn simulate_virtual_origin_marker(&self, active: bool) {
+        self.virtual_origin_marked.store(active, Ordering::SeqCst);
+    }
+
+    /// 模拟系统剪贴板单调变更序列号（`0` 表示未提供序列号）。
+    pub fn simulate_change_sequence(&self, seq: u64) {
+        self.simulated_sequence.store(seq, Ordering::SeqCst);
+    }
+
     /// 模拟本地用户在宿主机复制文本或图像。
     pub fn simulate_local_copy(&self, payload: Option<ClipboardPayload>) -> Result<(), InfraError> {
         let mut guard = self.slot.lock().map_err(|_| InfraError::Clipboard {
@@ -136,6 +157,7 @@ impl MemoryClipboardBackend {
 }
 
 impl ClipboardBackend for MemoryClipboardBackend {
+    /// 从内存测试后端读取当前文本或图像载荷。
     fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
         Ok(self
             .slot
@@ -146,6 +168,7 @@ impl ClipboardBackend for MemoryClipboardBackend {
             .clone())
     }
 
+    /// 向内存测试后端写入文本或图像载荷（按配置模拟 OS PNG 重编码）。
     fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
         let stored = match payload {
             ClipboardPayload::Text(text) => ClipboardPayload::Text(text.clone()),
@@ -164,6 +187,7 @@ impl ClipboardBackend for MemoryClipboardBackend {
         Ok(())
     }
 
+    /// 读取内存测试后端中的模拟本地文件列表。
     fn read_files_raw(&self) -> Result<Vec<PathBuf>, InfraError> {
         Ok(self
             .files_slot
@@ -174,6 +198,7 @@ impl ClipboardBackend for MemoryClipboardBackend {
             .clone())
     }
 
+    /// 向内存测试后端写入模拟本地文件列表。
     fn write_files_raw(&self, paths: &[PathBuf]) -> Result<(), InfraError> {
         *self.files_slot.lock().map_err(|_| InfraError::Clipboard {
             reason: "内存剪贴板文件锁已中毒".to_owned(),
@@ -181,12 +206,26 @@ impl ClipboardBackend for MemoryClipboardBackend {
         Ok(())
     }
 
+    /// 返回是否处于模拟密码管理器隐私标记状态。
     fn is_privacy_marked(&self) -> bool {
         self.privacy_marked.load(Ordering::SeqCst)
     }
 
+    /// 返回当前模拟的系统剪贴板变更序列号（`0` 表示未启用）。
+    fn change_sequence(&self) -> Option<u64> {
+        let seq = self.simulated_sequence.load(Ordering::SeqCst);
+        (seq != 0).then_some(seq)
+    }
+
+    /// 返回是否处于非空非文本/图像格式占用状态。
     fn has_non_empty_non_payload_format(&self) -> bool {
         self.non_payload_format.load(Ordering::SeqCst)
+            || self.virtual_origin_marked.load(Ordering::SeqCst)
+    }
+
+    /// 返回当前模拟剪贴板是否由本机远端虚拟文件挂载产生。
+    fn is_virtual_clipboard_origin(&self) -> bool {
+        self.virtual_origin_marked.load(Ordering::SeqCst)
     }
 }
 
@@ -279,6 +318,7 @@ pub fn decode_file_uri_list(uri_list: &str) -> Result<Vec<PathBuf>, InfraError> 
     Ok(result)
 }
 
+/// 解码 `file://` URI 中的百分号编码字节并验证为合法 UTF-8 字符串。
 fn percent_decode_utf8(input: &str) -> Result<String, InfraError> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -301,8 +341,11 @@ fn percent_decode_utf8(input: &str) -> Result<String, InfraError> {
     })
 }
 
-/// 读取当前宿主系统剪贴板中的文件列表（Windows 读取原生 `CF_HDROP`；非 Windows 无原生文件项时返回空列表）。
+/// 读取当前宿主系统剪贴板中的本地文件列表；若检测到 `NNDeskVirtualClipboardOrigin` 或自有序号则直接跳过防回环。
 pub fn read_system_clipboard_files() -> Result<Vec<PathBuf>, InfraError> {
+    if system_clipboard_has_virtual_origin_marker() {
+        return Ok(Vec::new());
+    }
     #[cfg(windows)]
     {
         win_hdrop::read_cf_hdrop()
@@ -335,154 +378,5 @@ pub fn write_system_clipboard_files(paths: &[PathBuf]) -> Result<(), InfraError>
 }
 
 #[cfg(windows)]
-mod win_hdrop {
-    use std::{ffi::c_void, mem::size_of, path::PathBuf, ptr};
-
-    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
-
-    use super::MAX_CLIPBOARD_FILES_COUNT;
-    use crate::error::InfraError;
-
-    const CF_HDROP_FORMAT: u32 = 15;
-    const GMEM_MOVEABLE_ZERO: u32 = 0x0002 | 0x0040;
-
-    /// Win32 `DROPFILES` 20 字节标准头部（`f_wide = 1` 表示紧随其后为 UTF-16LE 双 NUL 列表）。
-    #[repr(C)]
-    struct RawDropFilesHeader {
-        p_files: u32,
-        pt_x: i32,
-        pt_y: i32,
-        f_nc: i32,
-        f_wide: i32,
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn OpenClipboard(hwnd_new_owner: isize) -> i32;
-        fn CloseClipboard() -> i32;
-        fn EmptyClipboard() -> i32;
-        fn IsClipboardFormatAvailable(format: u32) -> i32;
-        fn GetClipboardData(format: u32) -> isize;
-        fn SetClipboardData(format: u32, mem: isize) -> isize;
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
-        fn GlobalLock(mem: isize) -> *mut u8;
-        fn GlobalUnlock(mem: isize) -> i32;
-        fn GlobalFree(mem: isize) -> isize;
-    }
-
-    struct ClipboardOpenGuard;
-    impl Drop for ClipboardOpenGuard {
-        fn drop(&mut self) {
-            // SAFETY: 与成功的 `OpenClipboard` 配对关闭。
-            let _ = unsafe { CloseClipboard() };
-        }
-    }
-
-    pub(super) fn read_cf_hdrop() -> Result<Vec<PathBuf>, InfraError> {
-        // SAFETY: 先非阻塞检测是否存在 `CF_HDROP` 格式，避免无谓抢占剪贴板锁。
-        if unsafe { IsClipboardFormatAvailable(CF_HDROP_FORMAT) } == 0 {
-            return Ok(Vec::new());
-        }
-        if unsafe { OpenClipboard(0) } == 0 {
-            return Err(InfraError::Clipboard {
-                reason: "打开 Windows 剪贴板读取 CF_HDROP 失败".to_owned(),
-            });
-        }
-        let _guard = ClipboardOpenGuard;
-
-        let raw_handle = unsafe { GetClipboardData(CF_HDROP_FORMAT) };
-        if raw_handle == 0 {
-            return Ok(Vec::new());
-        }
-        let hdrop = HDROP(raw_handle as *mut c_void);
-        // SAFETY: `0xFFFF_FFFF` 查询 `HDROP` 中包含的文件数量。
-        let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) } as usize;
-        let capped = count.min(MAX_CLIPBOARD_FILES_COUNT);
-        let mut files = Vec::with_capacity(capped);
-        for idx in 0..capped {
-            let char_len = unsafe { DragQueryFileW(hdrop, idx as u32, None) } as usize;
-            if char_len == 0 {
-                continue;
-            }
-            let mut buf = vec![0u16; char_len + 1];
-            let copied = unsafe { DragQueryFileW(hdrop, idx as u32, Some(&mut buf)) } as usize;
-            if copied > 0 {
-                files.push(PathBuf::from(String::from_utf16_lossy(&buf[..copied])));
-            }
-        }
-        Ok(files)
-    }
-
-    pub(super) fn write_cf_hdrop(paths: &[PathBuf]) -> Result<(), InfraError> {
-        let mut wide_list: Vec<u16> = Vec::new();
-        for p in paths {
-            let s = p.to_string_lossy();
-            if s.contains('\0') {
-                return Err(InfraError::Clipboard {
-                    reason: "剪贴板文件路径不能包含内嵌 NUL 字符".to_owned(),
-                });
-            }
-            wide_list.extend(s.encode_utf16());
-            wide_list.push(0);
-        }
-        wide_list.push(0);
-
-        let header_size = size_of::<RawDropFilesHeader>();
-        let payload_bytes = wide_list.len() * size_of::<u16>();
-        let total_bytes = header_size + payload_bytes;
-
-        // SAFETY: 分配可移动全局内存供 `SetClipboardData` 移交系统托管。
-        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE_ZERO, total_bytes) };
-        if hmem == 0 {
-            return Err(InfraError::Clipboard {
-                reason: "分配 CF_HDROP 全局内存失败".to_owned(),
-            });
-        }
-        let ptr_mem = unsafe { GlobalLock(hmem) };
-        if ptr_mem.is_null() {
-            let _ = unsafe { GlobalFree(hmem) };
-            return Err(InfraError::Clipboard {
-                reason: "锁定 CF_HDROP 全局内存失败".to_owned(),
-            });
-        }
-
-        // SAFETY: `total_bytes` 精确容纳 20 字节 `RawDropFilesHeader` 与双 NUL 宽字符数组。
-        unsafe {
-            let header = RawDropFilesHeader {
-                p_files: header_size as u32,
-                pt_x: 0,
-                pt_y: 0,
-                f_nc: 0,
-                f_wide: 1,
-            };
-            ptr::write_unaligned(ptr_mem.cast::<RawDropFilesHeader>(), header);
-            ptr::copy_nonoverlapping(
-                wide_list.as_ptr().cast::<u8>(),
-                ptr_mem.add(header_size),
-                payload_bytes,
-            );
-            let _ = GlobalUnlock(hmem);
-        }
-
-        if unsafe { OpenClipboard(0) } == 0 {
-            let _ = unsafe { GlobalFree(hmem) };
-            return Err(InfraError::Clipboard {
-                reason: "打开 Windows 剪贴板写入 CF_HDROP 失败".to_owned(),
-            });
-        }
-        let _guard = ClipboardOpenGuard;
-        let _ = unsafe { EmptyClipboard() };
-        // SAFETY: `SetClipboardData` 成功后 `hmem` 所有权归 Windows 剪贴板，失败时由本函数 `GlobalFree`。
-        if unsafe { SetClipboardData(CF_HDROP_FORMAT, hmem) } == 0 {
-            let _ = unsafe { GlobalFree(hmem) };
-            return Err(InfraError::Clipboard {
-                reason: "SetClipboardData(CF_HDROP) 写入失败".to_owned(),
-            });
-        }
-        Ok(())
-    }
-}
+#[path = "clipboard_files_win.rs"]
+mod win_hdrop;

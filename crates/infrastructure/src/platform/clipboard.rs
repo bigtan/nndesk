@@ -10,13 +10,16 @@
 //!
 //! @author kongweiguang
 
+#[path = "clipboard_arboard.rs"]
+mod clipboard_arboard;
+
 use std::{
-    borrow::Cow,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
+pub use clipboard_arboard::ArboardClipboardBackend;
 use nndesk_application::{
     AppError,
     ports::system::{ClipboardPayload, ClipboardPort},
@@ -50,201 +53,9 @@ pub use crate::platform::{
         clipboard_fingerprints, perceptual_image_hash,
     },
     clipboard_worker::PersistentClipboardWorkerBackend,
+    virtual_file_source::{is_own_virtual_clipboard_sequence, record_virtual_clipboard_sequence},
+    win_virtual_file_drop::system_clipboard_has_virtual_origin_marker,
 };
-
-struct ArboardSingleThreadDriver {
-    clipboard: arboard::Clipboard,
-}
-
-impl ArboardSingleThreadDriver {
-    /// 附着活动输入桌面后创建唯一 `arboard` 实例。
-    fn open() -> Result<Self, InfraError> {
-        let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
-        let clipboard = arboard::Clipboard::new().map_err(|err| InfraError::Clipboard {
-            reason: format!("初始化系统剪贴板失败：{err}"),
-        })?;
-        Ok(Self { clipboard })
-    }
-
-    /// Windows 桌面在 `Winlogon` ↔ `Default` 切换后将当前剪贴板线程重新附着至最新活动桌面并重建句柄。
-    fn sync_desktop_and_reopen(&mut self) -> bool {
-        if !crate::platform::win_session::sync_current_thread_to_active_input_desktop() {
-            return false;
-        }
-        if let Ok(reopened) = arboard::Clipboard::new() {
-            self.clipboard = reopened;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
-    fn read(&mut self) -> Result<Option<ClipboardPayload>, InfraError> {
-        let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
-        match self.read_once() {
-            Ok(val) => Ok(val),
-            Err(first_err) => {
-                if self.sync_desktop_and_reopen() {
-                    self.read_once()
-                } else {
-                    Err(first_err)
-                }
-            }
-        }
-    }
-
-    fn write(&mut self, payload: &ClipboardPayload) -> Result<(), InfraError> {
-        let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
-        match self.write_once(payload) {
-            Ok(()) => Ok(()),
-            Err(first_err) => {
-                if self.sync_desktop_and_reopen() {
-                    self.write_once(payload)
-                } else {
-                    Err(first_err)
-                }
-            }
-        }
-    }
-
-    /// 在剪贴板专用线程（已附着活动输入桌面）上探测隐私标记，与实际读取看到同一剪贴板。
-    fn is_privacy_marked(&mut self) -> bool {
-        let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
-        system_clipboard_privacy_marked()
-    }
-}
-
-impl ArboardSingleThreadDriver {
-    /// 优先读取文本，其次读取图像并自适应压缩至单帧预算内。
-    fn read_once(&mut self) -> Result<Option<ClipboardPayload>, InfraError> {
-        match self.clipboard.get_text() {
-            Ok(text) => {
-                if text.len() > MAX_CLIPBOARD_PAYLOAD_BYTES {
-                    return Err(InfraError::Clipboard {
-                        reason: format!(
-                            "剪贴板文本超过上限（{} > {MAX_CLIPBOARD_PAYLOAD_BYTES} 字节）",
-                            text.len()
-                        ),
-                    });
-                }
-                return Ok(Some(ClipboardPayload::Text(text)));
-            }
-            Err(arboard::Error::ContentNotAvailable) => {}
-            Err(err) => {
-                return Err(InfraError::Clipboard {
-                    reason: format!("读取系统剪贴板文本失败：{err}"),
-                });
-            }
-        }
-
-        match self.clipboard.get_image() {
-            Ok(image_data) => {
-                let width = u32::try_from(image_data.width).map_err(|_| InfraError::Clipboard {
-                    reason: "剪贴板图像宽度超出 u32 范围".to_owned(),
-                })?;
-                let height =
-                    u32::try_from(image_data.height).map_err(|_| InfraError::Clipboard {
-                        reason: "剪贴板图像高度超出 u32 范围".to_owned(),
-                    })?;
-                // 自适应高压缩 >4MiB 大图（如 4K 截图），确保单包控制流稳定送达不报错。
-                let png = encode_rgba_to_png_fitting_budget(
-                    width,
-                    height,
-                    image_data.bytes.as_ref(),
-                    SAFE_SINGLE_FRAME_PNG_BUDGET_BYTES,
-                )?;
-                Ok(Some(ClipboardPayload::ImagePng(png)))
-            }
-            Err(arboard::Error::ContentNotAvailable) => Ok(None),
-            Err(err) => Err(InfraError::Clipboard {
-                reason: format!("读取系统剪贴板图像失败：{err}"),
-            }),
-        }
-    }
-
-    /// 写入文本或解码后的 RGBA 图像。
-    fn write_once(&mut self, payload: &ClipboardPayload) -> Result<(), InfraError> {
-        match payload {
-            ClipboardPayload::Text(text) => {
-                if text.len() > MAX_CLIPBOARD_PAYLOAD_BYTES {
-                    return Err(InfraError::Clipboard {
-                        reason: "待写入剪贴板文本超过大小上限".to_owned(),
-                    });
-                }
-                self.clipboard
-                    .set_text(text.as_str())
-                    .map_err(|err| InfraError::Clipboard {
-                        reason: format!("写入系统剪贴板文本失败：{err}"),
-                    })
-            }
-            ClipboardPayload::ImagePng(png) => {
-                let (width, height, rgba) = decode_png_to_rgba(png)?;
-                let image_data = arboard::ImageData {
-                    width: width as usize,
-                    height: height as usize,
-                    bytes: Cow::Owned(rgba),
-                };
-                self.clipboard
-                    .set_image(image_data)
-                    .map_err(|err| InfraError::Clipboard {
-                        reason: format!("写入系统剪贴板图像失败：{err}"),
-                    })
-            }
-        }
-    }
-}
-
-/// 基于 `arboard` 与系统文件剪贴板（`CF_HDROP`）的真实操作系统剪贴板后端。
-pub struct ArboardClipboardBackend {
-    worker: PersistentClipboardWorkerBackend,
-}
-
-impl Default for ArboardClipboardBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ArboardClipboardBackend {
-    /// 构造默认操作系统剪贴板后端。
-    pub fn new() -> Self {
-        Self {
-            worker: PersistentClipboardWorkerBackend::from_factory(ArboardSingleThreadDriver::open),
-        }
-    }
-}
-
-impl ClipboardBackend for ArboardClipboardBackend {
-    fn read_raw(&self) -> Result<Option<ClipboardPayload>, InfraError> {
-        self.worker.read_raw()
-    }
-
-    fn write_raw(&self, payload: &ClipboardPayload) -> Result<(), InfraError> {
-        self.worker.write_raw(payload)
-    }
-
-    fn change_sequence(&self) -> Option<u64> {
-        system_clipboard_change_sequence()
-    }
-
-    fn read_files_raw(&self) -> Result<Vec<PathBuf>, InfraError> {
-        read_system_clipboard_files()
-    }
-
-    fn write_files_raw(&self, paths: &[PathBuf]) -> Result<(), InfraError> {
-        write_system_clipboard_files(paths)
-    }
-
-    fn is_privacy_marked(&self) -> bool {
-        self.worker.probe_privacy_marked()
-    }
-
-    fn has_non_empty_non_payload_format(&self) -> bool {
-        system_clipboard_has_any_format()
-    }
-}
 
 /// 带多指纹环形池、隐私豁免、OS 序列号快路径、大图压缩与文件列表同步支持的 `ClipboardPort` 实现。
 #[derive(Clone)]
@@ -252,6 +63,8 @@ pub struct SystemClipboardPort {
     backend: Arc<dyn ClipboardBackend>,
     guard: Arc<Mutex<ClipboardLoopSuppressor>>,
     last_polled_seq: Arc<Mutex<Option<u64>>>,
+    /// 文件列表轮询专用序列号游标：与文本/图像游标独立，序列号未变时 O(1) 跳过且零 `OpenClipboard` 抢锁。
+    last_polled_files_seq: Arc<Mutex<Option<u64>>>,
 }
 
 impl SystemClipboardPort {
@@ -266,6 +79,7 @@ impl SystemClipboardPort {
             backend,
             guard: Arc::new(Mutex::new(ClipboardLoopSuppressor::default())),
             last_polled_seq: Arc::new(Mutex::new(None)),
+            last_polled_files_seq: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -285,11 +99,18 @@ impl SystemClipboardPort {
         self.last_polled_seq.lock().ok().and_then(|last| *last)
     }
 
-    /// 登记外部非文本剪贴板写入（如 `OleSetClipboard` 挂载虚拟文件对象）：
-    /// 仅推进 `last_polled_seq` 吸收本次序号递增，**绝不清空容量 32 的防回环历史指纹池**。
+    /// 登记外部虚拟文件剪贴板写入（如 Windows `OleSetClipboard` 或 macOS `PasteboardPromise`）：
+    /// 同时记录自有序号并推进文本与文件两条轮询游标，**绝不清空容量 32 的防回环历史指纹池**。
     pub fn note_external_clipboard_write(&self, seq: Option<u64>) {
         let effective = seq.or_else(|| self.backend.change_sequence());
+        if let Some(s) = effective {
+            record_virtual_clipboard_sequence(s);
+            if let Ok(mut guard) = self.lock_guard() {
+                guard.record_virtual_offer_sequence(s);
+            }
+        }
         self.mark_polled(effective);
+        self.mark_files_polled(effective);
     }
 
     /// 非阻塞快检：自 `last_seen` 以来系统剪贴板是否变化；平台不支持序列号时返回 `None`。
@@ -334,31 +155,57 @@ impl SystemClipboardPort {
             .map_err(AppError::from)
     }
 
-    /// 读取剪贴板中的本地文件列表（隐私豁免 + 多指纹防回环 + 增量去重）。
+    /// 读取剪贴板中的本地文件列表（独立序列号快路径 + 虚拟文件源标记跳过 + 隐私豁免 + 防回环 + 独立文件槽去重）。
+    ///
+    /// 设计原因：文件通道与文本/图像通道各自维护序列号游标与去重槽，同一轮询周期内交替调用
+    /// `poll_changed_files()` / `poll_changed()` / `read()` 不会互相抹掉观测状态；序列号未变时不触碰系统剪贴板锁。
+    /// 读取失败（如其他进程暂时占用剪贴板）时不推进游标，保证下一拍自动重试。
     pub fn poll_changed_files(&self) -> Result<Option<Vec<PathBuf>>, InfraError> {
+        let cur_seq = self.backend.change_sequence();
+        if let Some(seq) = cur_seq
+            && self
+                .last_polled_files_seq
+                .lock()
+                .ok()
+                .is_some_and(|last| *last == Some(seq))
+        {
+            return Ok(None);
+        }
         let mut state = self.lock_guard()?;
+        if self.backend.is_virtual_clipboard_origin()
+            || cur_seq.is_some_and(is_own_virtual_clipboard_sequence)
+            || state.is_virtual_offer_sequence(cur_seq)
+        {
+            state.on_non_payload_format();
+            self.mark_files_polled(cur_seq);
+            return Ok(None);
+        }
         if self.backend.is_privacy_marked() {
+            self.mark_files_polled(cur_seq);
             return Ok(None);
         }
         let now = Instant::now();
         let files = self.backend.read_files_raw()?;
+        self.mark_files_polled(cur_seq);
         if files.is_empty() {
+            state.on_file_list_absent();
             return Ok(None);
         }
         let digest = canonical_file_list_digest(&files)?;
-        match state.evaluate_read(digest, true, now) {
+        match state.evaluate_file_list_read(digest, now) {
             ClipboardReadDecision::SuppressRemoteEcho
             | ClipboardReadDecision::SuppressUnchangedLocal => Ok(None),
             ClipboardReadDecision::Emit => Ok(Some(files)),
         }
     }
 
-    /// 将远端同步到本地的剪贴板文件路径列表写入系统剪贴板并登记防回环指纹。
+    /// 将远端同步到本地的剪贴板文件路径列表写入系统剪贴板，登记防回环指纹并推进文件轮询游标。
     pub fn write_files(&self, paths: &[PathBuf]) -> Result<(), InfraError> {
         let digest = canonical_file_list_digest(paths)?;
         let mut state = self.lock_guard()?;
         self.backend.write_files_raw(paths)?;
-        state.record_remote_write(digest, Instant::now());
+        state.record_remote_file_write(digest, Instant::now());
+        self.mark_files_polled(self.backend.change_sequence());
         Ok(())
     }
 
@@ -383,6 +230,15 @@ impl SystemClipboardPort {
         }
     }
 
+    /// 记录文件列表通道本轮已消费的 OS 序列号游标（与文本/图像游标互不干扰）。
+    fn mark_files_polled(&self, seq: Option<u64>) {
+        if let Some(seq) = seq
+            && let Ok(mut last) = self.last_polled_files_seq.lock()
+        {
+            *last = Some(seq);
+        }
+    }
+
     /// 读取核心：序列号快路径 → 隐私探测 → 读取 → 再次隐私探测（夹逼竞态）→ 多指纹防回环判定。
     fn read_inner(&self, deduplicate_local: bool) -> Result<Option<ClipboardPayload>, InfraError> {
         let mut state = self.lock_guard()?;
@@ -401,6 +257,14 @@ impl SystemClipboardPort {
         } else {
             None
         };
+        if self.backend.is_virtual_clipboard_origin()
+            || seq_before.is_some_and(is_own_virtual_clipboard_sequence)
+            || state.is_virtual_offer_sequence(seq_before)
+        {
+            state.on_non_payload_format();
+            self.mark_polled(seq_before);
+            return Ok(None);
+        }
         if self.backend.is_privacy_marked() {
             self.mark_polled(seq_before);
             return Ok(None);
@@ -416,6 +280,14 @@ impl SystemClipboardPort {
             return Ok(None);
         };
         // 读取与首次探测之间若密码管理器恰好写入机密内容，第二次探测兜底拦截，宁可丢一次也不外泄。
+        if self.backend.is_virtual_clipboard_origin()
+            || seq_before.is_some_and(is_own_virtual_clipboard_sequence)
+            || state.is_virtual_offer_sequence(seq_before)
+        {
+            state.on_non_payload_format();
+            self.mark_polled(seq_before);
+            return Ok(None);
+        }
         if self.backend.is_privacy_marked() {
             self.mark_polled(seq_before);
             return Ok(None);
@@ -444,10 +316,12 @@ impl SystemClipboardPort {
 
 #[async_trait::async_trait]
 impl ClipboardPort for SystemClipboardPort {
+    /// 非阻塞查询当前系统剪贴板变更序列号。
     fn change_sequence(&self) -> Option<u64> {
         self.backend.change_sequence()
     }
 
+    /// 异步执行一次完整的防回环/隐私豁免系统剪贴板读取。
     async fn read(&self) -> Result<Option<ClipboardPayload>, AppError> {
         let port = self.clone();
         task::spawn_blocking(move || port.read_inner(false))
@@ -458,10 +332,12 @@ impl ClipboardPort for SystemClipboardPort {
             .map_err(AppError::from)
     }
 
+    /// 异步执行面向定时轮询的增量剪贴板读取。
     async fn poll_changed(&self) -> Result<Option<ClipboardPayload>, AppError> {
         Self::poll_changed(self).await
     }
 
+    /// 异步将远端剪贴板载荷写入本地系统剪贴板并登记防回环多指纹池。
     async fn write(&self, payload: &ClipboardPayload) -> Result<(), AppError> {
         let port = self.clone();
         let payload = payload.clone();

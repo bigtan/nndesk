@@ -1,11 +1,11 @@
-//! Windows OLE 自定义只读顺序 `IStream` 实现：供 `CFSTR_FILECONTENTS` 按需拉流，
-//! 零 `%TEMP%` 落盘，并与 `SequentialVirtualFileStream` 状态机一一对应。
+//! Windows OLE 自定义只读顺序 `IStream` 实现（取消信号与 `Read` 互斥锁 100% 解耦）。
 //!
-//! 设计约束：
-//! - 仅实现顺序只读语义；`Read` 每次向上游最多拉取 64 KiB，`Stat` 准确报告声明大小供 Explorer 绘制进度条；
-//! - `Seek` 仅允许查询当前位置（`STREAM_SEEK_CUR + 0` 或无位移 `STREAM_SEEK_SET`），其余定位返回 `STG_E_INVALIDFUNCTION`；
-//! - 当 Explorer 用户在原生复制对话框点击“取消”释放 `IStream` 时，底层 `SequentialVirtualFileStream::drop`
-//!   会自动向数据源补发 `cancel(file_index)`。
+//! 根因设计：
+//! - **取消与读锁彻底解耦**：`VirtualFileComStream` 在调用阻塞的 `source.read_chunk` 期间**不持有** `buf_state` 锁，
+//!   并将 `VirtualFileCancelSignal` 置于独立无锁原子结构；当 Explorer 点击取消（`EndOperation(E_ABORT)` 或释放 `IStream`）
+//!   或会话断开时，无需等待最长 15s 的阻塞读即可 0ms 触发 `source.cancel(file_index)` 唤醒阻塞线程；
+//! - **`Stat` 零锁访问**：只读元数据直接保存在不可变字段，即使后台正在拉流也能 0ms 响应进度条大小查询；
+//! - **大小探测兼容**：完整兼容消费端在首读前调用 `Seek(0, STREAM_SEEK_END)` 后再 `Seek(0, STREAM_SEEK_SET)` 的探测序列。
 //!
 //! @author kongweiguang
 
@@ -35,135 +35,261 @@ use super::{
     map_virtual_file_error_to_hresult_code, unix_secs_to_win32_filetime,
 };
 use crate::platform::virtual_file_source::{
-    DEFAULT_VIRTUAL_FILE_CHUNK_BYTES, SequentialVirtualFileStream, VirtualFileChunkSource,
-    VirtualFileDescriptor, VirtualSeekOrigin,
+    DEFAULT_VIRTUAL_FILE_CHUNK_BYTES, VirtualFileCancelSignal, VirtualFileChunkSource,
+    VirtualFileDescriptor, VirtualFileError, VirtualSeekOrigin,
 };
 
-/// 基于 `SequentialVirtualFileStream` 的 COM 只读顺序 `IStream` 适配器。
+struct StreamBufferState {
+    delivered_offset: u64,
+    upstream_offset: u64,
+    at_end_size_probe: bool,
+    stash: Vec<u8>,
+    stash_pos: usize,
+    failed: bool,
+}
+
+/// 取消信号与 `Read` 阻塞等待彻底解耦的 COM 只读顺序 `IStream` 适配器。
 pub(crate) struct VirtualFileComStream {
-    inner: Mutex<SequentialVirtualFileStream>,
+    file_index: usize,
+    descriptor: VirtualFileDescriptor,
+    source: Arc<dyn VirtualFileChunkSource>,
+    cancel_signal: Arc<VirtualFileCancelSignal>,
+    /// 仅串行化并发 `Read` 调用自身；`Stat`、`Seek`、`cancel_signal.trigger()` 与 `Drop` 绝不获取该锁。
+    read_gate: Mutex<()>,
+    /// 纳秒级短临界区缓冲状态锁：调用 `source.read_chunk` 前必须释放，严禁跨网络等待持有。
+    buf_state: Mutex<StreamBufferState>,
+}
+
+impl Drop for VirtualFileComStream {
+    /// `IStream` 释放时（如 Explorer 用户取消粘贴）0ms 无锁幂等通知上游停止发送。
+    fn drop(&mut self) {
+        self.cancel_signal.trigger();
+    }
 }
 
 impl ComSupportedIids for VirtualFileComStream {
-    /// 声明支持 `IStream` 与其父接口 `ISequentialStream` 的 `QueryInterface` 查询。
+    /// 声明同时响应 `IStream` 与基接口 `ISequentialStream` 的 `QueryInterface`。
     fn matches_iid(iid: &GUID) -> bool {
         *iid == IStream::IID || *iid == ISequentialStream::IID
     }
 }
 
-/// 绑定至 `IStream` 静态虚表的 COM 堆对象别名。
 type VirtualFileComStreamBox = ComBox<VirtualFileComStream, IStream>;
 
-/// `VirtualFileComStreamBox` 对应的静态 `IStream_Vtbl`。
 static VIRTUAL_FILE_STREAM_VTABLE: IStream_Vtbl = IStream_Vtbl::new::<VirtualFileComStreamBox, 0>();
 
 impl VirtualFileComStream {
-    /// 以指定文件索引、元数据和数据源构造新的只读顺序 COM `IStream` 实现。
-    pub(crate) fn new(
+    /// 构造新的解耦 COM `IStream` 实例并返回绑定的无锁取消信号器。
+    pub(crate) fn new_with_cancel(
         file_index: usize,
         descriptor: VirtualFileDescriptor,
         source: Arc<dyn VirtualFileChunkSource>,
-    ) -> Self {
-        Self {
-            inner: Mutex::new(SequentialVirtualFileStream::new(
-                file_index, descriptor, source,
-            )),
+    ) -> (Self, Arc<VirtualFileCancelSignal>) {
+        let is_empty = descriptor.size == 0;
+        let cancel_signal = VirtualFileCancelSignal::new(file_index, is_empty, Arc::clone(&source));
+        let stream = Self {
+            file_index,
+            descriptor,
+            source,
+            cancel_signal: Arc::clone(&cancel_signal),
+            read_gate: Mutex::new(()),
+            buf_state: Mutex::new(StreamBufferState {
+                delivered_offset: 0,
+                upstream_offset: 0,
+                at_end_size_probe: false,
+                stash: Vec::new(),
+                stash_pos: 0,
+                failed: false,
+            }),
+        };
+        (stream, cancel_signal)
+    }
+
+    /// 执行无锁跨网络等待的 64 KiB 分块顺序读取核心循环。
+    fn read_unlocked_blocking(&self, dst: &mut [u8]) -> Result<usize, VirtualFileError> {
+        if self.cancel_signal.is_cancelled() {
+            return Err(VirtualFileError::Cancelled {
+                file_index: self.file_index,
+            });
         }
+        if dst.is_empty() || self.descriptor.size == 0 {
+            return Ok(0);
+        }
+
+        let _read_guard = self
+            .read_gate
+            .lock()
+            .map_err(|_| VirtualFileError::RemoteIo {
+                file_index: self.file_index,
+                reason: "虚拟文件流读取门锁异常".to_owned(),
+            })?;
+
+        let mut written = 0usize;
+        while written < dst.len() {
+            if self.cancel_signal.is_cancelled() {
+                return Err(VirtualFileError::Cancelled {
+                    file_index: self.file_index,
+                });
+            }
+
+            // 第一阶段：极短临界区消费内存暂存或计算下次拉流偏移，随后立即释放 `buf_state` 锁！
+            let pull_req = {
+                let mut st = self.buf_state.lock().unwrap_or_else(|p| p.into_inner());
+                if st.failed {
+                    return Err(VirtualFileError::RemoteIo {
+                        file_index: self.file_index,
+                        reason: "虚拟文件流已处于失败终态".to_owned(),
+                    });
+                }
+                if st.at_end_size_probe {
+                    return Ok(written);
+                }
+                if st.stash_pos < st.stash.len() {
+                    let to_copy = (st.stash.len() - st.stash_pos).min(dst.len() - written);
+                    dst[written..written + to_copy]
+                        .copy_from_slice(&st.stash[st.stash_pos..st.stash_pos + to_copy]);
+                    st.stash_pos += to_copy;
+                    written += to_copy;
+                    st.delivered_offset = st.delivered_offset.saturating_add(to_copy as u64);
+                    if st.stash_pos == st.stash.len() {
+                        st.stash.clear();
+                        st.stash_pos = 0;
+                    }
+                    if st.delivered_offset >= self.descriptor.size {
+                        self.cancel_signal.mark_eof();
+                        break;
+                    }
+                    None
+                } else if st.upstream_offset >= self.descriptor.size {
+                    self.cancel_signal.mark_eof();
+                    break;
+                } else {
+                    let req_len = (self.descriptor.size - st.upstream_offset)
+                        .min(DEFAULT_VIRTUAL_FILE_CHUNK_BYTES as u64)
+                        as usize;
+                    Some((st.upstream_offset, req_len))
+                }
+            };
+
+            let Some((pull_offset, req_len)) = pull_req else {
+                continue;
+            };
+
+            // 第二阶段：在不持有 `buf_state` 锁的状态下执行跨网络拉流，外部线程可随时 0ms 触发 `cancel_signal`！
+            let chunk = self
+                .source
+                .read_chunk(self.file_index, pull_offset, req_len)
+                .inspect_err(|err| {
+                    if matches!(err, VirtualFileError::Cancelled { .. }) {
+                        self.cancel_signal.trigger();
+                    } else {
+                        self.buf_state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .failed = true;
+                    }
+                })?;
+
+            if self.cancel_signal.is_cancelled() {
+                return Err(VirtualFileError::Cancelled {
+                    file_index: self.file_index,
+                });
+            }
+
+            // 第三阶段：极短临界区校验并写入暂存块。
+            let mut st = self.buf_state.lock().unwrap_or_else(|p| p.into_inner());
+            if chunk.is_empty() {
+                st.failed = true;
+                return Err(VirtualFileError::UnexpectedEof {
+                    file_index: self.file_index,
+                    declared: self.descriptor.size,
+                    actual: st.upstream_offset,
+                });
+            }
+            let next_up = st.upstream_offset.saturating_add(chunk.len() as u64);
+            if next_up > self.descriptor.size {
+                st.failed = true;
+                return Err(VirtualFileError::SizeOverflow {
+                    file_index: self.file_index,
+                    declared: self.descriptor.size,
+                    actual: next_up,
+                });
+            }
+            st.upstream_offset = next_up;
+            st.stash = chunk;
+            st.stash_pos = 0;
+        }
+
+        let delivered = self
+            .buf_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .delivered_offset;
+        if delivered >= self.descriptor.size {
+            self.cancel_signal.mark_eof();
+        }
+        Ok(written)
     }
 }
 
 /// 直接构造绑定至自定义 `VirtualFileChunkSource` 的 Windows COM `IStream` 对象。
-///
-/// 主要用途：供 `VirtualFileDataObject` 响应 `CFSTR_FILECONTENTS`，以及供外置集成测试在不触碰
-/// 真实系统剪贴板/拖放的前提下直接调用 `IStream::Read`、`IStream::Stat` 与 `IStream::Seek`。
 pub fn create_virtual_file_stream(
     file_index: usize,
     descriptor: VirtualFileDescriptor,
     source: Arc<dyn VirtualFileChunkSource>,
 ) -> IStream {
-    ComBox::into_interface(
-        VirtualFileComStream::new(file_index, descriptor, source),
-        &VIRTUAL_FILE_STREAM_VTABLE,
+    create_virtual_file_stream_with_cancel(file_index, descriptor, source).0
+}
+
+/// 构造 Windows COM `IStream` 并同时返回与其 `Read` 锁彻底解耦的无锁取消信号器句柄。
+pub fn create_virtual_file_stream_with_cancel(
+    file_index: usize,
+    descriptor: VirtualFileDescriptor,
+    source: Arc<dyn VirtualFileChunkSource>,
+) -> (IStream, Arc<VirtualFileCancelSignal>) {
+    let (stream, cancel_signal) =
+        VirtualFileComStream::new_with_cancel(file_index, descriptor, source);
+    (
+        ComBox::into_interface(stream, &VIRTUAL_FILE_STREAM_VTABLE),
+        cancel_signal,
     )
 }
 
 impl ISequentialStream_Impl for VirtualFileComStreamBox {
-    /// 响应 COM `ISequentialStream::Read`：按 64 KiB 分块经数据源拉流填充调用方缓冲区。
-    ///
-    /// 返回约定：读满 `cb` 字节返回 `S_OK`；因到达 EOF 读出不足 `cb` 字节返回 `S_FALSE`；
-    /// 取消映射为 `E_ABORT`，远端或通道故障映射为 `STG_E_READFAULT`。
+    /// 按 64 KiB 分块经数据源拉流填充调用方缓冲区；读满返回 `S_OK`，EOF 短读返回 `S_FALSE`。
     fn Read(&self, pv: *mut c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
         if cb > 0 && pv.is_null() {
-            if !pcbread.is_null() {
-                // SAFETY: 已检查 `pcbread` 非空且由 COM 调用方提供可写输出槽位。
-                unsafe {
-                    ptr::write(pcbread, 0);
-                }
-            }
+            write_u32_out(pcbread, 0);
             return STG_E_INVALIDPOINTER;
         }
-
-        let mut guard = match self.inner.lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                if !pcbread.is_null() {
-                    // SAFETY: 已检查 `pcbread` 非空。
-                    unsafe {
-                        ptr::write(pcbread, 0);
-                    }
-                }
-                return STG_E_READFAULT;
-            }
-        };
-
         let result = if cb == 0 {
-            guard.read_into(&mut [])
+            self.read_unlocked_blocking(&mut [])
         } else {
-            // SAFETY: COM 契约保证调用方在 `cb > 0` 时提供至少 `cb` 字节连续可写内存 `pv`。
+            // SAFETY: COM 契约保证 `cb > 0` 时 `pv` 指向至少 `cb` 字节可写内存。
             let dst = unsafe { std::slice::from_raw_parts_mut(pv.cast::<u8>(), cb as usize) };
-            guard.read_into(dst)
+            self.read_unlocked_blocking(dst)
         };
-
         match result {
-            Ok(read_len) => {
-                if !pcbread.is_null() {
-                    // SAFETY: 已检查 `pcbread` 非空，写入本次实际读取字节数。
-                    unsafe {
-                        ptr::write(pcbread, read_len as u32);
-                    }
-                }
-                if read_len < cb as usize {
-                    S_FALSE
-                } else {
-                    S_OK
-                }
+            Ok(n) => {
+                write_u32_out(pcbread, n as u32);
+                if n < cb as usize { S_FALSE } else { S_OK }
             }
             Err(err) => {
-                if !pcbread.is_null() {
-                    // SAFETY: 已检查 `pcbread` 非空，出错时按 COM 约定归零已读计数。
-                    unsafe {
-                        ptr::write(pcbread, 0);
-                    }
-                }
+                write_u32_out(pcbread, 0);
                 HRESULT(map_virtual_file_error_to_hresult_code(&err))
             }
         }
     }
 
-    /// 虚拟文件流严格只读，拒绝所有写入调用。
+    /// 虚拟文件流严格只读，拒绝一切写入。
     fn Write(&self, _pv: *const c_void, _cb: u32, pcbwritten: *mut u32) -> HRESULT {
-        if !pcbwritten.is_null() {
-            // SAFETY: 已检查 `pcbwritten` 非空。
-            unsafe {
-                ptr::write(pcbwritten, 0);
-            }
-        }
+        write_u32_out(pcbwritten, 0);
         STG_E_ACCESSDENIED
     }
 }
 
 impl IStream_Impl for VirtualFileComStreamBox {
-    /// 仅支持查询当前读取偏移（如 `Seek(0, STREAM_SEEK_CUR)`），拒绝任意随机跳转。
+    /// 支持查询当前偏移，并兼容首读前 `Seek(0, STREAM_SEEK_END)` 后 `Seek(0, STREAM_SEEK_SET)` 探测文件总长度。
     fn Seek(
         &self,
         dlibmove: i64,
@@ -180,29 +306,51 @@ impl IStream_Impl for VirtualFileComStreamBox {
             return Err(STG_E_INVALIDFUNCTION.into());
         };
 
-        let guard = self
-            .inner
+        let mut st = self
+            .buf_state
             .lock()
             .map_err(|_| windows::core::Error::from(STG_E_READFAULT))?;
-        let current = guard
-            .seek_query(origin, dlibmove)
-            .map_err(|_| windows::core::Error::from(STG_E_INVALIDFUNCTION))?;
+        let current = if st.at_end_size_probe {
+            self.descriptor.size
+        } else {
+            st.delivered_offset
+        };
 
-        if !plibnewposition.is_null() {
-            // SAFETY: 已检查 `plibnewposition` 非空，写入当前逻辑偏移位置。
-            unsafe {
-                ptr::write(plibnewposition, current);
+        let new_pos = if st.delivered_offset == 0 && st.upstream_offset == 0 {
+            match (origin, dlibmove) {
+                (VirtualSeekOrigin::End, 0) => {
+                    st.at_end_size_probe = true;
+                    self.descriptor.size
+                }
+                (VirtualSeekOrigin::Start, 0) => {
+                    st.at_end_size_probe = false;
+                    0
+                }
+                (VirtualSeekOrigin::Current, 0) => current,
+                _ => return Err(STG_E_INVALIDFUNCTION.into()),
             }
-        }
+        } else {
+            let allowed = match origin {
+                VirtualSeekOrigin::Current => dlibmove == 0,
+                VirtualSeekOrigin::Start => dlibmove >= 0 && (dlibmove as u64) == current,
+                VirtualSeekOrigin::End => dlibmove == 0 && current == self.descriptor.size,
+            };
+            if !allowed {
+                return Err(STG_E_INVALIDFUNCTION.into());
+            }
+            current
+        };
+
+        write_u64_out(plibnewposition, new_pos);
         Ok(())
     }
 
-    /// 只读顺序流不支持变更大小。
+    /// 顺序流不支持动态修改长度。
     fn SetSize(&self, _libnewsize: u64) -> WinResult<()> {
         Err(STG_E_INVALIDFUNCTION.into())
     }
 
-    /// 支持 Shell 辅助路径通过 `IStream::CopyTo` 以 64 KiB 分块流式拷贝至目标 `IStream`。
+    /// 按 64 KiB 分块将流内容流式搬运至目标 COM `IStream`。
     fn CopyTo(
         &self,
         pstm: Ref<'_, IStream>,
@@ -213,7 +361,6 @@ impl IStream_Impl for VirtualFileComStreamBox {
         let target = pstm
             .as_ref()
             .ok_or_else(|| windows::core::Error::from(E_POINTER))?;
-
         let mut total_read = 0u64;
         let mut total_written = 0u64;
         let mut remaining = cb;
@@ -221,18 +368,13 @@ impl IStream_Impl for VirtualFileComStreamBox {
 
         while remaining > 0 {
             let want = remaining.min(buffer.len() as u64) as usize;
-            let read_len = {
-                let mut guard = self
-                    .inner
-                    .lock()
-                    .map_err(|_| windows::core::Error::from(STG_E_READFAULT))?;
-                guard.read_into(&mut buffer[..want]).map_err(|err| {
+            let read_len = self
+                .read_unlocked_blocking(&mut buffer[..want])
+                .map_err(|err| {
                     windows::core::Error::from(HRESULT(map_virtual_file_error_to_hresult_code(
                         &err,
                     )))
-                })?
-            };
-
+                })?;
             if read_len == 0 {
                 break;
             }
@@ -240,7 +382,7 @@ impl IStream_Impl for VirtualFileComStreamBox {
             remaining = remaining.saturating_sub(read_len as u64);
 
             let mut written_chunk = 0u32;
-            // SAFETY: `buffer[..read_len]` 为有效只读切片，传入目标 COM `IStream::Write` 写入。
+            // SAFETY: `buffer[..read_len]` 为有效只读切片。
             let write_hr = unsafe {
                 target.Write(
                     buffer.as_ptr().cast::<c_void>(),
@@ -255,7 +397,6 @@ impl IStream_Impl for VirtualFileComStreamBox {
                 return Err(write_hr.into());
             }
         }
-
         write_u64_out(pcbread, total_read);
         write_u64_out(pcbwritten, total_written);
         Ok(())
@@ -271,84 +412,79 @@ impl IStream_Impl for VirtualFileComStreamBox {
         Err(E_NOTIMPL.into())
     }
 
-    /// 只读顺序流不支持区域锁。
+    /// 只读顺序流不支持字节区间锁。
     fn LockRegion(&self, _liboffset: u64, _cb: u64, _dwlocktype: &LOCKTYPE) -> WinResult<()> {
         Err(E_NOTIMPL.into())
     }
 
-    /// 只读顺序流不支持区域解锁。
+    /// 只读顺序流不支持字节区间解锁。
     fn UnlockRegion(&self, _liboffset: u64, _cb: u64, _dwlocktype: u32) -> WinResult<()> {
         Err(E_NOTIMPL.into())
     }
 
-    /// 向资源管理器报告 `cbSize`、只读属性、修改时间与可选文件名（按 `STATFLAG_NONAME` 控制分配）。
+    /// 零锁读取不可变描述符向资源管理器报告 `cbSize`、修改时间与可选名称。
     fn Stat(&self, pstatstg: *mut STATSTG, grfstatflag: &STATFLAG) -> WinResult<()> {
         if pstatstg.is_null() {
             return Err(E_POINTER.into());
         }
-
-        let (name, declared_size, modified_unix_secs) = {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| windows::core::Error::from(STG_E_READFAULT))?;
-            (
-                guard.descriptor().name.clone(),
-                guard.declared_size(),
-                guard.descriptor().modified_unix_secs,
-            )
-        };
-
         let mut stat = STATSTG {
             r#type: STGTY_STREAM.0 as u32,
-            cbSize: declared_size,
+            cbSize: self.descriptor.size,
             grfMode: STGM_READ,
             ..STATSTG::default()
         };
-
-        if let Some(secs) = modified_unix_secs {
+        if let Some(secs) = self.descriptor.modified_unix_secs {
             let (low, high) = unix_secs_to_win32_filetime(secs);
             stat.mtime = FILETIME {
                 dwLowDateTime: low,
                 dwHighDateTime: high,
             };
         }
-
         if *grfstatflag != STATFLAG_NONAME {
-            let utf16: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let leaf = self
+                .descriptor
+                .name
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&self.descriptor.name);
+            let utf16: Vec<u16> = leaf.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_len = utf16.len().saturating_mul(std::mem::size_of::<u16>());
-            // SAFETY: 按 COM `IStream::Stat` 契约使用 `CoTaskMemAlloc` 分配 UTF-16 名称，
-            // 后续由 COM 调用方负责通过 `CoTaskMemFree` 释放。
+            // SAFETY: 按 COM `IStream::Stat` 契约以 `CoTaskMemAlloc` 分配名称缓冲交由调用方释放。
             let raw_mem = unsafe { CoTaskMemAlloc(byte_len) }.cast::<u16>();
             if raw_mem.is_null() {
                 return Err(E_OUTOFMEMORY.into());
             }
-            // SAFETY: `raw_mem` 已按 `utf16.len() * 2` 字节成功分配且不与 `utf16` 重叠。
+            // SAFETY: `raw_mem` 已按 `utf16.len() * 2` 字节成功分配。
             unsafe {
                 ptr::copy_nonoverlapping(utf16.as_ptr(), raw_mem, utf16.len());
             }
             stat.pwcsName = PWSTR(raw_mem);
         }
-
-        // SAFETY: 已验证 `pstatstg` 非空，写入完整初始化的 `STATSTG`。
+        // SAFETY: 已验证 `pstatstg` 非空。
         unsafe {
             ptr::write(pstatstg, stat);
         }
         Ok(())
     }
 
-    /// 顺序拉流不支持无状态复制游标，避免多游标并发乱序读取同一远端通道。
+    /// 顺序拉流禁止克隆多游标并发读取同一远端流。
     fn Clone(&self) -> WinResult<IStream> {
         Err(E_NOTIMPL.into())
     }
 }
 
-/// 在输出指针非空时写入 `u64` 计数，供 `IStream::CopyTo` 统一回填统计。
-fn write_u64_out(slot: *mut u64, value: u64) {
+/// 在输出指针非空时写入计数值。
+fn write_u32_out(slot: *mut u32, value: u32) {
+    // SAFETY: 仅在 `slot` 非空时写入 4 字节标量。
     if !slot.is_null() {
-        // SAFETY: 已验证调用方提供的输出指针非空。
-        unsafe {
-            ptr::write(slot, value);
-        }
+        unsafe { ptr::write(slot, value) };
+    }
+}
+
+/// 在输出指针非空时写入 64 位偏移或字节计数。
+fn write_u64_out(slot: *mut u64, value: u64) {
+    // SAFETY: 仅在 `slot` 非空时写入 8 字节标量。
+    if !slot.is_null() {
+        unsafe { ptr::write(slot, value) };
     }
 }

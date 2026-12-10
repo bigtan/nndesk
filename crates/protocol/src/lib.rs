@@ -18,20 +18,22 @@ pub mod webrtc_chunk;
 
 pub use auth::compute_auth_proof_digest;
 pub use bulk::{
-    BulkChannelKind, BulkFrame, FileBrowserFrame, FileTransferFrame, MAX_BULK_FRAME_BYTES,
-    PortForwardFrame, RemoteFsEntry, RemoteFsEntryKind, RemoteTerminalFrame, decode_bulk_frame,
-    encode_bulk_frame, try_decode_bulk_frame,
+    BulkChannelKind, BulkFrame, DEFAULT_VIRTUAL_STREAM_WINDOW_BYTES, FileBrowserFrame,
+    FileTransferFrame, MAX_BULK_FRAME_BYTES, PortForwardFrame, RemoteFsEntry, RemoteFsEntryKind,
+    RemoteTerminalFrame, decode_bulk_frame, encode_bulk_frame, try_decode_bulk_frame,
 };
 pub use control::{
     AppCatalogEntryV2, AuthMethod, AuthProof, ClipboardPayload, CodecCapabilities, ControlMessage,
     CursorShapeUpdate, DisplayDescriptor, DisplayModeDescriptor, FEAT_APPS_CATALOG_V2,
-    FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL,
-    HandshakeHello, HostPlatformCapabilities, IdrReason, InstalledAppDescriptor,
-    KNOWN_FEATURE_BITS, MAX_CONTROL_FRAME_BYTES, MAX_CONTROL_MESSAGE_DISCRIMINANT,
-    MAX_DIAG_PROBE_PAYLOAD_BYTES, MobileViewportFitParams, OfferedRemoteFile,
-    PeerCapabilitiesExtInfo, RemotePowerAction, StreamNegotiation, SystemControlKind,
+    FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT,
+    FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL, HandshakeHello, HostPlatformCapabilities,
+    IdrReason, InstalledAppDescriptor, KNOWN_FEATURE_BITS, MAX_CONTROL_FRAME_BYTES,
+    MAX_CONTROL_MESSAGE_DISCRIMINANT, MAX_DIAG_PROBE_PAYLOAD_BYTES, MAX_VIRTUAL_FILE_TREE_ENTRIES,
+    MobileViewportFitParams, OfferedRemoteFile, PeerCapabilitiesExtInfo, RemotePowerAction,
+    StreamNegotiation, SystemControlKind, VirtualClipboardTopItem, VirtualClipboardTreeEntry,
     WebRtcSignalKind, decode_control_frame, encode_control_frame, fill_xorshift64_payload,
-    try_decode_control_frame, try_decode_control_frame_tolerant, xorshift64_payload,
+    negotiate_virtual_files_offer_for_peer, try_decode_control_frame,
+    try_decode_control_frame_tolerant, validate_wire_virtual_relative_path, xorshift64_payload,
 };
 pub use datagram::DatagramPacket;
 pub use error::ProtocolError;
