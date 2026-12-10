@@ -16,9 +16,8 @@ use nndesk_media::{
     HardwareCodecGuardState, PreprobedFormatSupport, build_capabilities_from_descriptors,
     current_gpu_driver_fingerprint, describe_probe_exit_code, driver_fault_guard_path,
     format_exit_code_hex, hardware_codec_block_reason, is_codec_probe_child_args,
-    is_hardware_codec_allowed,
-    load_driver_fault_record, parse_last_probe_stage, parse_truthy_env_flag,
-    probe_local_codecs_isolated_with_executable, save_driver_fault_record,
+    is_hardware_codec_allowed, load_driver_fault_record, parse_last_probe_stage,
+    parse_truthy_env_flag, probe_local_codecs_isolated_with_executable, save_driver_fault_record,
     score_dxgi_hardware_adapter_candidate, set_hardware_codec_disabled_by_cli,
     set_hardware_codec_driver_fault, set_hardware_codec_user_enabled,
     should_reuse_driver_fault_record, software_only_codec_probe_report,
@@ -76,14 +75,7 @@ fn dxgi_adapter_scoring_rejects_software_basic_render_and_virtual_displays() {
         None
     );
     assert_eq!(
-        score_dxgi_hardware_adapter_candidate(
-            0x1234,
-            0x5678,
-            0,
-            0,
-            "Virtual Display Driver",
-            None
-        ),
+        score_dxgi_hardware_adapter_candidate(0x1234, 0x5678, 0, 0, "Virtual Display Driver", None),
         None
     );
     assert_eq!(
@@ -162,7 +154,10 @@ fn exit_code_hex_stage_parsing_and_flags_are_exact() {
     assert_eq!(parse_last_probe_stage(&stderr), "host_encoder_format_probe");
     assert_eq!(parse_last_probe_stage(""), "startup_init");
 
-    assert!(is_codec_probe_child_args(["nnDesk.exe", CODEC_PROBE_CLI_FLAG]));
+    assert!(is_codec_probe_child_args([
+        "nnDesk.exe",
+        CODEC_PROBE_CLI_FLAG
+    ]));
     assert!(!is_codec_probe_child_args(["nnDesk.exe", "--version"]));
     assert!(!is_codec_probe_child_args(["nnDesk.exe"]));
 
@@ -230,10 +225,8 @@ impl TempTestDir {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "nndesk_{prefix}_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nndesk_{prefix}_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -251,7 +244,9 @@ impl Drop for TempTestDir {
 
 #[test]
 fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop() {
-    let _lock = GLOBAL_GUARD_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _lock = GLOBAL_GUARD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let _reset = GuardResetOnDrop;
     let temp = TempTestDir::create("hw_codec_guard");
     let state_dir = temp.path();
@@ -298,9 +293,8 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
         color_depth: ColorDepth::Bit8,
         intra_refresh: false,
     };
-    let (enc_backend, _enc) =
-        EncoderFactory::create(VideoCodecKind::H264, sw_cfg, true)
-            .expect("software fallback encoder");
+    let (enc_backend, _enc) = EncoderFactory::create(VideoCodecKind::H264, sw_cfg, true)
+        .expect("software fallback encoder");
     let (dec_backend, _dec) =
         DecoderFactory::create(VideoCodecKind::H264, true).expect("software fallback decoder");
     assert_eq!(enc_backend, CodecBackendKind::OpenH264Software);

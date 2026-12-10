@@ -169,20 +169,16 @@ pub(crate) fn render_hardware_codec_row(
         HardwareCodecTone::Muted => theme.muted,
     };
 
-    let mut controls = div()
-        .flex()
-        .items_center()
-        .gap(px(10.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .text_size(theme.text_xs)
-                .text_color(status_text_color)
-                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
-                .child(presentation.status_label),
-        );
+    let mut controls = div().flex().items_center().gap(px(10.0)).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(theme.text_xs)
+            .text_color(status_text_color)
+            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
+            .child(presentation.status_label),
+    );
 
     if presentation.show_reprobe_button {
         controls = controls.child(

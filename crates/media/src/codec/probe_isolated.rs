@@ -32,9 +32,7 @@ use crate::codec::{
         set_guard_state_snapshot, set_hardware_codec_driver_fault,
         should_reuse_driver_fault_record,
     },
-    probe::{
-        CodecProbeReport, probe_local_codecs_with_stages, software_only_codec_probe_report,
-    },
+    probe::{CodecProbeReport, probe_local_codecs_with_stages, software_only_codec_probe_report},
 };
 
 /// 命令行首参标志：将当前二进制切换为短生命周期硬件编解码隔离探针子进程模式。
@@ -448,10 +446,7 @@ fn run_probe_subprocess(
 
     if !status.success() {
         let code = status.code();
-        let detail = code.map_or_else(
-            || "进程被信号异常终止".to_owned(),
-            describe_probe_exit_code,
-        );
+        let detail = code.map_or_else(|| "进程被信号异常终止".to_owned(), describe_probe_exit_code);
         return Err(SubprocessProbeFailure {
             exit_code: code,
             stage: last_stage,
@@ -459,9 +454,11 @@ fn run_probe_subprocess(
         });
     }
 
-    serde_json::from_slice::<CodecProbeReport>(&stdout_bytes).map_err(|err| SubprocessProbeFailure {
-        exit_code: status.code(),
-        stage: last_stage,
-        reason: format!("解析硬件编解码探测结果失败：{err}"),
+    serde_json::from_slice::<CodecProbeReport>(&stdout_bytes).map_err(|err| {
+        SubprocessProbeFailure {
+            exit_code: status.code(),
+            stage: last_stage,
+            reason: format!("解析硬件编解码探测结果失败：{err}"),
+        }
     })
 }

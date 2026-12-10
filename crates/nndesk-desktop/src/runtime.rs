@@ -277,10 +277,15 @@ impl DesktopRuntime {
         let hw_user_pref = ui_prefs.hardware_codec_enabled;
         let (codec_outcome, displays, use_acceptance_capturer) =
             tokio::task::spawn_blocking(move || {
-                let outcome =
-                    hw_codec::run_runtime_codec_probe(&probe_root, isolated_env, hw_user_pref, false);
+                let outcome = hw_codec::run_runtime_codec_probe(
+                    &probe_root,
+                    isolated_env,
+                    hw_user_pref,
+                    false,
+                );
                 let raw_displays = CaptureFactory::enumerate_displays().unwrap_or_default();
-                let (displays, fallback) = Self::probe_acceptance_host_capture_fallback(raw_displays);
+                let (displays, fallback) =
+                    Self::probe_acceptance_host_capture_fallback(raw_displays);
                 (outcome, displays, fallback)
             })
             .await

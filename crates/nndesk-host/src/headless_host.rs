@@ -235,7 +235,9 @@ impl HeadlessHostRuntime {
             let root = config.layout.root().to_path_buf();
             tokio::task::spawn_blocking(move || probe_local_codecs_isolated(Some(&root), false))
                 .await
-                .map_err(|err| AppError::Internal(format!("后台隔离探测本机编解码能力失败：{err}")))?
+                .map_err(|err| {
+                    AppError::Internal(format!("后台隔离探测本机编解码能力失败：{err}"))
+                })?
                 .report
         } else if !effective_hw_pref {
             software_only_codec_probe_report()

@@ -61,6 +61,19 @@ mod win_nvenc_surface;
 pub use annex_b::{
     ANNEX_B_START_CODE, AccessUnitSummary, AnnexBNal, ParameterSetCache, ParameterSetUpdate,
 };
+#[cfg(feature = "desktop")]
+pub use hw_guard::{
+    DISABLE_HW_CODEC_ENV_VAR, HW_CODEC_GUARD_FILENAME, HardwareCodecFaultRecord,
+    HardwareCodecGuardState, clear_driver_fault_record, current_gpu_driver_fingerprint,
+    current_guard_state_snapshot, describe_probe_exit_code, driver_fault_guard_path,
+    format_exit_code_hex, hardware_codec_block_reason, is_hardware_codec_allowed,
+    is_hardware_codec_disabled_by_cli, is_hardware_codec_disabled_by_env,
+    is_hardware_codec_driver_fault_tripped, is_hardware_codec_user_enabled,
+    load_driver_fault_record, parse_truthy_env_flag, save_driver_fault_record,
+    score_dxgi_hardware_adapter_candidate, set_guard_state_snapshot,
+    set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
+    set_hardware_codec_user_enabled, should_reuse_driver_fault_record,
+};
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub use mac_vt_enc::{
     MacVtZeroCopyEncoder, ZeroCopyEncodedOutput, ZeroCopyEncoderWakeFn, mac_vt_zero_copy,
@@ -74,18 +87,6 @@ use nndesk_application::{
 };
 #[cfg(feature = "desktop")]
 use nndesk_domain::VideoCodecKind;
-#[cfg(feature = "desktop")]
-pub use hw_guard::{
-    DISABLE_HW_CODEC_ENV_VAR, HW_CODEC_GUARD_FILENAME, HardwareCodecFaultRecord,
-    HardwareCodecGuardState, clear_driver_fault_record, current_gpu_driver_fingerprint,
-    current_guard_state_snapshot, describe_probe_exit_code, driver_fault_guard_path,
-    format_exit_code_hex, hardware_codec_block_reason, is_hardware_codec_allowed, is_hardware_codec_disabled_by_cli,
-    is_hardware_codec_disabled_by_env, is_hardware_codec_driver_fault_tripped,
-    is_hardware_codec_user_enabled, load_driver_fault_record, parse_truthy_env_flag,
-    save_driver_fault_record, score_dxgi_hardware_adapter_candidate, set_guard_state_snapshot,
-    set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
-    set_hardware_codec_user_enabled, should_reuse_driver_fault_record,
-};
 #[cfg(feature = "desktop")]
 pub use probe::{
     CodecBackendKind, CodecDescriptor, CodecProbeReport, PreprobedFormatSupport,

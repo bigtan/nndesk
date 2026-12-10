@@ -29,12 +29,14 @@ pub use bridge::{
     UpdatePhase, UpdateStatusSnapshot, VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 pub use console::{
-    ConsoleNav, MainConsoleView, quick_assist_local::permission_banner_summary,
+    ConsoleNav, MainConsoleView,
+    quick_assist_local::permission_banner_summary,
     settings_hw_codec::{
         HardwareCodecRowPresentation, HardwareCodecTone, describe_hardware_codec_setting,
         startup_driver_fault_notice_text,
     },
-    settings_view::SettingsTab, update_panel::UpdatePanelUiState,
+    settings_view::SettingsTab,
+    update_panel::UpdatePanelUiState,
 };
 pub use controlled_banner::{HostControlledBannerView, format_duration_hms};
 pub use file_transfer::FileTransferView;

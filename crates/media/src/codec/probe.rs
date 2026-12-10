@@ -303,9 +303,7 @@ pub fn probe_local_codecs() -> CodecProbeReport {
 }
 
 /// 带阶段上报回调的底层硬件编解码探测实现，供隔离探针子进程精确定位任意原生驱动崩溃阶段。
-pub(crate) fn probe_local_codecs_with_stages(
-    mut on_stage: impl FnMut(&str),
-) -> CodecProbeReport {
+pub(crate) fn probe_local_codecs_with_stages(mut on_stage: impl FnMut(&str)) -> CodecProbeReport {
     let mut encoders = Vec::new();
     let mut decoders = Vec::new();
 

@@ -35,9 +35,7 @@ use windows::{
     core::{GUID, HRESULT, Interface},
 };
 
-use crate::codec::{
-    hw_guard::score_dxgi_hardware_adapter_candidate, probe::CodecBackendKind,
-};
+use crate::codec::{hw_guard::score_dxgi_hardware_adapter_candidate, probe::CodecBackendKind};
 
 /// Win32 `VT_BOOL` 类型常量（用于标量 `VARIANT`，无需 `VariantClear`）。
 const VT_BOOL: u16 = 11;
@@ -173,7 +171,9 @@ pub(crate) fn select_best_hardware_dxgi_adapter(
                     desc.DedicatedVideoMemory,
                     &desc_text,
                     preferred_vendor,
-                ) && best.as_ref().is_none_or(|(best_score, _)| score > *best_score)
+                ) && best
+                    .as_ref()
+                    .is_none_or(|(best_score, _)| score > *best_score)
                 {
                     best = Some((score, adapter));
                 }

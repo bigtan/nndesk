@@ -221,14 +221,14 @@ impl MainConsoleView {
         let update_status = bridge.update_status();
         let host_service_status = bridge.host_service_status();
         let hardware_codec_status = bridge.hardware_codec_status();
-        let initial_fault_notice =
-            settings_hw_codec::startup_driver_fault_notice_text(&hardware_codec_status).map(
-                |text| ConsoleNotice {
-                    generation: 1,
-                    kind: NoticeKind::Info,
-                    text,
-                },
-            );
+        let initial_fault_notice = settings_hw_codec::startup_driver_fault_notice_text(
+            &hardware_codec_status,
+        )
+        .map(|text| ConsoleNotice {
+            generation: 1,
+            kind: NoticeKind::Info,
+            text,
+        });
         let initial_notice_gen = u64::from(initial_fault_notice.is_some());
         let peripheral_drivers = bridge.peripheral_driver_snapshot();
         let ui_prefs = bridge.ui_preferences();

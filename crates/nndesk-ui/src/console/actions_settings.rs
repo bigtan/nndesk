@@ -406,7 +406,11 @@ impl MainConsoleView {
                         }
                     }
                     Err(err) => {
-                        view.show_notice(NoticeKind::Error, format!("重新检测硬件编解码失败：{err}"), cx);
+                        view.show_notice(
+                            NoticeKind::Error,
+                            format!("重新检测硬件编解码失败：{err}"),
+                            cx,
+                        );
                     }
                 }
                 cx.notify();

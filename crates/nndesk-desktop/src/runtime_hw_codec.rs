@@ -7,8 +7,7 @@ use std::path::Path;
 use nndesk_media::{
     CodecProbeReport, HardwareCodecGuardState, IsolatedCodecProbeOutcome,
     current_guard_state_snapshot, is_hardware_codec_allowed, probe_local_codecs,
-    probe_local_codecs_isolated, set_hardware_codec_user_enabled,
-    software_only_codec_probe_report,
+    probe_local_codecs_isolated, set_hardware_codec_user_enabled, software_only_codec_probe_report,
 };
 use nndesk_ui::{HardwareCodecMode, HardwareCodecStatusSnapshot};
 

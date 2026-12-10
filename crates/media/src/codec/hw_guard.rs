@@ -188,7 +188,8 @@ pub fn hardware_codec_block_reason() -> Option<String> {
                 "被控端显卡驱动异常{code}，已启用软件编解码防崩溃保护，请更新驱动后重新检测"
             ))
         }
-        HardwareCodecGuardState::Active { .. } | HardwareCodecGuardState::SoftwareOnlyNoHardware => {
+        HardwareCodecGuardState::Active { .. }
+        | HardwareCodecGuardState::SoftwareOnlyNoHardware => {
             Some("被控端当前硬件编解码不可用，已保持软件编解码".to_owned())
         }
     }
