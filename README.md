@@ -21,7 +21,7 @@
 
 **nnDesk** is an open-source, native remote desktop application built with **Rust**, **GPUI**, and **GPUI Kit**. Powered by **Iroh 1.5 QUIC** with end-to-end TLS 1.3 encryption, it pairs native **DXGI VRAM capture + Native NVENC 4:4:4 / 10-bit HDR hardware encoding + D3D11VA hardware decoding** to deliver near-local responsiveness and razor-sharp text rendering.
 
-It works out of the box with zero registration or central servers over LAN and WAN. When you need multi-device syncing and a private encrypted relay, pair it with the single-binary self-hosted [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server), and control your desktops from phones or tablets using the official [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile) client.
+It works out of the box with zero registration or central servers over LAN and WAN. When you need multi-device syncing and a private encrypted relay, pair it with the single-binary self-hosted [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server), control your desktops from phones or tablets using [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile), or connect directly from any modern browser with zero installation via [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web).
 
 <sub>Captured from native Windows 11 GPUI windows (demo &amp; local loopback data).</sub>
 
@@ -44,12 +44,12 @@ It works out of the box with zero registration or central servers over LAN and W
 
 ## Key Highlights
 
-- **Zero-Copy Hardware Encoding, 4:4:4 True Color &amp; 4K**: On Windows, DXGI VRAM capture (auto-throttling to `1–2 fps` still keepalive when idle) feeds HLSL color shaders and dynamically loaded Native NVENC (2-pass + spatial AQ) for **H.264 / HEVC 4:4:4** and **10-bit HDR** up to 4K, keeping code and fine UI lines crisp. Automatic fallback chain: `Native NVENC / VideoToolbox → Media Foundation → OpenH264`.
-- **4-Plane QUIC Isolation &amp; BBRv3**: A single encrypted QUIC connection isolates control (`P0`), pointer &amp; audio (`P1`), GoP-ordered video (`P2`, congestion-reset with bidirectional IDR self-healing), and bulk file / port-forward streams (`P3`, windowed chunking). Saturated file transfers never stall input or video. Includes BBRv3 congestion control, sliding loss-window ABR, STUN probing, and relay framerate protection.
+- **Zero-Copy Hardware Encoding, 4:4:4 True Color &amp; 4K**: On Windows, DXGI VRAM capture (with transparent GDI fallback and `1–2 fps` idle keepalive) feeds HLSL color shaders, Native NVENC (2-pass + spatial AQ) for **H.264 / HEVC 4:4:4** and **10-bit HDR** up to 4K, and **zero-dependency D3D11VA HEVC (`4:2:0 / 4:4:4`) hardware decoding**. On macOS, ScreenCaptureKit delivers `IOSurface` zero-copy capture with Metal area downscaling and low-latency VideoToolbox HEVC. Automatic fallback chain: `Native NVENC / VideoToolbox → Media Foundation → OpenH264`.
+- **4-Plane QUIC Isolation &amp; BBRv3**: A single encrypted QUIC connection isolates control (`P0`), pointer &amp; audio (`P1`), GoP-ordered video (`P2`, congestion-reset with bidirectional IDR self-healing), and bulk file / port-forward streams (`P3`, windowed chunking). Saturated file transfers never stall input or video. Includes BBRv3 congestion control, Wi-Fi/AWDL jitter-resistant ABR, STUN probing, WebRTC P2P bridge for browser controllers, and relay framerate protection.
 - **Ultra-Low-Latency Audio &amp; Bidirectional Voice Intercom**: Pure Rust Opus (`48 kHz`), adaptive declick jitter buffer, WASAPI process loopback, **AEC3** acoustic echo cancellation, surround downmix, hot audio device switching, and bidirectional microphone passthrough.
-- **Multi-Display Windows, Virtual Displays &amp; Driver Management**: Open multiple remote monitors in independent windows within a single session, or create exclusive/extended virtual displays via `IddCx` with CCD DPI linkage and topology rollback. A dedicated **Settings → Drivers** tab lets you select, install, or repair virtual display drivers (`MttVDD`, `SudoVDA`, `Parsec VDD`, etc.) and virtual audio drivers.
-- **Complete Remote Toolbox &amp; Canvas Drag-and-Drop**: Built-in **GPUI remote terminal** (ConPTY / POSIX PTY with Session 0 persistence), dual-pane streaming file transfer with `BLAKE3` resume, **drag-and-drop files and nested folders directly onto the remote desktop canvas** (targeting the active Windows Explorer folder or Desktop), TCP port forwarding, privacy screen curtain, remote input lock, one-click host mute, `ViewOnly` mode, inbound controlled-session floating capsule with one-click disconnect, and headless `nndesk-host` Windows Service (UAC &amp; lock-screen passthrough).
-- **Local-First Security &amp; Signed Self-Updates**: SQLite WAL device book, atomic TOML settings, `Argon2id + XChaCha20-Poly1305` encrypted credential vault, **Ed25519-signed in-app self-updates** (Settings → About), and same-account passwordless trust (`controller_endpoint_ids`) with `nnDesk Mobile`.
+- **Multi-Display Windows, Headless Virtual Displays &amp; Watchdog Self-Healing**: Open multiple remote monitors in independent windows within a single session, auto-attach headless virtual displays when no physical monitor is plugged in, or create exclusive/extended virtual displays via `IddCx` with CCD three-tier topology restore, DPI linkage, true physical monitor power-off privacy, and crash/force-kill watchdog self-healing. A dedicated **Settings → Drivers** tab manages virtual display (`MttVDD`, `SudoVDA`, `Parsec VDD`) and virtual audio drivers.
+- **Complete Remote Toolbox &amp; Bidirectional Virtual File Clipboard**: Built-in **GPUI remote terminal** (ConPTY / POSIX PTY with Session 0 persistence), dual-pane streaming file transfer with `BLAKE3` resume, **bidirectional OS-level virtual file clipboard copy-paste (`Ctrl+C / Ctrl+V` &amp; `⌘C / ⌘V`)** with non-blocking async streaming, **drag-and-drop files and nested folders directly onto the remote desktop canvas**, TCP port forwarding, privacy curtain, remote input lock, one-click host mute, `ViewOnly` mode, inbound controlled-session floating capsule, and headless `nndesk-host` Windows Service (UAC &amp; lock-screen passthrough).
+- **Local-First Security &amp; Signed Self-Updates**: SQLite WAL device book, atomic TOML settings, `Argon2id + XChaCha20-Poly1305` encrypted credential vault, **Ed25519-signed in-app self-updates** (Settings → About), and same-account passwordless trust (`controller_endpoint_ids`) across `nnDesk Mobile` and `nnDesk Web`.
 
 ## How Connectivity Works
 
@@ -74,8 +74,9 @@ Every nnDesk node is identified by a persistent Ed25519 public key (`EndpointId`
 | Repository | Description |
 | --- | --- |
 | [**kongweiguang/nndesk**](https://github.com/kongweiguang/nndesk) | Desktop client (controller + host) and headless service `nndesk-host` (Windows / macOS / Linux) |
+| [**kongweiguang/nndesk-web**](https://github.com/kongweiguang/nndesk-web) | Official zero-install browser controller (pure Rust/WASM + WebRTC P2P + WebCodecs hardware decode) |
 | [**kongweiguang/nndesk-mobile**](https://github.com/kongweiguang/nndesk-mobile) | Official native mobile controller client for Android (Jetpack Compose) &amp; iOS / iPadOS (SwiftUI) |
-| [**kongweiguang/nndesk-server**](https://github.com/kongweiguang/nndesk-server) | Single-binary self-hosted server with SQLite account/device sync, embedded Iroh 1.5 relay &amp; UDP QAD |
+| [**kongweiguang/nndesk-server**](https://github.com/kongweiguang/nndesk-server) | Single-binary self-hosted server with SQLite account/device sync, embedded Iroh 1.5 relay, UDP QAD &amp; `/web` hosting |
 
 To connect your self-hosted server, enter its URL in **Settings → Network / Account &amp; Server** — nnDesk automatically discovers the private relay URL, UDP QAD port, and pinned TLS certificate.
 
@@ -156,7 +157,8 @@ nndesk-host.exe --uninstall-service
 | **Linux (x64, X11 / Wayland)** | Native backends &amp; CI enabled | Wayland PipeWire Portal / X11 XShm, OpenH264, `.monitor` audio, Portal / XTest / `uinput` (hardware regression ongoing) |
 | **Android (9+, API 28+)** | Controller-only ([nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)) | Jetpack Compose, NDK `AMediaCodec`, Opus, shared `nndesk-mobile-core` Rust runtime |
 | **iOS / iPadOS (17+)** | Controller-only ([nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)) | SwiftUI, `AVSampleBufferVideoRenderer`, Opus, XCFramework + `xtool` |
+| **Web (Modern Browsers)** | Controller-only ([nnDesk Web](https://github.com/kongweiguang/nndesk-web)) | Pure Rust/WASM Iroh QUIC, WebRTC P2P upgrade, WebCodecs H.264/HEVC, `64 KiB` streaming files |
 
 ## License
 
-nnDesk is licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE), [design.md](design.md), [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile), and [nnDesk Server](https://github.com/kongweiguang/nndesk-server).
+nnDesk is licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE), [design.md](design.md), [nnDesk Web](https://github.com/kongweiguang/nndesk-web), [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile), and [nnDesk Server](https://github.com/kongweiguang/nndesk-server).

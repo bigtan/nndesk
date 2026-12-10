@@ -21,7 +21,7 @@
 
 **nnDesk** 是一款用 **Rust**、**GPUI** 和 **GPUI Kit** 构建的开源原生远程桌面软件。基于 **Iroh 1.5 QUIC** 提供全程 TLS 1.3 端到端加密通道，配合 Windows 原生 **DXGI 显存采集 + Native NVENC 4:4:4 / 10-bit HDR 硬编 + D3D11VA 硬解**，兼顾接近本机的操控跟手感与锐利文字显示。
 
-无需注册账号即可开箱直连，也支持配合单二进制自建服务端 [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server) 实现多端设备同步与私有加密中继，并通过官方移动端 [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile) 在手机和平板上远程操控电脑。
+无需注册账号即可开箱直连，也支持配合单二进制自建服务端 [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server) 实现多端设备同步、私有加密中继与零安装浏览器端 [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) 同源托管，并通过官方移动端 [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile) 在手机和平板上远程操控电脑。
 
 <sub>Windows 11 原生 GPUI 窗口实拍（演示与本机回环数据）。</sub>
 
@@ -44,12 +44,12 @@
 
 ## 核心亮点
 
-- **零拷贝硬编、真彩 4:4:4 与 4K 支持**：Windows 端采用 DXGI 显存采集（静态自动降至 `1–2 fps` 保活节能）+ HLSL 色彩着色器 + 动态加载 Native NVENC（双遍编码 + 空间 AQ），支持最高 4K **H.264 / HEVC 4:4:4 真彩**与 **10-bit HDR**，远程看代码与细线条清晰锐利；硬件不可用时按 `Native NVENC / VideoToolbox → Media Foundation → OpenH264` 自动回退。
-- **四平面 QUIC 隔离与 BBRv3 拥塞控制**：单条加密连接隔离控制（P0）、鼠移与音频（P1）、GoP 保序视频帧（P2，拥塞即时 `reset` 与双向 IDR 自愈）和文件/端口映射（P3，限窗切片），满速传大文件不卡顿画面与键鼠；内置 BBRv3、滑动丢包窗 ABR、国内 STUN 探测与中继帧率保护。
+- **零拷贝硬编硬解、真彩 4:4:4 与 4K 支持**：Windows 端采用 DXGI 显存采集（支持 GDI 透明降级与静态 `1–2 fps` 保活节能）+ HLSL 色彩着色器 + 动态加载 Native NVENC（双遍编码 + 空间 AQ），支持最高 4K **H.264 / HEVC 4:4:4 真彩**与 **10-bit HDR**，并内置**零依赖 D3D11VA HEVC（4:2:0 / 4:4:4）硬解**；macOS 端采用 ScreenCaptureKit `IOSurface` 零拷贝直通、Metal 面积平均缩小与低延迟 VideoToolbox HEVC；硬件不可用时按 `Native NVENC / VideoToolbox → Media Foundation → OpenH264` 自动回退。
+- **四平面 QUIC 隔离与 BBRv3 拥塞控制**：单条加密连接隔离控制（P0）、鼠移与音频（P1）、GoP 保序视频帧（P2，拥塞即时 `reset` 与双向 IDR 自愈）和文件/端口映射（P3，限窗切片），满速传大文件不卡顿画面与键鼠；内置 BBRv3、Wi-Fi/AWDL 抗抖动 ABR、国内 STUN 探测、面向浏览器主控的 WebRTC P2P 桥接与中继帧率保护。
 - **超低延迟音频与双向语音对讲**：内置纯 Rust Opus（`48 kHz`）、自适应防爆音抖动缓冲、WASAPI 进程环回采集、**AEC3** 回声消除、多声道混音与音频设备热切换，支持双向麦克风语音对讲透传。
-- **单会话多屏独立窗、虚拟屏与独立驱动管理**：支持将远端多块显示器以独立窗口同时展开，以及基于 `IddCx` 的独占虚拟屏与扩展虚拟屏（含 CCD DPI 联动与物理拓扑自动还原）；内置设置页独立「**驱动**」分页，支持下拉选择并一键安装/修复虚拟屏（如 `MttVDD`、`SudoVDA`、`Parsec VDD`）与虚拟声卡驱动。
-- **完整远控工具箱与画布直拖文件/文件夹**：内置 **GPUI 原生远程终端**（ConPTY / POSIX PTY，支持 Session 0 持久化）、双栏流式文件传输与 `BLAKE3` 断点续传、**直接拖放文件与嵌套文件夹到远控画布**（自动落点至 Windows 资源管理器当前活动文件夹或桌面）、TCP 端口映射、隐私黑屏、锁定远端输入、被控端一键静音、`ViewOnly` 只读观看模式、入站被控防采集悬浮胶囊与一键踢出，以及独立 `nndesk-host` Windows 系统服务（UAC / 锁屏穿透）。
-- **本地优先安全与签名自更新**：SQLite WAL 设备簿、原子 TOML 配置与 `Argon2id + XChaCha20-Poly1305` 凭据加密库；内置 **Ed25519 签名验证应用内自更新**（设置 → 关于），并支持配合 `nnDesk Server` 打通与 `nnDesk Mobile` 的同账号免密信任闭环（`controller_endpoint_ids`）。
+- **多屏独立窗、无头虚拟屏与看门狗自愈**：支持单会话多屏独立拆窗、无物理显示器主机自动挂载虚拟屏兜底，以及基于 `IddCx` 的独占/扩展虚拟屏（含 CCD 三级拓扑恢复、DPI 联动、双端真熄屏隐私防护与进程强杀看门狗自愈）；设置页独立「**驱动**」分页统一管理虚拟屏（`MttVDD`、`SudoVDA`、`Parsec VDD`）与虚拟声卡驱动。
+- **完整远控工具箱与双向虚拟文件剪贴板**：内置 **GPUI 原生远程终端**（ConPTY / POSIX PTY，支持 Session 0 持久化）、双栏流式文件传输与 `BLAKE3` 断点续传、**双向系统级虚拟文件剪贴板（`Ctrl+C/V` 与 `⌘C/V` 无阻塞异步流式复制粘贴文件）**、**直接拖放文件与嵌套文件夹到远控画布**、TCP 端口映射、隐私黑屏、锁定远端输入、被控端一键静音、`ViewOnly` 只读观看模式、入站被控防采集悬浮胶囊与独立 `nndesk-host` Windows 系统服务（UAC / 锁屏穿透）。
+- **本地优先安全与签名自更新**：SQLite WAL 设备簿、原子 TOML 配置与 `Argon2id + XChaCha20-Poly1305` 凭据加密库；内置 **Ed25519 签名验证应用内自更新**（设置 → 关于），并配合 `nnDesk Server` 打通与 `nnDesk Mobile` / `nnDesk Web` 的同账号免密信任闭环（`controller_endpoint_ids`）。
 
 ## 跨网与局域网连接原理
 
@@ -74,8 +74,9 @@
 | 仓库 | 定位 |
 | --- | --- |
 | [**kongweiguang/nndesk**](https://github.com/kongweiguang/nndesk) | 桌面客户端（主控 + 被控）与无头被控服务 `nndesk-host`（Windows / macOS / Linux） |
+| [**kongweiguang/nndesk-web**](https://github.com/kongweiguang/nndesk-web) | 官方零安装浏览器纯主控端（纯 Rust/WASM + WebRTC P2P + WebCodecs 硬解） |
 | [**kongweiguang/nndesk-mobile**](https://github.com/kongweiguang/nndesk-mobile) | 官方原生移动端纯主控客户端（Android Jetpack Compose / iOS &amp; iPadOS SwiftUI） |
-| [**kongweiguang/nndesk-server**](https://github.com/kongweiguang/nndesk-server) | 单二进制自建服务端（SQLite 账号/多端设备簿、内置 Iroh 1.5 加密中继与 UDP QAD） |
+| [**kongweiguang/nndesk-server**](https://github.com/kongweiguang/nndesk-server) | 单二进制自建服务端（SQLite 账号/多端设备簿、内置 Iroh 1.5 加密中继、UDP QAD 与 `/web` 静态托管） |
 
 在客户端「设置 → 网络 / 账号与服务端」填入自建服地址，客户端会自动发现私有中继地址、UDP QAD 端口与固定证书并支持一键切换。
 
@@ -156,7 +157,8 @@ nndesk-host.exe --uninstall-service
 | **Linux (x64, X11 / Wayland)** | 原生后端与 CI 已接入 | Wayland PipeWire Portal / X11 XShm、OpenH264、`.monitor` 音频、Portal / XTest / `uinput`（实机回归完善中） |
 | **Android (9+, API 28+)** | 纯主控端（见 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)） | Jetpack Compose、NDK `AMediaCodec`、Opus、共享 `nndesk-mobile-core` Rust 内核 |
 | **iOS / iPadOS (17+)** | 纯主控端（见 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)） | SwiftUI、`AVSampleBufferVideoRenderer`、Opus、XCFramework + `xtool` |
+| **浏览器（现代桌面/移动浏览器）** | 纯主控端（见 [nnDesk Web](https://github.com/kongweiguang/nndesk-web)） | 纯 Rust/WASM Iroh QUIC、WebRTC P2P 升级、WebCodecs H.264/HEVC 硬解、64 KiB 流式传输 |
 
 ## 开源协议
 
-nnDesk 使用 **GPL-3.0-or-later** 协议开源。详见 [LICENSE](LICENSE)、[设计规范](design.md)、移动端 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile) 与自建服务端 [nnDesk Server](https://github.com/kongweiguang/nndesk-server)。
+nnDesk 使用 **GPL-3.0-or-later** 协议开源。详见 [LICENSE](LICENSE)、[设计规范](design.md)、浏览器端 [nnDesk Web](https://github.com/kongweiguang/nndesk-web)、移动端 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile) 与自建服务端 [nnDesk Server](https://github.com/kongweiguang/nndesk-server)。
