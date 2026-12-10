@@ -17,7 +17,7 @@
   </p>
 </div>
 
-![nnDesk remote desktop session window: multi-display & virtual display topbar, live HEVC hardware-decoded Windows 11 desktop, Control Center quality menu, and real-time performance HUD](docs/assets/readme/session-control-center.png)
+![nnDesk remote desktop session window: multi-display & virtual display topbar, right-side Security Shield, Apple HIG 5-tab Control Center panel, and non-overlapping dual-column performance HUD](docs/assets/readme/session-control-center.png)
 
 **nnDesk** is an open-source, native remote desktop application built with **Rust**, **GPUI**, and **GPUI Kit**. Powered by **Iroh 1.5 QUIC** with end-to-end TLS 1.3 encryption, it pairs native **DXGI VRAM capture + Native NVENC 4:4:4 / 10-bit HDR hardware encoding + D3D11VA hardware decoding** to deliver near-local responsiveness and razor-sharp text rendering.
 
@@ -27,7 +27,7 @@ It works out of the box with zero registration or central servers over LAN and W
 
 ## Screenshots
 
-![nnDesk light console: minimal topbar, unique bottom-left Settings entry, device sidebar, unified desktop preview card, action bar (File Transfer / ViewOnly / Terminal / Port Forwarding), and quick launch](docs/assets/readme/console-light.png)
+![nnDesk light console: minimal topbar with Account & Settings, clean sidebar without redundant entries, Apple HIG device command card, 2x2 quick tools grid, and horizontal quick-launch apps](docs/assets/readme/console-light.png)
 
 <details>
 <summary>View more screenshots (Dark Console / Quick Assist / All Devices / Drivers Settings)</summary>
@@ -49,7 +49,7 @@ It works out of the box with zero registration or central servers over LAN and W
 - **Zero-Copy Hardware Encoding, 4:4:4 True Color &amp; 4K**: On Windows, DXGI VRAM capture (auto-throttling to `1–2 fps` still keepalive when idle) feeds HLSL color shaders and dynamically loaded Native NVENC (2-pass + spatial AQ) for **H.264 / HEVC 4:4:4** and **10-bit HDR** up to 4K, keeping code and fine UI lines crisp. Automatic fallback chain: `Native NVENC / VideoToolbox → Media Foundation → OpenH264`.
 - **4-Plane QUIC Isolation &amp; BBRv3**: A single encrypted QUIC connection isolates control (`P0`), pointer &amp; audio (`P1`), GoP-ordered video (`P2`, congestion-reset with bidirectional IDR self-healing), and bulk file / port-forward streams (`P3`, windowed chunking). Saturated file transfers never stall input or video. Includes BBRv3 congestion control, sliding loss-window ABR, STUN probing, and relay framerate protection.
 - **Ultra-Low-Latency Audio &amp; Bidirectional Voice Intercom**: Pure Rust Opus (`48 kHz`), adaptive declick jitter buffer, WASAPI process loopback, **AEC3** acoustic echo cancellation, surround downmix, hot audio device switching, and bidirectional microphone passthrough.
-- **Multi-Display Windows, Virtual Displays &amp; Driver Management**: Open multiple remote monitors in independent windows within a single session, or create virtual displays (Super Display) via `IddCx` with CCD DPI linkage and topology rollback. A dedicated **Settings → Drivers** tab lets you select, install, or repair virtual display drivers (`MttVDD`, `SudoVDA`, `Parsec VDD`, etc.) and virtual audio drivers.
+- **Multi-Display Windows, Virtual Displays &amp; Driver Management**: Open multiple remote monitors in independent windows within a single session, or create exclusive/extended virtual displays via `IddCx` with CCD DPI linkage and topology rollback. A dedicated **Settings → Drivers** tab lets you select, install, or repair virtual display drivers (`MttVDD`, `SudoVDA`, `Parsec VDD`, etc.) and virtual audio drivers.
 - **Complete Remote Toolbox &amp; Canvas Drag-and-Drop**: Built-in **GPUI remote terminal** (ConPTY / POSIX PTY with Session 0 persistence), dual-pane streaming file transfer with `BLAKE3` resume, **drag-and-drop files and nested folders directly onto the remote desktop canvas** (targeting the active Windows Explorer folder or Desktop), TCP port forwarding, privacy screen curtain, remote input lock, one-click host mute, `ViewOnly` mode, inbound controlled-session floating capsule with one-click disconnect, and headless `nndesk-host` Windows Service (UAC &amp; lock-screen passthrough).
 - **Local-First Security &amp; Signed Self-Updates**: SQLite WAL device book, atomic TOML settings, `Argon2id + XChaCha20-Poly1305` encrypted credential vault, **Ed25519-signed in-app self-updates** (Settings → About), and same-account passwordless trust (`controller_endpoint_ids`) with `nnDesk Mobile`.
 

@@ -17,7 +17,7 @@
   </p>
 </div>
 
-![nnDesk 远程桌面会话实窗：多屏与虚拟屏超薄顶栏、实时 HEVC 硬件解码 Windows 11 画面、控制中心画质子菜单与右下角性能浮窗](docs/assets/readme/session-control-center.png)
+![nnDesk 远程桌面会话实窗：多屏与虚拟屏超薄顶栏、右侧安全防护盾牌、Apple HIG 五分段控制中心面板与智能让位双列性能遥测浮窗](docs/assets/readme/session-control-center.png)
 
 **nnDesk** 是一款用 **Rust**、**GPUI** 和 **GPUI Kit** 构建的开源原生远程桌面软件。基于 **Iroh 1.5 QUIC** 提供全程 TLS 1.3 端到端加密通道，配合 Windows 原生 **DXGI 显存采集 + Native NVENC 4:4:4 / 10-bit HDR 硬编 + D3D11VA 硬解**，兼顾接近本机的操控跟手感与锐利文字显示。
 
@@ -27,16 +27,16 @@
 
 ## 界面一览
 
-![nnDesk 浅色主控制台：极简顶栏、左下角唯一设置入口、设备列表侧栏、一体化桌面预览卡、文件传输/观看模式/终端/端口映射动作条与快速启动](docs/assets/readme/console-light.png)
+![nnDesk 浅色主控制台：顶部导航栏账号与设置入口、纯净侧栏、Apple HIG 设备指挥卡、2×2 快捷工具网格与水平常用应用栏](docs/assets/readme/console-light.png)
 
 <details>
-<summary>查看更多实窗截图（深色控制台 / 远程协助 / 全部设备 / 驱动设置）</summary>
+<summary>查看更多实窗截图（深色控制台 / 快速连接 / 全部设备 / 驱动设置）</summary>
 
 <br />
 
 ![nnDesk 深色主控制台](docs/assets/readme/console-dark.png)
 
-![nnDesk 远程协助页：分享口令自动拆填、本机协助凭证（30 分钟轮换）与局域网 mDNS 实时发现](docs/assets/readme/quick-assist.png)
+![nnDesk 快速连接页：分享口令自动拆填、本机协助凭证（30 分钟轮换）与局域网 mDNS 实时发现](docs/assets/readme/quick-assist.png)
 
 ![nnDesk 全部设备清单：本机行、在线状态与设备分组一览](docs/assets/readme/all-devices.png)
 
@@ -49,7 +49,7 @@
 - **零拷贝硬编、真彩 4:4:4 与 4K 支持**：Windows 端采用 DXGI 显存采集（静态自动降至 `1–2 fps` 保活节能）+ HLSL 色彩着色器 + 动态加载 Native NVENC（双遍编码 + 空间 AQ），支持最高 4K **H.264 / HEVC 4:4:4 真彩**与 **10-bit HDR**，远程看代码与细线条清晰锐利；硬件不可用时按 `Native NVENC / VideoToolbox → Media Foundation → OpenH264` 自动回退。
 - **四平面 QUIC 隔离与 BBRv3 拥塞控制**：单条加密连接隔离控制（P0）、鼠移与音频（P1）、GoP 保序视频帧（P2，拥塞即时 `reset` 与双向 IDR 自愈）和文件/端口映射（P3，限窗切片），满速传大文件不卡顿画面与键鼠；内置 BBRv3、滑动丢包窗 ABR、国内 STUN 探测与中继帧率保护。
 - **超低延迟音频与双向语音对讲**：内置纯 Rust Opus（`48 kHz`）、自适应防爆音抖动缓冲、WASAPI 进程环回采集、**AEC3** 回声消除、多声道混音与音频设备热切换，支持双向麦克风语音对讲透传。
-- **单会话多屏独立窗、虚拟屏与独立驱动管理**：支持将远端多块显示器以独立窗口同时展开，以及基于 `IddCx` 的虚拟显示器（超级屏，含 CCD DPI 联动与物理拓扑自动还原）；内置设置页独立「**驱动**」分页，支持下拉选择并一键安装/修复虚拟屏（如 `MttVDD`、`SudoVDA`、`Parsec VDD`）与虚拟声卡驱动。
+- **单会话多屏独立窗、虚拟屏与独立驱动管理**：支持将远端多块显示器以独立窗口同时展开，以及基于 `IddCx` 的独占虚拟屏与扩展虚拟屏（含 CCD DPI 联动与物理拓扑自动还原）；内置设置页独立「**驱动**」分页，支持下拉选择并一键安装/修复虚拟屏（如 `MttVDD`、`SudoVDA`、`Parsec VDD`）与虚拟声卡驱动。
 - **完整远控工具箱与画布直拖文件/文件夹**：内置 **GPUI 原生远程终端**（ConPTY / POSIX PTY，支持 Session 0 持久化）、双栏流式文件传输与 `BLAKE3` 断点续传、**直接拖放文件与嵌套文件夹到远控画布**（自动落点至 Windows 资源管理器当前活动文件夹或桌面）、TCP 端口映射、隐私黑屏、锁定远端输入、被控端一键静音、`ViewOnly` 只读观看模式、入站被控防采集悬浮胶囊与一键踢出，以及独立 `nndesk-host` Windows 系统服务（UAC / 锁屏穿透）。
 - **本地优先安全与签名自更新**：SQLite WAL 设备簿、原子 TOML 配置与 `Argon2id + XChaCha20-Poly1305` 凭据加密库；内置 **Ed25519 签名验证应用内自更新**（设置 → 关于），并支持配合 `nnDesk Server` 打通与 `nnDesk Mobile` 的同账号免密信任闭环（`controller_endpoint_ids`）。
 
