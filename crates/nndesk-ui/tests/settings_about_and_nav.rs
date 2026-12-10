@@ -147,7 +147,8 @@ fn titlebar_hosts_settings_sidebar_is_flat_and_nav_change_clears_overlays() {
         TITLEBAR_FIXED_TOOL_IDS,
         ["titlebar-account", "titlebar-settings"]
     );
-    assert_eq!(SIDEBAR_PRIMARY_NAV_LABELS, ["全部设备", "快速连接"]);
+    assert_eq!(SIDEBAR_PRIMARY_NAV_LABELS, ["快速连接"]);
+    assert!(!SIDEBAR_PRIMARY_NAV_LABELS.contains(&"全部设备"));
     assert!(!SIDEBAR_PRIMARY_NAV_LABELS.contains(&"收藏设备"));
     assert!(!SIDEBAR_PRIMARY_NAV_LABELS.contains(&"设置"));
 

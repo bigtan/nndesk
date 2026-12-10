@@ -17,7 +17,7 @@
   </p>
 </div>
 
-![nnDesk remote desktop session window: multi-display & virtual display topbar, right-side Security Shield, Apple HIG 5-tab Control Center panel, and non-overlapping dual-column performance HUD](docs/assets/readme/session-control-center.png)
+![nnDesk remote desktop session window: multi-display & virtual display topbar, right-side Security Shield, Apple HIG 5-tab Control Center panel, and bottom-right performance HUD](docs/assets/readme/session-control-center.png)
 
 **nnDesk** is an open-source, native remote desktop application built with **Rust**, **GPUI**, and **GPUI Kit**. Powered by **Iroh 1.5 QUIC** with end-to-end TLS 1.3 encryption, it pairs native **DXGI VRAM capture + Native NVENC 4:4:4 / 10-bit HDR hardware encoding + D3D11VA hardware decoding** to deliver near-local responsiveness and razor-sharp text rendering.
 
@@ -30,15 +30,13 @@ It works out of the box with zero registration or central servers over LAN and W
 ![nnDesk light console: minimal topbar with Account & Settings, clean sidebar without redundant entries, Apple HIG device command card, 2x2 quick tools grid, and horizontal quick-launch apps](docs/assets/readme/console-light.png)
 
 <details>
-<summary>View more screenshots (Dark Console / Quick Assist / All Devices / Drivers Settings)</summary>
+<summary>View more screenshots (Dark Console / Quick Connect / Drivers Settings)</summary>
 
 <br />
 
 ![nnDesk dark console](docs/assets/readme/console-dark.png)
 
-![nnDesk Quick Assist: automatic ticket splitting, local assist credentials with 30-min PIN rotation, and real-time LAN mDNS discovery](docs/assets/readme/quick-assist.png)
-
-![nnDesk All Devices: online status, local device entry, and grouped inventory](docs/assets/readme/all-devices.png)
+![nnDesk Quick Connect: automatic ticket splitting, local assist credentials with 30-min PIN rotation, and real-time LAN mDNS discovery](docs/assets/readme/quick-assist.png)
 
 ![nnDesk Settings — Drivers tab: virtual display driver (MttVDD / SudoVDA / Parsec VDD) and virtual microphone driver management](docs/assets/readme/settings-drivers.png)
 

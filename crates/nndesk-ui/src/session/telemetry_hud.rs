@@ -89,37 +89,16 @@ pub fn should_render_telemetry_hud(
     true
 }
 
-/// 性能遥测浮窗（HUD）固定宽度（逻辑像素）。
-pub const TELEMETRY_HUD_WIDTH_PX: f32 = 268.0;
-
-/// 计算右下角性能遥测浮窗距离窗口右缘的安全水平偏移：
-/// - 控制中心关闭时贴近右下角 `12px`；
-/// - 控制中心展开且非全屏（靠右锚定）时自动让位至控制中心面板左侧 `12px`，
-///   确保用户边调整画质/码率边实时观察帧率与帧耗时，且两者绝对零重叠。
-pub fn compute_hud_right_inset_px(
-    control_center_open: bool,
-    fullscreen: bool,
-    control_center_right_offset_px: f32,
-    control_center_panel_width_px: f32,
-    viewport_width: f32,
-) -> f32 {
-    if !control_center_open || fullscreen {
-        return 12.0;
-    }
-    let shifted = control_center_right_offset_px + control_center_panel_width_px + 14.0;
-    if shifted + TELEMETRY_HUD_WIDTH_PX + 12.0 <= viewport_width {
-        shifted
-    } else {
-        12.0
-    }
-}
+/// 性能遥测浮窗（HUD）在标准高度视口中预留给右下角卡片的垂直净空（卡片高度 + 底边距 + 呼吸间距）。
+pub const TELEMETRY_HUD_BOTTOM_RESERVE_PX: f32 = 144.0;
 
 /// 渲染位于画布右下角的 nnDesk 原创紧凑磨砂双列性能遥测卡片（鼠标事件完全穿透）。
+///
+/// 始终稳固锚定在画布右下角（`right: 12px`, `bottom: 18px`），绝不因控制中心展开而漂移至屏幕中央。
 pub fn render(
     elapsed_text: String,
     effective_res: (u32, u32),
     telemetry: &TelemetrySnapshot,
-    right_inset_px: f32,
     theme: ThemeTokens,
 ) -> AnyElement {
     let (path_text, path_color) = match telemetry.path_kind {
@@ -184,9 +163,9 @@ pub fn render(
     div()
         .id("session-telemetry-hud")
         .absolute()
-        .right(px(right_inset_px))
-        .bottom(px(46.0))
-        .w(px(TELEMETRY_HUD_WIDTH_PX))
+        .right(px(12.0))
+        .bottom(px(18.0))
+        .w(px(268.0))
         .px(px(11.0))
         .py(px(8.0))
         .rounded(theme.radius_panel)

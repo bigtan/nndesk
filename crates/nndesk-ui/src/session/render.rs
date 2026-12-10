@@ -171,32 +171,13 @@ impl Render for RemoteSessionView {
         let elapsed_text = self.formatted_elapsed();
         let viewport = window.viewport_size();
         let phase_overlay = render_phase_overlay(self, theme, cx);
-        let vw = f32::from(viewport.width);
-        let vh = f32::from(viewport.height);
-        let topbar_h = f32::from(theme.metrics.session_topbar_height);
-        let cc_geom = crate::session::control_center::compute_control_center_panel_geometry(
-            vw, vh, topbar_h, fullscreen,
-        );
-        let cc_right_offset = crate::theme::ui_surface::control_center_right_offset_px(
-            crate::session::input_bridge::current_local_os(),
-            fullscreen,
-            f32::from(theme.metrics.window_control_width),
-            crate::theme::ui_surface::visible_window_control_count(window),
-        );
-        let hud_right_inset = telemetry_hud::compute_hud_right_inset_px(
-            self.control_center.open,
-            fullscreen,
-            cc_right_offset,
-            cc_geom.width_px,
-            vw,
-        );
-        let hud_fits_with_cc = !self.control_center.open
-            || fullscreen
-            || (cc_right_offset + cc_geom.width_px + telemetry_hud::TELEMETRY_HUD_WIDTH_PX + 26.0
-                <= vw);
         let show_hud = phase_overlay.is_none()
-            && hud_fits_with_cc
-            && should_render_telemetry_hud(self.hud_visible, self.has_blocking_overlay(), vw, vh);
+            && should_render_telemetry_hud(
+                self.hud_visible,
+                self.has_blocking_overlay(),
+                f32::from(viewport.width),
+                f32::from(viewport.height),
+            );
         let reconnecting_attempt = match self.snapshot.phase {
             SessionPhase::Reconnecting { attempt } => Some(attempt),
             _ => None,
@@ -263,7 +244,6 @@ impl Render for RemoteSessionView {
                             elapsed_text,
                             self.effective_resolution(),
                             &self.snapshot.telemetry,
-                            hud_right_inset,
                             theme,
                         ))
                     })

@@ -38,7 +38,7 @@ impl MainConsoleView {
             ConsoleNav::Device(id) if self.devices.iter().any(|d| d.id == id) => {
                 ConsoleNav::Device(id)
             }
-            ConsoleNav::AllDevices | ConsoleNav::QuickAssist => self.last_non_settings_nav,
+            ConsoleNav::QuickAssist => self.last_non_settings_nav,
             _ => self
                 .devices
                 .first()

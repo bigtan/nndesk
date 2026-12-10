@@ -174,17 +174,33 @@ pub struct ControlCenterPanelGeometry {
     pub top_offset_px: f32,
 }
 
-/// 计算控制中心面板在任意视口下的宽度、最大高度与顶缘安全偏移。
-///
-/// 设计约束：
-/// - 宽度严格遵循 `min(364.0, (vw - 16.0).max(280.0))`，确保 520×340 紧凑小窗不溢出；
-/// - 最大高度钳制在 `(vh - topbar - 24.0).max(80.0)`，矮视口下经 `snap_to_window_with_margin(8.0)`
-///   仍严格停留在 36px 顶栏下方安全区，绝不遮挡顶栏。
+/// 计算控制中心面板在任意视口下的宽度、最大高度与顶缘安全偏移（无底部 HUD 净空预留版本）。
 pub fn compute_control_center_panel_geometry(
     viewport_width_px: f32,
     viewport_height_px: f32,
     topbar_height_px: f32,
     fullscreen: bool,
+) -> ControlCenterPanelGeometry {
+    compute_control_center_panel_geometry_with_hud(
+        viewport_width_px,
+        viewport_height_px,
+        topbar_height_px,
+        fullscreen,
+        false,
+    )
+}
+
+/// 计算控制中心面板在任意视口下的宽度、最大高度与顶缘安全偏移，并按需为右下角性能 HUD 预留垂直净空：
+/// - 宽度严格遵循 `min(364.0, (vw - 16.0).max(280.0))`，确保 520×340 紧凑小窗不溢出；
+/// - 当非全屏且右下角 HUD 可见、视口高度 `>= 520px` 时，最大高度自动避让底部 HUD 净空
+///   `TELEMETRY_HUD_BOTTOM_RESERVE_PX`（`144px`），使控制中心与右下角 HUD 上下垂直对齐零重叠；
+/// - 极矮视口下退回 `(vh - topbar - 24.0).max(80.0)`，绝不遮挡 36px 顶栏。
+pub fn compute_control_center_panel_geometry_with_hud(
+    viewport_width_px: f32,
+    viewport_height_px: f32,
+    topbar_height_px: f32,
+    fullscreen: bool,
+    reserve_bottom_hud: bool,
 ) -> ControlCenterPanelGeometry {
     let vw = viewport_width_px.max(296.0);
     let vh = viewport_height_px.max(140.0);
@@ -195,7 +211,12 @@ pub fn compute_control_center_panel_geometry(
     } else {
         topbar_height_px + 4.0
     };
-    let max_height_px = (vh - topbar_height_px - 24.0).max(80.0);
+    let bottom_margin = if reserve_bottom_hud && !fullscreen && vh >= 520.0 {
+        crate::session::telemetry_hud::TELEMETRY_HUD_BOTTOM_RESERVE_PX
+    } else {
+        24.0
+    };
+    let max_height_px = (vh - topbar_height_px - bottom_margin).max(80.0);
     ControlCenterPanelGeometry {
         width_px,
         max_height_px,
@@ -216,7 +237,10 @@ pub fn render(
     let vw = f32::from(viewport.width).max(320.0);
     let vh = f32::from(viewport.height).max(160.0);
     let topbar_h = f32::from(theme.metrics.session_topbar_height);
-    let geom = compute_control_center_panel_geometry(vw, vh, topbar_h, fullscreen);
+    let reserve_hud =
+        crate::session::telemetry_hud::should_render_telemetry_hud(view.hud_visible, true, vw, vh);
+    let geom =
+        compute_control_center_panel_geometry_with_hud(vw, vh, topbar_h, fullscreen, reserve_hud);
 
     // 锚定到顶栏右上角 `[控制中心]` 右缘（全屏态居中于顶部悬浮栏下方）
     let anchor_right_x = if fullscreen {

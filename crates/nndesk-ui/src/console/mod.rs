@@ -67,7 +67,6 @@ pub mod update_panel;
 pub enum ConsoleNav {
     Device(DeviceId),
     BeingControlled,
-    AllDevices,
     QuickAssist,
     Account,
     Settings,

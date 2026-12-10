@@ -23,8 +23,6 @@ use crate::{
     },
 };
 
-pub use crate::console::device_grid::render_device_grid;
-
 /// 渲染单台选中设备的原生工作台主内容区，并在上下文菜单展开时挂载防穿透拦截层。
 pub fn render_device_detail(
     view: &MainConsoleView,

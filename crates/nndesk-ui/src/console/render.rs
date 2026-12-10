@@ -38,7 +38,6 @@ impl Render for MainConsoleView {
         let main_pane = match self.active_nav {
             ConsoleNav::Device(id) => device_detail::render_device_detail(self, id, theme, cx),
             ConsoleNav::BeingControlled => controlled_view::render(self, theme, cx),
-            ConsoleNav::AllDevices => device_detail::render_device_grid(self, theme, cx),
             ConsoleNav::QuickAssist => quick_assist::render(self, theme, cx),
             ConsoleNav::Account => account_view::render(self, theme, cx),
             ConsoleNav::Settings => settings_view::render(self, theme, cx),

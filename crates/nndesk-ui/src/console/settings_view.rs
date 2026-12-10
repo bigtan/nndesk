@@ -258,8 +258,40 @@ fn render_general_tab(
     let host_svc = &view.host_service_status;
     let show_host_svc = host_svc.supported;
 
+    let local_device_name = if settings.device_name.trim().is_empty() {
+        "本机设备".to_owned()
+    } else {
+        settings.device_name.trim().to_owned()
+    };
+
     let mut card = panel_card(theme)
         .child(section_header(theme, "常规与系统集成", None))
+        .child(setting_row(
+            "本机设备名称",
+            "在账号设备列表、局域网发现与远程协助中向其他设备展示的名称",
+            true,
+            theme,
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(local_device_name),
+                )
+                .child(
+                    Button::new("settings-rename-local-device")
+                        .small()
+                        .label("修改")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_rename_local_modal(window, cx);
+                        })),
+                )
+                .into_any_element(),
+        ))
         .child(setting_row(
             "外观主题",
             "即时切换浅色、深色或跟随操作系统明暗外观",

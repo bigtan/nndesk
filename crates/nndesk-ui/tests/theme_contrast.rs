@@ -274,15 +274,20 @@ fn brand_logo_asset_and_assist_pin_formatting_meet_visual_contracts() {
         "同网段直连"
     );
 
-    // 控制中心打开时右下角性能 HUD 主动向左让位，避免与控制中心重叠
-    let hud_closed = nndesk_ui::session::telemetry_hud::compute_hud_right_inset_px(
-        false, false, 148.0, 364.0, 1280.0,
+    // 标准高度窗口下控制中心主动为右下角性能 HUD 预留垂直净空，HUD 稳固留在右下角且零重叠
+    let cc_no_hud =
+        nndesk_ui::session::control_center::compute_control_center_panel_geometry_with_hud(
+            1280.0, 760.0, 36.0, false, false,
+        );
+    let cc_with_hud =
+        nndesk_ui::session::control_center::compute_control_center_panel_geometry_with_hud(
+            1280.0, 760.0, 36.0, false, true,
+        );
+    assert!(cc_with_hud.max_height_px < cc_no_hud.max_height_px);
+    assert!(
+        cc_with_hud.top_offset_px + cc_with_hud.max_height_px <= 760.0 - 120.0,
+        "控制中心底缘应停留在右下角 HUD 之上"
     );
-    let hud_shifted = nndesk_ui::session::telemetry_hud::compute_hud_right_inset_px(
-        true, false, 148.0, 364.0, 1280.0,
-    );
-    assert_eq!(hud_closed, 12.0);
-    assert!(hud_shifted > 148.0 + 364.0);
 
     let (ep_target, ep_pin) = nndesk_ui::console::quick_assist::parse_assist_share_input(
         "EndpointId：b87e34129900aabbccddfaae\nPIN: 314 159",
