@@ -763,6 +763,21 @@ fn macos_cjk_ime_punctuation_and_shifted_release_work_without_stuck_keys() {
         bridge.on_key_down(&unknown_ident, AccessMode::FullControl, true, false),
         KeyDispatchOutcome::Ignored
     );
+    // 未知功能键名即便意外携带 ASCII `key_char`，也不得误发为 `UnicodeText`
+    let unknown_with_ascii_char = Keystroke {
+        modifiers: Modifiers::none(),
+        key: "UnknownSpecialKey".to_owned(),
+        key_char: Some("x".to_owned()),
+    };
+    assert_eq!(
+        bridge.on_key_down(
+            &unknown_with_ascii_char,
+            AccessMode::FullControl,
+            true,
+            false
+        ),
+        KeyDispatchOutcome::Ignored
+    );
 
     // 4. 中文输入法下 `Ctrl+Alt+【` / `Ctrl+Alt+】` 仍能命中切屏本地快捷键
     assert_eq!(

@@ -223,6 +223,9 @@ pub const fn hid_usage_to_ps2_scancode(usage: u16) -> Option<HardwareScancode> {
         0x71 => (0x6D, false), // F22
         0x72 => (0x6E, false), // F23
         0x73 => (0x76, false), // F24
+        0x7F => (0x20, true),  // AudioVolumeMute
+        0x80 => (0x30, true),  // AudioVolumeUp
+        0x81 => (0x2E, true),  // AudioVolumeDown
         0x85 => (0x7E, false), // NumpadComma
         0x87 => (0x73, false), // IntlRo
         0x89 => (0x7D, false), // IntlYen

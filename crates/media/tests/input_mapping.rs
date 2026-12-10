@@ -100,6 +100,31 @@ fn scancode_and_hid_decoding_preserves_extended_flag() {
     assert_eq!(decode_hardware_scancode(0, None), None);
 }
 
+/// 不变量回归测试：`nndesk_media::input::hid_usage_to_ps2_scancode` 必须与
+/// `nndesk_protocol::hid::HID_KEY_TABLE` 中所有具备非零 Set-1 扫描码的键位 100% 严格一致，
+/// 从源头杜绝后续新增 HID 键位时两张扫描码表再次漂移。
+#[test]
+fn hid_usage_to_ps2_scancode_matches_protocol_hid_table_completely() {
+    for entry in nndesk_protocol::hid::HID_KEY_TABLE {
+        let Some(win) = entry.win else {
+            continue;
+        };
+        if win.code == 0 {
+            continue;
+        }
+        assert_eq!(
+            nndesk_media::input::hid_usage_to_ps2_scancode(entry.hid),
+            Some(HardwareScancode {
+                code: win.code,
+                extended: win.extended,
+            }),
+            "HID 0x{:02X} ({}) 的 media PS/2 扫描码必须与 protocol HID_KEY_TABLE 严格一致",
+            entry.hid,
+            entry.canonical_name
+        );
+    }
+}
+
 /// 验证光标状态追踪去重器过滤重复坐标与相同 `shape_id`，并在重置后允许重新全量同步。
 #[test]
 fn cursor_state_tracker_deduplicates_unchanged_updates() {

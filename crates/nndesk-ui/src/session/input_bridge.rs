@@ -269,14 +269,17 @@ impl InputBridge {
         }
 
         let Some(raw_hid) = resolve_key_name_to_hid(&keystroke.key) else {
-            // 对未命中物理 HID 键表、且未按住功能修饰键的可打印字符（如欧语重音字母或小众输入法字符）
-            // 回退至 `UnicodeText` 注入，避免静默吞键；非字符键名（如未知英文标识）仍保持忽略。
+            // 对未命中物理 HID 键表、且未按住功能修饰键的非 ASCII 可打印字符（如欧语重音字母或小众输入法字符）
+            // 回退至 `UnicodeText` 注入，避免静默吞键；纯 ASCII 字符已全量覆盖于物理 HID 表，
+            // 因此未知功能键名（即便误带 ASCII `key_char`）仍严格保持忽略，杜绝误注入。
             let m = keystroke.modifiers;
             if !m.control && !m.alt && !m.platform && !m.function {
                 let fallback_text = keystroke
                     .key_char
                     .as_deref()
-                    .filter(|s| !s.is_empty() && s.chars().all(|ch| !ch.is_control()))
+                    .filter(|s| {
+                        !s.is_empty() && !s.is_ascii() && s.chars().all(|ch| !ch.is_control())
+                    })
                     .or_else(|| {
                         let mut chars = keystroke.key.chars();
                         match (chars.next(), chars.next()) {

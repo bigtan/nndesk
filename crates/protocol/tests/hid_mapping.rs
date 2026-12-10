@@ -345,9 +345,11 @@ fn fullwidth_and_cjk_ime_punctuation_map_to_physical_hid_keys() {
         ("【", 0x2F, 0x1A), // BracketLeft
         ("「", 0x2F, 0x1A),
         ("『", 0x2F, 0x1A),
+        ("〔", 0x2F, 0x1A),
         ("】", 0x30, 0x1B), // BracketRight
         ("」", 0x30, 0x1B),
         ("』", 0x30, 0x1B),
+        ("〕", 0x30, 0x1B),
         ("；", 0x33, 0x27), // Semicolon
         ("：", 0x33, 0x27),
         ("‘", 0x34, 0x28), // Quote
@@ -356,6 +358,7 @@ fn fullwidth_and_cjk_ime_punctuation_map_to_physical_hid_keys() {
         ("”", 0x34, 0x28),
         ("·", 0x35, 0x29), // Grave
         ("～", 0x35, 0x29),
+        ("\u{301C}", 0x35, 0x29),
         ("？", 0x38, 0x35), // Slash
         ("／", 0x38, 0x35),
         ("！", 0x1E, 0x02), // 1
