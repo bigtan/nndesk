@@ -249,9 +249,10 @@ impl InputBridge {
         });
     }
 
-    /// 清空本地键盘追踪态而不生成远端事件（用于非推流与观看模式）。
+    /// 清空本地键鼠追踪态而不生成远端事件（用于非推流与观看模式）。
     pub(super) fn clear_local_tracking(&mut self) {
         self.pressed_keys.clear();
+        self.pressed_mouse_buttons.clear();
         self.cmd_held_keys.clear();
         self.pressed_modifier_hids = [None; 4];
         self.modifiers = Modifiers::none();
@@ -259,15 +260,26 @@ impl InputBridge {
         self.synthetic_pinch_modifier = None;
     }
 
-    /// 构造释放全部已按下按键（严格先非修饰键、后修饰键）+ `ReleaseAllModifiers` 的防卡键序列并清空本地态。
+    /// 构造释放全部已按下鼠标键与键盘键（先鼠标键与非修饰键、后修饰键）+ `ReleaseAllModifiers` 的防卡键/防卡拖拽序列并清空本地态。
     pub(super) fn release_all_for_guard(&mut self) -> Vec<ReliableInputEvent> {
+        let mut mouse_held: Vec<(ProtocolMouseButton, u16)> =
+            self.pressed_mouse_buttons.drain().collect();
+        mouse_held.sort_by_key(|(btn, _)| *btn as u8);
         let mut tracked: Vec<(String, TrackedKey)> = self.pressed_keys.drain().collect();
         tracked.sort_by(|(name_a, key_a), (name_b, key_b)| {
             is_modifier_hid(key_a.hid_usage)
                 .cmp(&is_modifier_hid(key_b.hid_usage))
                 .then_with(|| name_a.cmp(name_b))
         });
-        let mut events = Vec::with_capacity(tracked.len() + 1);
+        let mut events = Vec::with_capacity(mouse_held.len() + tracked.len() + 1);
+        for (button, display_id) in mouse_held {
+            events.push(ReliableInputEvent::MouseButton {
+                button,
+                state: KeyState::Released,
+                display_id,
+                pos: self.last_pointer,
+            });
+        }
         for (_, key) in tracked {
             events.push(ReliableInputEvent::Key {
                 scancode: key.scancode,

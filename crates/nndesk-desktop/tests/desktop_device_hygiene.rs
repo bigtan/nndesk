@@ -249,9 +249,14 @@ async fn ghost_old_key_self_device_zero_false_positive_and_sqlite_purge() {
         .await
         .expect("save offline settings");
 
-    let rt = DesktopRuntime::start(tokio::runtime::Handle::current(), layout, false)
-        .await
-        .expect("start non-loopback offline runtime");
+    let rt = DesktopRuntime::start_with_isolation(
+        tokio::runtime::Handle::current(),
+        layout,
+        false,
+        true,
+    )
+    .await
+    .expect("start non-loopback isolated offline runtime");
     let runtime_ips = extract_local_physical_unicast_ips(
         &rt.endpoint
             .local_peer_address()

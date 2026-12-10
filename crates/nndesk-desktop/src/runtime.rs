@@ -158,6 +158,20 @@ impl DesktopRuntime {
         layout: DataDirLayout,
         loopback_only: bool,
     ) -> Result<Arc<Self>, AppError> {
+        let isolated_env = loopback_only
+            || std::env::var_os(nndesk_infrastructure::CONFIG_ROOT_ENV_VAR)
+                .is_some_and(|v| !v.is_empty());
+        Self::start_with_isolation(runtime_handle, layout, loopback_only, isolated_env).await
+    }
+
+    /// 显式区分「是否仅绑定环回网卡 (`loopback_only`)」与「是否与宿主机 OS Keyring / Windows 服务 /
+    /// 云端账号及更新维护隔离 (`isolated_env`)」，杜绝非环回集成测试挂载并污染开发者真实凭据与后台服务。
+    pub async fn start_with_isolation(
+        runtime_handle: tokio::runtime::Handle,
+        layout: DataDirLayout,
+        loopback_only: bool,
+        isolated_env: bool,
+    ) -> Result<Arc<Self>, AppError> {
         let executor = Arc::new(TokioTaskExecutor::new(runtime_handle.clone()));
         let device_repo = Arc::new(SqliteDeviceRepository::open(layout.devices_db_path())?);
         let settings_store = Arc::new(TomlSettingsStore::from_layout(&layout));
@@ -175,7 +189,7 @@ impl DesktopRuntime {
         } else {
             settings.device_name = effective_name;
         }
-        let vault = if loopback_only {
+        let vault = if isolated_env {
             let local_provider = Arc::new(LocalSealedKeyFileProvider::new(
                 layout.local_vault_key_path(),
             ));
@@ -192,13 +206,10 @@ impl DesktopRuntime {
         let host_seed = identity_store.load_or_create_seed().await?;
         let prefs = Arc::new(DesktopPrefsManager::load_with_isolation(
             layout.root(),
-            loopback_only,
+            isolated_env,
         ));
         let ui_prefs = prefs.ui_preferences();
         let (window_cmd_tx, window_cmd_rx) = unbounded();
-        let isolated_env = loopback_only
-            || std::env::var_os(nndesk_infrastructure::CONFIG_ROOT_ENV_VAR)
-                .is_some_and(|v| !v.is_empty());
 
         let saved_unattended_secret = vault
             .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
@@ -214,7 +225,7 @@ impl DesktopRuntime {
             .flatten()
             .and_then(|raw| String::from_utf8(raw).ok())
             .filter(|s| !s.trim().is_empty());
-        let startup_relay_hint = if loopback_only {
+        let startup_relay_hint = if isolated_env {
             nndesk_transport::CustomRelayHint::default()
         } else {
             crate::account_sync::extract_startup_custom_relay_hint(
@@ -241,7 +252,7 @@ impl DesktopRuntime {
         let (power_control, viewport_fit_controller) =
             crate::host_file_security::create_desktop_power_and_viewport_control(
                 layout.root(),
-                loopback_only,
+                isolated_env,
             );
         let clipboard = Arc::new(SystemClipboardPort::system());
         let wol = Arc::new(UdpWakeOnLanPort::new());
@@ -404,10 +415,12 @@ impl DesktopRuntime {
             }));
         }
 
-        let sync_restore = Arc::clone(&account_sync);
-        runtime_handle.spawn(async move {
-            sync_restore.restore_saved_session().await;
-        });
+        if !isolated_env {
+            let sync_restore = Arc::clone(&account_sync);
+            runtime_handle.spawn(async move {
+                sync_restore.restore_saved_session().await;
+            });
+        }
 
         let current_pin = Arc::new(Mutex::new(initial_pin.code().to_owned()));
         let pin_watchdog_cancel = CancellationToken::new();
@@ -425,7 +438,7 @@ impl DesktopRuntime {
             runtime_handle.clone(),
             window_cmd_tx.clone(),
         );
-        update_manager.run_startup_maintenance(!loopback_only);
+        update_manager.run_startup_maintenance(!isolated_env);
 
         let initial_host_service_status = if isolated_env {
             HostServiceStatusSnapshot::default()

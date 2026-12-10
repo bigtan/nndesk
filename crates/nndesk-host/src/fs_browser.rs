@@ -22,14 +22,11 @@ use nndesk_infrastructure::{FileAccessOperation, HostFileAccessGuard};
 use nndesk_protocol::{BulkFrame, FileBrowserFrame, RemoteFsEntry, RemoteFsEntryKind};
 use tokio_util::sync::CancellationToken;
 
-#[cfg(windows)]
-use roots::append_known_user_quick_dirs;
 #[cfg(not(windows))]
 use roots::dir_modified_unix_secs;
-use roots::{
-    append_quick_dirs, compare_fs_entries, compute_parent_path, resolve_guard_probe_home_dir,
-    resolve_user_home_dir,
-};
+#[cfg(windows)]
+use roots::{append_known_user_quick_dirs, dir_modified_unix_secs};
+use roots::{append_quick_dirs, compare_fs_entries, compute_parent_path, resolve_user_home_dir};
 
 use crate::bulk_handler::sanitize_safe_file_name;
 
@@ -174,16 +171,15 @@ pub fn list_roots_blocking() -> FileBrowserFrame {
 
 /// 枚举被控端“此电脑”盘符与常用快捷目录（受 `HostFileAccessGuard` 门控与过滤）。
 pub fn list_roots_with_guard_blocking(guard: Option<&HostFileAccessGuard>) -> FileBrowserFrame {
-    if let Some(g) = guard {
-        let probe_root = resolve_guard_probe_home_dir();
-        if let Err(err) = g.authorize(&probe_root, FileAccessOperation::ListDir) {
-            return FileBrowserFrame::DirListing {
-                path: String::new(),
-                parent: None,
-                entries: Vec::new(),
-                error: Some(err.to_string()),
-            };
-        }
+    if let Some(g) = guard
+        && let Err(err) = g.check_list_roots_permitted()
+    {
+        return FileBrowserFrame::DirListing {
+            path: String::new(),
+            parent: None,
+            entries: Vec::new(),
+            error: Some(err.to_string()),
+        };
     }
     let mut entries = Vec::new();
 
@@ -191,9 +187,39 @@ pub fn list_roots_with_guard_blocking(guard: Option<&HostFileAccessGuard>) -> Fi
     {
         if let Some(user_dirs) = nndesk_infrastructure::resolve_active_console_user_known_dirs() {
             append_known_user_quick_dirs(&user_dirs, &mut entries);
-        } else if let Some(home) = resolve_user_home_dir() {
+        } else if let Some(allowed) = guard.and_then(HostFileAccessGuard::allowed_roots) {
+            for root in allowed {
+                if guard.is_none_or(|g| g.authorize(root, FileAccessOperation::ListDir).is_ok()) {
+                    append_quick_dirs(root, &mut entries);
+                    let path_str = root.to_string_lossy().into_owned();
+                    if !entries.iter().any(|e| e.path == path_str) {
+                        let label = root
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("用户目录")
+                            .to_owned();
+                        entries.push(RemoteFsEntry {
+                            name: label,
+                            path: path_str,
+                            kind: RemoteFsEntryKind::Directory,
+                            size_bytes: 0,
+                            modified_unix_secs: dir_modified_unix_secs(root),
+                        });
+                    }
+                }
+            }
+        } else if let Some(home) = resolve_user_home_dir()
+            && guard.is_none_or(|g| g.authorize(&home, FileAccessOperation::ListDir).is_ok())
+        {
             append_quick_dirs(&home, &mut entries);
         }
+        entries.retain(|entry| {
+            guard.is_none_or(|g| {
+                g.authorize(Path::new(&entry.path), FileAccessOperation::ListDir)
+                    .is_ok()
+            })
+        });
         for letter in b'A'..=b'Z' {
             let root_str = format!("{}:\\", letter as char);
             let root_path = Path::new(&root_str);

@@ -31,16 +31,25 @@ impl RemoteSessionView {
         })
     }
 
-    /// 构造会话顶栏浮层底部链路诊断折叠区的只读展示模型（含 1.5s 复制按钮瞬时态）。
+    /// 构造会话顶栏浮层底部链路诊断折叠区的只读展示模型（含 1.5s 复制按钮瞬时态）：
+    /// 仅在已执行 1.5s 实测诊断时展示双端归因与对端环境；未实测前采用诚实被动就绪态，绝不伪造「对端未知 / 运营商大内网」黄灯结论。
     pub(crate) fn build_session_link_diag_model(&self) -> LinkDiagPanelModel {
-        let report = self.current_link_diag_report();
-        LinkDiagPanelModel::build(
-            &report,
-            true,
-            self.link_diag.running,
-            self.link_diag.last_error.as_deref(),
-        )
-        .with_copy_feedback(self.link_diag.active_copied_target())
+        let model = if let Some(report) = &self.link_diag.last_report {
+            LinkDiagPanelModel::build(
+                report,
+                true,
+                self.link_diag.running,
+                self.link_diag.last_error.as_deref(),
+            )
+        } else {
+            let passive = self.current_link_diag_report();
+            LinkDiagPanelModel::build_passive_session(
+                &passive,
+                self.link_diag.running,
+                self.link_diag.last_error.as_deref(),
+            )
+        };
+        model.with_copy_feedback(self.link_diag.active_copied_target())
     }
 
     /// 展开或收起会话顶栏「网络与画面详情」底部的白话链路诊断折叠区。

@@ -33,23 +33,6 @@ pub(super) fn compare_fs_entries(a: &RemoteFsEntry, b: &RemoteFsEntry) -> CmpOrd
         .then_with(|| a.name.cmp(&b.name))
 }
 
-/// 解析用于守卫探测的活跃用户根目录（Windows 服务模式优先真实登录用户轮廓）。
-pub(super) fn resolve_guard_probe_home_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(profile) =
-            nndesk_infrastructure::resolve_active_console_user_known_dirs().and_then(|d| d.profile)
-        {
-            return profile;
-        }
-        resolve_user_home_dir().unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
-    }
-    #[cfg(not(windows))]
-    {
-        resolve_user_home_dir().unwrap_or_else(|| PathBuf::from("."))
-    }
-}
-
 /// 解析当前交互用户主目录（Windows 优先 `USERPROFILE`，Unix 使用 `HOME`）。
 pub(super) fn resolve_user_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]

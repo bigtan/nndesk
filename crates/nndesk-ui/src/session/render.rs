@@ -287,6 +287,32 @@ impl Render for RemoteSessionView {
                     })
                     .when_some(phase_overlay, |vp, overlay| vp.child(overlay)),
             )
+            // 顶栏 4 类互斥弹层（安全/网络/切屏/页签右键）共享透明外点收起层，点顶栏空白或横幅即收起并恢复画布键鼠捕获。
+            .when(
+                self.active_topbar_popover.is_some() && !self.control_center.open,
+                |win| {
+                    win.child(
+                        div()
+                            .id("topbar-popover-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|view, _ev, window, cx| {
+                                    view.active_topbar_popover = None;
+                                    view.restore_canvas_capture_state(window, cx);
+                                }),
+                            )
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Right,
+                                cx.listener(|view, _ev, window, cx| {
+                                    view.active_topbar_popover = None;
+                                    view.restore_canvas_capture_state(window, cx);
+                                }),
+                            ),
+                    )
+                },
+            )
             // 控制中心遮罩层置于全屏顶部悬浮栏下方，确保点击全屏栏「固定 / 退出全屏」一步生效不被遮挡；
             // 控制中心面板本身经 `deferred(DEFERRED_PRIORITY_CC_MAIN)` 绘制于 y=44px 之下，互不重叠。
             .when(self.control_center.open, |win| {

@@ -58,6 +58,7 @@ pub struct X11XTestInjector {
     displays: HashMap<u16, DesktopRect>,
     primary_display_id: Option<u16>,
     pressed_keycodes: HashSet<u8>,
+    pressed_mouse_buttons: HashSet<u8>,
     wheel_acc: WheelStepAccumulator,
 }
 
@@ -89,6 +90,7 @@ impl X11XTestInjector {
             displays: HashMap::new(),
             primary_display_id: None,
             pressed_keycodes: HashSet::new(),
+            pressed_mouse_buttons: HashSet::new(),
             wheel_acc: WheelStepAccumulator::new(),
         };
         injector.refresh_displays(displays);
@@ -254,7 +256,13 @@ impl InputInjector for X11XTestInjector {
                     MouseButton::Back => 8,
                     MouseButton::Forward => 9,
                 };
-                self.send_x11_button(x11_btn, *state == KeyState::Pressed)
+                let pressed = *state == KeyState::Pressed;
+                if pressed {
+                    self.pressed_mouse_buttons.insert(x11_btn);
+                } else {
+                    self.pressed_mouse_buttons.remove(&x11_btn);
+                }
+                self.send_x11_button(x11_btn, pressed)
             }
             ReliableInputEvent::MouseWheel {
                 delta_x,
@@ -334,6 +342,18 @@ impl InputInjector for X11XTestInjector {
 
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
         self.wheel_acc.reset();
+        let held_buttons: Vec<u8> = self.pressed_mouse_buttons.drain().collect();
+        for btn in held_buttons {
+            let _ = self.conn.xtest_fake_input(
+                xproto::BUTTON_RELEASE_EVENT,
+                btn,
+                0,
+                self.root,
+                0,
+                0,
+                0,
+            );
+        }
         let modifier_keycodes: Vec<u8> = ALL_MODIFIER_HID_USAGES
             .iter()
             .filter_map(|&hid| hid_to_x11_u8(hid))

@@ -618,3 +618,50 @@ fn settings_shortcut_labels_cover_control_center_ctrl_alt_del_and_top_strip_copy
             .any(|(l, k)| l.contains("Ctrl+Alt+Del") && *k == "Ctrl + Alt + End")
     );
 }
+
+/// 回归测试（Wave 7 P0-2）：拖拽期间发生窗口失焦或触发本地快捷键时，`on_focus_lost` 必须为所有已按下鼠标键
+/// 对称补发 `MouseButton { state: Released }` 并附加 `ReleaseAllModifiers`，杜绝远端永久卡左键/卡拖拽。
+#[test]
+fn focus_lost_releases_held_mouse_buttons_symmetrically_before_release_all_modifiers() {
+    let mut bridge = InputBridge::new();
+    let coord = NormalizedCoord::from_unit_f32(0.4, 0.5);
+    assert!(
+        bridge
+            .on_mouse_button(
+                GpuiMouseButton::Left,
+                KeyState::Pressed,
+                2,
+                Some(coord),
+                AccessMode::FullControl,
+            )
+            .is_some()
+    );
+    let released = bridge.on_focus_lost(AccessMode::FullControl);
+    assert!(
+        released.iter().any(|ev| matches!(
+            ev,
+            ReliableInputEvent::MouseButton {
+                button: nndesk_application::MouseButton::Left,
+                state: KeyState::Released,
+                display_id: 2,
+                ..
+            }
+        )),
+        "expected MouseButton::Left Released on focus loss, got: {released:?}"
+    );
+    assert_eq!(
+        released.last(),
+        Some(&ReliableInputEvent::ReleaseAllModifiers)
+    );
+    // 失焦已释放后，后续物理抬起不得重复发送幽灵 Released。
+    assert_eq!(
+        bridge.on_mouse_button(
+            GpuiMouseButton::Left,
+            KeyState::Released,
+            2,
+            Some(coord),
+            AccessMode::FullControl,
+        ),
+        None
+    );
+}

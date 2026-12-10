@@ -4,7 +4,7 @@
 //!
 //! @author kongweiguang
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use gpui_kit::{Keystroke, Modifiers, MouseButton as GpuiMouseButton};
 use nndesk_application::{
@@ -92,7 +92,7 @@ pub struct InputBridge {
     pub(super) pressed_modifier_hids: [Option<TrackedKey>; 4],
     pub(super) pressed_keys: HashMap<String, TrackedKey>,
     pub(super) cmd_held_keys: Vec<String>,
-    pub(super) pressed_mouse_buttons: HashSet<ProtocolMouseButton>,
+    pub(super) pressed_mouse_buttons: HashMap<ProtocolMouseButton, u16>,
     pub(super) last_pointer: Option<NormalizedCoord>,
     pub(super) last_window_cursor: Option<(f32, f32)>,
     pub(super) pinch_accumulator: f32,
@@ -123,7 +123,7 @@ impl InputBridge {
             pressed_modifier_hids: [None; 4],
             pressed_keys: HashMap::new(),
             cmd_held_keys: Vec::new(),
-            pressed_mouse_buttons: HashSet::new(),
+            pressed_mouse_buttons: HashMap::new(),
             last_pointer: None,
             last_window_cursor: None,
             pinch_accumulator: 0.0,
@@ -504,11 +504,11 @@ impl InputBridge {
         let effective_pos = match state {
             KeyState::Pressed => {
                 let pos = coord?;
-                self.pressed_mouse_buttons.insert(proto_button);
+                self.pressed_mouse_buttons.insert(proto_button, display_id);
                 pos
             }
             KeyState::Released => {
-                if !self.pressed_mouse_buttons.remove(&proto_button) {
+                if self.pressed_mouse_buttons.remove(&proto_button).is_none() {
                     return None;
                 }
                 coord.or(self.last_pointer)?
@@ -522,11 +522,10 @@ impl InputBridge {
         })
     }
 
-    /// 窗口失焦、弹出本地菜单、进入断线/重连或代次变化时调用：先释放非修饰键，再释放修饰键并附加 `ReleaseAllModifiers`。
+    /// 窗口失焦、弹出本地菜单、进入断线/重连或代次变化时调用：对称释放所有已按下鼠标键与键盘键并附加 `ReleaseAllModifiers`。
     pub fn on_focus_lost(&mut self, access_mode: AccessMode) -> Vec<ReliableInputEvent> {
         self.capturing = false;
         self.last_window_cursor = None;
-        self.pressed_mouse_buttons.clear();
         if access_mode == AccessMode::ViewOnly {
             self.clear_local_tracking();
             return Vec::new();

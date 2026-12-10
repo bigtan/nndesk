@@ -12,7 +12,7 @@ use nndesk_application::{
     ports::media::{DisplayInfo, InputInjector},
 };
 use nndesk_protocol::{
-    KeyState, ReliableInputEvent,
+    KeyState, MouseButton, ReliableInputEvent,
     hid::{hid_to_win_scancode, usage as hid_usage},
 };
 use windows::Win32::UI::{
@@ -268,6 +268,7 @@ pub struct WinSendInputInjector {
     displays: HashMap<u16, DesktopRect>,
     primary_display_id: Option<u16>,
     pressed_keys: HashSet<ResolvedWinKey>,
+    pressed_mouse_buttons: HashSet<MouseButton>,
     uipi_probe: UipiTargetProbe,
     worker: WinSendInputWorker,
 }
@@ -279,6 +280,7 @@ impl WinSendInputInjector {
             displays: HashMap::new(),
             primary_display_id: None,
             pressed_keys: HashSet::new(),
+            pressed_mouse_buttons: HashSet::new(),
             uipi_probe: UipiTargetProbe::new(),
             worker: WinSendInputWorker::new(),
         };
@@ -423,9 +425,14 @@ impl InputInjector for WinSendInputInjector {
                 } else {
                     None
                 };
-                let (flags, mouse_data) =
-                    encode_mouse_button_flags(*button, *state == KeyState::Pressed);
+                let pressed = *state == KeyState::Pressed;
+                let (flags, mouse_data) = encode_mouse_button_flags(*button, pressed);
                 let input = build_mouse_input(0, 0, mouse_data, flags);
+                if pressed {
+                    self.pressed_mouse_buttons.insert(*button);
+                } else {
+                    self.pressed_mouse_buttons.remove(button);
+                }
                 self.worker.dispatch_inputs(vec![input])?;
                 match target_screen_pt {
                     Some((sx, sy)) => self.uipi_probe.check_point(sx, sy),
@@ -480,9 +487,15 @@ impl InputInjector for WinSendInputInjector {
     }
 
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
+        let held_buttons: Vec<MouseButton> = self.pressed_mouse_buttons.drain().collect();
         let held: Vec<ResolvedWinKey> = self.pressed_keys.drain().collect();
         let plan = plan_release_all_modifiers(&held);
-        let batch: Vec<INPUT> = plan.into_iter().map(win_key_action_to_input).collect();
+        let mut batch: Vec<INPUT> = Vec::with_capacity(held_buttons.len() + plan.len());
+        for button in held_buttons {
+            let (flags, mouse_data) = encode_mouse_button_flags(button, false);
+            batch.push(build_mouse_input(0, 0, mouse_data, flags));
+        }
+        batch.extend(plan.into_iter().map(win_key_action_to_input));
         self.worker.dispatch_inputs(batch)
     }
 }

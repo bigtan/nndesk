@@ -352,7 +352,12 @@ impl SessionCommandBridge for DesktopSessionBridge {
     }
 
     fn poll_system_control_acks(&self) -> Vec<SystemControlAck> {
-        self.session.drain_system_control_acks()
+        let after = self.last_seen_ack_seq.load(Ordering::Acquire);
+        let (newest, acks) = self.session.system_control_acks_since(after);
+        if newest > after {
+            self.last_seen_ack_seq.store(newest, Ordering::Release);
+        }
+        acks
     }
     fn set_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), String> {
         self.spawn_control(ControlMessage::SetPrivacyMode { mode }, "set_privacy_mode")

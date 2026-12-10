@@ -258,6 +258,8 @@ pub(super) fn open_remote_session_window(
             let mut last_snapshot_at = std::time::Instant::now()
                 .checked_sub(Duration::from_millis(240))
                 .unwrap_or_else(std::time::Instant::now);
+            let mut last_seen_cursor_seq = 0u64;
+            let mut last_seen_ack_seq = session_for_pump.latest_system_control_ack_seq();
             loop {
                 let notified = ui_wakeup.notified();
                 tokio::pin!(notified);
@@ -267,13 +269,16 @@ pub(super) fn open_remote_session_window(
                     Some(did) => session_for_pump.take_latest_decoded_frame_for_display(did),
                     None => session_for_pump.take_latest_decoded_frame_for_render(),
                 };
-                let pending_cursor = if secondary_display_id.is_none() {
-                    session_for_pump.take_pending_cursor_shape()
-                } else {
-                    None
+                let pending_cursor = match session_for_pump.cursor_shape_since(last_seen_cursor_seq)
+                {
+                    Some((seq, shape)) => {
+                        last_seen_cursor_seq = seq;
+                        Some(shape)
+                    }
+                    None => None,
                 };
-                let has_pending_acks = secondary_display_id.is_none()
-                    && session_for_pump.has_pending_system_control_acks();
+                let latest_ack_seq = session_for_pump.latest_system_control_ack_seq();
+                let has_pending_acks = latest_ack_seq > last_seen_ack_seq;
                 let force_refresh = session_for_pump.take_force_ui_refresh();
                 let should_sync_snapshot =
                     force_refresh || last_snapshot_at.elapsed() >= Duration::from_millis(240);
@@ -293,7 +298,10 @@ pub(super) fn open_remote_session_window(
                     continue;
                 }
                 let pending_acks = if has_pending_acks {
-                    session_for_pump.drain_system_control_acks()
+                    let (newest, acks) =
+                        session_for_pump.system_control_acks_since(last_seen_ack_seq);
+                    last_seen_ack_seq = newest;
+                    acks
                 } else {
                     Vec::new()
                 };

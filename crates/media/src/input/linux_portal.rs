@@ -128,6 +128,7 @@ pub struct WaylandPortalInjector {
     primary_display_id: Option<u16>,
     modifier_state: PortalModifierState,
     pressed_evdev_keys: HashSet<u16>,
+    pressed_mouse_buttons: HashSet<i32>,
     wheel_acc: WheelStepAccumulator,
 }
 
@@ -162,6 +163,7 @@ impl WaylandPortalInjector {
             primary_display_id,
             modifier_state: PortalModifierState::default(),
             pressed_evdev_keys: HashSet::new(),
+            pressed_mouse_buttons: HashSet::new(),
             wheel_acc: WheelStepAccumulator::new(),
         };
         injector.refresh_displays(displays);
@@ -423,7 +425,13 @@ impl InputInjector for WaylandPortalInjector {
                     MouseButton::Back => EVDEV_BTN_SIDE,
                     MouseButton::Forward => EVDEV_BTN_EXTRA,
                 };
-                self.notify_pointer_button(btn_code, *state == KeyState::Pressed)
+                let pressed = *state == KeyState::Pressed;
+                if pressed {
+                    self.pressed_mouse_buttons.insert(btn_code);
+                } else {
+                    self.pressed_mouse_buttons.remove(&btn_code);
+                }
+                self.notify_pointer_button(btn_code, pressed)
             }
             ReliableInputEvent::MouseWheel {
                 delta_x,
@@ -514,6 +522,10 @@ impl InputInjector for WaylandPortalInjector {
         self.wheel_acc.reset();
         self.modifier_state.clear();
 
+        let held_buttons: Vec<i32> = self.pressed_mouse_buttons.drain().collect();
+        for btn_code in held_buttons {
+            let _ = self.notify_pointer_button(btn_code, false);
+        }
         let held: Vec<u16> = self.pressed_evdev_keys.drain().collect();
         for code in held {
             if !ALL_MODIFIER_EVDEV_CODES.contains(&code) {

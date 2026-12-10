@@ -16,7 +16,7 @@ mod os_state;
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use crossbeam_channel::Sender;
@@ -69,6 +69,7 @@ pub struct DesktopSessionBridge {
     pub(super) pointer_lock: PointerLockHandle,
     pub(super) local_cursor_hidden: AtomicBool,
     pub(super) local_display_probed: AtomicBool,
+    pub(super) last_seen_ack_seq: AtomicU64,
 }
 
 impl DesktopSessionBridge {
@@ -215,6 +216,7 @@ impl DesktopSessionBridge {
             raw_mouse_coalescer.push_relative(dx, dy);
         }));
 
+        let initial_ack_seq = session.latest_system_control_ack_seq();
         Arc::new(Self {
             session,
             secondary_display_id,
@@ -230,6 +232,7 @@ impl DesktopSessionBridge {
             pointer_lock,
             local_cursor_hidden: AtomicBool::new(false),
             local_display_probed: AtomicBool::new(false),
+            last_seen_ack_seq: AtomicU64::new(initial_ack_seq),
         })
     }
 

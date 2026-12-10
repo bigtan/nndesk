@@ -396,3 +396,27 @@ fn waiting_first_frame_card_shows_elevation_button_only_for_eligible_windows_ses
         false,
     ));
 }
+
+/// 回归测试（Wave 7 P1-3）：会话内未运行主动 1.5s 探测前，即使走 Relay 也必须呈现诚实中性未测态，
+/// 隐藏未探测的「对端：」行，绝不拿全空 `PeerNetEnvSnapshot::default()` 伪造「运营商大内网」黄灯结论。
+#[test]
+fn passive_session_link_diag_model_never_fabricates_remote_peer_or_cgnat_warning() {
+    use nndesk_domain::{PeerNetEnvSnapshot, TelemetrySnapshot, TransportPathKind};
+    use nndesk_ui::link_diagnostics_panel::{
+        DiagVisualTone, LinkDiagPanelModel, synthesize_passive_link_report,
+    };
+
+    let relay_telemetry = TelemetrySnapshot {
+        path_kind: TransportPathKind::Relay,
+        rtt_ms: 42,
+        bitrate_kbps: 8000,
+        ..TelemetrySnapshot::default()
+    };
+    let passive =
+        synthesize_passive_link_report(Some(&relay_telemetry), PeerNetEnvSnapshot::default());
+    let model = LinkDiagPanelModel::build_passive_session(&passive, false, None);
+    assert_eq!(model.tone, DiagVisualTone::Neutral);
+    assert_eq!(model.remote_env_line, None);
+    assert!(model.headline.contains("加密中继"));
+    assert!(!model.headline.contains("大内网"));
+}

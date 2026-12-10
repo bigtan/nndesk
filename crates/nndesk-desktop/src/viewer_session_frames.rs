@@ -215,7 +215,7 @@ impl LiveViewerSession {
             .clone()
     }
 
-    /// 记录远端下发的光标形状增量并唤醒主窗口渲染泵。
+    /// 记录远端下发的光标形状增量、递增单调版本号并唤醒主窗口及所有独立副屏窗口。
     pub fn record_cursor_shape(&self, shape: CursorShapeUpdate) {
         *self
             .latest_cursor_shape
@@ -225,15 +225,30 @@ impl LiveViewerSession {
             .pending_cursor_shape
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(shape);
-        self.ui_wakeup.notify_one();
+        self.cursor_shape_seq.fetch_add(1, Ordering::AcqRel);
+        self.notify_all_session_windows();
     }
 
-    /// 消费一次尚未推入主窗口渲染层的最新光标形状更新。
+    /// 消费一次尚未推入主窗口渲染层的最新光标形状更新（单窗口兼容入口）。
     pub fn take_pending_cursor_shape(&self) -> Option<CursorShapeUpdate> {
         self.pending_cursor_shape
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
+    }
+
+    /// 无损按单调版本号拉取最新光标形状更新（供主窗与全部独立副屏窗各自独立消费，互不窃取）。
+    pub fn cursor_shape_since(&self, last_seen_seq: u64) -> Option<(u64, CursorShapeUpdate)> {
+        let cur = self.cursor_shape_seq.load(Ordering::Acquire);
+        if cur <= last_seen_seq {
+            return None;
+        }
+        let shape = self
+            .latest_cursor_shape
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        Some((cur, shape))
     }
 
     /// 原子消费一次显式 UI 快照强制刷新请求（如端口映射徽章变更、流协商更新或显示器拓扑刷新）。
@@ -257,8 +272,9 @@ impl LiveViewerSession {
         }
     }
 
-    /// 将被控端返回的真实 `SystemControlAck` 写入有界 FIFO 队列并唤醒 UI。
+    /// 将被控端返回的真实 `SystemControlAck` 附带单调序号写入有界环形队列并唤醒全部会话窗口。
     pub fn push_system_control_ack(&self, ack: SystemControlAck) {
+        let seq = self.ack_next_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let mut guard = self
             .system_control_acks
             .lock()
@@ -266,17 +282,40 @@ impl LiveViewerSession {
         if guard.len() >= MAX_PENDING_CONTROL_ACKS {
             guard.pop_front();
         }
-        guard.push_back(ack);
+        guard.push_back((seq, ack));
         drop(guard);
         self.notify_all_session_windows();
     }
 
-    /// 原子排空自上次轮询以来收到的全部 `SystemControlAck` 回执。
+    /// 返回当前已入队的最新 `SystemControlAck` 单调序号（供多窗独立游标初始化与快速判脏）。
+    pub fn latest_system_control_ack_seq(&self) -> u64 {
+        self.ack_next_seq.load(Ordering::Acquire)
+    }
+
+    /// 无损拉取所有序号大于 `after_seq` 的 `SystemControlAck` 回执（主窗与各副屏窗互不抢占）。
+    pub fn system_control_acks_since(&self, after_seq: u64) -> (u64, Vec<SystemControlAck>) {
+        let guard = self
+            .system_control_acks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut newest = after_seq;
+        let mut out = Vec::new();
+        for (seq, ack) in guard.iter() {
+            if *seq > after_seq {
+                newest = newest.max(*seq);
+                out.push(ack.clone());
+            }
+        }
+        (newest, out)
+    }
+
+    /// 原子排空自上次轮询以来收到的全部 `SystemControlAck` 回执（单窗口兼容与测试入口）。
     pub fn drain_system_control_acks(&self) -> Vec<SystemControlAck> {
         self.system_control_acks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .drain(..)
+            .map(|(_, ack)| ack)
             .collect()
     }
 

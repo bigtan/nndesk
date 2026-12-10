@@ -55,6 +55,7 @@ pub struct LinuxUinputInjector {
     primary_display_id: Option<u16>,
     desktop_union: (i32, i32, u32, u32),
     pressed_keys: HashSet<u16>,
+    pressed_mouse_buttons: HashSet<u16>,
     wheel_acc: WheelStepAccumulator,
 }
 
@@ -80,6 +81,7 @@ impl LinuxUinputInjector {
             primary_display_id: None,
             desktop_union,
             pressed_keys: HashSet::new(),
+            pressed_mouse_buttons: HashSet::new(),
             wheel_acc: WheelStepAccumulator::new(),
         };
         injector.apply_display_map(&displays);
@@ -230,11 +232,13 @@ impl InputInjector for LinuxUinputInjector {
                     MouseButton::Back => KeyCode::BTN_SIDE.code(),
                     MouseButton::Forward => KeyCode::BTN_EXTRA.code(),
                 };
-                let ev = InputEvent::new(
-                    EventType::KEY.0,
-                    code,
-                    i32::from(*state == KeyState::Pressed),
-                );
+                let pressed = *state == KeyState::Pressed;
+                let ev = InputEvent::new(EventType::KEY.0, code, i32::from(pressed));
+                if pressed {
+                    self.pressed_mouse_buttons.insert(code);
+                } else {
+                    self.pressed_mouse_buttons.remove(&code);
+                }
                 self.rel_mouse
                     .emit(&[ev])
                     .map_err(|err| AppError::Media(format!("uinput 发送鼠标按钮失败：{err}")))
@@ -345,6 +349,14 @@ impl InputInjector for LinuxUinputInjector {
 
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
         self.wheel_acc.reset();
+        let held_buttons: Vec<u16> = self.pressed_mouse_buttons.drain().collect();
+        if !held_buttons.is_empty() {
+            let btn_events: Vec<InputEvent> = held_buttons
+                .into_iter()
+                .map(|code| InputEvent::new(EventType::KEY.0, code, 0))
+                .collect();
+            let _ = self.rel_mouse.emit(&btn_events);
+        }
         let held: Vec<u16> = self.pressed_keys.drain().collect();
         let mut events = Vec::with_capacity(held.len() + ALL_MODIFIER_EVDEV_CODES.len());
         for code in held {
