@@ -12,23 +12,24 @@
 //!
 //! @author kongweiguang
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+#[cfg(any(windows, target_os = "macos"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use nndesk_application::ports::transport::PeerTransport;
-use nndesk_infrastructure::{
-    SystemClipboardPort, platform::virtual_file_source::VirtualFileChunkSource,
-};
+use nndesk_infrastructure::SystemClipboardPort;
+#[cfg(any(windows, target_os = "macos"))]
+use nndesk_infrastructure::platform::virtual_file_source::VirtualFileChunkSource;
 use nndesk_protocol::VirtualClipboardTreeEntry;
 #[cfg(windows)]
 use tracing::debug;
 
 use super::{WindowedBulkVirtualFileSource, build_tree_virtual_descriptors};
 
+#[cfg(any(windows, target_os = "macos"))]
 static NEXT_MOUNT_SESSION_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(windows)]
 type ClipboardPlacedSeqHook = Box<dyn FnOnce(Option<u64>) + Send + 'static>;
 
 /// 探测当前进程是否运行在 Windows 交互式桌面会话（Session 1+）；Session 0 系统服务进程严格返回 `false`。
@@ -223,6 +224,7 @@ mod win_sta {
 
 /// 单个入站被控会话持有的系统级虚拟文件剪贴板挂载控制器（绑定唯一 `session_token` 防跨会话误撤回）。
 pub struct HostVirtualClipboardMount {
+    #[cfg(windows)]
     session_token: u64,
     clipboard: Option<Arc<SystemClipboardPort>>,
     active_source: Mutex<Option<Arc<WindowedBulkVirtualFileSource>>>,
@@ -233,8 +235,10 @@ pub struct HostVirtualClipboardMount {
 impl HostVirtualClipboardMount {
     /// 为当前会话构造新的虚拟文件剪贴板挂载控制器。
     pub fn new(clipboard: Option<Arc<SystemClipboardPort>>) -> Self {
+        #[cfg(any(windows, target_os = "macos"))]
         let session_token = NEXT_MOUNT_SESSION_TOKEN.fetch_add(1, Ordering::Relaxed);
         Self {
+            #[cfg(windows)]
             session_token,
             clipboard,
             active_source: Mutex::new(None),
