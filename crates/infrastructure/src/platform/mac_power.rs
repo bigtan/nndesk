@@ -1,11 +1,10 @@
-//! macOS 宿主机电源与系统控制适配入口：防休眠（`sleep`）、默认输出静音（`mute`）、锁屏/注销/重启/关机（`native`）
-//! 与 `.app` 应用枚举（`apps` / `app_names` / `app_running`）。
+//! macOS 宿主机电源与系统控制适配入口：防休眠（`sleep`）、默认输出静音（`mute`）、锁屏/注销/重启/关机（`native`）、
+//! 两阶段零泄密防窥与真熄屏（`mac_privacy_curtain`）、虚拟显示器能力上报与 `.app` 应用枚举。
 //!
 //! 设计取舍：
-//! - 严禁假开关：`capabilities()` 如实上报 `supports_privacy_screen = false`、`supports_lock_input = false`、
-//!   `supports_virtual_display = false`、`supports_ctrl_alt_del = false`；
-//! - 本文件只保留能力声明与 `HostPowerControlPort` 组合实现，具体平台调用拆分到子模块，每个子模块低于 500 行；
-//! - 防休眠与静音均在 `Drop` 时还原，绝不造成宿主机永久阻止休眠或永久静音。
+//! - 严禁假开关：`capabilities()` 在运行时动态反射检测 `CGVirtualDisplay` 与两阶段防窥排除协调器绑定状态，诚实上报能力；
+//! - 防窥开启强制执行 `prepare_hidden(alpha=0) -> exclusion_sync(&window_ids) -> reveal_curtain(alpha=1)` 两阶段闭环，
+//!   若未注入采集窗口排除协调器则拒绝裸开，从根源杜绝黑幕窗被 `ScreenCaptureKit` 采入推流造成远端黑屏自锁。
 //!
 //! @author kongweiguang
 
@@ -17,7 +16,7 @@ mod mute;
 mod native;
 mod sleep;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nndesk_application::{
     AppCatalogEntryV2, AppError, MobileViewportFitOutcome, MobileViewportFitParams,
@@ -26,6 +25,7 @@ use nndesk_application::{
         PlatformPermissionPort, RemotePowerAction,
     },
 };
+use nndesk_domain::PrivacyScreenMode;
 
 pub use apps::list_mac_installed_apps_v2;
 pub use sleep::{
@@ -36,12 +36,19 @@ pub use sleep::{
 use crate::{
     error::InfraError,
     platform::{
-        mac_service::MacPermissionChecker, viewport_ledger::HostViewportFitController,
+        mac_privacy_curtain::{
+            MacWindowExclusionSyncFn, bind_mac_power_mode_slot, current_mac_privacy_mode,
+            hide_mac_privacy_curtain, prepare_mac_privacy_curtain_hidden,
+            register_mac_privacy_layout_change_callback, reveal_mac_privacy_curtain,
+            set_global_mac_privacy_mode_tag,
+        },
+        mac_service::MacPermissionChecker,
+        viewport_ledger::HostViewportFitController,
         win_apps::validate_launch_path,
     },
 };
 
-/// 构造 macOS 宿主机真实平台能力声明（杜绝假开关，缺失权限从 TCC 探针透传）。
+/// 构造 macOS 宿主机静态基线平台能力声明（运行时动态能力如 `CGVirtualDisplay` 与两阶段防窥由 `MacPowerControl::capabilities` 探测覆盖）。
 pub fn mac_host_capabilities(missing_permissions: Vec<String>) -> HostPlatformCapabilities {
     HostPlatformCapabilities {
         supports_privacy_screen: false,
@@ -61,21 +68,33 @@ pub fn mac_host_capabilities(missing_permissions: Vec<String>) -> HostPlatformCa
     }
 }
 
-/// macOS 宿主机电源与外放静音控制适配器。
+/// macOS 宿主机电源、两阶段零泄密防窥真熄屏与外放静音控制适配器。
 #[derive(Default)]
 pub struct MacPowerControl {
     permission_checker: MacPermissionChecker,
     mute: mute::MacHostMute,
     viewport_fit: Arc<HostViewportFitController>,
+    privacy_exclusion_sync: Option<MacWindowExclusionSyncFn>,
+    privacy_hide_cursor: bool,
+    active_privacy_mode: Arc<Mutex<PrivacyScreenMode>>,
 }
 
 impl MacPowerControl {
-    /// 构造默认 macOS 电源与系统控制适配器。
+    /// 构造默认 macOS 电源与系统控制适配器（自动绑定 `⌃⌥P` 紧急退出状态归零钩子）。
     pub fn new() -> Self {
-        Self::default()
+        let active_privacy_mode = Arc::new(Mutex::new(PrivacyScreenMode::Off));
+        bind_mac_power_mode_slot(&active_privacy_mode);
+        Self {
+            permission_checker: MacPermissionChecker::new(),
+            mute: mute::MacHostMute::default(),
+            viewport_fit: Arc::new(HostViewportFitController::new()),
+            privacy_exclusion_sync: None,
+            privacy_hide_cursor: true,
+            active_privacy_mode,
+        }
     }
 
-    /// 绑定显式构造的活动窗口自适应控制器（对齐 `SystemControlAdapter::with_viewport_fit_controller`）。
+    /// 绑定显式构造的活动窗口自适应控制器。
     pub fn with_viewport_fit_controller(
         mut self,
         controller: Arc<HostViewportFitController>,
@@ -84,20 +103,121 @@ impl MacPowerControl {
         self
     }
 
-    /// 返回内部活动窗口自适应控制器引用，供上层连接断网宽限、重连恢复与冷启动自愈。
+    /// 绑定两阶段防窥窗口排除同步器（含屏幕热插拔异步重排除及 `sync` 返回后防竞态二次校验闭环）。
+    pub fn with_privacy_exclusion_synchronizer(
+        mut self,
+        sync_fn: MacWindowExclusionSyncFn,
+        hide_local_cursor: bool,
+    ) -> Self {
+        bind_mac_power_mode_slot(&self.active_privacy_mode);
+        let mode_slot = Arc::clone(&self.active_privacy_mode);
+        let sync_clone = Arc::clone(&sync_fn);
+        register_mac_privacy_layout_change_callback(Some(Arc::new(move |new_ids| {
+            let before = mode_slot
+                .lock()
+                .map(|g| *g)
+                .unwrap_or(PrivacyScreenMode::Off);
+            if before == PrivacyScreenMode::Off {
+                return;
+            }
+            if sync_clone(&new_ids).is_ok() {
+                // 二次校验：等待采集排除生效期间若已被切为 Off 或被物理 ⌃⌥P 解除，严禁重新 reveal 拉起看门狗！
+                let after = mode_slot
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(PrivacyScreenMode::Off);
+                if after == PrivacyScreenMode::Off
+                    || current_mac_privacy_mode() == PrivacyScreenMode::Off
+                {
+                    let _ = hide_mac_privacy_curtain();
+                    return;
+                }
+                let _ = reveal_mac_privacy_curtain(after, hide_local_cursor);
+            } else {
+                let _ = hide_mac_privacy_curtain();
+                if let Ok(mut g) = mode_slot.lock() {
+                    *g = PrivacyScreenMode::Off;
+                }
+            }
+        })));
+        self.privacy_exclusion_sync = Some(sync_fn);
+        self.privacy_hide_cursor = hide_local_cursor;
+        self
+    }
+
+    /// 返回内部活动窗口自适应控制器引用。
     pub fn viewport_fit_controller(&self) -> &Arc<HostViewportFitController> {
         &self.viewport_fit
+    }
+
+    /// 查询当前激活的 macOS 防窥模式（若已被物理 `⌃⌥P` 紧急解除则同步返回 `Off`）。
+    pub fn privacy_screen_mode(&self) -> PrivacyScreenMode {
+        self.active_privacy_mode
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(PrivacyScreenMode::Off)
+    }
+
+    /// 供跨平台单测注入内存态激活防窥模式标签（验证 `⌃⌥P` 紧急重置与热插拔二次校验防竞态）。
+    pub fn set_simulated_privacy_mode_for_test(&self, mode: PrivacyScreenMode) {
+        if let Ok(mut g) = self.active_privacy_mode.lock() {
+            *g = mode;
+        }
+        set_global_mac_privacy_mode_tag(mode);
+    }
+
+    /// 执行两阶段零泄密防窥或真熄屏切换：`prepare_hidden(alpha=0) -> sync_exclude(&window_ids) -> reveal_curtain(alpha=1)`。
+    pub fn apply_two_phase_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), InfraError> {
+        if mode == PrivacyScreenMode::Off {
+            if let Ok(mut guard) = self.active_privacy_mode.lock() {
+                *guard = PrivacyScreenMode::Off;
+            }
+            hide_mac_privacy_curtain()?;
+            return Ok(());
+        }
+        let Some(ref sync_fn) = self.privacy_exclusion_sync else {
+            return Err(InfraError::Unsupported {
+                feature: "privacy_screen",
+                reason: "macOS 防窥需绑定 ScreenCapturer 窗口排除协调器以防黑幕采入推流".to_owned(),
+            });
+        };
+        let window_ids = prepare_mac_privacy_curtain_hidden(mode)?;
+        if let Err(err) = sync_fn(&window_ids) {
+            let _ = hide_mac_privacy_curtain();
+            return Err(err);
+        }
+        if let Err(err) = reveal_mac_privacy_curtain(mode, self.privacy_hide_cursor) {
+            let _ = hide_mac_privacy_curtain();
+            return Err(err);
+        }
+        if let Ok(mut guard) = self.active_privacy_mode.lock() {
+            *guard = mode;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MacPowerControl {
+    /// 实例释放时若仍处于防窥激活态则自动撤除遮罩幕布并还原 Gamma/光标。
+    fn drop(&mut self) {
+        if self.privacy_screen_mode() != PrivacyScreenMode::Off {
+            let _ = hide_mac_privacy_curtain();
+        }
     }
 }
 
 impl HostPowerControlPort for MacPowerControl {
-    /// 诚实上报 macOS 宿主机支持能力与实时缺失的 TCC 权限列表（macOS 13.0–14.1 诚实回报不支持 Process Tap 系统音频）。
+    /// 诚实上报 macOS 宿主机支持能力与实时缺失的 TCC 权限列表。
     fn capabilities(&self) -> HostPlatformCapabilities {
         let permissions = self.permission_checker.check_permissions();
         #[cfg(target_os = "macos")]
         {
             let mut caps = mac_host_capabilities(permissions.missing_permissions);
             caps.supports_system_audio = mute::supports_process_tap_runtime();
+            caps.supports_virtual_display =
+                crate::platform::mac_virtual_display::is_mac_virtual_display_supported();
+            caps.supports_privacy_screen = self.privacy_exclusion_sync.is_some()
+                && crate::platform::mac_privacy_curtain::is_mac_privacy_curtain_supported();
             caps
         }
         #[cfg(not(target_os = "macos"))]
@@ -134,12 +254,21 @@ impl HostPowerControlPort for MacPowerControl {
         }
     }
 
-    /// macOS 无公开可靠的被控隐私黑屏 API，诚实拒绝而非假成功。
-    fn set_privacy_screen(&self, _enabled: bool) -> Result<(), AppError> {
-        Err(AppError::from(InfraError::Unsupported {
-            feature: "privacy_screen",
-            reason: "macOS 暂不支持被控端隐私黑屏保护".to_owned(),
-        }))
+    /// 开关 macOS 被控端隐私防窥保护幕（默认映射到 `BlackoutCurtain` / `Off`）。
+    fn set_privacy_screen(&self, enabled: bool) -> Result<(), AppError> {
+        let mode = if enabled {
+            PrivacyScreenMode::BlackoutCurtain
+        } else {
+            PrivacyScreenMode::Off
+        };
+        self.apply_two_phase_privacy_mode(mode)
+            .map_err(AppError::from)
+    }
+
+    /// 精细切换 macOS 被控端防窥模式（`Off` / `BlackoutCurtain` / `MonitorPowerOff` 全黑 Gamma 真熄屏）。
+    fn set_privacy_mode(&self, mode: PrivacyScreenMode) -> Result<(), AppError> {
+        self.apply_two_phase_privacy_mode(mode)
+            .map_err(AppError::from)
     }
 
     /// macOS 无 Win32 `BlockInput` 等价安全物理输入锁定接口，诚实拒绝而非假成功。
@@ -150,12 +279,12 @@ impl HostPowerControlPort for MacPowerControl {
         }))
     }
 
-    /// 通过 CoreAudio 开关默认输出设备静音，并记录首次静音前的原始状态以便 `Drop` 自动恢复。
+    /// 通过 CoreAudio 开关默认输出设备静音，并记录首次静音前的原始状态以便自动恢复。
     fn set_host_audio_muted(&self, muted: bool) -> Result<(), AppError> {
         self.mute.set_muted(muted)
     }
 
-    /// 断开会话时恢复连接前的 macOS 默认音频输出静音态（未接管时幂等成功）。
+    /// 断开会话时恢复连接前的 macOS 默认音频输出静音态。
     fn restore_host_audio_state(&self) -> Result<(), AppError> {
         self.mute.restore()
     }
@@ -197,7 +326,7 @@ impl HostPowerControlPort for MacPowerControl {
         }
     }
 
-    /// 枚举 macOS 增强应用目录 V2（含 `en.lproj`/`InfoPlist.loctable` 英文原名、运行态与可见窗口标题）。
+    /// 枚举 macOS 增强应用目录 V2。
     fn list_apps_catalog_v2(&self) -> Result<Vec<AppCatalogEntryV2>, AppError> {
         let entries = apps::list_mac_installed_apps_v2().map_err(AppError::from)?;
         Ok(entries
@@ -213,7 +342,7 @@ impl HostPowerControlPort for MacPowerControl {
             .collect())
     }
 
-    /// 执行 macOS 活动窗口就地自适应或全量还原（基于 Write-Ahead 账本与 AXUIElement 0.15s 超时后端）。
+    /// 执行 macOS 活动窗口就地自适应或全量还原。
     fn apply_mobile_viewport_fit(
         &self,
         params: MobileViewportFitParams,

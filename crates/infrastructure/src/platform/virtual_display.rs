@@ -10,16 +10,9 @@ pub use nndesk_domain::{VirtualDisplayDriverKind, classify_virtual_driver};
 use serde::{Deserialize, Serialize};
 
 pub use crate::platform::{
-    virtual_display_manager::SystemVirtualDisplayPort,
-    virtual_display_state::{
-        TopologyRestoreOp, TopologyRestorePlan, VIRTUAL_DISPLAY_STATE_FILENAME,
-        VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION, compute_primary_switch_shifts,
-        device_name_from_token, format_disp_change_error, is_device_currently_attached,
-        is_virtual_topology_entry, pick_plugged_virtual_adapter, plan_primary_detach_promotion,
-        plan_topology_restore, probe_from_adapters, rank_usable_virtual_adapters,
-        rank_usable_virtual_adapters_with_preference, select_best_display_mode, slot_from_token,
-        virtual_display_state_path,
-    },
+    virtual_display_ccd_restore::*,
+    virtual_display_manager::{HEADLESS_RECLAIM_GRACE, SystemVirtualDisplayPort},
+    virtual_display_state::*,
     virtual_display_win::{
         OnlineIddInterfaces, evaluate_virtual_display_capability, probe_online_idd_interfaces,
     },
@@ -27,17 +20,12 @@ pub use crate::platform::{
 use crate::{
     error::InfraError,
     platform::{
-        virtual_display_ccd::{
-            activate_windows_virtual_adapter, detach_windows_virtual_adapter,
-            restore_host_topology_snapshot,
-        },
+        virtual_display_ccd::*,
         virtual_display_win::{
             capture_host_topology_snapshot, enumerate_host_display_adapters,
             is_windows_virtual_adapter_usable, wait_for_plugged_virtual_adapter,
         },
-        win_idd_driver::{
-            IddDriverController, IddDriverProtocol, PluggedIddSlot, VirtualDisplayMountMode,
-        },
+        win_idd_driver::*,
     },
 };
 
@@ -56,7 +44,7 @@ pub struct DisplayAdapterInfo {
 }
 
 /// 单个显示器在拓扑快照中的完整几何与模式记录。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DisplayTopologyEntry {
     pub device_name: String,
     pub device_string: String,
@@ -91,30 +79,21 @@ impl DisplayTopologySnapshot {
 
     /// 计算排除指定设备 `excluded_device` 后其余活跃显示器的最右边缘 `(right_x, top_y)`。
     pub fn right_most_active_edge_excluding(&self, excluded_device: &str) -> (i32, i32) {
+        let right_x = |e: &DisplayTopologyEntry| {
+            e.position_x
+                .saturating_add(i32::try_from(e.width).unwrap_or(i32::MAX))
+        };
         self.entries
             .iter()
-            .filter(|entry| {
-                entry.active
-                    && entry.width > 0
-                    && !entry.device_name.eq_ignore_ascii_case(excluded_device)
+            .filter(|e| {
+                e.active && e.width > 0 && !e.device_name.eq_ignore_ascii_case(excluded_device)
             })
             .max_by(|a, b| {
-                let right_a = a
-                    .position_x
-                    .saturating_add(i32::try_from(a.width).unwrap_or(i32::MAX));
-                let right_b = b
-                    .position_x
-                    .saturating_add(i32::try_from(b.width).unwrap_or(i32::MAX));
-                right_a
-                    .cmp(&right_b)
+                right_x(a)
+                    .cmp(&right_x(b))
                     .then_with(|| b.position_y.cmp(&a.position_y))
             })
-            .map(|entry| {
-                let right_x = entry
-                    .position_x
-                    .saturating_add(i32::try_from(entry.width).unwrap_or(i32::MAX));
-                (right_x, entry.position_y)
-            })
+            .map(|e| (right_x(e), e.position_y))
             .unwrap_or((0, 0))
     }
 
@@ -165,32 +144,53 @@ pub trait VirtualDisplayDriverBackend: Send + Sync {
 
     /// 采集当前主机显示拓扑基线快照。
     fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, InfraError> {
-        let adapters = self.enumerate_adapters()?;
-        Ok(DisplayTopologySnapshot {
-            entries: adapters
-                .into_iter()
-                .map(|adapter| DisplayTopologyEntry {
-                    device_name: adapter.device_name,
-                    device_string: adapter.device_string,
-                    device_id: adapter.device_id,
-                    active: adapter.active,
-                    primary: adapter.primary,
-                    position_x: 0,
-                    position_y: 0,
-                    width: 0,
-                    height: 0,
-                    refresh_hz: 0,
-                    bits_per_pel: 0,
-                    detected_virtual_driver: adapter.detected_virtual_driver,
-                })
-                .collect(),
-        })
+        let entries = self
+            .enumerate_adapters()?
+            .into_iter()
+            .map(|a| DisplayTopologyEntry {
+                device_name: a.device_name,
+                device_string: a.device_string,
+                device_id: a.device_id,
+                active: a.active,
+                primary: a.primary,
+                detected_virtual_driver: a.detected_virtual_driver,
+                ..DisplayTopologyEntry::default()
+            })
+            .collect();
+        Ok(DisplayTopologySnapshot { entries })
+    }
+
+    /// 采集会前 `QDC_ONLY_ACTIVE_PATHS` 的原始活跃 CCD 路由与 `(paths, modes)` 缓冲快照（默认返回 `Ok(None)`）。
+    fn capture_ccd_topology_snapshot(
+        &self,
+    ) -> Result<Option<CcdActiveTopologySnapshot>, InfraError> {
+        Ok(None)
     }
 
     /// 恢复此前保存的物理显示拓扑快照。
     fn restore_topology_snapshot(
         &self,
         _snapshot: &DisplayTopologySnapshot,
+    ) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    /// 结合原始 CCD 缓冲快照执行三级保底物理屏恢复，并保留 `preserved_virtual_devices` 中的活跃虚拟屏。
+    fn restore_topology_preserving_virtuals(
+        &self,
+        snapshot: &DisplayTopologySnapshot,
+        _ccd_snapshot: Option<&CcdActiveTopologySnapshot>,
+        _preserved_virtual_devices: &[String],
+    ) -> Result<(), InfraError> {
+        self.restore_topology_snapshot(snapshot)
+    }
+
+    /// 专供 `MonitorPowerOff` 真熄屏：将指定虚拟屏置为 `(0, 0)` 主屏、关断所有物理屏信号并保留用户扩展虚拟屏在线。
+    fn blank_physical_displays_for_privacy(
+        &self,
+        _primary_virtual_device: &str,
+        _virtual_width: u32,
+        _preserved_virtual_devices: &[String],
     ) -> Result<(), InfraError> {
         Ok(())
     }
@@ -225,6 +225,16 @@ pub trait VirtualDisplayDriverBackend: Send + Sync {
     fn set_preferred_driver(&self, _preferred: Option<String>) {}
 }
 
+/// 组装携带槽位号、显示模式与设备令牌的 `VirtualDisplayHandle`。
+fn make_slot_handle(
+    id: u16,
+    slot: u8,
+    mode: VirtualDisplayMode,
+    dev: &str,
+) -> VirtualDisplayHandle {
+    VirtualDisplayHandle::with_slot_mode(id, slot, mode, format!("slot={slot};device={dev}"))
+}
+
 /// 基于真实 Windows IddCx 管道/IOCTL 握手 + 内存态 CCD/GDI (`dwFlags = 0`) 的生产后端。
 #[derive(Clone)]
 pub struct WindowsDisplayBackend {
@@ -232,12 +242,14 @@ pub struct WindowsDisplayBackend {
 }
 
 impl std::fmt::Debug for WindowsDisplayBackend {
+    /// 格式化 `WindowsDisplayBackend` 调试摘要。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WindowsDisplayBackend").finish()
     }
 }
 
 impl Default for WindowsDisplayBackend {
+    /// 构造默认 Windows 虚拟显示器驱动后端。
     fn default() -> Self {
         Self::new()
     }
@@ -246,9 +258,7 @@ impl Default for WindowsDisplayBackend {
 impl WindowsDisplayBackend {
     /// 构造默认生产 Windows 虚拟显示器后端。
     pub fn new() -> Self {
-        Self {
-            idd_controller: Arc::new(IddDriverController::system()),
-        }
+        Self::with_idd_controller(Arc::new(IddDriverController::system()))
     }
 
     /// 注入自定义 `IddDriverController`。
@@ -258,21 +268,49 @@ impl WindowsDisplayBackend {
 }
 
 impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
+    /// 枚举当前 Windows 宿主在线显示适配器。
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
         enumerate_host_display_adapters()
     }
-
+    /// 采集当前 Windows GDI 显示拓扑基线快照。
     fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, InfraError> {
         capture_host_topology_snapshot()
     }
-
+    /// 采集当前 Windows `QDC_ONLY_ACTIVE_PATHS` 原始活跃 CCD 缓冲快照。
+    fn capture_ccd_topology_snapshot(
+        &self,
+    ) -> Result<Option<CcdActiveTopologySnapshot>, InfraError> {
+        #[cfg(windows)]
+        return capture_active_ccd_topology_snapshot().map(Some);
+        #[cfg(not(windows))]
+        Ok(None)
+    }
+    /// 还原此前保存的宿主显示拓扑快照。
     fn restore_topology_snapshot(
         &self,
         snapshot: &DisplayTopologySnapshot,
     ) -> Result<(), InfraError> {
         restore_host_topology_snapshot(snapshot)
     }
-
+    /// 结合原始 CCD 快照三级保底还原物理屏并保留用户扩展虚拟屏在线。
+    fn restore_topology_preserving_virtuals(
+        &self,
+        snap: &DisplayTopologySnapshot,
+        ccd: Option<&CcdActiveTopologySnapshot>,
+        keep: &[String],
+    ) -> Result<(), InfraError> {
+        restore_host_topology_with_ccd(snap, ccd, keep)
+    }
+    /// 将防窥虚拟屏切为主屏并用 CCD 关断全部物理屏信号（保留用户扩展虚拟屏）。
+    fn blank_physical_displays_for_privacy(
+        &self,
+        vdev: &str,
+        vw: u32,
+        keep: &[String],
+    ) -> Result<(), InfraError> {
+        blank_physical_displays_keep_virtual_ccd(vdev, vw, keep)
+    }
+    /// 按规格创建或激活默认槽位 Windows 虚拟显示器。
     fn create_virtual_display(
         &self,
         spec: VirtualDisplaySpec,
@@ -282,10 +320,10 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         } else {
             VirtualDisplayMountMode::Extended
         };
-        let (handle, _) = self.create_virtual_display_in_slot(spec.slot, spec, mode, &[])?;
-        Ok(handle)
+        self.create_virtual_display_in_slot(spec.slot, spec, mode, &[])
+            .map(|(h, _)| h)
     }
-
+    /// 在指定槽位握手插屏或复用已挂载虚拟适配器，并在内存态编排 CCD 主屏/扩展拓扑。
     fn create_virtual_display_in_slot(
         &self,
         slot: u8,
@@ -293,20 +331,22 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         mode: VirtualDisplayMountMode,
         claimed_devices: &[String],
     ) -> Result<(VirtualDisplayHandle, Option<PluggedIddSlot>), InfraError> {
+        let (w, h, hz) = (spec.width, spec.height, spec.refresh_hz);
         let domain_mode = if mode == VirtualDisplayMountMode::SuperScreenExclusive {
             VirtualDisplayMode::SuperScreenExclusive
         } else {
             VirtualDisplayMode::Extend
         };
-
+        let is_unclaimed = |dev: &str| !claimed_devices.iter().any(|c| c.eq_ignore_ascii_case(dev));
+        let try_activate = |a: &DisplayAdapterInfo, snap: &DisplayTopologySnapshot| {
+            activate_windows_virtual_adapter(a, snap, w, h, hz, mode)
+        };
         let preferred_driver = self.idd_controller.preferred_driver();
-        // 根因修复：当用户明确选择了非主动插屏协议的已挂载第三方虚拟屏驱动（如 GameViewer/UU、Oray/ToDesk、SudoVDA）时，
-        // 优先尝试直接激活匹配该偏好的空闲虚拟适配器，避免无视用户偏好先向 MttVDD/Parsec 发送插屏指令。
         if should_try_preattached_preferred_first(preferred_driver.as_deref())
             && let Some(pref) = preferred_driver.as_deref()
             && let Ok(adapters) = self.enumerate_adapters()
         {
-            let matching_preattached: Vec<_> = rank_usable_virtual_adapters_with_preference(
+            let matching: Vec<_> = rank_usable_virtual_adapters_with_preference(
                 &adapters,
                 is_windows_virtual_adapter_usable,
                 Some(pref),
@@ -314,33 +354,18 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
             .into_iter()
             .filter(|(_, item)| {
                 item.detected_virtual_driver
-                    .is_some_and(|kind| kind.matches_selector(pref))
-                    && !claimed_devices
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(&item.device_name))
+                    .is_some_and(|k| k.matches_selector(pref))
+                    && is_unclaimed(&item.device_name)
             })
             .collect();
-            if !matching_preattached.is_empty()
+            if !matching.is_empty()
                 && let Ok(snapshot) = self.capture_topology_snapshot()
             {
-                for (idx, adapter) in matching_preattached {
-                    if activate_windows_virtual_adapter(
-                        &adapter,
-                        &snapshot,
-                        spec.width,
-                        spec.height,
-                        spec.refresh_hz,
-                        mode,
-                    )
-                    .is_ok()
-                    {
+                for (idx, adapter) in matching {
+                    if try_activate(&adapter, &snapshot).is_ok() {
+                        let id = u16::try_from(idx.saturating_add(1)).unwrap_or(1);
                         return Ok((
-                            VirtualDisplayHandle::with_slot_mode(
-                                u16::try_from(idx.saturating_add(1)).unwrap_or(1),
-                                slot,
-                                domain_mode,
-                                format!("slot={slot};device={}", adapter.device_name),
-                            ),
+                            make_slot_handle(id, slot, domain_mode, &adapter.device_name),
                             None,
                         ));
                     }
@@ -348,55 +373,40 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
             }
         }
 
-        let plugged_diag = match self.idd_controller.plug_in_slot(
-            slot,
-            spec.width,
-            spec.height,
-            spec.refresh_hz,
-            mode,
-        ) {
+        let plugged_diag = match self.idd_controller.plug_in_slot(slot, w, h, hz, mode) {
             Ok((protocol, driver_index)) => {
-                match wait_for_plugged_virtual_adapter(
+                let arrived = wait_for_plugged_virtual_adapter(
                     claimed_devices,
                     Some(protocol.stable_id()),
                     IDD_ARRIVAL_TIMEOUT,
-                ) {
-                    Ok(adapter) => {
-                        let snapshot = self.capture_topology_snapshot()?;
-                        if let Err(err) = activate_windows_virtual_adapter(
-                            &adapter,
-                            &snapshot,
-                            spec.width,
-                            spec.height,
-                            spec.refresh_hz,
-                            mode,
-                        ) {
-                            let _ = self.idd_controller.unplug_slot(slot);
-                            return Err(err);
-                        }
-                        let _ = self
-                            .idd_controller
-                            .bind_slot_device_name(slot, adapter.device_name.clone());
-                        let record = PluggedIddSlot {
-                            slot,
-                            protocol,
-                            driver_index,
-                            device_name: adapter.device_name.clone(),
-                            mode,
-                        };
-                        let handle = VirtualDisplayHandle::with_slot_mode(
-                            u16::from(slot).saturating_add(1),
-                            slot,
-                            domain_mode,
-                            format!("slot={slot};device={}", adapter.device_name),
-                        );
-                        return Ok((handle, Some(record)));
-                    }
-                    Err(wait_err) => {
+                );
+                let adapter = match arrived {
+                    Ok(a) => a,
+                    Err(e) => {
                         let _ = self.idd_controller.unplug_slot(slot);
-                        return Err(wait_err);
+                        return Err(e);
                     }
+                };
+                let snapshot = self.capture_topology_snapshot()?;
+                if let Err(err) = try_activate(&adapter, &snapshot) {
+                    let _ = self.idd_controller.unplug_slot(slot);
+                    return Err(err);
                 }
+                let _ = self
+                    .idd_controller
+                    .bind_slot_device_name(slot, adapter.device_name.clone());
+                let record = PluggedIddSlot {
+                    slot,
+                    protocol,
+                    driver_index,
+                    device_name: adapter.device_name.clone(),
+                    mode,
+                };
+                let id = u16::from(slot).saturating_add(1);
+                return Ok((
+                    make_slot_handle(id, slot, domain_mode, &adapter.device_name),
+                    Some(record),
+                ));
             }
             Err(diag) => Some(diag),
         };
@@ -408,11 +418,7 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
             preferred_driver.as_deref(),
         )
         .into_iter()
-        .filter(|(_, item)| {
-            !claimed_devices
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(&item.device_name))
-        })
+        .filter(|(_, item)| is_unclaimed(&item.device_name))
         .collect();
         if usable.is_empty() {
             if let Some(diag) = plugged_diag {
@@ -420,7 +426,7 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
             }
             return Err(InfraError::VirtualDisplay {
                 reason: format!(
-                    "未找到可用的签名 IddCx 虚拟显示器驱动（请求 {}x{}@{}Hz）",
+                    "未找到可用签名 IddCx 驱动（{}x{}@{}Hz）",
                     spec.width, spec.height, spec.refresh_hz
                 ),
             });
@@ -429,22 +435,11 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         let snapshot = self.capture_topology_snapshot()?;
         let mut errors = Vec::new();
         for (idx, adapter) in usable {
-            match activate_windows_virtual_adapter(
-                &adapter,
-                &snapshot,
-                spec.width,
-                spec.height,
-                spec.refresh_hz,
-                mode,
-            ) {
+            match try_activate(&adapter, &snapshot) {
                 Ok(()) => {
+                    let id = u16::try_from(idx.saturating_add(1)).unwrap_or(1);
                     return Ok((
-                        VirtualDisplayHandle::with_slot_mode(
-                            u16::try_from(idx.saturating_add(1)).unwrap_or(1),
-                            slot,
-                            domain_mode,
-                            format!("slot={slot};device={}", adapter.device_name),
-                        ),
+                        make_slot_handle(id, slot, domain_mode, &adapter.device_name),
                         None,
                     ));
                 }
@@ -456,32 +451,27 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         })
     }
 
+    /// 分离 Windows 虚拟显示路径并通知 IddCx 控制器拔除对应槽位。
     fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
-        let mut detach_err = None;
-        if let Some(device_name) = device_name_from_token(&handle.token)
-            && let Err(err) = detach_windows_virtual_adapter(device_name)
-        {
-            detach_err = Some(err);
-        }
+        let detach_res = device_name_from_token(&handle.token)
+            .map(detach_windows_virtual_adapter)
+            .transpose();
         if let Some(slot) = slot_from_token(&handle.token) {
             self.idd_controller.unplug_slot(slot)?;
         }
-        if let Some(err) = detach_err {
-            return Err(err);
-        }
-        Ok(())
+        detach_res.map(|_| ())
     }
-
+    /// 批量拔除跨进程持久化的遗留 IddCx 虚拟屏槽位。
     fn unplug_persisted_idd_slots(&self, slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
         self.idd_controller.unplug_persisted_slots(slots)
     }
-
+    /// 更新 IddCx 控制器首选虚拟屏驱动选择器。
     fn set_preferred_driver(&self, preferred: Option<String>) {
         self.idd_controller.set_preferred_driver(preferred);
     }
 }
 
-/// 判断给定用户首选虚拟屏驱动选择器是否属于非主动插屏协议的已挂载第三方适配器（需先于主动 IddCx 握手尝试激活）。
+/// 判断给定用户首选虚拟屏驱动选择器是否属于非主动插屏协议的已挂载第三方适配器。
 pub fn should_try_preattached_preferred_first(preferred: Option<&str>) -> bool {
     let Some(sel) = preferred
         .map(str::trim)

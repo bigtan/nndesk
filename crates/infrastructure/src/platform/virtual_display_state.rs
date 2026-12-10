@@ -1,11 +1,9 @@
-//! 虚拟显示器跨进程恢复状态原子落盘（`virtual_display_state.json`）与驱动分类/模式匹配模块。
-//!
-//! 职责划分：
-//! - 将活跃虚拟屏句柄、IddCx 驱动槽位记录与首次激活前采集的物理拓扑基线原子写入 `virtual_display_state.json`，
-//!   保证子 `--worker` 崩溃或宿主机断电重启后，父监管器或冷启动自检仍能精确拔除驱动槽位并还原物理主屏；
-//! - 提供无副作用的驱动特征识别、候选分辨率匹配与 `DISP_CHANGE_*` 中文诊断。
+//! 虚拟显示器跨进程恢复状态原子落盘（`virtual_display_state.json`）、所有权内存状态簿与驱动模式匹配模块。
 //!
 //! @author kongweiguang
+
+#[path = "virtual_display_restore_tracker.rs"]
+mod virtual_display_restore_tracker;
 
 use std::{
     collections::HashMap,
@@ -14,44 +12,250 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use nndesk_application::ports::media::VirtualDisplayHandle;
+use nndesk_application::{AppError, ports::media::VirtualDisplayHandle};
 pub use nndesk_domain::{VirtualDisplayDriverKind, classify_virtual_driver};
 use serde::{Deserialize, Serialize};
+pub use virtual_display_restore_tracker::{
+    DeviceSettingEntry, DisplayRestoreSnapshot, DisplayRestoreTracker, device_name_from_token,
+    slot_from_token,
+};
 
 pub use crate::platform::virtual_display_topology::{
     TopologyRestoreOp, TopologyRestorePlan, compute_primary_switch_shifts,
     is_device_currently_attached, is_virtual_topology_entry, plan_primary_detach_promotion,
-    plan_topology_restore,
+    plan_topology_restore, plan_topology_restore_preserving_virtuals,
 };
 use crate::{
     error::InfraError,
     platform::{
         virtual_display::{
             DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologySnapshot,
-            VirtualDisplayProbeReport,
+            SystemVirtualDisplayPort, VirtualDisplayProbeReport,
         },
-        win_idd_driver::PluggedIddSlot,
+        virtual_display_ccd_restore::CcdActiveTopologySnapshot,
+        win_idd_driver::{MAX_EXTENDED_VIRTUAL_DISPLAYS, PluggedIddSlot},
     },
     storage::atomic::{atomic_write_file, ensure_regular_or_missing},
 };
 
-/// 跨进程共享的虚拟显示器拓扑恢复状态文件名（位于配置数据目录下）。
+/// 跨进程共享的虚拟显示器拓扑恢复状态文件名。
 pub const VIRTUAL_DISPLAY_STATE_FILENAME: &str = "virtual_display_state.json";
 
-/// 持久化拓扑恢复状态文件的当前 schema 版本号（新增字段使用 `#[serde(default)]` 无缝前向兼容）。
+/// 持久化拓扑恢复状态文件的当前 schema 版本号。
 pub const VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION: u32 = 1;
 
-/// 防止异常超大文件耗尽内存的状态文件读取上限（2 MiB）。
 const MAX_PERSISTED_STATE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 构造统一的虚拟显示器状态错误对象。
+fn state_err(reason: impl Into<String>) -> InfraError {
+    InfraError::VirtualDisplay {
+        reason: reason.into(),
+    }
+}
+
+/// 虚拟显示器槽位的所有权角色：隔离无头自动主屏、防窥真熄屏接管与用户手动扩展/超级屏。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum VirtualDisplayOwnerKind {
+    #[default]
+    UserManual,
+    HeadlessPrimary,
+    PrivacyTakeover,
+}
+
+/// 进程内虚拟显示器活跃槽位、所有权与引用计数状态簿。
+#[derive(Default)]
+pub(crate) struct VirtualDisplayRuntimeState {
+    pub(crate) active_handles: Vec<VirtualDisplayHandle>,
+    pub(crate) active_idd_slots: Vec<PluggedIddSlot>,
+    pub(crate) in_process_slots: Vec<u8>,
+    pub(crate) slot_owners: HashMap<u8, VirtualDisplayOwnerKind>,
+    pub(crate) baseline_snapshot: Option<DisplayTopologySnapshot>,
+    pub(crate) baseline_ccd_snapshot: Option<CcdActiveTopologySnapshot>,
+    pub(crate) headless_session_refs: usize,
+    pub(crate) headless_generation: u64,
+    pub(crate) privacy_takeover_refs: usize,
+    pub(crate) privacy_reused_slot: Option<u8>,
+}
+
+impl VirtualDisplayRuntimeState {
+    /// 解析虚拟显示器句柄对应的有效槽位编号（优先使用复合令牌中的 `slot=N`）。
+    pub(crate) fn effective_slot(handle: &VirtualDisplayHandle) -> u8 {
+        slot_from_token(&handle.token).unwrap_or(handle.slot)
+    }
+
+    /// 按所有权角色查找首个匹配的活跃虚拟屏句柄。
+    pub(crate) fn find_handle_by_owner(
+        &self,
+        owner: VirtualDisplayOwnerKind,
+    ) -> Option<VirtualDisplayHandle> {
+        self.active_handles
+            .iter()
+            .find(|h| self.slot_owners.get(&Self::effective_slot(h)) == Some(&owner))
+            .cloned()
+    }
+
+    /// 收集当前所有非 `PrivacyTakeover` 角色持有的虚拟屏 GDI 设备名列表。
+    pub(crate) fn collect_non_privacy_virtual_devices(&self) -> Vec<String> {
+        self.active_handles
+            .iter()
+            .filter(|h| {
+                self.slot_owners.get(&Self::effective_slot(h))
+                    != Some(&VirtualDisplayOwnerKind::PrivacyTakeover)
+            })
+            .filter_map(|h| device_name_from_token(&h.token).map(str::to_owned))
+            .collect()
+    }
+
+    /// 分配下一个未被占用的空闲虚拟显示器槽位编号。
+    pub(crate) fn next_free_slot(&self) -> Result<u8, InfraError> {
+        if self.active_handles.len() < MAX_EXTENDED_VIRTUAL_DISPLAYS
+            && let Some(c) = (0..(MAX_EXTENDED_VIRTUAL_DISPLAYS as u8)).find(|&c| {
+                !self
+                    .active_handles
+                    .iter()
+                    .any(|h| Self::effective_slot(h) == c)
+            })
+        {
+            return Ok(c);
+        }
+        u8::try_from(self.active_handles.len()).map_err(|_| state_err("槽位编号溢出"))
+    }
+
+    /// 当全部活跃虚拟屏句柄与持久化插屏槽位均已清空时重置基线快照与引用计数。
+    pub(crate) fn clear_all_if_drained(&mut self) {
+        if self.active_handles.is_empty() && self.active_idd_slots.is_empty() {
+            self.in_process_slots.clear();
+            self.slot_owners.clear();
+            (self.baseline_snapshot, self.baseline_ccd_snapshot) = (None, None);
+            (
+                self.headless_session_refs,
+                self.privacy_takeover_refs,
+                self.privacy_reused_slot,
+            ) = (0, 0, None);
+        }
+    }
+
+    /// 将磁盘持久化状态合并进当前内存状态簿，确保跨进程残留槽位不会遗漏清理。
+    pub(crate) fn merge_disk(&mut self, disk: PersistedVirtualDisplayState) {
+        if self.baseline_snapshot.is_none() {
+            self.baseline_snapshot = disk.baseline_snapshot;
+        }
+        if self.baseline_ccd_snapshot.is_none() {
+            self.baseline_ccd_snapshot = disk.baseline_ccd_snapshot;
+        }
+        for (slot, owner) in disk.slot_owners {
+            self.slot_owners.entry(slot).or_insert(owner);
+        }
+        for h in disk.active_handles {
+            if !self.active_handles.contains(&h) {
+                self.active_handles.push(h);
+            }
+        }
+        for s in disk.active_idd_slots {
+            if !self.active_idd_slots.iter().any(|x| x.slot == s.slot) {
+                self.active_idd_slots.push(s);
+            }
+        }
+    }
+
+    /// 移除指定已卸载虚拟屏句柄与槽位归属记录，并在槽位全部排空后清理基线快照。
+    pub(crate) fn remove_slot_records(&mut self, handle: &VirtualDisplayHandle, slot: u8) {
+        self.active_handles.retain(|item| item != handle);
+        self.active_idd_slots.retain(|item| item.slot != slot);
+        self.in_process_slots.retain(|&s| s != slot);
+        if self.slot_owners.remove(&slot) == Some(VirtualDisplayOwnerKind::HeadlessPrimary) {
+            self.headless_session_refs = 0;
+        }
+        self.clear_all_if_drained();
+    }
+}
+
+/// 编排 `SystemVirtualDisplayPort::restore_all` 的全量物理基线恢复与虚拟屏槽位排空流程。
+pub(crate) fn drain_all_virtual_displays_on_port(
+    port: &SystemVirtualDisplayPort,
+) -> Result<(), AppError> {
+    let mut failures = Vec::new();
+    if let Err(err) = port.merge_persisted() {
+        failures.push(format!("load_persisted_state: {err}"));
+    }
+    let (handles, idd_slots, in_proc_slots, baseline, ccd_base) = {
+        let g = port.lock_state()?;
+        (
+            g.active_handles.clone(),
+            g.active_idd_slots.clone(),
+            g.in_process_slots.clone(),
+            g.baseline_snapshot.clone(),
+            g.baseline_ccd_snapshot.clone(),
+        )
+    };
+    if (!handles.is_empty() || !idd_slots.is_empty())
+        && let Some(ref snap) = baseline
+        && let Err(e) =
+            port.backend()
+                .restore_topology_preserving_virtuals(snap, ccd_base.as_ref(), &[])
+    {
+        failures.push(format!("topology_restore: {e}"));
+    }
+    let (mut restored, mut destroyed_in_proc) = (Vec::new(), Vec::new());
+    for handle in handles {
+        let slot_id = VirtualDisplayRuntimeState::effective_slot(&handle);
+        match port.backend().destroy_virtual_display(&handle) {
+            Ok(()) => {
+                if in_proc_slots.contains(&slot_id) {
+                    destroyed_in_proc.push(slot_id);
+                }
+                restored.push(handle);
+            }
+            Err(err) => failures.push(format!("display_id={}: {err}", handle.display_id)),
+        }
+    }
+    let rem_idd: Vec<PluggedIddSlot> = idd_slots
+        .into_iter()
+        .filter(|s| !destroyed_in_proc.contains(&s.slot))
+        .collect();
+    let rem_ok = rem_idd.is_empty()
+        || port
+            .backend()
+            .unplug_persisted_idd_slots(&rem_idd)
+            .map_err(|e| failures.push(format!("unplug_idd_slots: {e}")))
+            .is_ok();
+    {
+        let mut g = port.lock_state()?;
+        for h in &restored {
+            g.slot_owners
+                .remove(&VirtualDisplayRuntimeState::effective_slot(h));
+        }
+        g.active_handles.retain(|x| !restored.contains(x));
+        g.in_process_slots
+            .retain(|s| !destroyed_in_proc.contains(s));
+        g.active_idd_slots
+            .retain(|s| !destroyed_in_proc.contains(&s.slot));
+        if rem_ok {
+            g.active_idd_slots.clear();
+        }
+        g.clear_all_if_drained();
+    }
+    if let Err(err) = port.sync_persisted() {
+        failures.push(format!("sync_persisted_state: {err}"));
+    }
+    failures.is_empty().then_some(()).ok_or_else(|| {
+        AppError::from(state_err(format!(
+            "部分虚拟显示器未完全还原：{}",
+            failures.join("；")
+        )))
+    })
+}
 
 /// 落盘的虚拟显示器恢复状态，供跨进程看门狗与冷启动自愈精确拔除 IddCx 槽位并还原物理主屏。
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct PersistedVirtualDisplayState {
     pub(crate) schema_version: u32,
     pub(crate) active_handles: Vec<VirtualDisplayHandle>,
-    #[serde(default)]
     pub(crate) active_idd_slots: Vec<PluggedIddSlot>,
+    pub(crate) slot_owners: HashMap<u8, VirtualDisplayOwnerKind>,
     pub(crate) baseline_snapshot: Option<DisplayTopologySnapshot>,
+    pub(crate) baseline_ccd_snapshot: Option<CcdActiveTopologySnapshot>,
 }
 
 /// 计算指定配置根目录下跨进程虚拟显示器恢复状态文件的完整路径。
@@ -59,69 +263,55 @@ pub fn virtual_display_state_path(config_root: &Path) -> PathBuf {
     config_root.join(VIRTUAL_DISPLAY_STATE_FILENAME)
 }
 
-/// 从磁盘加载跨进程虚拟显示器恢复状态；文件不存在返回 `Ok(None)`，格式损坏或未知版本返回可读错误。
+/// 从磁盘加载跨进程虚拟显示器恢复状态；文件不存在返回 `Ok(None)`。
 pub(crate) fn load_persisted_state(
     path: &Path,
 ) -> Result<Option<PersistedVirtualDisplayState>, InfraError> {
     ensure_regular_or_missing(path)?;
-    let metadata = match fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(InfraError::storage_io("读取虚拟显示器状态文件元数据", err)),
+    let len = match fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(InfraError::storage_io("读取状态元数据", e)),
     };
-    if metadata.len() > MAX_PERSISTED_STATE_BYTES {
-        return Err(InfraError::VirtualDisplay {
-            reason: format!(
-                "虚拟显示器恢复状态文件过大（{} 字节，上限 {} 字节），拒绝加载",
-                metadata.len(),
-                MAX_PERSISTED_STATE_BYTES
-            ),
-        });
+    if len > MAX_PERSISTED_STATE_BYTES {
+        return Err(state_err(format!("状态文件过大（{len} 字节）")));
     }
-
     let raw = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(InfraError::storage_io("读取虚拟显示器状态文件", err)),
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(InfraError::storage_io("读取虚拟显示器状态文件", e)),
     };
     let parsed: PersistedVirtualDisplayState =
-        serde_json::from_str(&raw).map_err(|err| InfraError::VirtualDisplay {
-            reason: format!("解析虚拟显示器恢复状态文件失败：{err}"),
-        })?;
+        serde_json::from_str(&raw).map_err(|e| state_err(format!("解析状态文件失败：{e}")))?;
     if parsed.schema_version != VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION {
-        return Err(InfraError::VirtualDisplay {
-            reason: format!(
-                "不支持的虚拟显示器恢复状态版本 {}（当前支持版本 {}）",
-                parsed.schema_version, VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION
-            ),
-        });
+        return Err(state_err("不支持的状态版本"));
     }
     Ok(Some(parsed))
 }
 
-/// 原子持久化虚拟显示器活跃句柄、IddCx 槽位与基线快照；若全部为空则自动删除状态文件。
+/// 原子持久化虚拟显示器活跃句柄、槽位归属与 GDI/CCD 双基线快照；全部为空时删除状态文件。
 pub(crate) fn save_persisted_state(
     path: &Path,
-    active_handles: &[VirtualDisplayHandle],
-    active_idd_slots: &[PluggedIddSlot],
-    baseline_snapshot: Option<&DisplayTopologySnapshot>,
+    g: &VirtualDisplayRuntimeState,
 ) -> Result<(), InfraError> {
-    if active_handles.is_empty() && active_idd_slots.is_empty() && baseline_snapshot.is_none() {
+    if g.active_handles.is_empty() && g.active_idd_slots.is_empty() && g.baseline_snapshot.is_none()
+    {
         return remove_persisted_state(path);
     }
     let payload = PersistedVirtualDisplayState {
         schema_version: VIRTUAL_DISPLAY_STATE_SCHEMA_VERSION,
-        active_handles: active_handles.to_vec(),
-        active_idd_slots: active_idd_slots.to_vec(),
-        baseline_snapshot: baseline_snapshot.cloned(),
+        active_handles: g.active_handles.clone(),
+        active_idd_slots: g.active_idd_slots.clone(),
+        slot_owners: g.slot_owners.clone(),
+        baseline_snapshot: g.baseline_snapshot.clone(),
+        baseline_ccd_snapshot: g.baseline_ccd_snapshot.clone(),
     };
-    let bytes = serde_json::to_vec_pretty(&payload).map_err(|err| InfraError::VirtualDisplay {
-        reason: format!("序列化虚拟显示器恢复状态失败：{err}"),
-    })?;
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| state_err(format!("序列化状态失败：{e}")))?;
     atomic_write_file(path, &bytes)
 }
 
-/// 幂等移除虚拟显示器恢复状态文件；文件已不存在时返回 `Ok(())`。
+/// 幂等移除虚拟显示器恢复状态文件。
 pub(crate) fn remove_persisted_state(path: &Path) -> Result<(), InfraError> {
     ensure_regular_or_missing(path)?;
     match fs::remove_file(path) {
@@ -138,31 +328,26 @@ pub fn select_best_display_mode(
     target_height: u32,
     target_hz: u16,
 ) -> Option<DisplayModeCandidate> {
-    if candidates.is_empty() {
-        return None;
-    }
-    candidates.iter().copied().min_by_key(|mode| {
-        let exact_res_penalty =
-            u8::from(mode.width != target_width || mode.height != target_height);
-        let res_distance = u64::from(mode.width.abs_diff(target_width))
-            .saturating_add(u64::from(mode.height.abs_diff(target_height)));
-        let hz_distance = u32::from(mode.refresh_hz.abs_diff(target_hz));
-        let bpp_penalty = u8::from(mode.bits_per_pel < 32);
-        (exact_res_penalty, res_distance, hz_distance, bpp_penalty)
+    candidates.iter().copied().min_by_key(|m| {
+        (
+            u8::from(m.width != target_width || m.height != target_height),
+            u64::from(m.width.abs_diff(target_width)) + u64::from(m.height.abs_diff(target_height)),
+            u32::from(m.refresh_hz.abs_diff(target_hz)),
+            u8::from(m.bits_per_pel < 32),
+        )
     })
 }
 
 /// 从已枚举适配器切片聚合探测报告并去重识别到的虚拟驱动种类。
 pub fn probe_from_adapters(adapters: &[DisplayAdapterInfo]) -> VirtualDisplayProbeReport {
     let mut virtual_drivers = Vec::new();
-    for adapter in adapters {
-        let detected = adapter
+    for a in adapters {
+        if let Some(k) = a
             .detected_virtual_driver
-            .or_else(|| classify_virtual_driver(&adapter.device_string, &adapter.device_id));
-        if let Some(kind) = detected
-            && !virtual_drivers.contains(&kind)
+            .or_else(|| classify_virtual_driver(&a.device_string, &a.device_id))
+            && !virtual_drivers.contains(&k)
         {
-            virtual_drivers.push(kind);
+            virtual_drivers.push(k);
         }
     }
     VirtualDisplayProbeReport {
@@ -171,298 +356,98 @@ pub fn probe_from_adapters(adapters: &[DisplayAdapterInfo]) -> VirtualDisplayPro
     }
 }
 
-/// 筛选当前可用的虚拟显示器候选适配器并按驱动优先级排序，自动过滤镜像驱动与未插屏零模式空壳适配器。
-pub fn rank_usable_virtual_adapters<F>(
+/// 规范化首选驱动选择器（空白或 `"auto"` 视为无偏好）。
+fn normalize_preferred_selector(sel: Option<&str>) -> Option<&str> {
+    sel.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+}
+
+/// 筛选当前可用的虚拟显示器候选适配器并按驱动优先级排序。
+pub fn rank_usable_virtual_adapters(
     adapters: &[DisplayAdapterInfo],
-    is_usable: F,
-) -> Vec<(usize, DisplayAdapterInfo)>
-where
-    F: FnMut(&DisplayAdapterInfo) -> bool,
-{
+    is_usable: impl FnMut(&DisplayAdapterInfo) -> bool,
+) -> Vec<(usize, DisplayAdapterInfo)> {
     rank_usable_virtual_adapters_with_preference(adapters, is_usable, None)
 }
 
-/// 筛选当前可用的虚拟显示器候选适配器，优先将命中 `preferred_selector`（稳定 ID 或展示名关键字）的驱动置顶，
-/// 其余适配器保持既有优先级排序；若首选驱动未命中则无缝回落默认排序，保障绝不因偏好失效阻断建屏。
-pub fn rank_usable_virtual_adapters_with_preference<F>(
+/// 筛选当前可用的虚拟显示器候选适配器，优先将命中 `preferred_selector` 的驱动置顶。
+pub fn rank_usable_virtual_adapters_with_preference(
     adapters: &[DisplayAdapterInfo],
-    mut is_usable: F,
+    mut is_usable: impl FnMut(&DisplayAdapterInfo) -> bool,
     preferred_selector: Option<&str>,
-) -> Vec<(usize, DisplayAdapterInfo)>
-where
-    F: FnMut(&DisplayAdapterInfo) -> bool,
-{
-    let normalized_pref = preferred_selector
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+) -> Vec<(usize, DisplayAdapterInfo)> {
+    let pref = normalize_preferred_selector(preferred_selector);
     let mut candidates: Vec<(usize, VirtualDisplayDriverKind, DisplayAdapterInfo)> = adapters
         .iter()
         .enumerate()
-        .filter_map(|(idx, adapter)| {
-            if adapter.mirroring_driver {
+        .filter_map(|(idx, a)| {
+            if a.mirroring_driver || !is_usable(a) {
                 return None;
             }
-            let kind = adapter
+            let kind = a
                 .detected_virtual_driver
-                .or_else(|| classify_virtual_driver(&adapter.device_string, &adapter.device_id))?;
-            if !is_usable(adapter) {
-                return None;
-            }
-            let mut normalized = adapter.clone();
-            normalized.detected_virtual_driver = Some(kind);
-            Some((idx, kind, normalized))
+                .or_else(|| classify_virtual_driver(&a.device_string, &a.device_id))?;
+            Some((
+                idx,
+                kind,
+                DisplayAdapterInfo {
+                    detected_virtual_driver: Some(kind),
+                    ..a.clone()
+                },
+            ))
         })
         .collect();
-
-    candidates.sort_by(|(_, kind_a, a), (_, kind_b, b)| {
-        let pref_penalty_a =
-            u8::from(normalized_pref.is_some_and(|sel| !kind_a.matches_selector(sel)));
-        let pref_penalty_b =
-            u8::from(normalized_pref.is_some_and(|sel| !kind_b.matches_selector(sel)));
-        pref_penalty_a
-            .cmp(&pref_penalty_b)
-            .then_with(|| kind_a.priority_rank().cmp(&kind_b.priority_rank()))
-            .then_with(|| (!a.active).cmp(&(!b.active)))
-            .then_with(|| {
-                a.device_name
-                    .to_ascii_lowercase()
-                    .cmp(&b.device_name.to_ascii_lowercase())
-            })
+    candidates.sort_by_key(|(_, kind, a)| {
+        (
+            u8::from(pref.is_some_and(|s| !kind.matches_selector(s))),
+            kind.priority_rank(),
+            !a.active,
+            a.device_name.to_ascii_lowercase(),
+        )
     });
-
-    candidates
-        .into_iter()
-        .map(|(idx, _, adapter)| (idx, adapter))
-        .collect()
+    candidates.into_iter().map(|(i, _, a)| (i, a)).collect()
 }
 
 /// 从当前在线显示适配器列表中挑选刚完成插屏握手的未认领虚拟显示适配器。
-///
-/// 根因保障：
-/// - 在 PnP 到达等待窗口内（`allow_fallback == false`），当调用方指定了刚握手的驱动协议 `preferred_selector` 时，
-///   仅接受归属该协议族的未认领虚拟适配器，杜绝多虚拟显卡并存时在新屏尚未到达前抢走另一款旧驱动的适配器；
-/// - 仅在超时最后一轮兜底（`allow_fallback == true`）或未指定协议时，按偏好置顶顺序接受任意未认领虚拟适配器。
-pub fn pick_plugged_virtual_adapter<F>(
+pub fn pick_plugged_virtual_adapter(
     adapters: &[DisplayAdapterInfo],
-    is_usable: F,
+    is_usable: impl FnMut(&DisplayAdapterInfo) -> bool,
     previously_claimed: &[String],
     preferred_selector: Option<&str>,
     allow_fallback: bool,
-) -> Option<DisplayAdapterInfo>
-where
-    F: FnMut(&DisplayAdapterInfo) -> bool,
-{
-    let normalized_pref = preferred_selector
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
-    let usable = rank_usable_virtual_adapters_with_preference(adapters, is_usable, normalized_pref);
-    let unclaimed = usable.into_iter().map(|(_, item)| item).filter(|item| {
-        !previously_claimed
-            .iter()
-            .any(|claimed| claimed.eq_ignore_ascii_case(&item.device_name))
-    });
-    if let Some(pref) = normalized_pref
+) -> Option<DisplayAdapterInfo> {
+    let pref = normalize_preferred_selector(preferred_selector);
+    let mut unclaimed = rank_usable_virtual_adapters_with_preference(adapters, is_usable, pref)
+        .into_iter()
+        .map(|(_, item)| item)
+        .filter(|item| {
+            !previously_claimed
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&item.device_name))
+        });
+    if let Some(sel) = pref
         && !allow_fallback
     {
-        return unclaimed.into_iter().find(|item| {
-            item.detected_virtual_driver
-                .is_some_and(|kind| kind.matches_selector(pref))
+        return unclaimed.find(|i| {
+            i.detected_virtual_driver
+                .is_some_and(|k| k.matches_selector(sel))
         });
     }
-    unclaimed.into_iter().next()
+    unclaimed.next()
 }
 
 /// 将 Win32 `ChangeDisplaySettingsExW` 返回的 `DISP_CHANGE_*` 状态码翻译为可读中文诊断文案。
 pub fn format_disp_change_error(code: i32) -> String {
-    match code {
-        0 => "显示配置变更成功（DISP_CHANGE_SUCCESSFUL, code=0）".to_owned(),
-        1 => "驱动要求重启或尚未插入虚拟监视器（DISP_CHANGE_RESTART, code=1）".to_owned(),
-        -1 => "显示驱动拒绝了该显示配置变更（DISP_CHANGE_FAILED, code=-1）".to_owned(),
-        -2 => "不支持该分辨率或刷新率（DISP_CHANGE_BADMODE, code=-2）".to_owned(),
-        -3 => "无法将显示配置写入系统注册表（DISP_CHANGE_NOTUPDATED, code=-3）".to_owned(),
-        -4 => "显示配置标志组合无效（DISP_CHANGE_BADFLAGS, code=-4）".to_owned(),
-        -5 => "显示配置参数无效（DISP_CHANGE_BADPARAM, code=-5）".to_owned(),
-        -6 => "系统 DualView 状态阻止了本次显示配置变更（DISP_CHANGE_BADDUALVIEW, code=-6）"
-            .to_owned(),
-        other => format!("未知 Windows 显示配置错误（DISP_CHANGE code={other}）"),
-    }
-}
-
-/// 从 `VirtualDisplayHandle.token` 中提取精确的 Win32 显示设备名（如 `\\.\DISPLAY2`），兼容 `slot=N;device=\\.\DISPLAY2` 复合令牌。
-pub fn device_name_from_token(token: &str) -> Option<&str> {
-    let trimmed = token.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    for segment in trimmed.split(';') {
-        let part = segment.trim();
-        if let Some(rest) = part.strip_prefix("device=") {
-            let dev = rest.trim();
-            return (!dev.is_empty()).then_some(dev);
-        }
-    }
-    if trimmed.starts_with("slot=") {
-        return None;
-    }
-    Some(trimmed)
-}
-
-/// 从复合令牌 `slot=N;device=\\.\DISPLAYx` 中提取可选槽位号 `slot`（若未编码槽位号则返回 `None`）。
-pub fn slot_from_token(token: &str) -> Option<u8> {
-    for segment in token.trim().split(';') {
-        let part = segment.trim();
-        if let Some(rest) = part.strip_prefix("slot=")
-            && let Ok(slot) = rest.trim().parse::<u8>()
-        {
-            return Some(slot);
-        }
-    }
-    None
-}
-
-/// 单个显示设备与其待恢复原始配置的配对条目 `(device_name, saved_setting)`。
-pub type DeviceSettingEntry<T> = (String, T);
-
-/// 恢复表对外导出的只读快照：`(pending_resolutions, pending_dpi_scales)`。
-pub type DisplayRestoreSnapshot<R, D> = (Vec<DeviceSettingEntry<R>>, Vec<DeviceSettingEntry<D>>);
-
-/// 会话期间显示器原始分辨率与 DPI 缩放恢复注册表。
-#[derive(Clone, Debug)]
-pub struct DisplayRestoreTracker<R, D> {
-    resolutions: HashMap<String, R>,
-    dpi_scales: HashMap<String, D>,
-}
-
-impl<R, D> Default for DisplayRestoreTracker<R, D> {
-    fn default() -> Self {
-        Self {
-            resolutions: HashMap::new(),
-            dpi_scales: HashMap::new(),
-        }
-    }
-}
-
-impl<R, D> DisplayRestoreTracker<R, D> {
-    /// 构造空的显示器原始配置恢复表。
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 仅在该设备尚无记录时保存其首次修改前的原始分辨率快照。
-    pub fn record_resolution_if_absent(&mut self, device_name: String, original: R) {
-        self.resolutions.entry(device_name).or_insert(original);
-    }
-
-    /// 仅在该设备尚无记录时保存其首次修改前的原始 DPI 缩放快照。
-    pub fn record_dpi_scale_if_absent(&mut self, device_name: String, original: D) {
-        self.dpi_scales.entry(device_name).or_insert(original);
-    }
-
-    /// 先执行分辨率修改闭包 `apply`，仅在其返回 `Ok(())` 后记录首次修改前快照。
-    pub fn apply_and_record_resolution<E, F>(
-        &mut self,
-        device_name: &str,
-        original: R,
-        apply: F,
-    ) -> Result<(), E>
-    where
-        F: FnOnce() -> Result<(), E>,
-    {
-        apply()?;
-        self.record_resolution_if_absent(device_name.to_owned(), original);
-        Ok(())
-    }
-
-    /// 先执行 DPI 缩放修改闭包 `apply`，仅在其返回 `Ok(())` 后记录首次修改前快照。
-    pub fn apply_and_record_dpi_scale<E, F>(
-        &mut self,
-        device_name: &str,
-        original: D,
-        apply: F,
-    ) -> Result<(), E>
-    where
-        F: FnOnce() -> Result<(), E>,
-    {
-        apply()?;
-        self.record_dpi_scale_if_absent(device_name.to_owned(), original);
-        Ok(())
-    }
-
-    /// 复制当前待恢复的分辨率与 DPI 条目快照。
-    pub fn snapshot_entries(&self) -> DisplayRestoreSnapshot<R, D>
-    where
-        R: Clone,
-        D: Clone,
-    {
-        let resolutions = self
-            .resolutions
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let dpi_scales = self
-            .dpi_scales
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        (resolutions, dpi_scales)
-    }
-
-    /// 仅移除本次已成功恢复的设备条目，自动保留失败条目以供后续重试。
-    pub fn remove_restored(&mut self, restored_resolutions: &[String], restored_dpi: &[String]) {
-        for device in restored_resolutions {
-            self.resolutions.remove(device);
-        }
-        for device in restored_dpi {
-            self.dpi_scales.remove(device);
-        }
-    }
-
-    /// 使用外部恢复回调逐项恢复全部待复原条目；仅剔除成功条目并保留失败条目。
-    pub fn restore_with<FR, FD>(
-        &mut self,
-        mut restore_resolution: FR,
-        mut restore_dpi: FD,
-    ) -> Vec<String>
-    where
-        R: Clone,
-        D: Clone,
-        FR: FnMut(&str, &R) -> Result<(), String>,
-        FD: FnMut(&str, &D) -> Result<(), String>,
-    {
-        let (resolutions, dpi_scales) = self.snapshot_entries();
-        let mut succeeded_resolutions = Vec::new();
-        let mut succeeded_dpi = Vec::new();
-        let mut failures = Vec::new();
-
-        for (device_name, saved) in resolutions {
-            match restore_resolution(&device_name, &saved) {
-                Ok(()) => succeeded_resolutions.push(device_name),
-                Err(reason) => failures.push(reason),
-            }
-        }
-        for (device_name, saved) in dpi_scales {
-            match restore_dpi(&device_name, &saved) {
-                Ok(()) => succeeded_dpi.push(device_name),
-                Err(reason) => failures.push(reason),
-            }
-        }
-
-        self.remove_restored(&succeeded_resolutions, &succeeded_dpi);
-        failures
-    }
-
-    /// 查询指定设备当前留存的待恢复原始分辨率快照。
-    pub fn resolution(&self, device_name: &str) -> Option<&R> {
-        self.resolutions.get(device_name)
-    }
-
-    /// 查询指定设备当前留存的待恢复原始 DPI 缩放快照。
-    pub fn dpi_scale(&self, device_name: &str) -> Option<&D> {
-        self.dpi_scales.get(device_name)
-    }
-
-    /// 判断恢复表是否已全部清空。
-    pub fn is_empty(&self) -> bool {
-        self.resolutions.is_empty() && self.dpi_scales.is_empty()
-    }
+    let desc = match code {
+        0 => "显示配置变更成功（DISP_CHANGE_SUCCESSFUL, code=0）",
+        1 => "驱动要求重启或尚未插入虚拟监视器（DISP_CHANGE_RESTART, code=1）",
+        -1 => "显示驱动拒绝了该显示配置变更（DISP_CHANGE_FAILED, code=-1）",
+        -2 => "不支持该分辨率或刷新率（DISP_CHANGE_BADMODE, code=-2）",
+        -3 => "无法将显示配置写入系统注册表（DISP_CHANGE_NOTUPDATED, code=-3）",
+        -4 => "显示配置标志组合无效（DISP_CHANGE_BADFLAGS, code=-4）",
+        -5 => "显示配置参数无效（DISP_CHANGE_BADPARAM, code=-5）",
+        -6 => "系统 DualView 状态阻止了本次显示配置变更（DISP_CHANGE_BADDUALVIEW, code=-6）",
+        other => return format!("未知 Windows 显示配置错误（DISP_CHANGE code={other}）"),
+    };
+    desc.to_owned()
 }

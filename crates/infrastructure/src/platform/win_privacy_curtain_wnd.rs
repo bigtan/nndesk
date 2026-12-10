@@ -1,15 +1,19 @@
-//! Windows 防窥保护幕窗口类注册、`WDA_EXCLUDEFROMCAPTURE` 多显示器全屏幕布创建与 GDI 绘制。
+//! Windows 防窥保护幕窗口类注册、`WDA_EXCLUDEFROMCAPTURE` 全屏幕布、Z-order 顶层巡检抬升与系统光标动态显隐。
 //!
 //! 设计说明：
-//! - 先以隐藏态创建覆盖每块物理/虚拟显示器的无焦点置顶弹出窗口，严格校验 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`
-//!   成功后再显示，确保远端 DXGI Desktop Duplication 全程抓到真实桌面而本地物理屏被黑幕严密遮挡；
-//! - `MonitorPowerOff` 绘制 `RGB(0,0,0)` 纯黑幕布（替代易被 `SendInput` 唤醒的真断电），`BlackoutCurtain` 绘制防窥与 `Ctrl+Alt+P` 提示。
+//! - 先以隐藏态创建覆盖每块监视器的无焦点置顶弹出窗口，严格校验 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 后再显示；
+//! - 提供 `are_all_curtains_above` 与 `raise_curtain_windows_topmost` 配合 `SetWinEventHook` 防任务管理器/输入法等置顶窗口抢层；
+//! - 运行时动态加载 `Magnification.dll` 执行 `MagShowSystemCursor`，兼容无放大镜组件的 Windows Server Core 环境。
 //!
 //! @author kongweiguang
 
 #![cfg(windows)]
 
-use std::mem::size_of;
+use std::{
+    ffi::c_void,
+    mem::size_of,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use nndesk_domain::PrivacyScreenMode;
 use windows::{
@@ -24,14 +28,15 @@ use windows::{
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
-            HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, PostMessageW, RegisterClassW,
-            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetLayeredWindowAttributes,
-            SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WINDOW_DISPLAY_AFFINITY, WM_APP,
-            WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-            WS_POPUP,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GetClientRect,
+            GetSystemMetrics, GetTopWindow, GetWindow, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE,
+            PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETCURSORS, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+            SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+            SystemParametersInfoW, WINDOW_DISPLAY_AFFINITY, WM_APP, WM_DISPLAYCHANGE,
+            WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
     core::PCWSTR,
@@ -48,6 +53,15 @@ use crate::{
 pub(crate) const WM_APP_CURTAIN_DISPLAY_CHANGE: u32 = WM_APP + 0x42;
 const WDA_EXCLUDE_FROM_CAPTURE: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0x0000_0011);
 const HTTRANSPARENT_RESULT: isize = -1;
+
+static SYSTEM_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+    fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+}
 
 /// 注册防窥幕布与隐藏控制窗口类并创建当前 GUI 线程专用的隐藏命令窗口。
 pub(crate) fn init_window_classes_and_cmd_hwnd() -> Result<(HINSTANCE, HWND), InfraError> {
@@ -117,7 +131,7 @@ pub(crate) fn spawn_curtain_windows_for_all_monitors(
     for rect in rects {
         let width = rect.right.saturating_sub(rect.left).max(1);
         let height = rect.bottom.saturating_sub(rect.top).max(1);
-        // SAFETY: 先以隐藏态创建窗口，完成 `WDA_EXCLUDEFROMCAPTURE` 校验后再显示，实现零闪烁。
+        // SAFETY: 先以隐藏态创建窗口，完成 `WDA_EXCLUDEFROMCAPTURE` 校验后再显示。
         let hwnd = match unsafe {
             CreateWindowExW(
                 ex_style,
@@ -179,6 +193,49 @@ pub(crate) fn spawn_curtain_windows_for_all_monitors(
     Ok(created)
 }
 
+/// 检查当前所有防窥幕布窗口在桌面 Z-order 中是否均严格位于外部窗口 `intruder` 之上。
+pub(crate) fn are_all_curtains_above(curtains: &[HWND], intruder: HWND) -> bool {
+    if curtains.is_empty() {
+        return true;
+    }
+    let mut remaining = curtains.len();
+    // SAFETY: 自桌面顶层窗口向下有界扫描 256 层 Z-order。
+    let mut current = unsafe { GetTopWindow(None).unwrap_or_default() };
+    for _ in 0..256 {
+        if current.is_invalid() || current == intruder {
+            return false;
+        }
+        if curtains.contains(&current) {
+            remaining -= 1;
+            if remaining == 0 {
+                return true;
+            }
+        }
+        current = unsafe { GetWindow(current, GW_HWNDNEXT).unwrap_or_default() };
+    }
+    false
+}
+
+/// 将全部防窥幕布窗口无焦点重夺 `HWND_TOPMOST` 最顶层位置。
+pub(crate) fn raise_curtain_windows_topmost(curtains: &[HWND]) {
+    for &hwnd in curtains {
+        if !hwnd.is_invalid() {
+            // SAFETY: 不抢占键盘焦点，仅刷新 Z-order 到 `HWND_TOPMOST` 顶部。
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
+        }
+    }
+}
+
 /// 销毁当前线程已创建的全部防窥幕窗口句柄。
 pub(crate) fn destroy_curtain_windows(curtain_hwnds: &mut Vec<HWND>) {
     for hwnd in curtain_hwnds.drain(..) {
@@ -187,6 +244,79 @@ pub(crate) fn destroy_curtain_windows(curtain_hwnds: &mut Vec<HWND>) {
     }
 }
 
+/// 动态调用 `Magnification.dll` 隐藏或恢复本机物理屏幕上的系统鼠标光标（`GetCursorInfo` 仍可被远端采屏读取）。
+pub(crate) fn set_windows_system_cursor_hidden(hide: bool) -> bool {
+    if hide && SYSTEM_CURSOR_HIDDEN.load(Ordering::Acquire) {
+        return true;
+    }
+    if !hide && !SYSTEM_CURSOR_HIDDEN.load(Ordering::Acquire) {
+        return true;
+    }
+    let ok = invoke_mag_show_system_cursor(!hide);
+    if ok {
+        SYSTEM_CURSOR_HIDDEN.store(hide, Ordering::Release);
+    }
+    ok
+}
+
+/// 无条件幂等恢复系统鼠标光标可见性（专供紧急退出、`--state-watchdog` 强杀自愈与冷启动调用）。
+pub(crate) fn force_show_windows_system_cursor() {
+    let _ = invoke_mag_show_system_cursor(true);
+    SYSTEM_CURSOR_HIDDEN.store(false, Ordering::Release);
+    // SAFETY: 通知桌面刷新标准系统光标集作为二次兜底。
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_SETCURSORS,
+            0,
+            None,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+}
+
+/// 动态加载 `Magnification.dll` 并调用 `MagInitialize` / `MagShowSystemCursor` 控制物理光标显隐。
+fn invoke_mag_show_system_cursor(show: bool) -> bool {
+    type MagInitFn = unsafe extern "system" fn() -> i32;
+    type MagShowFn = unsafe extern "system" fn(i32) -> i32;
+    type MagUninitFn = unsafe extern "system" fn() -> i32;
+
+    let dll = to_wide_null("Magnification.dll");
+    // SAFETY: 动态加载系统 `Magnification.dll`，兼容无该 DLL 的精简系统。
+    let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+    if module.is_null() {
+        return false;
+    }
+    let ok = unsafe {
+        let init_sym = GetProcAddress(module, c"MagInitialize".as_ptr().cast::<u8>());
+        let show_sym = GetProcAddress(module, c"MagShowSystemCursor".as_ptr().cast::<u8>());
+        let uninit_sym = GetProcAddress(module, c"MagUninitialize".as_ptr().cast::<u8>());
+        if !init_sym.is_null() && !show_sym.is_null() && !uninit_sym.is_null() {
+            let mag_init: MagInitFn = std::mem::transmute(init_sym);
+            let mag_show: MagShowFn = std::mem::transmute(show_sym);
+            let mag_uninit: MagUninitFn = std::mem::transmute(uninit_sym);
+            if mag_init() != 0 {
+                let applied = mag_show(i32::from(show)) != 0;
+                if show || !applied {
+                    let _ = mag_uninit();
+                }
+                applied
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    // SAFETY: 若为恢复显示或失败则释放动态库引用（隐藏期间保留已初始化计数，恢复时配对卸载）。
+    if show || !ok {
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+    }
+    ok
+}
+
+/// 枚举当前桌面所有活跃监视器的像素矩形（枚举为空时回退至虚拟屏幕总边界）。
 fn enumerate_active_monitor_rects() -> Vec<RECT> {
     let mut rects: Vec<RECT> = Vec::new();
     let ptr = (&mut rects as *mut Vec<RECT>) as isize;
@@ -210,6 +340,7 @@ fn enumerate_active_monitor_rects() -> Vec<RECT> {
     rects
 }
 
+/// `EnumDisplayMonitors` 系统回调：收集每块在线监视器的 `rcMonitor` 屏幕矩形。
 unsafe extern "system" fn monitor_enum_proc(
     hmonitor: HMONITOR,
     _hdc: HDC,
@@ -224,13 +355,13 @@ unsafe extern "system" fn monitor_enum_proc(
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: 读取监视器物理边界并推入调用栈切片。
     if unsafe { GetMonitorInfoW(hmonitor, &mut info).as_bool() } {
         unsafe { (*rects_ptr).push(info.rcMonitor) };
     }
     windows::core::BOOL(1)
 }
 
+/// 隐藏命令窗口过程：将系统 `WM_DISPLAYCHANGE` 合并转发为自定义 `WM_APP_CURTAIN_DISPLAY_CHANGE`。
 unsafe extern "system" fn cmd_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -238,7 +369,6 @@ unsafe extern "system" fn cmd_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_DISPLAYCHANGE {
-        // SAFETY: 异步通知主循环重建幕布覆盖最新屏幕拓扑。
         let _ = unsafe {
             PostMessageW(
                 Some(hwnd),
@@ -248,10 +378,10 @@ unsafe extern "system" fn cmd_wnd_proc(
             )
         };
     }
-    // SAFETY: 默认消息处理。
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// 防窥幕布窗口过程：拦截点击激活与命中测试实现无焦点穿透，并在 `WM_PAINT` 自绘防窥画面。
 unsafe extern "system" fn curtain_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -270,7 +400,7 @@ unsafe extern "system" fn curtain_wnd_proc(
     }
 }
 
-/// 按当前模式绘制保护幕：`MonitorPowerOff` 绘制全黑 `RGB(0,0,0)`，`BlackoutCurtain` 绘制深灰黑与双行防窥+紧急退出提示。
+/// 绘制防窥幕布表面：`MonitorPowerOff` 绘制纯黑，常规防窥幕居中渲染提示与 `Ctrl+Alt+P` 说明。
 fn paint_curtain_surface(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     // SAFETY: `BeginPaint` 与 `EndPaint` 严格配对。
@@ -284,7 +414,6 @@ fn paint_curtain_surface(hwnd: HWND) {
     } else {
         rgb(10, 12, 16)
     };
-    // SAFETY: GDI 绘制与句柄释放严格成对。
     unsafe {
         let brush = CreateSolidBrush(bg_color);
         if !brush.is_invalid() {
@@ -353,10 +482,12 @@ fn paint_curtain_surface(hwnd: HWND) {
     }
 }
 
+/// 组装 Win32 GDI `COLORREF` 颜色常量。
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
+/// 将 UTF-8 字符串编码为以 NUL 结尾的宽字符数组供 Win32 W 系列 API 使用。
 fn to_wide_null(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }

@@ -3,7 +3,7 @@
 //! 核心安全不变式：
 //! - 严禁对任何物理显示器生成分离指令（无论基线中它当时是否处于活跃状态）；
 //! - 历史过期虚拟屏快照在当前已有健康物理屏在线时直接跳过，零 Win32/CCD 调用；
-//! - 主屏切换与主虚拟屏分离必须在同一原子拓扑批次内晋升物理主屏并平移其余活跃屏，消除重叠。
+//! - 支持显式传入 `preserved_virtual_devices`（例如关闭防窥 `PrivacyTakeover` 时保留用户手动创建的扩展虚拟屏）。
 //!
 //! @author kongweiguang
 
@@ -27,13 +27,13 @@ pub enum TopologyRestoreOp {
         /// 是否属于本次拓扑恢复的必选主屏项。
         required_primary: bool,
     },
-    /// 仅平移中途新接入的实时活跃物理屏坐标以消除重叠，绝不改变其启用状态或分辨率。
+    /// 仅平移中途新接入的实时活跃物理屏或受保护扩展虚拟屏坐标以消除重叠。
     ShiftLivePhysical {
         device_name: String,
         position_x: i32,
         position_y: i32,
     },
-    /// 仅在实时拓扑中确认为虚拟驱动且不属于基线活跃屏时分离该虚拟显示器。
+    /// 仅在实时拓扑中确认为虚拟驱动且不属于基线活跃屏或受保护扩展屏时分离该虚拟显示器。
     DetachVirtual { device_name: String },
 }
 
@@ -51,7 +51,7 @@ pub fn is_virtual_topology_entry(entry: &DisplayTopologyEntry) -> bool {
         || classify_virtual_driver(&entry.device_string, &entry.device_id).is_some()
 }
 
-/// 判断两个屏幕矩形 `(x, y, width, height)` 是否存在非零面积重叠。
+/// 判断两个桌面矩形 `(x, y, width, height)` 在二维空间中是否发生面积重叠。
 fn rects_overlap(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
     let a_left = i64::from(a.0);
     let a_top = i64::from(a.1);
@@ -64,7 +64,7 @@ fn rects_overlap(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
     a_left < b_right && b_left < a_right && a_top < b_bottom && b_top < a_bottom
 }
 
-/// 判断基线活跃条目与实时拓扑条目是否已处于完全一致的活跃几何与主屏状态。
+/// 判断实时显示器拓扑条目与基线条目在主屏标志、坐标、分辨率及刷新率上是否完全一致。
 fn entry_matches_live(baseline: &DisplayTopologyEntry, live: &DisplayTopologyEntry) -> bool {
     live.active
         && live.primary == baseline.primary
@@ -80,10 +80,23 @@ pub fn plan_topology_restore(
     baseline: &DisplayTopologySnapshot,
     live_snapshot: &DisplayTopologySnapshot,
 ) -> TopologyRestorePlan {
+    plan_topology_restore_preserving_virtuals(baseline, live_snapshot, &[])
+}
+
+/// 生成显示拓扑还原计划，同时保留 `preserved_virtual_devices` 中所有用户手动或无头会话仍持有的虚拟显示器不被误拆。
+pub fn plan_topology_restore_preserving_virtuals(
+    baseline: &DisplayTopologySnapshot,
+    live_snapshot: &DisplayTopologySnapshot,
+    preserved_virtual_devices: &[String],
+) -> TopologyRestorePlan {
     if baseline.entries.is_empty() {
         return TopologyRestorePlan::default();
     }
-
+    let is_preserved_virtual = |dev: &str| {
+        preserved_virtual_devices
+            .iter()
+            .any(|keep| keep.eq_ignore_ascii_case(dev))
+    };
     let find_live = |device_name: &str| -> Option<&DisplayTopologyEntry> {
         live_snapshot
             .entries
@@ -118,6 +131,7 @@ pub fn plan_topology_restore(
                 live.active
                     && !live.device_name.is_empty()
                     && is_virtual_topology_entry(live)
+                    && !is_preserved_virtual(&live.device_name)
                     && !baseline_active
                         .iter()
                         .any(|b| b.device_name.eq_ignore_ascii_case(&live.device_name))
@@ -172,14 +186,19 @@ pub fn plan_topology_restore(
         .iter()
         .copied()
         .filter(|entry| {
-            if !is_virtual_topology_entry(entry) {
+            if !is_virtual_topology_entry(entry) || is_preserved_virtual(&entry.device_name) {
                 true
             } else {
-                live_active_physical.is_empty()
+                live_active_physical.is_empty() && preserved_virtual_devices.is_empty()
                     || find_live(&entry.device_name).is_some_and(|live| live.active)
+                        && is_preserved_virtual(&entry.device_name)
             }
         })
         .collect();
+    if restore_entries.is_empty() && !baseline_active.is_empty() && live_active_physical.is_empty()
+    {
+        restore_entries.extend(baseline_active.iter().copied());
+    }
     restore_entries.sort_by(|a, b| {
         (!a.primary)
             .cmp(&(!b.primary))
@@ -205,16 +224,18 @@ pub fn plan_topology_restore(
         .max()
         .unwrap_or(0);
     let mut shift_ops = Vec::new();
-    let mut extra_live_physical: Vec<&DisplayTopologyEntry> = live_active_physical
+    let mut extra_live_kept: Vec<&DisplayTopologyEntry> = live_snapshot
+        .entries
         .iter()
-        .copied()
         .filter(|live| {
-            !restore_entries
-                .iter()
-                .any(|entry| entry.device_name.eq_ignore_ascii_case(&live.device_name))
+            is_valid_active(live)
+                && (!is_virtual_topology_entry(live) || is_preserved_virtual(&live.device_name))
+                && !restore_entries
+                    .iter()
+                    .any(|entry| entry.device_name.eq_ignore_ascii_case(&live.device_name))
         })
         .collect();
-    extra_live_physical.sort_by(|a, b| {
+    extra_live_kept.sort_by(|a, b| {
         a.position_x
             .cmp(&b.position_x)
             .then_with(|| a.position_y.cmp(&b.position_y))
@@ -224,23 +245,22 @@ pub fn plan_topology_restore(
                     .cmp(&b.device_name.to_ascii_lowercase())
             })
     });
-    for live in extra_live_physical {
+    for live in extra_live_kept {
         let live_rect = (live.position_x, live.position_y, live.width, live.height);
-        let overlaps = planned_rects
+        if planned_rects
             .iter()
-            .any(|&rect| rects_overlap(live_rect, rect));
-        if overlaps {
+            .any(|&rect| rects_overlap(live_rect, rect))
+        {
             let target_x = max_right;
-            let target_y = live.position_y;
             shift_ops.push(TopologyRestoreOp::ShiftLivePhysical {
                 device_name: live.device_name.clone(),
                 position_x: target_x,
-                position_y: target_y,
+                position_y: live.position_y,
             });
-            planned_rects.push((target_x, target_y, live.width, live.height));
+            planned_rects.push((target_x, live.position_y, live.width, live.height));
             max_right = target_x.saturating_add(i32::try_from(live.width).unwrap_or(i32::MAX));
         } else {
-            planned_rects.push((live.position_x, live.position_y, live.width, live.height));
+            planned_rects.push(live_rect);
             max_right = max_right.max(
                 live.position_x
                     .saturating_add(i32::try_from(live.width).unwrap_or(i32::MAX)),
@@ -255,6 +275,7 @@ pub fn plan_topology_restore(
             live.active
                 && !live.device_name.is_empty()
                 && is_virtual_topology_entry(live)
+                && !is_preserved_virtual(&live.device_name)
                 && !baseline_active
                     .iter()
                     .any(|b| b.device_name.eq_ignore_ascii_case(&live.device_name))
@@ -298,7 +319,6 @@ pub fn plan_topology_restore(
     for device_name in detach_targets {
         ops.push(TopologyRestoreOp::DetachVirtual { device_name });
     }
-
     TopologyRestorePlan {
         ops,
         skipped_stale_snapshot: false,
