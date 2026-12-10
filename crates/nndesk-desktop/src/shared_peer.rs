@@ -146,24 +146,12 @@ pub fn now_unix_us() -> u64 {
 
 /// 判断采集或远端断线错误是否属于 Windows 安全桌面（UAC/锁屏/非交互会话 `0x80070005`）权限拒绝。
 pub fn is_access_denied_or_uac_reason(reason: &str) -> bool {
-    let lower = reason.to_ascii_lowercase();
-    lower.contains("0x80070005")
-        || lower.contains("accessdenied")
-        || lower.contains("access_denied")
-        || lower.contains("access is denied")
-        || lower.contains("uac")
-        || reason.contains("拒绝访问")
-        || reason.contains("安全桌面")
+    nndesk_application::is_windows_access_denied_reason(reason)
 }
 
-/// 将被控端媒体管线启动错误转换为面向用户的可读中文说明，并在访问拒绝时提示 UAC/系统服务排查路径。
+/// 将被控端媒体管线启动错误转换为面向用户的可读中文说明，统一委托应用层单一真值分类器。
 pub fn format_media_start_failure(err: &AppError) -> String {
-    let raw = err.to_string();
-    if is_access_denied_or_uac_reason(&raw) {
-        "被控端屏幕采集被系统拒绝访问（0x80070005）：远端可能正处于息屏锁屏或 UAC 安全桌面，请在被控端「设置 → 常规」启用「后台系统服务」后重试".to_owned()
-    } else {
-        format!("被控端媒体管线启动失败：{raw}")
-    }
+    nndesk_application::format_host_media_start_failure(err)
 }
 
 /// 跨平台探测本机真实操作系统计算机名（依次读取环境变量、`/etc/hostname` 与系统 `hostname` 命令，裁剪 `.local` 后缀并截断至 64 字符上限）。

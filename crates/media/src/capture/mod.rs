@@ -22,6 +22,8 @@ pub mod win_dxgi_bridge;
 pub mod win_dxgi_enum;
 #[cfg(windows)]
 pub mod win_dxgi_gpu;
+#[cfg(windows)]
+pub mod win_gdi;
 
 use nndesk_application::{
     AppError,
@@ -179,10 +181,49 @@ pub fn compute_display_scale_percent(physical_width: u32, logical_width: u32) ->
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CaptureBackendKind {
     DxgiDesktopDuplication,
+    WinGdi,
     MacScreenCaptureKit,
     LinuxWaylandPipeWire,
     LinuxX11Shm,
     Stub,
+}
+
+impl CaptureBackendKind {
+    /// 返回面向协议 `PeerCapabilitiesExt` 与诊断面板的统一采集后端短标签。
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::DxgiDesktopDuplication => "DXGI",
+            Self::WinGdi => "GDI",
+            Self::MacScreenCaptureKit => "SCK",
+            Self::LinuxWaylandPipeWire => "PipeWire",
+            Self::LinuxX11Shm => "X11",
+            Self::Stub => "Stub",
+        }
+    }
+}
+
+/// 判定 Windows DXGI 采集器初始化失败时是否应透明降级至原生 GDI (`BitBlt`) 采集后端。
+///
+/// 设计约束与取舍：
+/// - 明确不存在的 `display_id`（`AppError::NotFound`）不降级，保持调用语义诚实；
+/// - 锁屏/UAC 安全桌面访问拒绝（`0x80070005` / `E_ACCESSDENIED`）不降级 GDI（GDI 在无权限桌面同样黑屏，
+///   应交由既有锁屏提示与系统服务引导处理）；
+/// - 其余 D3D11 / DXGI 不支持或创建失败（如 `0x887A0004`、`D3D11CreateDevice` / `DuplicateOutput` 失败）
+///   全部透明降级 GDI，确保 RDP、虚拟机、基础显示驱动与双显卡异常路由均能正常出画。
+pub fn should_fallback_windows_dxgi_to_gdi(err: &AppError) -> bool {
+    if matches!(err, AppError::NotFound(_)) {
+        return false;
+    }
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let is_access_denied = lower.contains("0x80070005")
+        || lower.contains("e_accessdenied")
+        || lower.contains("accessdenied")
+        || lower.contains("access_denied")
+        || lower.contains("access is denied")
+        || raw.contains("拒绝访问")
+        || raw.contains("安全桌面");
+    !is_access_denied
 }
 
 /// 配对构造的被控端屏幕采集器与键鼠输入注入器组合（在 Linux Wayland 下自动共享同一 Portal 会话）。
@@ -200,7 +241,10 @@ impl CaptureFactory {
     pub fn enumerate_displays() -> Result<Vec<DisplayInfo>, AppError> {
         #[cfg(windows)]
         {
-            win_dxgi::enumerate_dxgi_displays()
+            match win_dxgi::enumerate_dxgi_displays() {
+                Ok(displays) if !displays.is_empty() => Ok(displays),
+                Ok(_) | Err(_) => Ok(win_gdi::enumerate_gdi_displays()),
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -243,11 +287,28 @@ impl CaptureFactory {
     ) -> Result<(CaptureBackendKind, Box<dyn ScreenCapturer>), AppError> {
         #[cfg(windows)]
         {
-            let capturer = win_dxgi::DxgiScreenCapturer::new(display_id, pool)?;
-            Ok((
-                CaptureBackendKind::DxgiDesktopDuplication,
-                Box::new(capturer),
-            ))
+            match win_dxgi::DxgiScreenCapturer::new(display_id, pool.clone()) {
+                Ok(capturer) => Ok((
+                    CaptureBackendKind::DxgiDesktopDuplication,
+                    Box::new(capturer),
+                )),
+                Err(dxgi_err) if should_fallback_windows_dxgi_to_gdi(&dxgi_err) => {
+                    tracing::warn!(
+                        error = %dxgi_err,
+                        "DXGI 桌面复制初始化不支持或失败，自动透明降级至 Windows GDI 屏幕采集"
+                    );
+                    match win_gdi::WinGdiScreenCapturer::new(display_id, pool) {
+                        Ok(gdi_capturer) => {
+                            Ok((CaptureBackendKind::WinGdi, Box::new(gdi_capturer)))
+                        }
+                        Err(gdi_err) => {
+                            tracing::warn!(error = %gdi_err, "Windows GDI 降级采集初始化同样失败");
+                            Err(dxgi_err)
+                        }
+                    }
+                }
+                Err(dxgi_err) => Err(dxgi_err),
+            }
         }
         #[cfg(target_os = "macos")]
         {

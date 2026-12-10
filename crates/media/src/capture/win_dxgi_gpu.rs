@@ -10,16 +10,22 @@ use nndesk_application::{
     ports::media::{CursorInfo, DirtyRect, DisplayInfo, PixelFormat},
 };
 use nndesk_protocol::CursorShapeUpdate;
+use tracing::debug;
 use windows::{
     Win32::{
         Foundation::RECT,
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
+            Direct3D::{
+                D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_9_1,
+                D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+                D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+            },
             Direct3D11::{
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice,
-                ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+                ID3D11Multithread, ID3D11Texture2D,
             },
             Dxgi::{
                 Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN},
@@ -41,6 +47,7 @@ use crate::{
             convert_masked_color_pointer_to_rgba, convert_monochrome_pointer_to_rgba,
             resolve_cursor_visibility_with_os_check,
         },
+        win_dxgi_bridge::DxgiDuplicateFailure,
         win_dxgi_enum::query_os_cursor_snapshot,
     },
     frame_pool::{FrameSurface, GpuSurfaceBackend},
@@ -172,37 +179,130 @@ pub(crate) fn device_matches_adapter(
     }
 }
 
-/// 在指定 DXGI 适配器上创建启用视频支持与多线程保护的独立 D3D11 设备。
+/// DXGI 独立采集设备 D3D11 特性级别降级序列：从 11_1 平滑向下覆盖 10_x / 9_x，兼容旧驱动与虚拟显卡。
+const D3D11_CAPTURE_FEATURE_LEVELS: [D3D_FEATURE_LEVEL; 6] = [
+    D3D_FEATURE_LEVEL_11_1,
+    D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_10_0,
+    D3D_FEATURE_LEVEL_9_3,
+    D3D_FEATURE_LEVEL_9_1,
+];
+
+/// DXGI 采集侧 `D3D11CreateDevice` 标志降级梯队描述（公开用于外置回归测试校验降级顺序）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct D3d11CaptureDeviceTier {
+    pub label: &'static str,
+    pub flags_bits: u32,
+    pub requires_video_support: bool,
+    pub requires_bgra_support: bool,
+}
+
+/// 返回 DXGI 采集设备创建的三级降级梯队与特性级别列表：
+/// 1. 优先尝试 `BGRA | VIDEO`（保留最大兼容性）；
+/// 2. 失败即剥离 `VIDEO_SUPPORT`（根治虚拟机、基础渲染器、IddCx 虚拟屏与旧驱动 `0x887A0004`）；
+/// 3. 最后尝试无额外标志兜底极端精简 WDDM 驱动。
+pub const fn d3d11_capture_device_creation_tiers() -> &'static [D3d11CaptureDeviceTier] {
+    &[
+        D3d11CaptureDeviceTier {
+            label: "BGRA+VIDEO",
+            flags_bits: D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
+            requires_video_support: true,
+            requires_bgra_support: true,
+        },
+        D3d11CaptureDeviceTier {
+            label: "BGRA",
+            flags_bits: D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
+            requires_video_support: false,
+            requires_bgra_support: true,
+        },
+        D3d11CaptureDeviceTier {
+            label: "DEFAULT",
+            flags_bits: 0,
+            requires_video_support: false,
+            requires_bgra_support: false,
+        },
+    ]
+}
+
+/// 返回 DXGI 采集设备支持降级的 D3D11 特性级别数值序列（供测试断言覆盖 `11_1..9_1`）。
+pub const fn d3d11_capture_feature_level_values() -> &'static [i32] {
+    &[
+        D3D_FEATURE_LEVEL_11_1.0,
+        D3D_FEATURE_LEVEL_11_0.0,
+        D3D_FEATURE_LEVEL_10_1.0,
+        D3D_FEATURE_LEVEL_10_0.0,
+        D3D_FEATURE_LEVEL_9_3.0,
+        D3D_FEATURE_LEVEL_9_1.0,
+    ]
+}
+
+/// 在指定 DXGI 适配器上按三级标志 + 完整特性级别梯队创建多线程保护的独立 D3D11 采集设备。
+///
+/// 设计原因：DXGI Desktop Duplication 本身仅需纹理复制与 staging 读回，并不依赖 `ID3D11VideoDevice`；
+/// 在虚拟机、基础显示驱动或部分虚拟屏适配器上硬性要求 `VIDEO_SUPPORT` 或仅限 FL 11_x 会直接返回 `0x887A0004`。
 pub(crate) unsafe fn create_adapter_d3d11_device(
     adapter: &IDXGIAdapter1,
-) -> Result<(ID3D11Device, ID3D11DeviceContext), AppError> {
-    let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-    let mut device = None;
-    let mut context = None;
-    // SAFETY: 按调用方传入的有效 `IDXGIAdapter1` 创建支持 BGRA 与视频处理的 D3D11 设备。
-    unsafe {
-        D3D11CreateDevice(
-            adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            Default::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            Some(&feature_levels),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )
-        .map_err(|err| AppError::Media(format!("D3D11CreateDevice 失败：{err}")))?;
+) -> Result<(ID3D11Device, ID3D11DeviceContext), DxgiDuplicateFailure> {
+    let mut last_failure: Option<DxgiDuplicateFailure> = None;
+    for (idx, tier) in d3d11_capture_device_creation_tiers().iter().enumerate() {
+        let mut device = None;
+        let mut context = None;
+        let mut actual_level = D3D_FEATURE_LEVEL::default();
+        // SAFETY: 传入有效 `IDXGIAdapter1` 与只读特性级别切片，按梯队探测最兼容设备组合。
+        let res = unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                Default::default(),
+                D3D11_CREATE_DEVICE_FLAG(tier.flags_bits),
+                Some(&D3D11_CAPTURE_FEATURE_LEVELS),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                Some(&mut actual_level),
+                Some(&mut context),
+            )
+        };
+        match res {
+            Ok(()) => {
+                let device = device.ok_or_else(|| DxgiDuplicateFailure {
+                    hresult: None,
+                    error: AppError::Media("D3D11CreateDevice 未返回设备句柄".to_owned()),
+                })?;
+                let context = context.ok_or_else(|| DxgiDuplicateFailure {
+                    hresult: None,
+                    error: AppError::Media("D3D11CreateDevice 未返回上下文句柄".to_owned()),
+                })?;
+                if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                    // SAFETY: 开启设备多线程保护以支持跨线程移交采集器。
+                    let _ = unsafe { mt.SetMultithreadProtected(true) };
+                }
+                if idx > 0 {
+                    debug!(
+                        tier = tier.label,
+                        feature_level = format_args!("0x{:X}", actual_level.0),
+                        "DXGI 采集 D3D11 设备已自动降级创建成功"
+                    );
+                }
+                return Ok((device, context));
+            }
+            Err(err) => {
+                debug!(
+                    tier = tier.label,
+                    error = %err,
+                    "DXGI 采集 D3D11CreateDevice 当前梯队未命中，尝试下一降级梯队"
+                );
+                last_failure = Some(DxgiDuplicateFailure {
+                    hresult: Some(err.code().0),
+                    error: AppError::Media(format!("D3D11CreateDevice 失败：{err}")),
+                });
+            }
+        }
     }
-    let device =
-        device.ok_or_else(|| AppError::Media("D3D11CreateDevice 未返回设备句柄".to_owned()))?;
-    let context =
-        context.ok_or_else(|| AppError::Media("D3D11CreateDevice 未返回上下文句柄".to_owned()))?;
-    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-        // SAFETY: 开启设备多线程保护以支持跨线程移交采集器。
-        let _ = unsafe { mt.SetMultithreadProtected(true) };
-    }
-    Ok((device, context))
+    Err(last_failure.unwrap_or_else(|| DxgiDuplicateFailure {
+        hresult: None,
+        error: AppError::Media("D3D11CreateDevice 所有降级梯队均未命中".to_owned()),
+    }))
 }
 
 /// DXGI 脏区与硬件光标增量提取器，复用内部暂存缓冲消除每帧堆分配。

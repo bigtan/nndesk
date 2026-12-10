@@ -52,12 +52,19 @@ pub use capture::{
     CaptureBackendKind, CaptureFactory, HostCaptureAndInput, MS_BASIC_RENDER_DEVICE_ID,
     MS_BASIC_RENDER_VENDOR_ID, compute_display_scale_percent, is_microsoft_basic_render_adapter,
     is_virtual_display_device_string, normalize_display_scale_percent,
-    normalize_monitor_model_name, should_include_dxgi_adapter_output,
+    normalize_monitor_model_name, should_fallback_windows_dxgi_to_gdi,
+    should_include_dxgi_adapter_output,
 };
 #[cfg(all(feature = "desktop", windows))]
 pub use capture::{
-    win_dxgi::should_defer_dxgi_startup_recovery,
-    win_dxgi_gpu::{GpuCaptureOutcome, GpuCapturedFrame},
+    win_dxgi::{
+        should_defer_dxgi_startup_recovery, should_defer_dxgi_startup_recovery_for_hresult,
+    },
+    win_dxgi_gpu::{
+        D3d11CaptureDeviceTier, GpuCaptureOutcome, GpuCapturedFrame,
+        d3d11_capture_device_creation_tiers, d3d11_capture_feature_level_values,
+    },
+    win_gdi::{WinGdiScreenCapturer, enumerate_gdi_displays},
 };
 pub use codec::annex_b::{
     ANNEX_B_START_CODE, AccessUnitSummary, AnnexBNal, ParameterSetCache, ParameterSetUpdate,

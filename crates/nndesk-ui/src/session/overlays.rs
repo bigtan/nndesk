@@ -18,13 +18,21 @@ use gpui_kit::{
 };
 use nndesk_domain::{AccessMode, DeviceOs, SessionPhase};
 
+#[path = "overlays_failed.rs"]
+mod failed;
 #[path = "overlays_offered_files.rs"]
 mod offered_files;
 #[path = "overlays_power.rs"]
 mod power;
 
+pub use failed::{
+    FailedCardPresentation, build_failed_card_copy_text, build_failed_card_presentation,
+    classify_failed_card_guidance,
+};
 pub use offered_files::render_offered_files_bar;
 pub use power::render_power_confirm_overlay;
+
+use failed::render_failed_card;
 
 use crate::{session::RemoteSessionView, theme::ThemeTokens};
 
@@ -347,145 +355,6 @@ pub fn render_reconnecting_bar(
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.disconnect_session("用户在重连期间退出", cx);
                 })),
-        )
-        .into_any_element()
-}
-
-/// 根据失败/中断原因区分锁屏安全桌面（`0x80070005` / `E_ACCESSDENIED`）、UIPI 高权限窗口与鉴权错误，
-/// 返回明确的可操作中文排障引导文案。
-pub fn classify_failed_card_guidance(reason: &str) -> Option<&'static str> {
-    let lower = reason.to_ascii_lowercase();
-    let is_lock_screen_or_secure_desktop = lower.contains("0x80070005")
-        || lower.contains("e_accessdenied")
-        || lower.contains("accessdenied")
-        || lower.contains("access_denied")
-        || lower.contains("access is denied")
-        || reason.contains("锁屏")
-        || reason.contains("安全桌面")
-        || reason.contains("拒绝访问");
-    if is_lock_screen_or_secure_desktop {
-        return Some(
-            "排查建议：远端可能处于锁屏或安全桌面（0x80070005），普通进程无权采集或注入输入。请在被控端「设置 → 常规」启用「后台系统服务」以支持锁屏直控，或先在远端解锁后重试。",
-        );
-    }
-    if lower.contains("uipi")
-        || lower.contains("sendinput")
-        || reason.contains("高权限窗口")
-        || reason.contains("管理员")
-    {
-        return Some(
-            "排查建议：远端前台为管理员高权限进程（UIPI 隔离），请在被控端启用「后台系统服务」或将焦点切回普通窗口后重试。",
-        );
-    }
-    if reason.contains("鉴权")
-        || reason.contains("PIN")
-        || reason.contains("密码")
-        || reason.contains("验证码")
-    {
-        return Some("提示：如需更换临时验证码或无人值守密码，请点击退出后在主控台重新发起连接。");
-    }
-    None
-}
-
-/// 渲染认证失败、远端拒绝接入或异常关闭后的明确中文错误与重试/退出卡片（限高防小窗按钮裁切）。
-fn render_failed_card(
-    view: &RemoteSessionView,
-    title: &'static str,
-    theme: ThemeTokens,
-    cx: &mut Context<RemoteSessionView>,
-) -> AnyElement {
-    let reason = view
-        .snapshot
-        .last_error
-        .clone()
-        .unwrap_or_else(|| "远端拒绝接入或认证失败，请检查 PIN/密码后重试".to_owned());
-    let guidance = classify_failed_card_guidance(&reason);
-    let retrying = view.reconnect_in_flight;
-
-    div()
-        .id("session-failed-overlay")
-        .occlude()
-        .absolute()
-        .inset_0()
-        .p(px(16.0))
-        .bg(theme.scrim)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .w(px(380.0))
-                .max_w_full()
-                .max_h(px(300.0))
-                .p(px(20.0))
-                .rounded(theme.radius_panel)
-                .border_1()
-                .border_color(theme.danger)
-                .bg(theme.popup_surface)
-                .shadow_lg()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_size(theme.text_heading)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.danger)
-                        .child(Icon::new(IconName::CircleAlert).small())
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .id("session-failed-reason-scroll")
-                        .max_h(px(120.0))
-                        .overflow_y_scroll()
-                        .text_size(theme.text_sm)
-                        .text_color(theme.foreground)
-                        .child(reason),
-                )
-                .when_some(guidance, |card, hint| {
-                    card.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(theme.text_xs)
-                            .text_color(theme.muted)
-                            .child(hint),
-                    )
-                })
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .pt(px(4.0))
-                        .child(
-                            Button::new("session-failed-close")
-                                .small()
-                                .label("退出")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.disconnect_session("关闭失败会话", cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("session-failed-retry")
-                                .primary()
-                                .small()
-                                .disabled(retrying)
-                                .label(if retrying {
-                                    "正在重试…"
-                                } else {
-                                    "重试连接"
-                                })
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.trigger_reconnect_from_overlay(cx);
-                                })),
-                        ),
-                ),
         )
         .into_any_element()
 }

@@ -91,8 +91,9 @@ pub use network_popover::{
     format_encrypted_channel_label, format_local_os_label_for, resolve_capture_method_label,
 };
 pub use overlays::{
-    UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY, WAITING_FIRST_FRAME_COPY,
-    should_show_waiting_frame_elevation_button,
+    FailedCardPresentation, UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY,
+    WAITING_FIRST_FRAME_COPY, build_failed_card_copy_text, build_failed_card_presentation,
+    classify_failed_card_guidance, should_show_waiting_frame_elevation_button,
 };
 pub use render::resolve_escape_disconnect_reason;
 pub use security_popover::{SecurityStatusLevel, SecurityStatusSummary, resolve_security_status};

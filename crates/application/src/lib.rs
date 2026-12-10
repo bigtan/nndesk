@@ -13,7 +13,10 @@ pub mod tools;
 pub mod viewer;
 
 pub use directory::{DeviceDirectoryService, ShareTicket};
-pub use error::AppError;
+pub use error::{
+    AppError, format_host_media_start_failure, is_graphics_capture_unsupported_reason,
+    is_windows_access_denied_reason, strip_redundant_media_error_prefix,
+};
 pub use executor::{ApplicationTaskExecutor, ShutdownDeadline, TaskHandle, TokioTaskExecutor};
 pub use host::{
     AUTO_VIRTUAL_DISPLAY_SLOT, AssistAuthMode, ColorFormatArbitration, DefaultHostAuthVerifier,

@@ -16,7 +16,10 @@ use nndesk_application::{
 use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 use windows::{
     Win32::Graphics::{
-        Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
+        Direct3D::{
+            D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+        },
         Direct3D11::{
             D3D11_BIND_RENDER_TARGET, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
@@ -270,7 +273,12 @@ pub(crate) fn create_nvidia_d3d11_device() -> Result<(ID3D11Device, ID3D11Device
         }
         let adapter = nvidia_adapter
             .ok_or_else(|| AppError::Media("未检测到 NVIDIA 硬件 DXGI 适配器".to_owned()))?;
-        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let levels = [
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        ];
         let mut device = None;
         let mut context = None;
         D3D11CreateDevice(

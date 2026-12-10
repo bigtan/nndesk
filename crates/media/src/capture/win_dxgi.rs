@@ -35,9 +35,10 @@ use windows::{
 use crate::{
     capture::{
         win_desktop_wake::{
-            is_current_process_system_privilege, is_recoverable_dxgi_capture_hresult,
-            should_trigger_wake_pulse, startup_capture_retry_budget,
-            sync_current_thread_to_input_desktop, wake_windows_display,
+            HRESULT_DXGI_ERROR_UNSUPPORTED, is_current_process_system_privilege,
+            is_recoverable_dxgi_capture_hresult, should_trigger_wake_pulse,
+            startup_capture_retry_budget, sync_current_thread_to_input_desktop,
+            wake_windows_display,
         },
         win_dxgi_bridge::{
             CrossAdapterTextureBridge, DxgiDuplicateFailure, StagingTextureCache,
@@ -84,9 +85,10 @@ enum AcquiredStep<T> {
 /// 连续 `AccessLost` / 桌面切换期间触发显示器唤醒脉冲的最小冷却间隔，防高频重复注入。
 const RUNTIME_WAKE_COOLDOWN: Duration = Duration::from_secs(1);
 
-/// 内部初始化失败包装，携带是否属于可唤醒重试的瞬态错误标志。
+/// 内部初始化失败包装，携带底层 `HRESULT` 与是否属于可唤醒重试的瞬态错误标志。
 struct DuplicationInitError {
     error: AppError,
+    hresult: Option<i32>,
     recoverable: bool,
 }
 
@@ -94,6 +96,7 @@ impl From<AppError> for DuplicationInitError {
     fn from(error: AppError) -> Self {
         Self {
             error,
+            hresult: None,
             recoverable: false,
         }
     }
@@ -103,6 +106,7 @@ impl From<DxgiDuplicateFailure> for DuplicationInitError {
     fn from(failure: DxgiDuplicateFailure) -> Self {
         Self {
             error: failure.error,
+            hresult: failure.hresult,
             recoverable: failure
                 .hresult
                 .is_some_and(is_recoverable_dxgi_capture_hresult),
@@ -116,6 +120,21 @@ impl From<DxgiDuplicateFailure> for DuplicationInitError {
 /// - 显式不可恢复错误（如指定不存在的显示器 ID）仍立即向上报错。
 pub const fn should_defer_dxgi_startup_recovery(recoverable: bool) -> bool {
     recoverable
+}
+
+/// 结合启动重试预算耗尽时的最后一次 `HRESULT`，判定是否应进入延迟恢复态：
+/// - 若完整唤醒与桌面同步重试后仍稳定返回 `DXGI_ERROR_UNSUPPORTED (0x887A0004)`，说明当前环境
+///   （如 RDP 会话、虚拟机、基础显示驱动或双显卡路由受限）确定性不支持 DXGI Desktop Duplication，
+///   返回 `false` 立即交还上层透明降级至 Windows GDI 采集，彻底避免永久黑屏空等首帧；
+/// - 锁屏 `0x80070005`、`ACCESS_LOST` 或息屏无输出（`None`）继续进入延迟恢复态以保持解锁自动出画。
+pub const fn should_defer_dxgi_startup_recovery_for_hresult(
+    recoverable: bool,
+    last_hresult: Option<i32>,
+) -> bool {
+    if !recoverable {
+        return false;
+    }
+    !matches!(last_hresult, Some(HRESULT_DXGI_ERROR_UNSUPPORTED))
 }
 
 /// Windows DXGI Desktop Duplication 屏幕采集器。
@@ -167,7 +186,10 @@ impl DxgiScreenCapturer {
                         return Err(init_err.error);
                     }
                     if attempt >= budget.max_attempts {
-                        if should_defer_dxgi_startup_recovery(init_err.recoverable) {
+                        if should_defer_dxgi_startup_recovery_for_hresult(
+                            init_err.recoverable,
+                            init_err.hresult,
+                        ) {
                             warn!(
                                 attempts = budget.max_attempts,
                                 error = %init_err.error,
@@ -253,6 +275,7 @@ impl DxgiScreenCapturer {
         if bindings.is_empty() {
             return Err(DuplicationInitError {
                 error: AppError::Media("未检测到任何活跃的桌面 DXGI 显示器".to_owned()),
+                hresult: None,
                 recoverable: true,
             });
         }
@@ -261,6 +284,7 @@ impl DxgiScreenCapturer {
                 Some(id) => bindings.iter().find(|b| b.info.id == id).ok_or_else(|| {
                     DuplicationInitError {
                         error: AppError::NotFound(format!("未找到 DXGI 显示器 #{id}")),
+                        hresult: None,
                         recoverable: false,
                     }
                 })?,
@@ -456,6 +480,7 @@ impl DxgiScreenCapturer {
             .or_else(|| bindings.first())
             .ok_or_else(|| DuplicationInitError {
                 error: AppError::Media("无可用活跃 DXGI 显示输出".to_owned()),
+                hresult: None,
                 recoverable: true,
             })?;
 
@@ -682,5 +707,9 @@ impl ScreenCapturer for DxgiScreenCapturer {
 
     fn take_pending_cursor(&mut self) -> Option<CursorInfo> {
         self.metadata.take_pending_cursor()
+    }
+
+    fn backend_label(&self) -> Option<&'static str> {
+        Some("DXGI")
     }
 }

@@ -47,6 +47,7 @@ pub struct HostMediaRunner {
     cursor_rx: Receiver<CursorInfo>,
     stop_flag: Arc<AtomicBool>,
     counters: Arc<SharedHostCounters>,
+    capture_backend_label: Option<&'static str>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -78,7 +79,8 @@ impl HostMediaRunner {
         let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), AppError>>(1);
+        let (ready_tx, ready_rx) =
+            std::sync::mpsc::sync_channel::<Result<Option<&'static str>, AppError>>(1);
         let stop_for_thread = Arc::clone(&stop_flag);
         let counters_for_thread = Arc::clone(&counters);
 
@@ -89,7 +91,8 @@ impl HostMediaRunner {
                 elevate_current_thread_priority();
                 let capturer = match capturer_builder() {
                     Ok(cap) => {
-                        let _ = ready_tx.send(Ok(()));
+                        let backend_label = cap.backend_label();
+                        let _ = ready_tx.send(Ok(backend_label));
                         cap
                     }
                     Err(err) => {
@@ -113,12 +116,13 @@ impl HostMediaRunner {
             .map_err(|err| AppError::Media(format!("启动被控端媒体线程失败：{err}")))?;
 
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self::from_parts(
+            Ok(Ok(capture_backend_label)) => Ok(Self::from_parts(
                 cmd_tx,
                 encoded_rx,
                 cursor_rx,
                 stop_flag,
                 counters,
+                capture_backend_label,
                 join_handle,
             )),
             Ok(Err(err)) => {
@@ -140,6 +144,7 @@ impl HostMediaRunner {
         cursor_rx: Receiver<CursorInfo>,
         stop_flag: Arc<AtomicBool>,
         counters: Arc<SharedHostCounters>,
+        capture_backend_label: Option<&'static str>,
         join_handle: JoinHandle<()>,
     ) -> Self {
         Self {
@@ -148,8 +153,14 @@ impl HostMediaRunner {
             cursor_rx,
             stop_flag,
             counters,
+            capture_backend_label,
             join_handle: Some(join_handle),
         }
+    }
+
+    /// 返回采集线程实际构造生效的屏幕采集后端短标签（如 `"DXGI"` / `"GDI"`），用于诚实上报遥测与诊断。
+    pub fn capture_backend_label(&self) -> Option<&'static str> {
+        self.capture_backend_label
     }
 
     /// 返回零阻塞读取编码帧的 `crossbeam-channel` 接收端。

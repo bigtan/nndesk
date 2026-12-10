@@ -131,6 +131,7 @@ fn spawn_vram_runner(
             cursor_rx,
             stop_flag,
             counters,
+            Some("DXGI"),
             join_handle,
         )),
         Ok(Err(err)) => {

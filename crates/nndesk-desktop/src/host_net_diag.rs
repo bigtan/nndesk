@@ -82,13 +82,7 @@ fn env_cache() -> &'static RwLock<CachedEnvSlot> {
 
 /// 将 `nndesk-media` 的屏幕采集后端枚举映射为面向协议与诊断面板的精简短标签。
 pub const fn capture_backend_short_label(kind: CaptureBackendKind) -> &'static str {
-    match kind {
-        CaptureBackendKind::DxgiDesktopDuplication => "DXGI",
-        CaptureBackendKind::MacScreenCaptureKit => "SCK",
-        CaptureBackendKind::LinuxWaylandPipeWire => "PipeWire",
-        CaptureBackendKind::LinuxX11Shm => "X11",
-        CaptureBackendKind::Stub => "Stub",
-    }
+    kind.short_label()
 }
 
 /// 返回当前宿主操作系统默认采用的屏幕采集后端短标签。

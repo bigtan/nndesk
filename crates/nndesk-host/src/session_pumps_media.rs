@@ -170,13 +170,15 @@ pub(crate) async fn start_host_media_runner_with_meta(
         encoder.set_h264_profile_hint(h264_hint);
         let display_id = media_config.initial_display_id;
         let pool_for_cap = pool.clone();
-        let capture_backend = default_platform_capture_backend_label();
         let runner = HostMediaRunner::spawn_with_capturer_builder(
             move || (capturer_factory)(display_id, pool_for_cap),
             encoder,
             media_config,
             Some(pool),
         )?;
+        let capture_backend = runner
+            .capture_backend_label()
+            .unwrap_or_else(default_platform_capture_backend_label);
         Ok(StartedHostMedia {
             runner,
             hw_encode,

@@ -319,6 +319,11 @@ pub trait ScreenCapturer: Send {
     fn take_pending_cursor(&mut self) -> Option<CursorInfo> {
         None
     }
+
+    /// 返回当前采集器实际生效的后端短标签（如 `"DXGI"` / `"GDI"` / `"SCK"`），供诊断与遥测诚实上报。
+    fn backend_label(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// 视频编码器策略端口（Windows MF MFT / Native NVENC / VideoToolbox / OpenH264 等实现）。
