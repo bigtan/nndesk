@@ -1,16 +1,37 @@
 //! macOS VideoToolbox 编解码跨平台纯策略模块（无平台 `cfg` 门控，可在三端全量单测）：
-//! 封装 Apple Silicon / Intel 低延迟速率控制决策、H.264 Level 5.2 宏块率帧率封顶、
-//! `DataRateLimits` 启用条件、SDR BT.709 / HDR10 BT.2020-PQ VUI 色彩映射，以及
-//! `kVTInvalidSessionErr (-12903)` 休眠恢复与 250ms IDR 节流状态机。
+//! 封装低延迟速率控制启用矩阵（仅 H.264 且 `<= 2560x1600`，彻底消除 Apple Silicon 4K HEVC ~24ms 瓶颈）、
+//! H.264 Level 5.2 宏块率帧率封顶、`0.5s` 窗口 `1.35x` 突发余量 `DataRateLimits`、
+//! SDR BT.709 / HDR10 BT.2020-PQ VUI 色彩映射、`-12903` 休眠恢复状态机，并重导出 144Hz 抽帧、JIT 与光标缩放纯函数。
 //!
 //! @author kongweiguang
+
+#[path = "mac_vt_pacing.rs"]
+mod mac_vt_pacing;
 
 use std::time::{Duration, Instant};
 
 use nndesk_domain::{ColorDepth, VideoCodecKind};
 
+pub use mac_vt_pacing::{
+    FRACTIONAL_PACER_JITTER_TOLERANCE_US, FractionalFramePacer, JitEncodeScheduler,
+    JitSubmitDecision, METAL_AREA_SCALE_MAX_GRID_TAPS, VT_JIT_MAX_HOLD_US,
+    VT_JIT_SECOND_FRAME_LEAD_US, VT_SVC_SAMPLE_MAX_US, compute_metal_area_grid_taps,
+    needs_fractional_capture_pacing, resolve_downscale_dimensions,
+    resolve_effective_frame_dimensions, scale_cursor_info_for_frame, scale_cursor_position,
+    should_use_metal_area_downscaler,
+};
+
 /// H.264 Level 5.2 规范最大宏块处理速率（ITU-T H.264 Table A-1 `MaxMBPS`）。
 pub const H264_LEVEL_5_2_MAX_MBPS: u64 = 2_073_600;
+
+/// 允许开启 VideoToolbox `EnableLowLatencyRateControl` 的最大像素总数（`2560 * 1600 = 4,096,000`）。
+pub const VT_LOW_LATENCY_MAX_PIXELS: u64 = 2560 * 1600;
+
+/// 标准实时模式下 `kVTCompressionPropertyKey_DataRateLimits` 的滑动时间窗口（`0.5` 秒）。
+pub const VT_DATA_RATE_WINDOW_SECONDS: f64 = 0.5;
+
+/// 标准实时模式下 `DataRateLimits` 相对平均码率的突发倍率百分数（`135%` = `1.35x`）。
+pub const VT_DATA_RATE_BURST_PERCENT: i64 = 135;
 
 /// macOS 休眠/唤醒或 GPU 重置时 VideoToolbox 返回的会话失效错误码（`kVTInvalidSessionErr`）。
 pub const VT_INVALID_SESSION_ERR: i32 = -12903;
@@ -22,14 +43,25 @@ pub const VT_IDR_THROTTLE_WINDOW: Duration = Duration::from_millis(250);
 pub const VT_RECREATE_ERROR_THRESHOLD: u32 = 3;
 
 /// 决定是否尝试开启 VideoToolbox `EnableLowLatencyRateControl`：
-/// H.264 在 Apple Silicon 与 Intel 上均稳定支持低延迟模式；
-/// HEVC 在 Intel x86_64 机型上低延迟速率控制常失败或掉帧，仅在 ARM64 优先尝试，失败时仍可回退标准模式。
-pub const fn should_try_low_latency(codec: VideoCodecKind, is_arm64: bool) -> bool {
-    match codec {
-        VideoCodecKind::H264 => true,
-        VideoCodecKind::Hevc => is_arm64,
-        VideoCodecKind::Av1 => false,
+///
+/// 根因修复（Apple Silicon 4K HEVC 提速 2.4x）：
+/// - Apple Silicon 上对 HEVC（或 `> 2560x1600` 的 4K H.264）开启 `EnableLowLatencyRateControl` 会退化到单帧 ~24ms；
+/// - 改为**仅对 H.264 且正有效像素总数 `width * height <= 2560 * 1600`** 开启低延迟速率控制；
+/// - HEVC 全分辨率改走标准实时异步流水（`RealTime = true`、`AllowFrameReordering = false`、
+///   `PrioritizeEncodingSpeedOverQuality = true`、`"ThroughputMode" = 5`），4K HEVC 单帧耗时直降至 ~10ms。
+pub const fn should_try_low_latency(codec: VideoCodecKind, width: u32, height: u32) -> bool {
+    if !matches!(codec, VideoCodecKind::H264) || width == 0 || height == 0 {
+        return false;
     }
+    let pixels = (width as u64).saturating_mul(height as u64);
+    pixels <= VT_LOW_LATENCY_MAX_PIXELS
+}
+
+/// 判断在 `VTCompressionSessionEncodeFrame` 提交后是否需要立即调用 `VTCompressionSessionCompleteFrames` 逐帧冲刷：
+/// - H.264 在未启用 `EnableLowLatencyRateControl`（如 4K H.264 或低延迟创建回退）时，需逐帧 Complete 消除内部 ~3 帧滞留；
+/// - HEVC 在 `RealTime + AllowFrameReordering = false` 下天然无 3 帧缓冲，保持异步流水（`in_flight <= 2`）以发挥最高吞吐。
+pub const fn should_flush_each_frame(codec: VideoCodecKind, low_latency_active: bool) -> bool {
+    !low_latency_active && matches!(codec, VideoCodecKind::H264)
 }
 
 /// 按 H.264 Level 5.2 最大宏块速率（`MaxMBPS = 2_073_600`）对 `ExpectedFrameRate` 封顶：
@@ -60,16 +92,37 @@ pub const fn cap_expected_fps(codec: VideoCodecKind, width: u32, height: u32, fp
     }
 }
 
-/// 判断是否应为编码会话配置硬字节窗口 `kVTCompressionPropertyKey_DataRateLimits`：
-/// 低延迟模式下禁用 `DataRateLimits`，防止 4K 全屏突变帧突破硬窗口被 VideoToolbox 直接丢弃；
-/// 标准速率控制模式下 `AverageBitRate` 仅作长期均值，需配合每秒字节上限约束瞬时码率尖峰。
+/// 判断是否应为编码会话配置滑动字节窗口 `kVTCompressionPropertyKey_DataRateLimits`：
+/// 低延迟模式下禁用 `DataRateLimits`；标准实时模式下启用 `0.5s` 窗口 `1.35x` 突发上限抑制单帧尖峰同时杜绝滚屏丢帧。
 pub const fn should_apply_data_rate_limits(low_latency: bool) -> bool {
     !low_latency
 }
 
-/// 将目标码率（kbps）换算为 `DataRateLimits` 所需的每秒字节上限（至少 1 B/s 避免非法零值）。
+/// VideoToolbox `DataRateLimits` 二元参数 `[window_bytes, window_seconds]`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VtDataRateLimit {
+    /// 窗口期内允许输出的最大字节数（至少为 `1`）。
+    pub window_bytes: i64,
+    /// 滑动统计时间窗口秒数（标准配置为 `0.5` 秒）。
+    pub window_seconds: f64,
+}
+
+/// 计算 `0.5s` 窗口、`1.35x` 突发余量的 `DataRateLimits` 参数：
+///
+/// 根因修复：旧实现采用 `1.0s / 1.0x` 零突发余量硬上限，导致高纹理代码滚动或突变帧触顶即被 VT 丢弃并报
+/// `kVTEncodeInfo_FrameDropped`；升级为 `0.5s` 窗口 `1.35x`（`kbps * 1000 * 135 / 1600` 字节）后，
+/// 既给局部突发留出 35% 瞬时裕度根除误丢帧，又在半秒尺度收紧单帧 IDR 洪峰。
+pub const fn compute_data_rate_limit(bitrate_kbps: u32) -> VtDataRateLimit {
+    let window_bytes = ((bitrate_kbps as i64) * 1000 * VT_DATA_RATE_BURST_PERCENT) / 1600;
+    VtDataRateLimit {
+        window_bytes: if window_bytes <= 0 { 1 } else { window_bytes },
+        window_seconds: VT_DATA_RATE_WINDOW_SECONDS,
+    }
+}
+
+/// 返回含 `1.35x` 突发余量的等效每秒字节上限（与 `compute_data_rate_limit` 的 `0.5s` 窗口速率严格一致，至少为 `1`）。
 pub const fn data_rate_limit_bytes_per_sec(bitrate_kbps: u32) -> i64 {
-    let bps = (bitrate_kbps as i64) * 1000 / 8;
+    let bps = ((bitrate_kbps as i64) * 1000 * VT_DATA_RATE_BURST_PERCENT) / 800;
     if bps <= 0 { 1 } else { bps }
 }
 

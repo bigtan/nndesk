@@ -1,0 +1,482 @@
+//! macOS `IOSurface` 零拷贝被控端媒体管线运行器（与 `win_vram_host.rs` 对称）：
+//! 串联 `MacSckScreenCapturer::capture_zero_copy`（含 Metal 面积平均缩小与 144Hz 相位抽帧）→
+//! 单槽最新帧投递邮箱（新帧覆写立即 `CFRelease` 旧帧，严防耗尽 ScreenCaptureKit `IOSurface` 缓冲池）→
+//! 独立硬件编码线程 `MacVtZeroCopyEncoder`（实现可取消 **JIT 2ms 第二帧延迟投递**，将排队陈旧度压至 ~0ms）。
+//!
+//! @author kongweiguang
+
+#![cfg(target_os = "macos")]
+
+#[path = "mac_vram_host_encode.rs"]
+mod encode_worker;
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use crossbeam_channel::{Receiver, Sender, bounded};
+use nndesk_application::{
+    AppError,
+    ports::media::{CursorInfo, EncodedFrame, EncoderConfig, H264ProfileHint, ScreenCapturer},
+};
+use nndesk_domain::{ChromaSubsampling, VideoCodecKind};
+use tracing::{info, warn};
+
+pub use self::encode_worker::MacEncodeBackpressureProbe;
+use self::encode_worker::{
+    MacJitEncodeThreadCtx, PendingZeroCopySlot, StillZeroCopyCache, ZeroCopyEncodeMailbox,
+    build_bootstrap_snapshot_buffer, run_mac_jit_encode_thread,
+};
+use crate::{
+    capture::mac_sck::{MacSckScreenCapturer, MacZeroCopyOutcome},
+    codec::mac_vt_enc::{MacVtZeroCopyEncoder, ZeroCopyEncoderWakeFn},
+    frame_pool::FrameBufferPool,
+    input::CursorStateTracker,
+    pipeline::{
+        elevate_current_thread_priority,
+        host_runner::{
+            EncoderPipelineShape, HostMediaConfig, HostMediaRunner, HostPipelineCommand,
+            pin_reconfigure_to_captured_dimensions, sleep_for_frame_pacing, target_frame_interval,
+            track_captured_dimensions,
+        },
+        still_keepalive::{
+            SharedHostCounters, StillPacingTracker, UnchangedEncodeAction,
+            synthesize_initial_bgra_snapshot,
+        },
+    },
+};
+
+impl HostMediaRunner {
+    /// 启动 macOS ScreenCaptureKit `IOSurface` → VideoToolbox 零拷贝采集与 JIT 2ms 异步硬编管线运行器。
+    pub fn spawn_mac_zero_copy(
+        codec: VideoCodecKind,
+        encoder_config: EncoderConfig,
+        h264_profile_hint: H264ProfileHint,
+        config: HostMediaConfig,
+        fallback_pool: FrameBufferPool,
+    ) -> Result<Self, AppError> {
+        Self::spawn_mac_zero_copy_with_backpressure(
+            codec,
+            encoder_config,
+            h264_profile_hint,
+            config,
+            fallback_pool,
+            None,
+        )
+    }
+
+    /// 启动带可选跨层发送背压探针的 macOS `IOSurface` 零拷贝采集与 JIT 2ms 异步硬编管线运行器。
+    pub fn spawn_mac_zero_copy_with_backpressure(
+        codec: VideoCodecKind,
+        mut encoder_config: EncoderConfig,
+        h264_profile_hint: H264ProfileHint,
+        config: HostMediaConfig,
+        fallback_pool: FrameBufferPool,
+        backpressure: Option<MacEncodeBackpressureProbe>,
+    ) -> Result<Self, AppError> {
+        let (cmd_tx, cmd_rx) = bounded::<HostPipelineCommand>(32);
+        let (encoded_tx, encoded_rx) = bounded::<EncodedFrame>(config.encoded_queue_depth.max(1));
+        let (cursor_tx, cursor_rx) = bounded::<CursorInfo>(config.cursor_queue_depth.max(1));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), AppError>>(1);
+        let stop_for_cap = Arc::clone(&stop_flag);
+        let counters_for_cap = Arc::clone(&counters);
+
+        let join_handle = thread::Builder::new()
+            .name("nndesk-mac-sck-cap".to_owned())
+            .spawn(move || {
+                elevate_current_thread_priority();
+                let mailbox = Arc::new(ZeroCopyEncodeMailbox::new());
+                let mailbox_for_waker = Arc::clone(&mailbox);
+                let waker: ZeroCopyEncoderWakeFn =
+                    Arc::new(move || mailbox_for_waker.cv.notify_one());
+
+                let encoder = match MacVtZeroCopyEncoder::new(
+                    codec,
+                    encoder_config.clone(),
+                    h264_profile_hint,
+                    Some(waker),
+                ) {
+                    Ok(enc) => enc,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                if encoder_config.chroma == ChromaSubsampling::Yuv444
+                    && !encoder.is_chroma_444_active()
+                {
+                    encoder_config.chroma = ChromaSubsampling::Yuv420;
+                }
+                let raw_requested_dims = (encoder_config.width, encoder_config.height);
+                let desired_size = (encoder_config.width >= 2 && encoder_config.height >= 2)
+                    .then_some((encoder_config.width, encoder_config.height));
+                let capturer = match MacSckScreenCapturer::new_zero_copy(
+                    Some(config.initial_display_id),
+                    config.target_fps,
+                    encoder_config.chroma,
+                    encoder_config.color_depth,
+                    desired_size,
+                    fallback_pool.clone(),
+                ) {
+                    Ok(cap) => cap,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                let mut encoder = encoder;
+                if let Some((eff_w, eff_h)) = capturer.desired_output_size()
+                    && (eff_w, eff_h) != (encoder_config.width, encoder_config.height)
+                {
+                    encoder_config.width = eff_w;
+                    encoder_config.height = eff_h;
+                    let _ = encoder.reconfigure(&encoder_config);
+                }
+
+                let downstream_needs_idr = Arc::new(AtomicBool::new(false));
+                let encode_disconnected = Arc::new(AtomicBool::new(false));
+                let enc_ctx = MacJitEncodeThreadCtx {
+                    encoder,
+                    mailbox: Arc::clone(&mailbox),
+                    encoded_tx,
+                    stop_flag: Arc::clone(&stop_for_cap),
+                    counters: Arc::clone(&counters_for_cap),
+                    downstream_needs_idr: Arc::clone(&downstream_needs_idr),
+                    encode_disconnected: Arc::clone(&encode_disconnected),
+                    backpressure,
+                    initial_frame_seq: config.initial_frame_seq.max(1),
+                };
+
+                let enc_thread = match thread::Builder::new()
+                    .name("nndesk-mac-vt-enc".to_owned())
+                    .spawn(move || {
+                        elevate_current_thread_priority();
+                        run_mac_jit_encode_thread(enc_ctx);
+                    }) {
+                    Ok(handle) => {
+                        let _ = ready_tx.send(Ok(()));
+                        handle
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(AppError::Media(format!(
+                            "启动 macOS JIT 硬件编码线程失败：{err}"
+                        ))));
+                        return;
+                    }
+                };
+
+                info!(
+                    ?codec,
+                    display_id = config.initial_display_id,
+                    fps = config.target_fps,
+                    chroma = ?encoder_config.chroma,
+                    "macOS ScreenCaptureKit IOSurface -> VideoToolbox 零拷贝管线已启动"
+                );
+                run_mac_capture_loop(MacCaptureLoopCtx {
+                    codec,
+                    capturer,
+                    initial_encoder_cfg: encoder_config,
+                    raw_requested_dims,
+                    config,
+                    fallback_pool,
+                    mailbox: Arc::clone(&mailbox),
+                    cmd_rx,
+                    cursor_tx,
+                    stop_flag: stop_for_cap,
+                    counters: counters_for_cap,
+                    downstream_needs_idr,
+                    encode_disconnected,
+                });
+                mailbox.close_and_drain();
+                let _ = enc_thread.join();
+            })
+            .map_err(|err| AppError::Media(format!("启动 macOS 零拷贝采集线程失败：{err}")))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(HostMediaRunner::from_parts(
+                cmd_tx,
+                encoded_rx,
+                cursor_rx,
+                stop_flag,
+                counters,
+                Some("SCK"),
+                join_handle,
+            )),
+            Ok(Err(err)) => {
+                let _ = join_handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join_handle.join();
+                Err(AppError::Media(
+                    "macOS 零拷贝采集线程在初始化完成前意外退出".to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+struct MacCaptureLoopCtx {
+    codec: VideoCodecKind,
+    capturer: MacSckScreenCapturer,
+    initial_encoder_cfg: EncoderConfig,
+    raw_requested_dims: (u32, u32),
+    config: HostMediaConfig,
+    fallback_pool: FrameBufferPool,
+    mailbox: Arc<ZeroCopyEncodeMailbox>,
+    cmd_rx: Receiver<HostPipelineCommand>,
+    cursor_tx: Sender<CursorInfo>,
+    stop_flag: Arc<AtomicBool>,
+    counters: Arc<SharedHostCounters>,
+    downstream_needs_idr: Arc<AtomicBool>,
+    encode_disconnected: Arc<AtomicBool>,
+}
+
+struct MacCaptureLoopState {
+    active_cfg: EncoderConfig,
+    raw_requested_dims: (u32, u32),
+    cursor_tracker: CursorStateTracker,
+    frame_interval: Duration,
+    captured_dimensions: Option<(u32, u32)>,
+    last_shape: Option<EncoderPipelineShape>,
+    still_cache: Option<StillZeroCopyCache>,
+    still_pacing: StillPacingTracker,
+    pending_idr_reencode: bool,
+    init_scratch: Vec<u8>,
+}
+
+impl MacCaptureLoopState {
+    /// 处理静态画面周期：按 `StillPacingTracker` 决策触发首帧初始快照 IDR、立即缓存 IDR、30fps 细化或 1~2fps 保活。
+    fn handle_unchanged_tick(&mut self, ctx: &MacCaptureLoopCtx) {
+        let action = self.still_pacing.poll_unchanged_action(
+            self.pending_idr_reencode,
+            self.still_cache.is_some(),
+            Instant::now(),
+        );
+        match action {
+            UnchangedEncodeAction::IdleNoop => {}
+            UnchangedEncodeAction::BootstrapInitialSnapshotIdr => {
+                let snap = synthesize_initial_bgra_snapshot(
+                    &ctx.capturer,
+                    ctx.config.initial_display_id,
+                    self.active_cfg.width.max(1280),
+                    self.active_cfg.height.max(720),
+                    Some(&ctx.fallback_pool),
+                );
+                if let Some(send_pb) = build_bootstrap_snapshot_buffer(
+                    &snap,
+                    ctx.codec,
+                    &self.active_cfg,
+                    &mut self.init_scratch,
+                ) {
+                    let ts = self
+                        .still_pacing
+                        .next_monotonic_timestamp_us(snap.capture_timestamp_us);
+                    let _ = track_captured_dimensions(
+                        &mut self.captured_dimensions,
+                        &mut self.last_shape,
+                        snap.width,
+                        snap.height,
+                    );
+                    ctx.mailbox.request_idr();
+                    ctx.mailbox.submit_latest(PendingZeroCopySlot {
+                        pixel_buffer: send_pb.clone(),
+                        display_id: snap.display_id,
+                        capture_timestamp_us: ts,
+                        is_keepalive: false,
+                    });
+                    self.still_cache = Some(StillZeroCopyCache {
+                        pixel_buffer: send_pb,
+                        display_id: snap.display_id,
+                    });
+                    self.pending_idr_reencode = false;
+                    self.still_pacing
+                        .complete_idr_dispatch(true, Instant::now());
+                }
+                ctx.fallback_pool.recycle(snap.data);
+            }
+            UnchangedEncodeAction::ImmediateIdrFromCache => {
+                if let Some(cached) = self.still_cache.as_ref() {
+                    let ts = self.still_pacing.fresh_reencode_timestamp_us();
+                    ctx.mailbox.submit_cached(cached, ts, true, false);
+                    self.pending_idr_reencode = false;
+                    self.still_pacing
+                        .complete_idr_dispatch(false, Instant::now());
+                }
+            }
+            UnchangedEncodeAction::RefinementPFrame => {
+                if let Some(cached) = self.still_cache.as_ref() {
+                    let ts = self.still_pacing.fresh_reencode_timestamp_us();
+                    ctx.mailbox.submit_cached(cached, ts, false, false);
+                    self.still_pacing
+                        .complete_refinement(usize::MAX, Instant::now());
+                }
+            }
+            UnchangedEncodeAction::KeepalivePFrame => {
+                if let Some(cached) = self.still_cache.as_ref() {
+                    let ts = self.still_pacing.fresh_reencode_timestamp_us();
+                    ctx.mailbox.submit_cached(cached, ts, false, true);
+                    self.still_pacing.complete_keepalive(Instant::now());
+                }
+            }
+        }
+        ctx.counters
+            .in_keepalive
+            .store(self.still_pacing.is_in_keepalive(), Ordering::Release);
+    }
+}
+
+/// 采集与静帧保活循环：驱动 `MacSckScreenCapturer::capture_zero_copy` 并维护单帧静帧重编缓存。
+fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
+    let mut st = MacCaptureLoopState {
+        active_cfg: ctx.initial_encoder_cfg.clone(),
+        raw_requested_dims: ctx.raw_requested_dims,
+        cursor_tracker: CursorStateTracker::new(),
+        frame_interval: target_frame_interval(ctx.config.target_fps),
+        captured_dimensions: None,
+        last_shape: Some(EncoderPipelineShape::from_config(&ctx.initial_encoder_cfg)),
+        still_cache: None,
+        still_pacing: StillPacingTracker::new(ctx.config.keepalive_interval, Instant::now()),
+        pending_idr_reencode: false,
+        init_scratch: Vec::new(),
+    };
+
+    while !ctx.stop_flag.load(Ordering::Acquire) && !ctx.encode_disconnected.load(Ordering::Acquire)
+    {
+        if ctx.downstream_needs_idr.swap(false, Ordering::AcqRel) {
+            st.pending_idr_reencode = true;
+        }
+        while let Ok(cmd) = ctx.cmd_rx.try_recv() {
+            match cmd {
+                HostPipelineCommand::RequestIdr => {
+                    st.pending_idr_reencode = true;
+                    ctx.mailbox.request_idr();
+                }
+                HostPipelineCommand::Reconfigure(mut cfg) => {
+                    let req_dims = (cfg.width, cfg.height);
+                    let explicit_size_change = req_dims != st.raw_requested_dims;
+                    st.raw_requested_dims = req_dims;
+                    let desired = if explicit_size_change {
+                        (cfg.width >= 2 && cfg.height >= 2).then_some(req_dims)
+                    } else {
+                        ctx.capturer.desired_output_size()
+                    };
+                    let _ = ctx.capturer.reconfigure_stream(
+                        desired,
+                        cfg.target_fps,
+                        cfg.chroma,
+                        cfg.color_depth,
+                    );
+                    if let Some((scaled_w, scaled_h)) = ctx.capturer.desired_output_size() {
+                        cfg.width = scaled_w;
+                        cfg.height = scaled_h;
+                    } else {
+                        pin_reconfigure_to_captured_dimensions(&mut cfg, st.captured_dimensions);
+                    }
+                    st.frame_interval = target_frame_interval(cfg.target_fps);
+                    let next_shape = EncoderPipelineShape::from_config(&cfg);
+                    let shape_changed = st.last_shape != Some(next_shape);
+                    st.last_shape = Some(next_shape);
+                    st.active_cfg = cfg.clone();
+                    ctx.mailbox.push_reconfigure(cfg);
+                    if shape_changed {
+                        st.pending_idr_reencode = true;
+                        ctx.mailbox.request_idr();
+                    }
+                }
+                HostPipelineCommand::SwitchDisplay(display_id) => {
+                    if let Err(err) = ctx.capturer.select_display(display_id) {
+                        warn!("macOS 零拷贝切屏 #{display_id} 失败：{err}");
+                    } else {
+                        st.captured_dimensions = None;
+                        st.still_cache = None;
+                        st.still_pacing.on_reset();
+                        ctx.counters.in_keepalive.store(false, Ordering::Release);
+                        st.pending_idr_reencode = true;
+                        st.cursor_tracker.reset();
+                        ctx.mailbox.clear_pending_and_reset();
+                    }
+                }
+                HostPipelineCommand::Stop => return,
+            }
+        }
+
+        let tick_start = Instant::now();
+        match ctx
+            .capturer
+            .capture_zero_copy(ctx.config.capture_timeout_ms)
+        {
+            Ok(MacZeroCopyOutcome::Unchanged) => {
+                ctx.counters.unchanged_polls.fetch_add(1, Ordering::Relaxed);
+                if let Some(cursor) = ctx.capturer.take_pending_cursor()
+                    && let Some(delta) = st.cursor_tracker.filter_delta(cursor)
+                {
+                    let _ = ctx.cursor_tx.try_send(delta);
+                }
+                st.handle_unchanged_tick(&ctx);
+            }
+            Ok(MacZeroCopyOutcome::AccessLost) => {
+                ctx.counters
+                    .access_lost_events
+                    .fetch_add(1, Ordering::Relaxed);
+                st.captured_dimensions = None;
+                st.still_cache = None;
+                st.still_pacing.on_reset();
+                ctx.counters.in_keepalive.store(false, Ordering::Release);
+                st.pending_idr_reencode = true;
+                ctx.mailbox.clear_pending_and_reset();
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(MacZeroCopyOutcome::Frame(frame)) => {
+                if track_captured_dimensions(
+                    &mut st.captured_dimensions,
+                    &mut st.last_shape,
+                    frame.width,
+                    frame.height,
+                ) {
+                    st.still_cache = None;
+                    st.still_pacing.on_reset();
+                    st.pending_idr_reencode = true;
+                    ctx.mailbox.request_idr();
+                }
+                if let Some(cursor) = frame.cursor
+                    && let Some(delta) = st.cursor_tracker.filter_delta(cursor)
+                {
+                    let _ = ctx.cursor_tx.try_send(delta);
+                }
+                let ts = st
+                    .still_pacing
+                    .next_monotonic_timestamp_us(frame.capture_timestamp_us);
+                ctx.counters.in_keepalive.store(false, Ordering::Release);
+                if st.pending_idr_reencode {
+                    ctx.mailbox.request_idr();
+                    st.pending_idr_reencode = false;
+                }
+                // 静帧缓存覆写时旧 `StillZeroCopyCache` 自动析构 `CFRelease`，全管线仅保留最新 1 帧缓存副本。
+                st.still_cache = Some(StillZeroCopyCache {
+                    pixel_buffer: frame.pixel_buffer.clone(),
+                    display_id: frame.display_id,
+                });
+                ctx.mailbox.submit_latest(PendingZeroCopySlot {
+                    pixel_buffer: frame.pixel_buffer,
+                    display_id: frame.display_id,
+                    capture_timestamp_us: ts,
+                    is_keepalive: false,
+                });
+                st.still_pacing.on_motion_frame(Instant::now());
+                sleep_for_frame_pacing(tick_start, st.frame_interval, &ctx.stop_flag, &ctx.cmd_rx);
+            }
+            Err(err) => {
+                warn!("macOS 零拷贝采集发生错误：{err}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
