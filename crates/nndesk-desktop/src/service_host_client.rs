@@ -391,6 +391,19 @@ impl ServiceHostClient {
         });
     }
 
+    /// 通知系统服务清除历史驱动熔断并在隔离探针中重新检测本机硬件编解码能力。
+    pub fn reprobe_hardware_codecs_async(self: &Arc<Self>) {
+        let client = Arc::clone(self);
+        self.runtime_handle.spawn(async move {
+            let _ = send_host_control_request(
+                &client.pipe_name,
+                &HostServiceRequest::ReprobeHardwareCodecs,
+                Duration::from_secs(8),
+            )
+            .await;
+        });
+    }
+
     /// 桌面端退出时仅停止本地轮询任务，绝不干扰后台持续运行的系统服务。
     pub fn shutdown(&self) {
         self.poll_cancel.cancel();

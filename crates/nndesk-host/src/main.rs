@@ -13,6 +13,9 @@ fn main() -> ExitCode {
     if let Some(code) = nndesk_infrastructure::maybe_run_state_watchdog_from_args() {
         return code;
     }
+    if let Some(code) = nndesk_media::maybe_run_codec_probe_child_from_args() {
+        return code;
+    }
     nndesk_infrastructure::enable_per_monitor_dpi_awareness();
 
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {

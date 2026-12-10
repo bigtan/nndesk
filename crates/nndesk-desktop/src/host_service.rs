@@ -300,6 +300,10 @@ impl HostRuntimeService {
         }
 
         let mut effective_deps = self.deps.clone();
+        let hw_allowed =
+            effective_deps.prefer_hardware_encoder && nndesk_media::is_hardware_codec_allowed();
+        effective_deps.prefer_hardware_encoder = hw_allowed;
+        effective_deps.prefer_vram_zero_copy = effective_deps.prefer_vram_zero_copy && hw_allowed;
         if is_video_session {
             self.prepare_headless_display_after_auth(
                 &mut record,

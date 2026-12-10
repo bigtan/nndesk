@@ -267,6 +267,14 @@ impl UiAppBridge for DesktopUiBridge {
         self.save_ui_preferences_impl(prefs)
     }
 
+    fn hardware_codec_status(&self) -> nndesk_ui::HardwareCodecStatusSnapshot {
+        self.runtime.hardware_codec_status()
+    }
+
+    fn reprobe_hardware_codecs(&self) -> Result<nndesk_ui::HardwareCodecStatusSnapshot, String> {
+        Ok(self.runtime.reprobe_hardware_codecs(true))
+    }
+
     fn set_unattended_password(&self, password: &str) -> Result<(), String> {
         self.set_unattended_password_impl(password)
     }

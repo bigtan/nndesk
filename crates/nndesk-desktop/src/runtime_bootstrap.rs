@@ -101,6 +101,7 @@ pub(super) async fn connect_service_host_and_select_seed(
                     args.ui_prefs.preferred_virtual_display_driver.clone(),
                 ),
                 preferred_virtual_audio: Some(args.ui_prefs.preferred_virtual_audio_driver.clone()),
+                hardware_codec_enabled: Some(args.ui_prefs.hardware_codec_enabled),
             };
             Some(
                 ServiceHostClient::connect_and_adopt(
@@ -311,6 +312,7 @@ pub(super) fn build_and_start_host_service(
                 account_session_json: Some(saved_account_session_json),
                 preferred_virtual_display: Some(ui_prefs.preferred_virtual_display_driver.clone()),
                 preferred_virtual_audio: Some(ui_prefs.preferred_virtual_audio_driver.clone()),
+                hardware_codec_enabled: Some(ui_prefs.hardware_codec_enabled),
             }
         })
     }));

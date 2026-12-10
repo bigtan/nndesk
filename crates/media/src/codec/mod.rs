@@ -4,6 +4,8 @@
 //! @author kongweiguang
 
 pub mod annex_b;
+#[cfg(feature = "desktop")]
+pub mod hw_guard;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux_probe;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
@@ -16,6 +18,8 @@ pub mod mac_vt_ffi;
 pub mod mac_vt_policy;
 #[cfg(feature = "desktop")]
 pub mod probe;
+#[cfg(feature = "desktop")]
+pub mod probe_isolated;
 #[cfg(feature = "desktop")]
 pub mod sw_openh264;
 #[cfg(all(feature = "desktop", windows))]
@@ -71,9 +75,28 @@ use nndesk_application::{
 #[cfg(feature = "desktop")]
 use nndesk_domain::VideoCodecKind;
 #[cfg(feature = "desktop")]
+pub use hw_guard::{
+    DISABLE_HW_CODEC_ENV_VAR, HW_CODEC_GUARD_FILENAME, HardwareCodecFaultRecord,
+    HardwareCodecGuardState, clear_driver_fault_record, current_gpu_driver_fingerprint,
+    current_guard_state_snapshot, describe_probe_exit_code, driver_fault_guard_path,
+    format_exit_code_hex, is_hardware_codec_allowed, is_hardware_codec_disabled_by_cli,
+    is_hardware_codec_disabled_by_env, is_hardware_codec_driver_fault_tripped,
+    is_hardware_codec_user_enabled, load_driver_fault_record, parse_truthy_env_flag,
+    save_driver_fault_record, score_dxgi_hardware_adapter_candidate, set_guard_state_snapshot,
+    set_hardware_codec_disabled_by_cli, set_hardware_codec_driver_fault,
+    set_hardware_codec_user_enabled, should_reuse_driver_fault_record,
+};
+#[cfg(feature = "desktop")]
 pub use probe::{
-    CodecBackendKind, CodecDescriptor, CodecProbeReport, build_capabilities_from_descriptors,
-    probe_local_codecs,
+    CodecBackendKind, CodecDescriptor, CodecProbeReport, PreprobedFormatSupport,
+    build_capabilities_from_descriptors, probe_local_codecs, software_only_codec_probe_report,
+};
+#[cfg(feature = "desktop")]
+pub use probe_isolated::{
+    CODEC_PROBE_CHILD_ENV_VAR, CODEC_PROBE_CLI_FLAG, CODEC_PROBE_STAGE_PREFIX,
+    DEFAULT_CODEC_PROBE_TIMEOUT, IsolatedCodecProbeOutcome, is_codec_probe_child_args,
+    maybe_run_codec_probe_child_from_args, parse_last_probe_stage, probe_local_codecs_isolated,
+    probe_local_codecs_isolated_with_executable, run_codec_probe_child_and_exit_if_matched,
 };
 #[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
 use tracing::{info, warn};
@@ -90,6 +113,7 @@ impl EncoderFactory {
         config: EncoderConfig,
         prefer_hardware: bool,
     ) -> Result<(CodecBackendKind, Box<dyn VideoEncoder>), AppError> {
+        let prefer_hardware = prefer_hardware && hw_guard::is_hardware_codec_allowed();
         #[cfg(windows)]
         if prefer_hardware && matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
             match win_nvenc_native::NvencNativeEncoder::new(codec, config.clone()) {
@@ -174,6 +198,7 @@ impl DecoderFactory {
         codec: VideoCodecKind,
         prefer_hardware: bool,
     ) -> Result<(CodecBackendKind, Box<dyn VideoDecoder>), AppError> {
+        let prefer_hardware = prefer_hardware && hw_guard::is_hardware_codec_allowed();
         #[cfg(windows)]
         if prefer_hardware && matches!(codec, VideoCodecKind::H264 | VideoCodecKind::Hevc) {
             match win_mf_dec::MfHardwareDecoder::new(codec) {

@@ -109,6 +109,9 @@ pub struct HostServiceConfigPatch {
     /// `None` 表示不修改；`Some(val)` 表示更新首选虚拟麦克风标识。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_virtual_audio: Option<Option<String>>,
+    /// `None` 表示不修改；`Some(enabled)` 表示同步用户「硬件编解码加速」开关偏好。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_codec_enabled: Option<bool>,
 }
 
 /// 首次开启系统服务时的平滑身份移交载荷（保留老用户原 `EndpointId`、云端绑定与全部安全策略）。
@@ -132,6 +135,7 @@ pub enum HostServiceRequest {
     KickSession { session_id: SessionId },
     KickAllSessions,
     RefreshDriversAndBroadcast,
+    ReprobeHardwareCodecs,
     ClearCloudSession,
 }
 

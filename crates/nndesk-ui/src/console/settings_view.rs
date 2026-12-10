@@ -23,6 +23,7 @@ use nndesk_application::ports::storage::ThemePreference;
 use crate::{
     console::{
         MainConsoleView, settings_about, settings_drivers, settings_drivers_actions,
+        settings_hw_codec::render_hardware_codec_row,
         settings_tabs::{choice_button, render_keyboard_tab, render_network_tab, setting_row},
     },
     theme::{
@@ -185,6 +186,7 @@ fn render_tabs_bar(
                     view.settings_tab = tab;
                     if tab == SettingsTab::General {
                         view.host_service_status = view.bridge.host_service_status();
+                        view.hardware_codec_status = view.bridge.hardware_codec_status();
                     } else if tab == SettingsTab::About {
                         view.update_status = view.bridge.update_status();
                         view.update_panel.dismiss(&view.update_status);
@@ -388,7 +390,7 @@ fn render_general_tab(
         .child(setting_row(
             "远程协助剪贴板口令自动识别",
             "粘贴包含票据与验证码的完整分享口令时自动拆填目标与 PIN",
-            show_host_svc,
+            true,
             theme,
             Switch::new("settings-clipboard-assist")
                 .checked(prefs.clipboard_assist_auto_detect)
@@ -397,7 +399,8 @@ fn render_general_tab(
                     view.commit_ui_prefs_change(|p| p.clipboard_assist_auto_detect = enabled, cx);
                 }))
                 .into_any_element(),
-        ));
+        ))
+        .child(render_hardware_codec_row(view, show_host_svc, theme, cx));
 
     if show_host_svc {
         let is_busy = view.host_service_busy.is_some();

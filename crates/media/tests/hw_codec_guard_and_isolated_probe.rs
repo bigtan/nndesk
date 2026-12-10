@@ -1,0 +1,463 @@
+//! 硬件编解码熔断护盾、跨进程隔离探针（模拟 `0xC0000094` 驱动崩溃/超时/指纹自愈）与 DXGI 虚拟适配器过滤回归测试。
+//!
+//! @author kongweiguang
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use nndesk_application::ports::media::EncoderConfig;
+use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
+use nndesk_media::{
+    CODEC_PROBE_CLI_FLAG, CODEC_PROBE_STAGE_PREFIX, CodecBackendKind, CodecDescriptor,
+    CodecProbeReport, DecoderFactory, EncoderFactory, HardwareCodecFaultRecord,
+    HardwareCodecGuardState, PreprobedFormatSupport, build_capabilities_from_descriptors,
+    current_gpu_driver_fingerprint, describe_probe_exit_code, driver_fault_guard_path,
+    format_exit_code_hex, is_codec_probe_child_args, is_hardware_codec_allowed,
+    load_driver_fault_record, parse_last_probe_stage, parse_truthy_env_flag,
+    probe_local_codecs_isolated_with_executable, save_driver_fault_record,
+    score_dxgi_hardware_adapter_candidate, set_hardware_codec_disabled_by_cli,
+    set_hardware_codec_driver_fault, set_hardware_codec_user_enabled,
+    should_reuse_driver_fault_record, software_only_codec_probe_report,
+};
+
+static GLOBAL_GUARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// 确保全局静态护盾状态在每次测试退出（含 panic）后可靠复位，避免跨用例污染。
+struct GuardResetOnDrop;
+
+impl Drop for GuardResetOnDrop {
+    fn drop(&mut self) {
+        set_hardware_codec_disabled_by_cli(false);
+        set_hardware_codec_user_enabled(true);
+        set_hardware_codec_driver_fault(None);
+    }
+}
+
+/// 验证 DXGI 硬件适配器打分函数严格剔除软件光栅化、Basic Render 与虚拟显示适配器，并正确择优真实 GPU。
+#[test]
+fn dxgi_adapter_scoring_rejects_software_basic_render_and_virtual_displays() {
+    // 软件渲染器与 Microsoft Basic Render 必须剔除
+    assert_eq!(
+        score_dxgi_hardware_adapter_candidate(
+            0x1414,
+            0x008C,
+            2,
+            0,
+            "Microsoft Basic Render Driver",
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        score_dxgi_hardware_adapter_candidate(
+            0x1414,
+            0x008C,
+            0,
+            0,
+            "Microsoft Basic Render Driver",
+            None
+        ),
+        None
+    );
+    // 虚拟显示器适配器与零 VendorId 占位适配器必须剔除
+    assert_eq!(
+        score_dxgi_hardware_adapter_candidate(
+            0x0000,
+            0x0001,
+            0,
+            0,
+            "GameViewer Virtual Display Adapter",
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        score_dxgi_hardware_adapter_candidate(
+            0x1234,
+            0x5678,
+            0,
+            0,
+            "Virtual Display Driver",
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        score_dxgi_hardware_adapter_candidate(
+            0x1234,
+            0x5678,
+            0,
+            0,
+            "Parsec Virtual Display Adapter",
+            None
+        ),
+        None
+    );
+
+    let amd_igpu = score_dxgi_hardware_adapter_candidate(
+        0x1002,
+        0x15BF,
+        0,
+        512 * 1024 * 1024,
+        "AMD Radeon(TM) 780M Graphics",
+        Some(0x1002),
+    )
+    .expect("AMD 核显应被识别为有效硬件 GPU");
+    let nv_dgpu_without_pref = score_dxgi_hardware_adapter_candidate(
+        0x10DE,
+        0x2684,
+        0,
+        16usize * 1024 * 1024 * 1024,
+        "NVIDIA GeForce RTX 4090",
+        Some(0x1002),
+    )
+    .expect("NVIDIA 独显应被识别为有效硬件 GPU");
+    assert!(
+        amd_igpu > nv_dgpu_without_pref,
+        "指定 AMD AMF 后端时必须优先匹配 AMD 硬件适配器"
+    );
+
+    let nv_no_pref = score_dxgi_hardware_adapter_candidate(
+        0x10DE,
+        0x2684,
+        0,
+        16usize * 1024 * 1024 * 1024,
+        "NVIDIA GeForce RTX 4090",
+        None,
+    )
+    .unwrap();
+    let amd_no_pref = score_dxgi_hardware_adapter_candidate(
+        0x1002,
+        0x15BF,
+        0,
+        512 * 1024 * 1024,
+        "AMD Radeon(TM) 780M Graphics",
+        None,
+    )
+    .unwrap();
+    assert!(
+        nv_no_pref > amd_no_pref,
+        "无厂商偏好时应优先选择更大专用显存的真实硬件 GPU"
+    );
+}
+
+/// 验证退出码十六进制格式化、阶段提取、探针参数识别与布尔环境变量解析的精确性。
+#[test]
+fn exit_code_hex_stage_parsing_and_flags_are_exact() {
+    let div_zero = 0xC000_0094u32 as i32;
+    assert_eq!(format_exit_code_hex(div_zero), "0xC0000094");
+    assert!(describe_probe_exit_code(div_zero).contains("整数除零"));
+
+    let access_violation = 0xC000_0005u32 as i32;
+    assert_eq!(format_exit_code_hex(access_violation), "0xC0000005");
+    assert!(describe_probe_exit_code(access_violation).contains("非法内存访问"));
+
+    let stderr = format!(
+        "noise line\n{CODEC_PROBE_STAGE_PREFIX}mf_enumerate\n{CODEC_PROBE_STAGE_PREFIX}host_encoder_format_probe\n"
+    );
+    assert_eq!(parse_last_probe_stage(&stderr), "host_encoder_format_probe");
+    assert_eq!(parse_last_probe_stage(""), "startup_init");
+
+    assert!(is_codec_probe_child_args(["nnDesk.exe", CODEC_PROBE_CLI_FLAG]));
+    assert!(!is_codec_probe_child_args(["nnDesk.exe", "--version"]));
+    assert!(!is_codec_probe_child_args(["nnDesk.exe"]));
+
+    assert!(parse_truthy_env_flag("1"));
+    assert!(parse_truthy_env_flag("TRUE"));
+    assert!(parse_truthy_env_flag(" yes "));
+    assert!(!parse_truthy_env_flag("0"));
+    assert!(!parse_truthy_env_flag("false"));
+    assert!(!parse_truthy_env_flag(""));
+}
+
+/// 构造带 `PreprobedFormatSupport` 的模拟硬件报告 JSON（供子进程成功路径测试使用）。
+fn sample_hardware_probe_report() -> CodecProbeReport {
+    let hw_enc = CodecDescriptor {
+        codec: VideoCodecKind::Hevc,
+        backend: CodecBackendKind::MfAmf,
+        friendly_name: "AMD HEVC Hardware Encoder".to_owned(),
+        is_hardware: true,
+        score: CodecBackendKind::MfAmf.priority_score(),
+    };
+    let sw_enc = CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::OpenH264Software,
+        friendly_name: "OpenH264 Software Encoder".to_owned(),
+        is_hardware: false,
+        score: CodecBackendKind::OpenH264Software.priority_score(),
+    };
+    let hw_dec = CodecDescriptor {
+        codec: VideoCodecKind::Hevc,
+        backend: CodecBackendKind::D3d11vaNative,
+        friendly_name: "Windows Native D3D11VA HEVC Hardware Decoder".to_owned(),
+        is_hardware: true,
+        score: CodecBackendKind::D3d11vaNative.priority_score(),
+    };
+    let sw_dec = CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::OpenH264Software,
+        friendly_name: "OpenH264 Software Decoder".to_owned(),
+        is_hardware: false,
+        score: CodecBackendKind::OpenH264Software.priority_score(),
+    };
+    let encoders = vec![hw_enc, sw_enc];
+    let decoders = vec![hw_dec, sw_dec];
+    let capabilities = build_capabilities_from_descriptors(&encoders, &decoders);
+    CodecProbeReport {
+        encoders,
+        decoders,
+        capabilities,
+        preprobed_format_support: Some(PreprobedFormatSupport {
+            host_hdr10: true,
+            host_yuv444: false,
+            viewer_hdr10: true,
+            viewer_yuv444: true,
+        }),
+    }
+}
+
+/// 跨进程完整闭环验证：模拟 `0xC0000094` 崩溃 -> 自动熔断落盘并拦截工厂二次崩溃 ->
+/// 同 GPU 指纹 0ms 跳过探针 -> 驱动指纹变更自动自愈 -> 超时强杀熔断 -> `force_reprobe` 恢复。
+/// 测试用 RAII 临时目录，测试结束自动清理。
+struct TempTestDir(PathBuf);
+
+impl TempTestDir {
+    fn create(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "nndesk_{prefix}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop() {
+    let _lock = GLOBAL_GUARD_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _reset = GuardResetOnDrop;
+    let temp = TempTestDir::create("hw_codec_guard");
+    let state_dir = temp.path();
+
+    // 准备一个写入了合法 JSON 报告的临时文件供“健康探针子进程”输出到 stdout。
+    let ok_report = sample_hardware_probe_report();
+    let ok_json_path = state_dir.join("ok_report.json");
+    std::fs::write(
+        &ok_json_path,
+        serde_json::to_string(&ok_report).expect("serialize ok report"),
+    )
+    .expect("write ok report");
+
+    // 1. 模拟子进程在 `host_encoder_format_probe` 阶段以 `0xC0000094`（整数除零）崩溃
+    let crash_outcome = run_simulated_crash_probe(state_dir);
+    assert!(crash_outcome.freshly_tripped_fault);
+    assert!(!crash_outcome.report.has_hardware_encoder());
+    assert!(!crash_outcome.report.has_hardware_decoder());
+    assert!(!is_hardware_codec_allowed());
+    let fault = match &crash_outcome.guard_state {
+        HardwareCodecGuardState::TrippedByDriverFault(record) => record.clone(),
+        other => panic!("期望自动进入驱动异常熔断态，实际为 {other:?}"),
+    };
+    assert_eq!(fault.stage, "host_encoder_format_probe");
+    #[cfg(windows)]
+    assert_eq!(fault.exit_code_hex.as_deref(), Some("0xC0000094"));
+    assert!(driver_fault_guard_path(state_dir).is_file());
+    let loaded = load_driver_fault_record(state_dir).expect("fault record persisted");
+    assert_eq!(loaded.stage, "host_encoder_format_probe");
+    assert!(should_reuse_driver_fault_record(
+        &loaded,
+        &current_gpu_driver_fingerprint()
+    ));
+
+    // 2. 熔断生效期间，工厂层必须强制屏蔽硬件编解码并安全返回 OpenH264（绝不二次崩溃）
+    let sw_cfg = EncoderConfig {
+        width: 320,
+        height: 240,
+        target_fps: 30,
+        bitrate_kbps: 1_000,
+        chroma: ChromaSubsampling::Yuv420,
+        color_depth: ColorDepth::Bit8,
+        intra_refresh: false,
+    };
+    let (enc_backend, _enc) =
+        EncoderFactory::create(VideoCodecKind::H264, sw_cfg, true)
+            .expect("software fallback encoder");
+    let (dec_backend, _dec) =
+        DecoderFactory::create(VideoCodecKind::H264, true).expect("software fallback decoder");
+    assert_eq!(enc_backend, CodecBackendKind::OpenH264Software);
+    assert_eq!(dec_backend, CodecBackendKind::OpenH264Software);
+
+    // 3. 同 GPU 指纹再次启动（`force_reprobe = false`）：0ms 短路复用熔断，不运行健康探针
+    let reused = run_simulated_ok_probe(&ok_json_path, state_dir, false);
+    assert!(!reused.freshly_tripped_fault);
+    assert!(reused.guard_state.is_driver_fault_tripped());
+    assert!(!reused.report.has_hardware_encoder());
+
+    // 4. 模拟用户更新了显卡驱动（历史记录指纹与当前本机指纹不一致）：自动解除熔断并探测恢复
+    let mut stale_fault = loaded;
+    stale_fault.gpu_fingerprint = "windows:OldDriver@32.0.11039.6002".to_owned();
+    save_driver_fault_record(state_dir, &stale_fault).expect("write stale fingerprint");
+    let healed = run_simulated_ok_probe(&ok_json_path, state_dir, false);
+    assert!(
+        !healed.freshly_tripped_fault,
+        "指纹变更后健康探针应成功恢复，实际状态：{:?}",
+        healed.guard_state
+    );
+    assert_eq!(
+        healed.guard_state,
+        HardwareCodecGuardState::Active {
+            hw_encoder: true,
+            hw_decoder: true,
+        }
+    );
+    assert!(healed.report.has_hardware_encoder());
+    assert!(is_hardware_codec_allowed());
+    assert!(
+        !driver_fault_guard_path(state_dir).exists(),
+        "探测恢复后必须清理历史驱动熔断文件"
+    );
+    // 验证预探测格式支持缓存直接生效，不触发父进程二次 MFT 激活
+    assert!(healed.report.host_capabilities().supports_hdr10);
+    assert!(!healed.report.host_capabilities().supports_yuv444);
+    assert!(healed.report.viewer_capabilities().supports_yuv444);
+
+    // 5. CLI / 用户禁用开关优先级与软编解报告一致性
+    set_hardware_codec_user_enabled(false);
+    let user_disabled = run_simulated_ok_probe(&ok_json_path, state_dir, true);
+    assert_eq!(
+        user_disabled.guard_state,
+        HardwareCodecGuardState::DisabledByUser
+    );
+    assert!(!user_disabled.report.has_hardware_encoder());
+    set_hardware_codec_user_enabled(true);
+
+    set_hardware_codec_disabled_by_cli(true);
+    let cli_disabled = run_simulated_ok_probe(&ok_json_path, state_dir, true);
+    assert_eq!(
+        cli_disabled.guard_state,
+        HardwareCodecGuardState::DisabledByCli
+    );
+    assert!(cli_disabled.guard_state.is_externally_forced_disabled());
+    set_hardware_codec_disabled_by_cli(false);
+
+    // 6. 模拟驱动卡死超时：超时强杀子进程 -> 自动落盘超时熔断 -> `force_reprobe = true` 恢复
+    let hung_outcome = run_simulated_hang_probe(state_dir);
+    assert!(hung_outcome.freshly_tripped_fault);
+    assert!(hung_outcome.guard_state.is_driver_fault_tripped());
+    assert!(!hung_outcome.report.has_hardware_encoder());
+    let recovered = run_simulated_ok_probe(&ok_json_path, state_dir, true);
+    assert!(!recovered.freshly_tripped_fault);
+    assert!(recovered.report.has_hardware_encoder());
+
+    // 7. 验证 `software_only_codec_probe_report` 结构与 `HardwareCodecFaultRecord` 反序列化完备
+    let sw = software_only_codec_probe_report();
+    assert!(!sw.has_hardware_encoder());
+    assert!(!sw.has_hardware_decoder());
+    assert_eq!(
+        sw.preprobed_format_support,
+        Some(PreprobedFormatSupport::default())
+    );
+    assert!(!should_reuse_driver_fault_record(
+        &HardwareCodecFaultRecord::default(),
+        "windows:any"
+    ));
+}
+
+#[cfg(windows)]
+fn run_simulated_hang_probe(state_dir: &Path) -> nndesk_media::IsolatedCodecProbeOutcome {
+    probe_local_codecs_isolated_with_executable(
+        Some(Path::new("cmd.exe")),
+        &["/C", "ping", "-n", "6", "127.0.0.1", ">NUL"],
+        Some(state_dir),
+        true,
+        Duration::from_millis(250),
+    )
+}
+
+#[cfg(not(windows))]
+fn run_simulated_hang_probe(state_dir: &Path) -> nndesk_media::IsolatedCodecProbeOutcome {
+    probe_local_codecs_isolated_with_executable(
+        Some(Path::new("/bin/sh")),
+        &["-c", "sleep 5"],
+        Some(state_dir),
+        true,
+        Duration::from_millis(250),
+    )
+}
+
+#[cfg(windows)]
+fn run_simulated_crash_probe(state_dir: &Path) -> nndesk_media::IsolatedCodecProbeOutcome {
+    let script = format!(
+        "echo {CODEC_PROBE_STAGE_PREFIX}host_encoder_format_probe 1>&2 & exit /B -1073741676"
+    );
+    probe_local_codecs_isolated_with_executable(
+        Some(Path::new("cmd.exe")),
+        &["/C", &script],
+        Some(state_dir),
+        false,
+        Duration::from_secs(4),
+    )
+}
+
+#[cfg(not(windows))]
+fn run_simulated_crash_probe(state_dir: &Path) -> nndesk_media::IsolatedCodecProbeOutcome {
+    let script = format!(
+        "printf '%s\\n' '{CODEC_PROBE_STAGE_PREFIX}host_encoder_format_probe' >&2; exit 136"
+    );
+    probe_local_codecs_isolated_with_executable(
+        Some(Path::new("/bin/sh")),
+        &["-c", &script],
+        Some(state_dir),
+        false,
+        Duration::from_secs(4),
+    )
+}
+
+#[cfg(windows)]
+fn run_simulated_ok_probe(
+    json_path: &Path,
+    state_dir: &Path,
+    force_reprobe: bool,
+) -> nndesk_media::IsolatedCodecProbeOutcome {
+    let path_str = json_path.to_string_lossy();
+    probe_local_codecs_isolated_with_executable(
+        Some(Path::new("cmd.exe")),
+        &["/C", "type", path_str.as_ref()],
+        Some(state_dir),
+        force_reprobe,
+        Duration::from_secs(4),
+    )
+}
+
+#[cfg(not(windows))]
+fn run_simulated_ok_probe(
+    json_path: &Path,
+    state_dir: &Path,
+    force_reprobe: bool,
+) -> nndesk_media::IsolatedCodecProbeOutcome {
+    let path_str = json_path.to_string_lossy();
+    let script = format!("cat '{path_str}'");
+    probe_local_codecs_isolated_with_executable(
+        Some(Path::new("/bin/sh")),
+        &["-c", &script],
+        Some(state_dir),
+        force_reprobe,
+        Duration::from_secs(4),
+    )
+}

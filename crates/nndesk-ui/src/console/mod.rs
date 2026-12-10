@@ -55,6 +55,7 @@ mod settings_about;
 pub mod settings_drivers;
 mod settings_drivers_actions;
 mod settings_drivers_view;
+pub mod settings_hw_codec;
 mod settings_tabs;
 mod settings_update;
 pub mod settings_view;
@@ -124,6 +125,8 @@ pub struct MainConsoleView {
     pub(crate) update_panel: update_panel::UpdatePanelUiState,
     pub(crate) host_service_status: crate::bridge::HostServiceStatusSnapshot,
     pub(crate) host_service_busy: Option<bool>,
+    pub(crate) hardware_codec_status: crate::bridge::HardwareCodecStatusSnapshot,
+    pub(crate) hardware_codec_reprobe_busy: bool,
     pub(crate) peripheral_drivers: PeripheralDriverSnapshot,
     pub(crate) peripheral_driver_busy: Option<settings_drivers::DriverBusyState>,
     pub(crate) display_driver_select: Entity<SelectState<Vec<settings_drivers::DriverSelectItem>>>,
@@ -217,6 +220,16 @@ impl MainConsoleView {
         let account_snapshot = bridge.account_snapshot();
         let update_status = bridge.update_status();
         let host_service_status = bridge.host_service_status();
+        let hardware_codec_status = bridge.hardware_codec_status();
+        let initial_fault_notice =
+            settings_hw_codec::startup_driver_fault_notice_text(&hardware_codec_status).map(
+                |text| ConsoleNotice {
+                    generation: 1,
+                    kind: NoticeKind::Info,
+                    text,
+                },
+            );
+        let initial_notice_gen = u64::from(initial_fault_notice.is_some());
         let peripheral_drivers = bridge.peripheral_driver_snapshot();
         let ui_prefs = bridge.ui_preferences();
         let committed_revision = settings.revision;
@@ -378,6 +391,8 @@ impl MainConsoleView {
             update_panel,
             host_service_status,
             host_service_busy: None,
+            hardware_codec_status,
+            hardware_codec_reprobe_busy: false,
             peripheral_drivers,
             peripheral_driver_busy: None,
             display_driver_select,
@@ -445,8 +460,8 @@ impl MainConsoleView {
             editing_custom_relay,
             link_diag: crate::link_diagnostics_panel::LinkDiagViewState::default(),
             link_diag_has_remote: false,
-            notice: None,
-            notice_generation: 0,
+            notice: initial_fault_notice,
+            notice_generation: initial_notice_gen,
             focus_handle,
             pending_root_focus: false,
             _appearance_sub: appearance_sub,

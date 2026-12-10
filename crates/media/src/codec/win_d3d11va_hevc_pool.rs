@@ -10,7 +10,7 @@ use tracing::info;
 use windows::{
     Win32::{
         Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::{
                 D3D11_BIND_DECODER, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_SDK_VERSION, D3D11_TEX2D_VDOV,
@@ -38,6 +38,7 @@ use crate::codec::{
         DxvaQmatrixHevc, DxvaSliceHevcShort, dxva_struct_bytes, pack_dxva_hevc_bitstream_and_slices,
     },
     win_hevc_syntax::HevcSps,
+    win_mf_d3d::select_best_hardware_dxgi_adapter,
 };
 
 /// `DXVA_ModeHEVC_VLD_Main_444` 标准 GUID（`{4008018f-f537-4b36-98cf-61af8a2c1a33}`）。
@@ -202,6 +203,7 @@ impl DecoderSurfacePool {
 }
 
 /// 创建带 `VIDEO_SUPPORT` 且开启 `ID3D11Multithread::SetMultithreadProtected(true)` 的硬件设备。
+/// 通过 `select_best_hardware_dxgi_adapter(None)` 跳过软件光栅化器与虚拟显示适配器，避免多虚拟屏环境下误选非 GPU 适配器。
 pub(crate) fn create_protected_video_device() -> Result<
     (
         ID3D11Device,
@@ -211,12 +213,13 @@ pub(crate) fn create_protected_video_device() -> Result<
     ),
     AppError,
 > {
+    let adapter = select_best_hardware_dxgi_adapter(None)?;
     let (mut device, mut context) = (None, None);
-    // SAFETY: 创建支持视频加速的硬件 D3D11 设备并开启多线程锁保护。
+    // SAFETY: 在已过滤虚拟/软件适配器的真实硬件 GPU 上创建支持视频加速的 D3D11 设备并开启多线程锁保护。
     unsafe {
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
             Default::default(),
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             None,

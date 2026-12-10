@@ -291,6 +291,9 @@ impl DesktopRuntime {
             resolve_launch_auth_strategy(req.credential.as_deref());
 
         let settings = self.cached_settings();
+        let codec_report = self.codec_report();
+        let prefer_hw_decoder =
+            nndesk_media::is_hardware_codec_allowed() && codec_report.has_hardware_decoder();
         let connect_req = ViewerConnectRequest {
             target: ticket.address,
             device_id: req.device_id,
@@ -298,7 +301,7 @@ impl DesktopRuntime {
             profile: req.profile,
             auth_method,
             credential: credential_bytes,
-            capabilities: self.codec_report.viewer_capabilities(),
+            capabilities: codec_report.viewer_capabilities(),
             client_name: settings.device_name,
             client_os: current_device_os(),
         };
@@ -320,7 +323,7 @@ impl DesktopRuntime {
                 file_transfer: Arc::clone(&self.file_transfer),
                 clipboard: clip_port,
                 diagnostics_dir: self.layout.root().to_path_buf(),
-                prefer_hardware_decoder: true,
+                prefer_hardware_decoder: prefer_hw_decoder,
                 enable_audio_playback: true,
             },
             force_relay_flag,

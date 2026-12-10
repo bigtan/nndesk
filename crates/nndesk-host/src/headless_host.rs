@@ -35,7 +35,8 @@ use nndesk_infrastructure::{
 };
 use nndesk_media::{
     CaptureFactory, InputInjectorFactory, has_audio_capture_endpoint, has_audio_playback_endpoint,
-    has_paired_virtual_mic_endpoint, probe_local_codecs,
+    has_paired_virtual_mic_endpoint, probe_local_codecs, probe_local_codecs_isolated,
+    set_hardware_codec_user_enabled, software_only_codec_probe_report,
 };
 use nndesk_transport::{
     EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
@@ -85,6 +86,7 @@ pub struct HeadlessHostRuntime {
     pub(crate) cloud_sync: Option<Arc<HostCloudSyncManager>>,
     pub(crate) loopback_only: bool,
     pub(crate) allow_file_transfer: Arc<AtomicBool>,
+    pub(crate) prefer_hardware_encoder: Arc<AtomicBool>,
     pub(crate) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
     pub(crate) runtime_prefs: std::sync::Mutex<HostRuntimePrefs>,
     pump_deps: SessionPumpDeps,
@@ -226,7 +228,21 @@ impl HeadlessHostRuntime {
             },
         };
 
-        let codec_report = probe_local_codecs();
+        let effective_hw_pref =
+            config.prefer_hardware_encoder && persisted_prefs.hardware_codec_enabled;
+        let codec_report = if !config.loopback_only {
+            set_hardware_codec_user_enabled(persisted_prefs.hardware_codec_enabled);
+            let root = config.layout.root().to_path_buf();
+            tokio::task::spawn_blocking(move || probe_local_codecs_isolated(Some(&root), false))
+                .await
+                .map_err(|err| AppError::Internal(format!("后台隔离探测本机编解码能力失败：{err}")))?
+                .report
+        } else if !effective_hw_pref {
+            software_only_codec_probe_report()
+        } else {
+            probe_local_codecs()
+        };
+        let resolved_prefer_hw = effective_hw_pref && codec_report.has_hardware_encoder();
         let displays_override = config.displays_override.clone();
         let displays: Vec<DisplayInfo> = match config.displays_override {
             Some(overridden) => overridden,
@@ -378,8 +394,8 @@ impl HeadlessHostRuntime {
             displays_override,
             download_dir: config.layout.root().join("downloads"),
             allow_file_transfer: effective_allow_file_transfer,
-            prefer_hardware_encoder: config.prefer_hardware_encoder,
-            prefer_vram_zero_copy: config.prefer_vram_zero_copy,
+            prefer_hardware_encoder: resolved_prefer_hw,
+            prefer_vram_zero_copy: config.prefer_vram_zero_copy && resolved_prefer_hw,
             enable_audio_capture: config.enable_audio_capture,
             capturer_factory,
             injector_factory,
@@ -406,6 +422,7 @@ impl HeadlessHostRuntime {
         };
 
         let allow_file_transfer = Arc::new(AtomicBool::new(effective_allow_file_transfer));
+        let prefer_hardware_encoder = Arc::new(AtomicBool::new(resolved_prefer_hw));
         let host = Arc::new(Self {
             layout: config.layout,
             device_repo,
@@ -428,6 +445,7 @@ impl HeadlessHostRuntime {
             cloud_sync: cloud_sync.clone(),
             loopback_only: config.loopback_only,
             allow_file_transfer,
+            prefer_hardware_encoder,
             preferred_virtual_mic,
             runtime_prefs: std::sync::Mutex::new(persisted_prefs),
             pump_deps,

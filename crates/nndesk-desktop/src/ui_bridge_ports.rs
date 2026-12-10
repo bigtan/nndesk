@@ -334,6 +334,8 @@ impl DesktopUiBridge {
             prefs.preferred_virtual_audio_driver.clone(),
         );
         self.runtime
+            .apply_hardware_codec_preference(prefs.hardware_codec_enabled);
+        self.runtime
             .account_sync
             .set_allow_same_account_control(prefs.allow_same_account_control)?;
         if let Some(ref svc) = self.runtime.service_host {
@@ -343,6 +345,7 @@ impl DesktopUiBridge {
                 )),
                 allow_file_transfer: Some(prefs.allow_assist_file_transfer),
                 allow_same_account: Some(prefs.allow_same_account_control),
+                hardware_codec_enabled: Some(prefs.hardware_codec_enabled),
                 ..nndesk_infrastructure::HostServiceConfigPatch::default()
             });
         }

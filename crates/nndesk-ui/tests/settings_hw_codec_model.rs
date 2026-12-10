@@ -1,0 +1,102 @@
+//! 「设置 → 常规」硬件编解码加速状态呈现模型与启动驱动异常轻提示外置回归测试。
+//!
+//! @author kongweiguang
+
+use nndesk_ui::{
+    HardwareCodecMode, HardwareCodecStatusSnapshot, HardwareCodecTone,
+    describe_hardware_codec_setting, startup_driver_fault_notice_text,
+};
+
+/// 验证全部 5 种硬件编解码运行态的文案、指示色调、开关禁用态与「重新检测」按钮可见性严格自洽。
+#[test]
+fn hardware_codec_setting_presentation_covers_all_modes_accurately() {
+    // 1. 正常就绪（硬编 / 硬解）
+    let active = HardwareCodecStatusSnapshot {
+        mode: HardwareCodecMode::Active,
+        hw_encoder: true,
+        hw_decoder: true,
+        fault_code_hex: None,
+        fault_reason: None,
+        freshly_tripped_fault: false,
+    };
+    let active_view = describe_hardware_codec_setting(&active, true);
+    assert_eq!(active_view.status_label, "已就绪");
+    assert_eq!(active_view.tone, HardwareCodecTone::Success);
+    assert!(active_view.subtitle.contains("硬编 / 硬解"));
+    assert!(active_view.switch_checked);
+    assert!(!active_view.switch_disabled);
+    assert!(!active_view.show_reprobe_button);
+    assert_eq!(startup_driver_fault_notice_text(&active), None);
+
+    // 2. 驱动异常自动保护降级（如 AMD amdxc64.dll 0xC0000094 整数除零）
+    let fault = HardwareCodecStatusSnapshot {
+        mode: HardwareCodecMode::DriverFaultFallback,
+        hw_encoder: false,
+        hw_decoder: false,
+        fault_code_hex: Some("0xC0000094".to_owned()),
+        fault_reason: Some("硬件编解码探测异常退出：0xC0000094（显卡驱动整数除零异常）".to_owned()),
+        freshly_tripped_fault: true,
+    };
+    let fault_view = describe_hardware_codec_setting(&fault, true);
+    assert_eq!(fault_view.status_label, "已保护降级");
+    assert_eq!(fault_view.tone, HardwareCodecTone::Warning);
+    assert!(fault_view.subtitle.contains("0xC0000094"));
+    assert!(fault_view.switch_checked);
+    assert!(!fault_view.switch_disabled);
+    assert!(
+        fault_view.show_reprobe_button,
+        "驱动保护降级态必须暴露一键「重新检测」入口以便更新驱动后恢复"
+    );
+    let notice = startup_driver_fault_notice_text(&fault).expect("首次熔断应生成启动轻提示");
+    assert!(notice.contains("0xC0000094"));
+    assert!(notice.contains("设置 → 常规"));
+
+    // 历史同指纹复用熔断（非首次触发）不再反复打扰主界面通知条
+    let mut reused_fault = fault;
+    reused_fault.freshly_tripped_fault = false;
+    assert_eq!(startup_driver_fault_notice_text(&reused_fault), None);
+
+    // 3. 用户主动关闭
+    let user_off = HardwareCodecStatusSnapshot {
+        mode: HardwareCodecMode::DisabledByUser,
+        hw_encoder: false,
+        hw_decoder: false,
+        fault_code_hex: None,
+        fault_reason: None,
+        freshly_tripped_fault: false,
+    };
+    let user_off_view = describe_hardware_codec_setting(&user_off, false);
+    assert_eq!(user_off_view.status_label, "软件模式");
+    assert_eq!(user_off_view.tone, HardwareCodecTone::Muted);
+    assert!(!user_off_view.switch_checked);
+    assert!(!user_off_view.switch_disabled);
+    assert!(!user_off_view.show_reprobe_button);
+
+    // 4. 外部环境变量或 CLI 强制禁用（开关必须置灰只读）
+    let env_off = HardwareCodecStatusSnapshot {
+        mode: HardwareCodecMode::DisabledByEnvOrCli,
+        hw_encoder: false,
+        hw_decoder: false,
+        fault_code_hex: None,
+        fault_reason: None,
+        freshly_tripped_fault: false,
+    };
+    let env_off_view = describe_hardware_codec_setting(&env_off, true);
+    assert_eq!(env_off_view.status_label, "外部禁用");
+    assert!(!env_off_view.switch_checked);
+    assert!(env_off_view.switch_disabled);
+    assert!(!env_off_view.show_reprobe_button);
+
+    // 5. 未检测到硬件编解码器
+    let no_hw = HardwareCodecStatusSnapshot {
+        mode: HardwareCodecMode::NoHardwareDetected,
+        hw_encoder: false,
+        hw_decoder: false,
+        fault_code_hex: None,
+        fault_reason: None,
+        freshly_tripped_fault: false,
+    };
+    let no_hw_view = describe_hardware_codec_setting(&no_hw, true);
+    assert_eq!(no_hw_view.status_label, "软件兜底");
+    assert!(no_hw_view.show_reprobe_button);
+}

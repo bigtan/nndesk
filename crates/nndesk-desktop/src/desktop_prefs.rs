@@ -40,6 +40,10 @@ pub struct PersistedPortForwardRule {
     pub rule: PortMappingRule,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedUiPrefs {
     prevent_sleep: bool,
@@ -55,6 +59,8 @@ struct PersistedUiPrefs {
     preferred_virtual_display_driver: Option<String>,
     #[serde(default)]
     preferred_virtual_audio_driver: Option<String>,
+    #[serde(default = "default_true")]
+    hardware_codec_enabled: bool,
 }
 
 impl From<&UiExtraPreferences> for PersistedUiPrefs {
@@ -80,6 +86,7 @@ impl From<&UiExtraPreferences> for PersistedUiPrefs {
             preferred_virtual_audio_driver: normalize_driver_pref(
                 prefs.preferred_virtual_audio_driver.as_deref(),
             ),
+            hardware_codec_enabled: prefs.hardware_codec_enabled,
         }
     }
 }
@@ -108,6 +115,7 @@ impl From<PersistedUiPrefs> for UiExtraPreferences {
             preferred_virtual_audio_driver: normalize_driver_pref(
                 raw.preferred_virtual_audio_driver.as_deref(),
             ),
+            hardware_codec_enabled: raw.hardware_codec_enabled,
         }
     }
 }

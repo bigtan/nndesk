@@ -49,7 +49,7 @@ impl AcceptanceLoopbackHost {
     pub(super) fn start(desktop_runtime: &DesktopRuntime) -> Option<Self> {
         let rt = desktop_runtime.runtime_handle.clone();
         let viewer_local_ep = desktop_runtime.endpoint.local_endpoint_id();
-        let codec_caps = desktop_runtime.codec_report.host_capabilities();
+        let codec_caps = desktop_runtime.codec_report().host_capabilities();
         let displays = desktop_runtime.displays.clone();
         let download_dir = desktop_runtime.layout.root().join("acceptance-downloads");
         let vdisp_port: Arc<dyn VirtualDisplayPort> = desktop_runtime.virtual_display.clone();

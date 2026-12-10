@@ -24,8 +24,7 @@ use windows::{
                     DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
                     DXGI_FORMAT_UNKNOWN,
                 },
-                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
-                IDXGIAdapter1, IDXGIFactory1,
+                CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory1,
             },
         },
         Media::MediaFoundation::{
@@ -36,7 +35,9 @@ use windows::{
     core::{GUID, HRESULT, Interface},
 };
 
-use crate::codec::probe::CodecBackendKind;
+use crate::codec::{
+    hw_guard::score_dxgi_hardware_adapter_candidate, probe::CodecBackendKind,
+};
 
 /// Win32 `VT_BOOL` 类型常量（用于标量 `VARIANT`，无需 `VariantClear`）。
 const VT_BOOL: u16 = 11;
@@ -141,6 +142,50 @@ pub struct MfD3d11Context {
     pub manager: IMFDXGIDeviceManager,
 }
 
+/// 枚举本机全部 DXGI 适配器并按「剔除软件/Basic Render/虚拟显示适配器 > 命中目标厂商 > 真实 GPU 厂商 > 专用显存」
+/// 择优返回最适合创建硬件视频编解码设备的 `IDXGIAdapter1`。
+pub(crate) fn select_best_hardware_dxgi_adapter(
+    preferred_vendor: Option<u32>,
+) -> Result<IDXGIAdapter1, AppError> {
+    // SAFETY: 只读枚举本机 DXGI 适配器并按描述符字段打分排序。
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()
+            .map_err(|err| AppError::Media(format!("CreateDXGIFactory1 失败：{err}")))?;
+        let mut best: Option<(u64, IDXGIAdapter1)> = None;
+        let mut idx = 0u32;
+        loop {
+            let adapter = match factory.EnumAdapters1(idx) {
+                Ok(a) => a,
+                Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(_) => break,
+            };
+            if let Ok(desc) = adapter.GetDesc1() {
+                let end = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let desc_text = String::from_utf16_lossy(&desc.Description[..end]);
+                if let Some(score) = score_dxgi_hardware_adapter_candidate(
+                    desc.VendorId,
+                    desc.DeviceId,
+                    desc.Flags,
+                    desc.DedicatedVideoMemory,
+                    &desc_text,
+                    preferred_vendor,
+                ) && best.as_ref().is_none_or(|(best_score, _)| score > *best_score)
+                {
+                    best = Some((score, adapter));
+                }
+            }
+            idx += 1;
+        }
+        best.map(|(_, adapter)| adapter).ok_or_else(|| {
+            AppError::Media("未找到可用于硬件编解码的真实 DXGI 硬件 GPU 适配器".to_owned())
+        })
+    }
+}
+
 /// 为指定硬件后端（优先匹配对应厂商 PCI VendorId）创建 D3D11 设备并绑定 `IMFDXGIDeviceManager`。
 pub fn create_d3d11_context_for_backend(
     backend: CodecBackendKind,
@@ -151,37 +196,10 @@ pub fn create_d3d11_context_for_backend(
         CodecBackendKind::MfQsv => Some(0x8086u32),
         _ => None,
     };
+    let adapter = select_best_hardware_dxgi_adapter(preferred_vendor)?;
 
-    // SAFETY: 枚举 DXGI 硬件适配器并创建支持视频与多线程保护的 D3D11 设备。
+    // SAFETY: 在已过滤虚拟/软件适配器的真实 GPU 上创建支持视频与多线程保护的 D3D11 设备。
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1()
-            .map_err(|err| AppError::Media(format!("CreateDXGIFactory1 失败：{err}")))?;
-        let mut chosen: Option<IDXGIAdapter1> = None;
-        let mut fallback: Option<IDXGIAdapter1> = None;
-        let mut idx = 0u32;
-        loop {
-            let adapter = match factory.EnumAdapters1(idx) {
-                Ok(a) => a,
-                Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
-                Err(_) => break,
-            };
-            if let Ok(desc) = adapter.GetDesc1()
-                && (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) == 0
-            {
-                if fallback.is_none() {
-                    fallback = Some(adapter.clone());
-                }
-                if preferred_vendor == Some(desc.VendorId) {
-                    chosen = Some(adapter);
-                    break;
-                }
-            }
-            idx += 1;
-        }
-        let adapter = chosen.or(fallback).ok_or_else(|| {
-            AppError::Media("未找到可用于硬件编解码的 DXGI 硬件适配器".to_owned())
-        })?;
-
         let levels = [
             D3D_FEATURE_LEVEL_11_1,
             D3D_FEATURE_LEVEL_11_0,

@@ -55,6 +55,7 @@ pub struct HostCliOptions {
     pub config_root: Option<PathBuf>,
     pub service_name: String,
     pub loopback_only: bool,
+    pub disable_hw_codec: bool,
     pub terminal_pipe: Option<String>,
 }
 
@@ -65,6 +66,7 @@ impl Default for HostCliOptions {
             config_root: None,
             service_name: NNDESK_SERVICE_NAME.to_owned(),
             loopback_only: false,
+            disable_hw_codec: false,
             terminal_pipe: None,
         }
     }
@@ -94,6 +96,7 @@ where
     let mut config_root: Option<PathBuf> = None;
     let mut service_name = NNDESK_SERVICE_NAME.to_owned();
     let mut loopback_only = false;
+    let mut disable_hw_codec = false;
     let mut session_id: Option<u32> = None;
     let mut worker_desktop: Option<String> = None;
     let mut terminal_pipe: Option<String> = None;
@@ -136,6 +139,9 @@ where
             }
             "--loopback-only" => {
                 loopback_only = true;
+            }
+            "--disable-hw-codec" => {
+                disable_hw_codec = true;
             }
             "--config-root" => {
                 let raw = iter
@@ -260,6 +266,7 @@ where
         config_root,
         service_name,
         loopback_only,
+        disable_hw_codec,
         terminal_pipe,
     })
 }
@@ -268,15 +275,18 @@ where
 pub fn format_usage() -> &'static str {
     "NNDesk 无头被控端与系统服务（nndesk-host）\n\
 用法：\n\
-  nndesk-host --run-console [--config-root <DIR>] [--loopback-only]\n\
-  nndesk-host --run-service [--service-name <NAME>] [--config-root <DIR>]\n\
-  nndesk-host --worker [--session-id <ID>] [--desktop <NAME>] [--terminal-pipe <PIPE>] [--config-root <DIR>]\n\
+  nndesk-host --run-console [--config-root <DIR>] [--loopback-only] [--disable-hw-codec]\n\
+  nndesk-host --run-service [--service-name <NAME>] [--config-root <DIR>] [--disable-hw-codec]\n\
+  nndesk-host --worker [--session-id <ID>] [--desktop <NAME>] [--terminal-pipe <PIPE>] [--config-root <DIR>] [--disable-hw-codec]\n\
   nndesk-host --terminal-helper --session-id <ID> --terminal-pipe <PIPE> --user-sid <SID> [--config-root <DIR>]\n\
   nndesk-host --install-service [--service-name <NAME>] [--config-root <DIR>]\n\
   nndesk-host --uninstall-service [--service-name <NAME>]\n\
   nndesk-host --setup-vdd [--driver-dir <DIR>]\n\
   nndesk-host --uninstall-vdd\n\
-  nndesk-host --setup-steam-audio\n"
+  nndesk-host --setup-steam-audio\n\
+\n\
+环境变量：\n\
+  NNDESK_DISABLE_HW_CODEC=1    禁用全部硬件编解码探测与创建，强制使用 OpenH264 软件编解码\n"
 }
 
 fn set_exclusive_tag(

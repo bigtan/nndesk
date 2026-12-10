@@ -69,6 +69,9 @@ impl Drop for VirtualDisplayRestoreGuard {
 
 /// 根据解析后的 CLI 参数执行对应的无头被控端运行或运维模式。
 pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
+    if options.disable_hw_codec {
+        nndesk_media::set_hardware_codec_disabled_by_cli(true);
+    }
     match options.mode.clone() {
         HostRunMode::ShowHelp => {
             println!("{}", format_usage());
@@ -241,6 +244,10 @@ fn run_headless_until_signal(
             );
         }
         let mut cfg = HeadlessHostConfig::production(layout.clone(), options.loopback_only);
+        if options.disable_hw_codec {
+            cfg.prefer_hardware_encoder = false;
+            cfg.prefer_vram_zero_copy = false;
+        }
         if is_service_worker {
             // 系统服务 Worker 运行在 `LocalSystem` 令牌下，强制使用受目录 ACL 保护的本地密钥文件，
             // 彻底规避每用户 Windows Credential Manager 不可读写导致的 `VaultKeyMismatch`。
@@ -308,6 +315,9 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
     ];
     if options.loopback_only {
         base_worker_args.push("--loopback-only".to_owned());
+    }
+    if options.disable_hw_codec {
+        base_worker_args.push("--disable-hw-codec".to_owned());
     }
 
     let backend = Arc::new(WindowsSessionSupervisorBackend::new(

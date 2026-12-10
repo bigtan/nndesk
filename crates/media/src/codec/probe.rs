@@ -5,9 +5,12 @@
 
 use nndesk_domain::VideoCodecKind;
 use nndesk_protocol::CodecCapabilities;
+use serde::{Deserialize, Serialize};
+
+use crate::codec::hw_guard::is_hardware_codec_allowed;
 
 /// 编解码实现后端标识，供工厂择优选择并在 HUD 中如实展示硬件加速来源。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum CodecBackendKind {
     NvencNative,
     VideoToolbox,
@@ -45,7 +48,7 @@ impl CodecBackendKind {
 }
 
 /// 单个被探测到的编解码器条目。
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CodecDescriptor {
     pub codec: VideoCodecKind,
     pub backend: CodecBackendKind,
@@ -54,12 +57,24 @@ pub struct CodecDescriptor {
     pub score: u16,
 }
 
+/// 隔离探针已预实测的高保真格式能力缓存，避免父进程调用 `host_capabilities()`/`viewer_capabilities()`
+/// 时在主进程内二次激活 MFT 或创建 D3D11 视频设备触发显卡驱动崩溃。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PreprobedFormatSupport {
+    pub host_hdr10: bool,
+    pub host_yuv444: bool,
+    pub viewer_hdr10: bool,
+    pub viewer_yuv444: bool,
+}
+
 /// 本机编解码能力探测报告，同时覆盖编码器与解码器清单以及协商能力摘要。
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CodecProbeReport {
     pub encoders: Vec<CodecDescriptor>,
     pub decoders: Vec<CodecDescriptor>,
     pub capabilities: CodecCapabilities,
+    #[serde(default)]
+    pub preprobed_format_support: Option<PreprobedFormatSupport>,
 }
 
 impl CodecProbeReport {
@@ -92,6 +107,27 @@ impl CodecProbeReport {
         caps.supports_true_opus = can_capture_audio;
         caps.audio_output_devices = crate::audio::enumerate_audio_output_devices();
         caps.audio_input_devices = crate::audio::enumerate_audio_input_devices();
+
+        if let Some(pre) = self.preprobed_format_support {
+            caps.supports_hdr10 |= pre.host_hdr10;
+            caps.supports_yuv444 |= pre.host_yuv444;
+            #[cfg(target_os = "macos")]
+            if self
+                .encoders
+                .iter()
+                .any(|entry| entry.backend == CodecBackendKind::VideoToolbox)
+            {
+                caps.max_width = caps.max_width.max(5120);
+                caps.max_height = caps.max_height.max(2880);
+            }
+            caps.yuv444_hdr_mutually_exclusive = true;
+            return caps;
+        }
+
+        if !is_hardware_codec_allowed() {
+            caps.yuv444_hdr_mutually_exclusive = true;
+            return caps;
+        }
 
         #[cfg(windows)]
         {
@@ -159,6 +195,27 @@ impl CodecProbeReport {
         caps.audio_output_devices = crate::audio::enumerate_audio_output_devices();
         caps.audio_input_devices = crate::audio::enumerate_audio_input_devices();
 
+        if let Some(pre) = self.preprobed_format_support {
+            caps.supports_hdr10 |= pre.viewer_hdr10;
+            caps.supports_yuv444 |= pre.viewer_yuv444;
+            #[cfg(target_os = "macos")]
+            if self
+                .decoders
+                .iter()
+                .any(|entry| entry.backend == CodecBackendKind::VideoToolbox)
+            {
+                caps.max_width = caps.max_width.max(5120);
+                caps.max_height = caps.max_height.max(2880);
+            }
+            caps.yuv444_hdr_mutually_exclusive = true;
+            return caps;
+        }
+
+        if !is_hardware_codec_allowed() {
+            caps.yuv444_hdr_mutually_exclusive = true;
+            return caps;
+        }
+
         #[cfg(windows)]
         {
             if self
@@ -202,13 +259,56 @@ impl CodecProbeReport {
     }
 }
 
+/// 构造纯 OpenH264 软件编解码兜底报告（零显卡驱动/D3D11/MFT 触碰，仍保留真实本机音频能力）。
+pub fn software_only_codec_probe_report() -> CodecProbeReport {
+    let encoders = vec![CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::OpenH264Software,
+        friendly_name: "OpenH264 Software Encoder".to_owned(),
+        is_hardware: false,
+        score: CodecBackendKind::OpenH264Software.priority_score(),
+    }];
+    let decoders = vec![CodecDescriptor {
+        codec: VideoCodecKind::H264,
+        backend: CodecBackendKind::OpenH264Software,
+        friendly_name: "OpenH264 Software Decoder".to_owned(),
+        is_hardware: false,
+        score: CodecBackendKind::OpenH264Software.priority_score(),
+    }];
+    let mut capabilities = build_capabilities_from_descriptors(&encoders, &decoders);
+    let can_cap = crate::audio::has_audio_capture_endpoint();
+    let can_play = crate::audio::has_audio_playback_endpoint();
+    capabilities.supports_opus_audio = can_cap && can_play;
+    capabilities.supports_true_opus = can_cap && can_play;
+    capabilities.audio_output_devices = crate::audio::enumerate_audio_output_devices();
+    capabilities.audio_input_devices = crate::audio::enumerate_audio_input_devices();
+    CodecProbeReport {
+        encoders,
+        decoders,
+        capabilities,
+        preprobed_format_support: Some(PreprobedFormatSupport::default()),
+    }
+}
+
 /// 执行本机硬件与软件编解码能力探测，并按优先级降序生成 `CodecProbeReport`。
+/// 当全局硬件编解码护盾处于禁用或驱动异常熔断态时，立即 0ms 返回纯软件编解码报告，绝不触碰显卡驱动。
 pub fn probe_local_codecs() -> CodecProbeReport {
+    if !is_hardware_codec_allowed() {
+        return software_only_codec_probe_report();
+    }
+    probe_local_codecs_with_stages(|_| {})
+}
+
+/// 带阶段上报回调的底层硬件编解码探测实现，供隔离探针子进程精确定位任意原生驱动崩溃阶段。
+pub(crate) fn probe_local_codecs_with_stages(
+    mut on_stage: impl FnMut(&str),
+) -> CodecProbeReport {
     let mut encoders = Vec::new();
     let mut decoders = Vec::new();
 
     #[cfg(windows)]
     {
+        on_stage("nvenc_native");
         if let Some(nv_caps) = crate::codec::win_nvenc_native::probe_native_nvenc_capabilities() {
             if nv_caps.supports_hevc {
                 encoders.push(CodecDescriptor {
@@ -229,10 +329,12 @@ pub fn probe_local_codecs() -> CodecProbeReport {
                 });
             }
         }
+        on_stage("mf_enumerate");
         if let Ok((hw_enc, hw_dec)) = crate::codec::win_mf_common::enumerate_hardware_mfts() {
             encoders.extend(hw_enc);
             decoders.extend(hw_dec);
         }
+        on_stage("d3d11va_hevc_probe");
         let d3d_hevc = crate::codec::win_d3d11va_hevc::probe_d3d11va_hevc_support();
         if d3d_hevc.main_nv12 || d3d_hevc.main_444_ayuv {
             decoders.push(CodecDescriptor {
@@ -251,6 +353,7 @@ pub fn probe_local_codecs() -> CodecProbeReport {
 
     #[cfg(target_os = "macos")]
     {
+        on_stage("macos_videotoolbox");
         let vt = crate::codec::mac_vt_ffi::probe_macos_vt_codecs();
         let vt_score = CodecBackendKind::VideoToolbox.priority_score();
         if vt.hevc_encoder {
@@ -293,6 +396,7 @@ pub fn probe_local_codecs() -> CodecProbeReport {
 
     #[cfg(target_os = "linux")]
     {
+        on_stage("linux_hw_probe");
         let _linux_diag = crate::codec::linux_probe::probe_linux_hardware_codecs();
     }
 
@@ -327,9 +431,18 @@ pub fn probe_local_codecs() -> CodecProbeReport {
         encoders,
         decoders,
         capabilities,
+        preprobed_format_support: None,
     };
+    on_stage("host_encoder_format_probe");
     let host_caps = report.host_capabilities();
+    on_stage("viewer_decoder_format_probe");
     let viewer_caps = report.viewer_capabilities();
+    report.preprobed_format_support = Some(PreprobedFormatSupport {
+        host_hdr10: host_caps.supports_hdr10,
+        host_yuv444: host_caps.supports_yuv444,
+        viewer_hdr10: viewer_caps.supports_hdr10,
+        viewer_yuv444: viewer_caps.supports_yuv444,
+    });
     report.capabilities.supports_hdr10 = host_caps.supports_hdr10 && viewer_caps.supports_hdr10;
     report.capabilities.supports_yuv444 = host_caps.supports_yuv444 && viewer_caps.supports_yuv444;
     report.capabilities.yuv444_hdr_mutually_exclusive =
@@ -340,6 +453,7 @@ pub fn probe_local_codecs() -> CodecProbeReport {
         host_caps.supports_true_opus && viewer_caps.supports_true_opus;
     report.capabilities.audio_output_devices = host_caps.audio_output_devices;
     report.capabilities.audio_input_devices = host_caps.audio_input_devices;
+    on_stage("done");
     report
 }
 

@@ -32,11 +32,11 @@ pub use memory::InMemoryUiBridge;
 pub use session::{AudioDeviceItem, SessionCommandBridge};
 pub use types::{
     AccountSessionSnapshot, AssistAuthMode, ConsoleLinkDiagOutcome, DriverChoiceOption,
-    DriverReadiness, FsDirectoryListing, HostServiceStatusSnapshot, IncomingControllerSession,
-    LocalNetProbeSnapshot, LocalNodeStatus, OfferedRemoteFilesSummary, PeripheralDriverSnapshot,
-    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, SystemControlAck,
-    TransferProgressItem, UiExtraPreferences, VirtualAudioDriverSummary,
-    VirtualDisplayDriverSummary,
+    DriverReadiness, FsDirectoryListing, HardwareCodecMode, HardwareCodecStatusSnapshot,
+    HostServiceStatusSnapshot, IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus,
+    OfferedRemoteFilesSummary, PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult,
+    SessionLaunchRequest, SystemControlAck, TransferProgressItem, UiExtraPreferences,
+    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。
@@ -196,6 +196,14 @@ pub trait UiAppBridge: Send + Sync {
     /// 保存扩展界面偏好配置。
     fn save_ui_preferences(&self, _prefs: UiExtraPreferences) -> Result<(), String> {
         Ok(())
+    }
+    /// 读取当前本机硬件编解码加速运行态及显卡驱动异常保护降级快照。
+    fn hardware_codec_status(&self) -> HardwareCodecStatusSnapshot {
+        HardwareCodecStatusSnapshot::default()
+    }
+    /// 在隔离探针中强制重新检测本机硬件编解码能力，并同步更新桌面端与系统服务能力声明。
+    fn reprobe_hardware_codecs(&self) -> Result<HardwareCodecStatusSnapshot, String> {
+        Ok(self.hardware_codec_status())
     }
     /// 安全写入固定无人值守访问密码。
     fn set_unattended_password(&self, _password: &str) -> Result<(), String> {

@@ -139,6 +139,7 @@ async fn control_ipc_preserves_security_prefs_across_partial_patches_and_cold_re
             allow_same_account: Some(false),
             unattended_secret_b64: Some(Some(encode_host_secret_b64(b"strict-pass-42"))),
             preferred_virtual_display: Some(Some("mtt_vdd".to_owned())),
+            hardware_codec_enabled: Some(false),
             ..HostServiceConfigPatch::default()
         }),
     )
@@ -166,6 +167,10 @@ async fn control_ipc_preserves_security_prefs_across_partial_patches_and_cold_re
     assert_eq!(
         saved_prefs.preferred_virtual_display.as_deref(),
         Some("mtt_vdd")
+    );
+    assert!(
+        !saved_prefs.hardware_codec_enabled,
+        "部分配置补丁不得将已落盘的 hardware_codec_enabled = false 覆写回 true"
     );
 
     host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))

@@ -168,6 +168,10 @@ pub async fn execute_control_request(
             refresh_drivers_and_broadcast(host).await;
             (HostServiceResponse::Ok, false)
         }
+        HostServiceRequest::ReprobeHardwareCodecs => {
+            reprobe_hardware_codecs_and_refresh(host, true).await;
+            (HostServiceResponse::Ok, false)
+        }
         HostServiceRequest::ClearCloudSession => {
             if let Some(ref mgr) = host.cloud_sync {
                 if let Err(message) = mgr.clear_session().await {
@@ -401,10 +405,22 @@ async fn apply_config_patch(
                 prefs_dirty = true;
             }
         }
+        if let Some(hw_enabled) = patch.hardware_codec_enabled
+            && prefs.hardware_codec_enabled != hw_enabled
+        {
+            prefs.hardware_codec_enabled = hw_enabled;
+            prefs_dirty = true;
+        }
         prefs.clone()
     };
     if prefs_dirty {
         prefs_snapshot.save_atomic(host.layout.root())?;
+    }
+    if let Some(hw_enabled) = patch.hardware_codec_enabled {
+        if !host.loopback_only {
+            nndesk_media::set_hardware_codec_user_enabled(hw_enabled);
+        }
+        reprobe_hardware_codecs_and_refresh(host, false).await;
     }
 
     host.orchestrator.update_host_name(&settings.device_name);
@@ -600,6 +616,35 @@ async fn refresh_drivers_and_broadcast(host: &HeadlessHostRuntime) {
     };
     for peer in peers {
         let _ = tokio::time::timeout(Duration::from_secs(2), peer.send_control(&msg)).await;
+    }
+}
+
+/// 按当前硬件加速偏好与驱动熔断状态在阻塞线程重新隔离探测硬件编解码能力，
+/// 即时更新系统服务被控端的 `prefer_hardware_encoder` 与对外声明的 `CodecCapabilities`。
+async fn reprobe_hardware_codecs_and_refresh(host: &HeadlessHostRuntime, force_reprobe: bool) {
+    let hw_pref = host
+        .runtime_prefs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .hardware_codec_enabled;
+    let loopback_only = host.loopback_only;
+    let root = host.layout.root().to_path_buf();
+    if let Ok(report) = tokio::task::spawn_blocking(move || {
+        if !hw_pref {
+            nndesk_media::software_only_codec_probe_report()
+        } else if loopback_only {
+            nndesk_media::probe_local_codecs()
+        } else {
+            nndesk_media::probe_local_codecs_isolated(Some(&root), force_reprobe).report
+        }
+    })
+    .await
+    {
+        let allow_hw = hw_pref && report.has_hardware_encoder();
+        host.prefer_hardware_encoder
+            .store(allow_hw, Ordering::Relaxed);
+        host.orchestrator
+            .update_host_capabilities(report.host_capabilities());
     }
 }
 

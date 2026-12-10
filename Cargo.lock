@@ -6001,6 +6001,8 @@ dependencies = [
  "nndesk-protocol",
  "openh264",
  "opus1",
+ "serde",
+ "serde_json",
  "sonora",
  "sonora-aec3",
  "thiserror 2.0.21",

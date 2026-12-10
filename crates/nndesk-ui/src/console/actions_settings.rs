@@ -11,7 +11,7 @@ use nndesk_application::ports::{storage::AppSettings, transport::RelayPolicy};
 use nndesk_domain::{DeviceId, TransferId};
 
 use crate::{
-    bridge::UiExtraPreferences,
+    bridge::{HardwareCodecMode, UiExtraPreferences},
     console::{MainConsoleView, NoticeKind, modals::ConsoleModal},
     theme::apply_theme_preference,
 };
@@ -327,6 +327,89 @@ impl MainConsoleView {
                     view.show_notice(NoticeKind::Info, "已取消文件传输任务", cx);
                 }
                 Err(err) => view.show_notice(NoticeKind::Error, err, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// 切换「硬件编解码加速」全局开关：立即落盘偏好与同步系统服务；重新开启时在后台隔离探针安全核验驱动健康。
+    pub(crate) fn toggle_hardware_codec_async(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.hardware_codec_reprobe_busy {
+            return;
+        }
+        if !self.commit_ui_prefs_change(|p| p.hardware_codec_enabled = enabled, cx) {
+            return;
+        }
+        self.hardware_codec_status = self.bridge.hardware_codec_status();
+        if !enabled {
+            self.show_notice(
+                NoticeKind::Info,
+                "已关闭硬件编解码加速，新会话将使用 OpenH264 软件编解码",
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        // 重新开启时走后台隔离探针确认硬件可用，避免卡顿 UI 线程且在异常驱动上零闪退。
+        self.reprobe_hardware_codecs_async(cx);
+    }
+
+    /// 在后台线程触发强制跨进程硬件编解码重新检测，完成后更新设置状态并给出明确中文反馈。
+    pub(crate) fn reprobe_hardware_codecs_async(&mut self, cx: &mut Context<Self>) {
+        if self.hardware_codec_reprobe_busy {
+            return;
+        }
+        self.hardware_codec_reprobe_busy = true;
+        cx.notify();
+        let bridge = Arc::clone(&self.bridge);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { bridge.reprobe_hardware_codecs() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.hardware_codec_reprobe_busy = false;
+                match res {
+                    Ok(status) => {
+                        view.hardware_codec_status = status.clone();
+                        match status.mode {
+                            HardwareCodecMode::Active => {
+                                view.show_notice(
+                                    NoticeKind::Success,
+                                    "硬件编解码加速已检测就绪，新会话自动启用",
+                                    cx,
+                                );
+                            }
+                            HardwareCodecMode::DriverFaultFallback => {
+                                let code = status
+                                    .fault_code_hex
+                                    .as_deref()
+                                    .map(|c| format!("（{c}）"))
+                                    .unwrap_or_default();
+                                view.show_notice(
+                                    NoticeKind::Error,
+                                    format!(
+                                        "显卡驱动仍存在异常{code}，已继续保持软件编解码防崩溃保护"
+                                    ),
+                                    cx,
+                                );
+                            }
+                            HardwareCodecMode::NoHardwareDetected => {
+                                view.show_notice(
+                                    NoticeKind::Info,
+                                    "未检测到可用 GPU 硬件编解码器，当前使用软件编解码",
+                                    cx,
+                                );
+                            }
+                            HardwareCodecMode::DisabledByUser
+                            | HardwareCodecMode::DisabledByEnvOrCli => {}
+                        }
+                    }
+                    Err(err) => {
+                        view.show_notice(NoticeKind::Error, format!("重新检测硬件编解码失败：{err}"), cx);
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();

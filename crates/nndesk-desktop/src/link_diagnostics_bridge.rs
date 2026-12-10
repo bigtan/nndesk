@@ -217,7 +217,7 @@ impl DesktopUiBridge {
             );
         }
 
-        let hw_enc = self.runtime.codec_report.has_hardware_encoder();
+        let hw_enc = self.runtime.codec_report().has_hardware_encoder();
         await_off_gui(
             &self.runtime.runtime_handle,
             DIAG_BRIDGE_TIMEOUT,

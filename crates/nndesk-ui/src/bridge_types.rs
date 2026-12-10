@@ -150,6 +150,8 @@ pub struct UiExtraPreferences {
     pub preferred_virtual_display_driver: Option<String>,
     /// 用户在「设置 → 驱动」选定的首选虚拟麦克风声卡标识（`None` 表示自动选择最佳成对虚拟声卡）。
     pub preferred_virtual_audio_driver: Option<String>,
+    /// 是否启用 GPU 硬件编解码加速（默认 `true`；关闭后全局统一使用 OpenH264 软件编解码）。
+    pub hardware_codec_enabled: bool,
 }
 
 impl Default for UiExtraPreferences {
@@ -165,6 +167,51 @@ impl Default for UiExtraPreferences {
             server_url: String::new(),
             preferred_virtual_display_driver: None,
             preferred_virtual_audio_driver: None,
+            hardware_codec_enabled: true,
+        }
+    }
+}
+
+/// 硬件编解码加速当前运行态模式（供「设置 → 常规」诚实呈现就绪、主动关闭或驱动异常自动保护降级态）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HardwareCodecMode {
+    /// 硬件编解码正常启用（至少具备硬编或硬解能力）。
+    #[default]
+    Active,
+    /// 已允许硬件加速，但本机未检测到可用硬件编解码器，自动使用软件编解码。
+    NoHardwareDetected,
+    /// 用户在设置中手动关闭硬件编解码加速。
+    DisabledByUser,
+    /// 外部启动参数或环境变量强制禁用硬件编解码（设置开关置灰只读）。
+    DisabledByEnvOrCli,
+    /// 隔离探针捕获显卡驱动异常，已自动熔断降级至 OpenH264 软件编解码。
+    DriverFaultFallback,
+}
+
+/// 面向「设置 → 常规」与主控制台轻提示的本机硬件编解码状态快照。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HardwareCodecStatusSnapshot {
+    pub mode: HardwareCodecMode,
+    pub hw_encoder: bool,
+    pub hw_decoder: bool,
+    /// 因显卡驱动异常自动熔断时附带的标准化十六进制退出码（如 `0xC0000094`）。
+    pub fault_code_hex: Option<String>,
+    /// 因显卡驱动异常自动熔断时附带的简明中文原因摘要。
+    pub fault_reason: Option<String>,
+    /// 是否本次启动刚刚首次捕获到驱动异常，供主控制台展示单次非阻塞提示。
+    pub freshly_tripped_fault: bool,
+}
+
+impl Default for HardwareCodecStatusSnapshot {
+    /// 返回默认就绪快照（便于纯内存测试桩与无驱动故障场景零样板构造）。
+    fn default() -> Self {
+        Self {
+            mode: HardwareCodecMode::Active,
+            hw_encoder: true,
+            hw_decoder: true,
+            fault_code_hex: None,
+            fault_reason: None,
+            freshly_tripped_fault: false,
         }
     }
 }

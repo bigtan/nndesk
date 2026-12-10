@@ -131,6 +131,7 @@ fn capabilities_advertise_hevc_only_when_both_encode_and_decode_exist() {
             &[hevc_hw_enc.clone(), h264_sw_enc.clone()],
             std::slice::from_ref(&h264_sw_dec),
         ),
+        preprobed_format_support: None,
     };
     assert!(
         !enc_only_report
@@ -164,6 +165,7 @@ fn capabilities_advertise_hevc_only_when_both_encode_and_decode_exist() {
             std::slice::from_ref(&h264_sw_enc),
             &[hevc_hw_dec.clone(), h264_sw_dec.clone()],
         ),
+        preprobed_format_support: None,
     };
     assert!(
         !dec_only_report
@@ -243,6 +245,7 @@ fn backend_priority_scores_and_constrained_baseline_rule_are_exact() {
         encoders: vec![],
         decoders: vec![hevc_hw_dec.clone(), h264_sw_dec.clone()],
         capabilities: build_capabilities_from_descriptors(&[], &[hevc_hw_dec, h264_sw_dec.clone()]),
+        preprobed_format_support: None,
     };
     assert!(sw_h264_report.capabilities.prefers_constrained_baseline);
     assert!(
@@ -256,6 +259,7 @@ fn backend_priority_scores_and_constrained_baseline_rule_are_exact() {
         encoders: vec![],
         decoders: vec![h264_sw_dec.clone(), h264_hw_dec.clone()],
         capabilities: build_capabilities_from_descriptors(&[], &[h264_sw_dec, h264_hw_dec]),
+        preprobed_format_support: None,
     };
     assert!(!hw_h264_report.capabilities.prefers_constrained_baseline);
     assert!(

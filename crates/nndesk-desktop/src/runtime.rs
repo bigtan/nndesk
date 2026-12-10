@@ -6,6 +6,8 @@
 
 #[path = "runtime_bootstrap.rs"]
 mod bootstrap;
+#[path = "runtime_hw_codec.rs"]
+mod hw_codec;
 #[path = "runtime_lightweight.rs"]
 mod lightweight;
 #[path = "runtime_session_address.rs"]
@@ -51,9 +53,9 @@ use nndesk_infrastructure::{
     TomlSettingsStore, UdpWakeOnLanPort, UnattendedPasswordStore, create_audio_endpoint_port,
     create_permission_checker, create_persistent_terminal_port, virtual_display_state_path,
 };
-use nndesk_media::{CaptureFactory, CodecProbeReport, probe_local_codecs};
+use nndesk_media::{CaptureFactory, CodecProbeReport};
 use nndesk_transport::{IrohTransportEndpoint, MdnsLanDiscovery};
-use nndesk_ui::{HostServiceStatusSnapshot, PeripheralDriverSnapshot};
+use nndesk_ui::{HardwareCodecStatusSnapshot, HostServiceStatusSnapshot, PeripheralDriverSnapshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -104,7 +106,9 @@ pub struct DesktopRuntime {
     pub layout: DataDirLayout,
     pub runtime_handle: tokio::runtime::Handle,
     pub executor: Arc<TokioTaskExecutor>,
-    pub codec_report: CodecProbeReport,
+    pub(crate) isolated_env: bool,
+    pub(crate) codec_report: RwLock<CodecProbeReport>,
+    pub(crate) hardware_codec_status: Mutex<HardwareCodecStatusSnapshot>,
     pub displays: Vec<DisplayInfo>,
     pub device_repo: Arc<SqliteDeviceRepository>,
     pub settings_store: Arc<TomlSettingsStore>,
@@ -269,14 +273,23 @@ impl DesktopRuntime {
         }
         let terminal_port = create_persistent_terminal_port();
 
-        let (codec_report, displays, use_acceptance_capturer) = tokio::task::spawn_blocking(|| {
-            let report = probe_local_codecs();
-            let raw_displays = CaptureFactory::enumerate_displays().unwrap_or_default();
-            let (displays, fallback) = Self::probe_acceptance_host_capture_fallback(raw_displays);
-            (report, displays, fallback)
-        })
-        .await
-        .map_err(|err| AppError::Internal(format!("后台探测本机媒体能力失败：{err}")))?;
+        let probe_root = layout.root().to_path_buf();
+        let hw_user_pref = ui_prefs.hardware_codec_enabled;
+        let (codec_outcome, displays, use_acceptance_capturer) =
+            tokio::task::spawn_blocking(move || {
+                let outcome =
+                    hw_codec::run_runtime_codec_probe(&probe_root, isolated_env, hw_user_pref, false);
+                let raw_displays = CaptureFactory::enumerate_displays().unwrap_or_default();
+                let (displays, fallback) = Self::probe_acceptance_host_capture_fallback(raw_displays);
+                (outcome, displays, fallback)
+            })
+            .await
+            .map_err(|err| AppError::Internal(format!("后台探测本机媒体能力失败：{err}")))?;
+        let codec_report = codec_outcome.report;
+        let initial_hw_codec_status = hw_codec::map_guard_state_to_ui_snapshot(
+            &codec_outcome.guard_state,
+            codec_outcome.freshly_tripped_fault,
+        );
         let display_descriptors = display_infos_to_descriptors(&displays);
         info!(
             hw_encoder = codec_report.has_hardware_encoder(),
@@ -446,7 +459,9 @@ impl DesktopRuntime {
             layout,
             runtime_handle,
             executor,
-            codec_report,
+            isolated_env,
+            codec_report: RwLock::new(codec_report),
+            hardware_codec_status: Mutex::new(initial_hw_codec_status),
             displays,
             device_repo,
             settings_store,

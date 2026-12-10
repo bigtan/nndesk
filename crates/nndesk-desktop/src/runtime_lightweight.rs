@@ -311,7 +311,7 @@ impl DesktopRuntime {
         light_profile.target_fps = 30;
         light_profile.audio_enabled = false;
         light_profile.clipboard_sync = false;
-        let mut headless_caps = self.codec_report.viewer_capabilities();
+        let mut headless_caps = self.codec_report().viewer_capabilities();
         // 关键：清空 `supported_codecs` 显式告知被控端此会话为免视频流纯工具通道（仅启用 Plane 0 控制与 Plane 3 批量流）！
         headless_caps.supported_codecs.clear();
 
