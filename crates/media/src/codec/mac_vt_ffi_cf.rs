@@ -38,7 +38,10 @@ impl CfRef {
     }
 
     /// 对借用指针（Get 规则）执行 `CFRetain` 获取独立 `+1` 生命周期所有权。
-    pub fn retain_borrowed(ptr: CfTypeRef) -> Option<Self> {
+    ///
+    /// # Safety
+    /// 调用方须保证非空的 `ptr` 指向有效的 CoreFoundation 对象。
+    pub unsafe fn retain_borrowed(ptr: CfTypeRef) -> Option<Self> {
         if ptr.is_null() {
             None
         } else {

@@ -462,8 +462,10 @@ unsafe extern "C" fn vt_decode_output_callback(
         return;
     }
 
-    let conv =
-        convert_decoded_pixel_buffer_to_bgra(image_buffer, &mut slot.scratch, &mut slot.bgra_out);
+    // SAFETY: 上方已成功对有效 `image_buffer` 完成只读锁定。
+    let conv = unsafe {
+        convert_decoded_pixel_buffer_to_bgra(image_buffer, &mut slot.scratch, &mut slot.bgra_out)
+    };
 
     // SAFETY: 与上方 `cv_pixel_buffer_lock_base_address` 配对解锁。
     unsafe { cv_pixel_buffer_unlock_base_address(image_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) };

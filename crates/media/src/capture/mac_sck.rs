@@ -76,6 +76,18 @@ pub struct MacSckScreenCapturer {
 // SAFETY: `MacSckScreenCapturer` 由单一采集线程独占操作，桥接层通过 `@synchronized` 与串行队列同步。
 unsafe impl Send for MacSckScreenCapturer {}
 
+/// `MacSckScreenCapturer::build_unstarted` 初始化参数包，避免多参数位置混淆并满足 clippy 门禁。
+struct SckInitSpec {
+    pool: FrameBufferPool,
+    selected_display_id: u16,
+    selected_cg_display_id: u32,
+    target_fps: u16,
+    refresh_hz: u16,
+    preferred_fourcc: u32,
+    desired_output_size: Option<(u32, u32)>,
+    metal_scaler: Option<MetalAreaDownscaler>,
+}
+
 impl MacSckScreenCapturer {
     /// 创建标准 ScreenCaptureKit 采集器（默认以原生 `420v` 启动，兼容 `CaptureFactory`）。
     pub fn new(display_id: Option<u16>, pool: FrameBufferPool) -> Result<Self, AppError> {
@@ -111,16 +123,16 @@ impl MacSckScreenCapturer {
 
         if bindings.is_empty() {
             warn!("macOS 启动采屏暂未检测到活跃显示器，以延迟自动恢复态启动");
-            return Ok(Self::build_unstarted(
+            return Ok(Self::build_unstarted(SckInitSpec {
                 pool,
-                display_id.unwrap_or(0),
-                0,
-                clamped_fps,
-                60,
+                selected_display_id: display_id.unwrap_or(0),
+                selected_cg_display_id: 0,
+                target_fps: clamped_fps,
+                refresh_hz: 60,
                 preferred_fourcc,
                 desired_output_size,
                 metal_scaler,
-            ));
+            }));
         }
 
         let selected = select_initial_display(&bindings, display_id)?;
@@ -137,16 +149,16 @@ impl MacSckScreenCapturer {
             resolve_downscale_dimensions(selected.info.width, selected.info.height, lw, lh)
         });
 
-        let mut capturer = Self::build_unstarted(
+        let mut capturer = Self::build_unstarted(SckInitSpec {
             pool,
-            selected.info.id,
-            selected.cg_display_id,
-            init_fps,
-            selected.info.refresh_hz,
+            selected_display_id: selected.info.id,
+            selected_cg_display_id: selected.cg_display_id,
+            target_fps: init_fps,
+            refresh_hz: selected.info.refresh_hz,
             preferred_fourcc,
-            resolved_desired,
+            desired_output_size: resolved_desired,
             metal_scaler,
-        );
+        });
         match capturer.start_stream_for_cg_display(selected.cg_display_id) {
             Ok(()) => {
                 info!(
@@ -315,16 +327,17 @@ impl MacSckScreenCapturer {
     }
 
     /// 构造尚未启动底层 `SCStream` 的 `MacSckScreenCapturer` 初始状态。
-    fn build_unstarted(
-        pool: FrameBufferPool,
-        selected_display_id: u16,
-        selected_cg_display_id: u32,
-        target_fps: u16,
-        refresh_hz: u16,
-        preferred_fourcc: u32,
-        desired_output_size: Option<(u32, u32)>,
-        metal_scaler: Option<MetalAreaDownscaler>,
-    ) -> Self {
+    fn build_unstarted(spec: SckInitSpec) -> Self {
+        let SckInitSpec {
+            pool,
+            selected_display_id,
+            selected_cg_display_id,
+            target_fps,
+            refresh_hz,
+            preferred_fourcc,
+            desired_output_size,
+            metal_scaler,
+        } = spec;
         Self {
             pool,
             selected_display_id,

@@ -204,7 +204,10 @@ impl MacVtZeroCopyEncoder {
     }
 
     /// 直接将 `IOSurface` 支撑的 `CVPixelBufferRef` 零拷贝异步提交至 `VTCompressionSessionEncodeFrame`。
-    pub fn submit_pixel_buffer(
+    ///
+    /// # Safety
+    /// 调用方须保证非空的 `pixel_buffer` 指向有效的 CoreVideo `CVPixelBuffer` 对象并在本调用返回前保持存活。
+    pub unsafe fn submit_pixel_buffer(
         &mut self,
         pixel_buffer: CvPixelBufferRef,
         display_id: u16,

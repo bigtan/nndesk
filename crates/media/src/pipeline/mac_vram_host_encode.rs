@@ -277,12 +277,15 @@ pub(super) fn run_mac_jit_encode_thread(mut ctx: MacJitEncodeThreadCtx) {
             ctx.encoder.request_keyframe();
         }
         if let Some(slot) = job
-            && let Err(err) = ctx.encoder.submit_pixel_buffer(
-                slot.pixel_buffer.as_raw(),
-                slot.display_id,
-                slot.capture_timestamp_us,
-                slot.is_keepalive,
-            )
+            // SAFETY: `slot.pixel_buffer` 持有有效 `CFRetain` 引用，直至本轮提交完成且 VideoToolbox 自行增持引用计数。
+            && let Err(err) = unsafe {
+                ctx.encoder.submit_pixel_buffer(
+                    slot.pixel_buffer.as_raw(),
+                    slot.display_id,
+                    slot.capture_timestamp_us,
+                    slot.is_keepalive,
+                )
+            }
         {
             consecutive_errors = consecutive_errors.saturating_add(1);
             warn!(

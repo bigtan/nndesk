@@ -279,7 +279,10 @@ fn fill_locked_420_or_p010_planes(
 
 /// 将已锁定的解码输出 `CVPixelBuffer`（`420v`/`420f`、`444v`/`444f`、`x420`/`xf20` 或 `32BGRA`）
 /// 转换为紧凑 `BGRA8` 缓冲并返回 `(width, height)`。
-pub fn convert_decoded_pixel_buffer_to_bgra(
+///
+/// # Safety
+/// 调用方须保证 `pixel_buffer` 为有效且已通过 `CVPixelBufferLockBaseAddress(..., ReadOnly)` 锁定的对象。
+pub unsafe fn convert_decoded_pixel_buffer_to_bgra(
     pixel_buffer: CvPixelBufferRef,
     scratch: &mut VtDecodeScratchBuffers,
     dst_bgra: &mut Vec<u8>,
