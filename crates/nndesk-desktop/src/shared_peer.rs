@@ -3,12 +3,7 @@
 //!
 //! @author kongweiguang
 
-use std::{
-    net::SocketAddr,
-    process::Command,
-    sync::Arc,
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{net::SocketAddr, process::Command, sync::Arc, time::Instant};
 
 pub use crate::device_hygiene::extract_local_physical_unicast_ips;
 use nndesk_application::{
@@ -136,12 +131,10 @@ pub fn display_infos_to_descriptors(infos: &[DisplayInfo]) -> Vec<DisplayDescrip
     infos.iter().map(DisplayInfo::to_descriptor).collect()
 }
 
-/// 返回当前单调估算微秒时间戳（基于 `UNIX_EPOCH`），供 Ping/Pong 与端到端延迟采样使用。
+/// 返回进程级单调锚定的微秒时间戳（以 `Instant` 锚定初始 `UNIX_EPOCH` 墙钟，彻底消除 NTP 校时回拨与跳变），
+/// 供 `Ping/Pong` 往返测距、跨机时钟同步与交互看门狗计时使用。
 pub fn now_unix_us() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur| dur.as_micros().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
+    crate::viewer_clock_sync::monotonic_unix_us()
 }
 
 /// 判断采集或远端断线错误是否属于 Windows 安全桌面（UAC/锁屏/非交互会话 `0x80070005`）权限拒绝。

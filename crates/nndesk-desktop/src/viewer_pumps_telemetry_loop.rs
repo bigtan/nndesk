@@ -5,7 +5,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -19,7 +19,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::{INTERACTIVE_NO_FRAME_WATCHDOG_US, IdrRequestDispatcher};
-use crate::{shared_peer::now_unix_us, viewer_session::LiveViewerSession};
+use crate::{
+    shared_peer::now_unix_us,
+    viewer_clock_sync::{ClockSyncFilter, EncodeTimingTracker},
+    viewer_session::LiveViewerSession,
+};
 
 /// 遥测与看门狗后台任务聚合参数。
 pub(in crate::viewer_pumps) struct TelemetryTaskArgs {
@@ -31,8 +35,8 @@ pub(in crate::viewer_pumps) struct TelemetryTaskArgs {
         Arc<Mutex<nndesk_application::StreamNegotiation>>,
     pub(in crate::viewer_pumps) hw_decoder: Arc<AtomicBool>,
     pub(in crate::viewer_pumps) rx_bytes_counter: Arc<AtomicU64>,
-    pub(in crate::viewer_pumps) last_rtt_us: Arc<AtomicU64>,
-    pub(in crate::viewer_pumps) last_encode_us: Arc<AtomicU32>,
+    pub(in crate::viewer_pumps) clock_sync: Arc<ClockSyncFilter>,
+    pub(in crate::viewer_pumps) encode_timing: Arc<EncodeTimingTracker>,
     pub(in crate::viewer_pumps) last_decoded_activity_us: Arc<AtomicU64>,
     pub(in crate::viewer_pumps) idr_dispatcher: IdrRequestDispatcher,
     pub(in crate::viewer_pumps) generation: nndesk_domain::SessionGeneration,
@@ -139,7 +143,7 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
                     let bitrate_kbps = ((rx_bytes as f64 * 8.0) / (f64::from(dt) * 1000.0)) as u32;
                     let peer_stats = args.transport.stats();
                     if last_path_kind.is_some_and(|prev| prev != peer_stats.path_kind) {
-                        args.last_rtt_us.store(0, Ordering::Relaxed);
+                        args.clock_sync.clear_last_rtt();
                     }
                     last_path_kind = Some(peer_stats.path_kind);
                     let (decoded_total, decode_errors_total, decode_ms) = args.runner_arc
@@ -165,9 +169,9 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
                     }
                     last_decoded_frames = decoded_total;
                     let fps = delta_frames as f32 / dt;
-                    let ping_rtt_ms = (args.last_rtt_us.load(Ordering::Relaxed) / 1000) as u32;
+                    let ping_rtt_ms = (args.clock_sync.last_rtt_us() / 1000) as u32;
                     let measured_rtt = resolve_measured_rtt_ms(peer_stats.rtt_ms, ping_rtt_ms);
-                    let raw_encode_ms = args.last_encode_us.load(Ordering::Relaxed) as f32 / 1000.0;
+                    let raw_encode_ms = args.encode_timing.effective_encode_us() as f32 / 1000.0;
                     let has_new_frame = delta_frames > 0;
                     let encode_ms =
                         update_telemetry_ewma_ms(&mut smoothed_encode_ms, raw_encode_ms, has_new_frame);

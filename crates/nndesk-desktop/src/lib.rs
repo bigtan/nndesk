@@ -33,6 +33,7 @@ pub mod transfer_manager;
 pub mod tray;
 pub mod ui_bridge;
 pub mod update_manager;
+pub mod viewer_clock_sync;
 pub mod viewer_force_relay;
 pub mod viewer_pumps;
 pub mod viewer_session;

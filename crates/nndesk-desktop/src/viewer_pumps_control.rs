@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -33,7 +33,9 @@ use renegotiate::{
 };
 
 use super::telemetry::IdrRequestDispatcher;
-use crate::{shared_peer::now_unix_us, viewer_session::LiveViewerSession};
+use crate::{
+    shared_peer::now_unix_us, viewer_clock_sync::ClockSyncFilter, viewer_session::LiveViewerSession,
+};
 
 /// 主控端 Plane 0 收到远端剪贴板时异步写入本机剪贴板的有界超时，避免阻塞控制流接收循环。
 const VIEWER_CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -98,9 +100,7 @@ pub(super) struct ViewerControlRxArgs {
     pub(super) active_negotiated: Arc<Mutex<StreamNegotiation>>,
     pub(super) hw_decoder: Arc<AtomicBool>,
     pub(super) reset_recovery_gate: Arc<AtomicBool>,
-    pub(super) last_rtt_us: Arc<AtomicU64>,
-    pub(super) clock_offset_us: Arc<AtomicI64>,
-    pub(super) clock_synced: Arc<AtomicBool>,
+    pub(super) clock_sync: Arc<ClockSyncFilter>,
     pub(super) idr_dispatcher: IdrRequestDispatcher,
     pub(super) generation: nndesk_domain::SessionGeneration,
     pub(super) cancel: CancellationToken,
@@ -344,15 +344,8 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     host_rx_us,
                     ..
                 } => {
-                    let now_us = now_unix_us();
-                    let rtt_us = now_us.saturating_sub(client_ts_us);
-                    args.last_rtt_us.store(rtt_us, Ordering::Relaxed);
-                    if host_rx_us > 0 {
-                        let midpoint = client_ts_us.saturating_add(rtt_us / 2) as i64;
-                        args.clock_offset_us
-                            .store(host_rx_us as i64 - midpoint, Ordering::Relaxed);
-                        args.clock_synced.store(true, Ordering::Relaxed);
-                    }
+                    args.clock_sync
+                        .record_pong(client_ts_us, host_rx_us, now_unix_us());
                 }
                 ControlMessage::SessionClosing { reason } => {
                     info!("收到远端会话关闭通知：{reason}");

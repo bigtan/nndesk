@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -47,6 +47,7 @@ use telemetry::{
 
 use crate::{
     shared_peer::now_unix_us,
+    viewer_clock_sync::{ClockSyncFilter, EncodeTimingTracker},
     viewer_session::{ActiveViewerPipelines, LiveViewerSession},
     viewer_wire_seq::DisplayWireSeqTracker,
 };
@@ -98,10 +99,8 @@ pub(crate) async fn start_viewer_pipelines(
     let reset_recovery_gate = Arc::new(AtomicBool::new(false));
     let generation = snapshot.generation;
     let rx_bytes_counter = Arc::new(AtomicU64::new(0));
-    let last_rtt_us = Arc::new(AtomicU64::new(0));
-    let clock_offset_us = Arc::new(AtomicI64::new(0));
-    let clock_synced = Arc::new(AtomicBool::new(false));
-    let last_encode_us = Arc::new(AtomicU32::new(0));
+    let clock_sync = Arc::new(ClockSyncFilter::new());
+    let encode_timing = Arc::new(EncodeTimingTracker::new());
     let last_decoded_activity_us = Arc::new(AtomicU64::new(now_unix_us()));
     let mut tasks = vec![idr_dispatcher.spawn_worker(Arc::clone(session), cancel.clone())];
 
@@ -119,10 +118,8 @@ pub(crate) async fn start_viewer_pipelines(
     let sec_video = Arc::clone(&secondary_decoders);
     let neg_video = Arc::clone(&active_negotiated);
     let bytes_video = Arc::clone(&rx_bytes_counter);
-    let rtt_video = Arc::clone(&last_rtt_us);
-    let offset_video = Arc::clone(&clock_offset_us);
-    let synced_video = Arc::clone(&clock_synced);
-    let enc_us_video = Arc::clone(&last_encode_us);
+    let clock_video = Arc::clone(&clock_sync);
+    let enc_timing_video = Arc::clone(&encode_timing);
     let reset_gate_video = Arc::clone(&reset_recovery_gate);
     let idr_video = idr_dispatcher.clone();
     let c_video = cancel.clone();
@@ -138,7 +135,7 @@ pub(crate) async fn start_viewer_pipelines(
                     None => break,
                 }
             };
-            let rtt_ms = rtt_video.load(Ordering::Relaxed) / 1000;
+            let rtt_ms = clock_video.last_rtt_us() / 1000;
             let now = Instant::now();
 
             let incoming = match recv_event {
@@ -195,13 +192,7 @@ pub(crate) async fn start_viewer_pipelines(
                 }
             }
             bytes_video.fetch_add(incoming.payload.len() as u64, Ordering::Relaxed);
-            update_frame_encode_timing(
-                &incoming,
-                &enc_us_video,
-                &rtt_video,
-                &offset_video,
-                &synced_video,
-            );
+            update_frame_encode_timing(&incoming, &enc_timing_video, &clock_video);
 
             if sess_video.is_display_detached(pkt_display_id) {
                 if pkt_display_id == primary_id {
@@ -282,9 +273,7 @@ pub(crate) async fn start_viewer_pipelines(
         active_negotiated: Arc::clone(&active_negotiated),
         hw_decoder: Arc::clone(&hw_decoder),
         reset_recovery_gate: Arc::clone(&reset_recovery_gate),
-        last_rtt_us: Arc::clone(&last_rtt_us),
-        clock_offset_us: Arc::clone(&clock_offset_us),
-        clock_synced: Arc::clone(&clock_synced),
+        clock_sync: Arc::clone(&clock_sync),
         idr_dispatcher: idr_dispatcher.clone(),
         generation,
         cancel: cancel.clone(),
@@ -304,10 +293,8 @@ pub(crate) async fn start_viewer_pipelines(
         None
     };
     let t_dgram = Arc::clone(&transport);
-    let rtt_dgram = Arc::clone(&last_rtt_us);
-    let offset_dgram = Arc::clone(&clock_offset_us);
-    let synced_dgram = Arc::clone(&clock_synced);
-    let enc_dgram = Arc::clone(&last_encode_us);
+    let clock_dgram = Arc::clone(&clock_sync);
+    let enc_timing_dgram = Arc::clone(&encode_timing);
     let c_dgram = cancel.clone();
     let session_dgram = Arc::clone(session);
     tasks.push(tokio::spawn(async move {
@@ -353,17 +340,8 @@ pub(crate) async fn start_viewer_pipelines(
                     host_encode_us,
                     ..
                 } => {
-                    let now_us = now_unix_us();
-                    let rtt_us = now_us.saturating_sub(client_ts_us);
-                    rtt_dgram.store(rtt_us, Ordering::Relaxed);
-                    if host_encode_us > 0 {
-                        enc_dgram.store(host_encode_us, Ordering::Relaxed);
-                    }
-                    if host_rx_us > 0 {
-                        let midpoint = client_ts_us.saturating_add(rtt_us / 2) as i64;
-                        offset_dgram.store(host_rx_us as i64 - midpoint, Ordering::Relaxed);
-                        synced_dgram.store(true, Ordering::Relaxed);
-                    }
+                    clock_dgram.record_pong(client_ts_us, host_rx_us, now_unix_us());
+                    enc_timing_dgram.on_telemetry_pong(host_encode_us);
                 }
                 _ => {}
             }
@@ -439,8 +417,8 @@ pub(crate) async fn start_viewer_pipelines(
         active_negotiated: Arc::clone(&active_negotiated),
         hw_decoder: Arc::clone(&hw_decoder),
         rx_bytes_counter,
-        last_rtt_us,
-        last_encode_us,
+        clock_sync,
+        encode_timing,
         last_decoded_activity_us,
         idr_dispatcher,
         generation,

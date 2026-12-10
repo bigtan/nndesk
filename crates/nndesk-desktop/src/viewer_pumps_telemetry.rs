@@ -7,10 +7,7 @@ mod telemetry_loop;
 
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -31,7 +28,11 @@ pub(super) use telemetry_loop::{TelemetryTaskArgs, spawn_telemetry_and_watchdog_
 pub use telemetry_loop::{resolve_measured_rtt_ms, update_telemetry_ewma_ms};
 
 use super::VIEWER_DECODE_QUEUE_DEPTH;
-use crate::{shared_peer::now_unix_us, viewer_session::LiveViewerSession};
+use crate::{
+    shared_peer::now_unix_us,
+    viewer_clock_sync::{ClockSyncFilter, EncodeTimingTracker},
+    viewer_session::LiveViewerSession,
+};
 
 /// 主控端参考链断链保护门控输出决策。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,36 +171,18 @@ pub(super) async fn recv_next_video_event(
     }
 }
 
-/// 提取视频帧头携带的精确硬件编码微秒耗时（兼容 v2 零值时钟偏差回退估算）。
+/// 提取视频帧头携带的精确硬件编码微秒耗时（若帧头为 `0` 则委托解耦的 `EncodeTimingTracker` 执行已对钟跨机延迟回退估算）。
 pub(super) fn update_frame_encode_timing(
     incoming: &IncomingVideoFrame,
-    enc_us_slot: &AtomicU32,
-    rtt_us_slot: &AtomicU64,
-    offset_us_slot: &AtomicI64,
-    synced_slot: &AtomicBool,
+    encode_timing: &EncodeTimingTracker,
+    clock_sync: &ClockSyncFilter,
 ) {
-    if incoming.header.encode_time_us > 0 {
-        enc_us_slot.store(incoming.header.encode_time_us, Ordering::Relaxed);
-        return;
-    }
-    if incoming.header.capture_timestamp_us > 0 {
-        let rx_now = now_unix_us() as i64;
-        let offset = if synced_slot.load(Ordering::Relaxed) {
-            offset_us_slot.load(Ordering::Relaxed)
-        } else {
-            0
-        };
-        let capture_to_rx = rx_now
-            .saturating_add(offset)
-            .saturating_sub(incoming.header.capture_timestamp_us as i64);
-        if (0..=500_000).contains(&capture_to_rx) {
-            let half_rtt = (rtt_us_slot.load(Ordering::Relaxed) / 2) as i64;
-            enc_us_slot.store(
-                capture_to_rx.saturating_sub(half_rtt).max(0) as u32,
-                Ordering::Relaxed,
-            );
-        }
-    }
+    encode_timing.on_video_frame(
+        incoming.header.encode_time_us,
+        incoming.header.capture_timestamp_us,
+        now_unix_us(),
+        clock_sync,
+    );
 }
 
 /// 主控端会话级有界合并 `RequestIdr` 异步派发器：
