@@ -1063,9 +1063,45 @@ pub fn lookup_hid_entry(hid: u16) -> Option<&'static HidKeyEntry> {
     HID_KEY_TABLE.iter().find(|entry| entry.hid == hid)
 }
 
-/// 将 GPUI / W3C / 常见逻辑键名（大小写不敏感）解析为 USB HID Usage Page 0x07 键码。
+/// 将全角 ASCII（`！..～` / `０..９` / `Ａ..Ｚ` / `ａ..ｚ`）与中日文输入法常见物理标点键
+/// 归一化为对应的标准 ASCII 键名，避免 macOS / Windows 处于中文输入法态时 `,` (`，`)、`.` (`。`) 等物理键被丢弃。
+fn normalize_fullwidth_or_cjk_key(key_name: &str) -> Option<String> {
+    let mapped = match key_name {
+        "\u{3000}" => "space",        // 全角空格
+        "。" | "》" | "〉" => ".",    // 中文句号 / 右书名号 / 右单书名号
+        "《" | "〈" => ",",           // 左书名号 / 左单书名号
+        "、" => "\\",                 // 顿号（中文输入法下对应物理反斜杠键）
+        "【" | "「" | "『" => "[",    // 左方头括号 / 左直角引号
+        "】" | "」" | "』" => "]",    // 右方头括号 / 右直角引号
+        "‘" | "’" | "“" | "”" => "'", // 中文单/双引号（物理单引号键）
+        "·" => "`",                   // 间隔号（中文输入法下对应物理反引号键）
+        "￥" | "¥" => "4",            // 人民币/日元符号（中文输入法 Shift+4）
+        "……" | "…" => "6",            // 省略号（中文输入法 Shift+6）
+        "——" | "—" => "-",            // 破折号（中文输入法 Shift+-）
+        _ => {
+            let mut chars = key_name.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            // Unicode Fullwidth ASCII 区间 U+FF01 ('！')..=U+FF5E ('～') -> ASCII 0x21..=0x7E
+            let code = ch as u32;
+            if (0xFF01..=0xFF5E).contains(&code) {
+                let ascii = (code - 0xFEE0) as u8 as char;
+                return Some(ascii.to_ascii_lowercase().to_string());
+            }
+            return None;
+        }
+    };
+    Some(mapped.to_owned())
+}
+
+/// 将 GPUI / W3C / 常见逻辑键名（大小写不敏感，兼容全角及中日文输入法标点）解析为 USB HID Usage Page 0x07 键码。
 pub fn key_name_to_hid(key_name: &str) -> Option<u16> {
-    let lower = key_name.to_ascii_lowercase();
+    let normalized = normalize_fullwidth_or_cjk_key(key_name);
+    let lower = normalized
+        .as_deref()
+        .map_or_else(|| key_name.to_ascii_lowercase(), str::to_owned);
     let alias = match lower.as_str() {
         "!" => "1",
         "@" => "2",

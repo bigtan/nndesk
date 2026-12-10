@@ -331,3 +331,59 @@ fn modifier_mapping_policy_is_bidirectional_and_reversible_for_all_bijections() 
     };
     assert!(!non_bijective.is_bijective());
 }
+
+#[test]
+fn fullwidth_and_cjk_ime_punctuation_map_to_physical_hid_keys() {
+    let cases = [
+        ("，", 0x36u16, 0x33u32), // Comma
+        ("。", 0x37, 0x34),       // Period
+        ("《", 0x36, 0x33),       // Shift+Comma
+        ("〈", 0x36, 0x33),
+        ("》", 0x37, 0x34), // Shift+Period
+        ("〉", 0x37, 0x34),
+        ("、", 0x31, 0x2B), // Backslash
+        ("【", 0x2F, 0x1A), // BracketLeft
+        ("「", 0x2F, 0x1A),
+        ("『", 0x2F, 0x1A),
+        ("】", 0x30, 0x1B), // BracketRight
+        ("」", 0x30, 0x1B),
+        ("』", 0x30, 0x1B),
+        ("；", 0x33, 0x27), // Semicolon
+        ("：", 0x33, 0x27),
+        ("‘", 0x34, 0x28), // Quote
+        ("’", 0x34, 0x28),
+        ("“", 0x34, 0x28),
+        ("”", 0x34, 0x28),
+        ("·", 0x35, 0x29), // Grave
+        ("～", 0x35, 0x29),
+        ("？", 0x38, 0x35), // Slash
+        ("／", 0x38, 0x35),
+        ("！", 0x1E, 0x02), // 1
+        ("￥", 0x21, 0x05), // 4
+        ("……", 0x23, 0x07), // 6
+        ("…", 0x23, 0x07),
+        ("（", 0x26, 0x0A), // 9
+        ("）", 0x27, 0x0B), // 0
+        ("——", 0x2D, 0x0C), // -
+        ("—", 0x2D, 0x0C),
+        ("－", 0x2D, 0x0C),
+        ("＝", 0x2E, 0x0D), // =
+        ("＋", 0x2E, 0x0D),
+        ("０", 0x27, 0x0B),
+        ("Ａ", 0x04, 0x1E),
+        ("ｚ", 0x1D, 0x2C),
+        ("\u{3000}", 0x2C, 0x39), // Fullwidth Space
+    ];
+
+    for (key_name, expected_hid, expected_scancode) in cases {
+        let hid = key_name_to_hid(key_name)
+            .unwrap_or_else(|| panic!("中文/全角键 {key_name:?} 应解析为物理 HID Usage"));
+        assert_eq!(hid, expected_hid, "键 {key_name:?} 的 HID 映射不匹配");
+        let win_sc = hid_to_win_scancode(hid).expect("应存在对应 Windows Set-1 扫描码");
+        assert_eq!(
+            win_sc.to_wire_scancode(),
+            expected_scancode,
+            "键 {key_name:?} 的 Windows 扫描码不匹配"
+        );
+    }
+}

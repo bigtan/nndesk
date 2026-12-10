@@ -665,3 +665,112 @@ fn focus_lost_releases_held_mouse_buttons_symmetrically_before_release_all_modif
         None
     );
 }
+
+/// 回归测试：macOS 开启中文输入法控制 Windows 时，`，`、`。`、`、`、`【`、`】` 等物理标点键必须映射为
+/// 真实物理 USB HID / Windows 扫描码，而非被静默丢弃；且按下与抬起期间切换 Shift 或输入法（如 `>` 按下、`.` 抬起，
+/// 或 `。` 按下、`.` 抬起）必须按物理 HID 严格成对释放，杜绝卡键；未知小语种单字符回退 `UnicodeText`。
+#[test]
+fn macos_cjk_ime_punctuation_and_shifted_release_work_without_stuck_keys() {
+    use nndesk_domain::DeviceOs;
+
+    let mut bridge = InputBridge::with_local_os(DeviceOs::MacOs);
+    bridge.set_remote_os(Some(DeviceOs::Windows));
+
+    // 1. macOS 中文输入法下按下 `，` (0x36 -> 0x33) 与 `。` (0x37 -> 0x34)，`prefer_character_input = false`
+    for (ime_key, ascii_key, expected_hid, expected_sc) in
+        [("，", ",", 0x36u16, 0x33u32), ("。", ".", 0x37u16, 0x34u32)]
+    {
+        let down = Keystroke {
+            modifiers: Modifiers::none(),
+            key: ime_key.to_owned(),
+            key_char: Some(ime_key.to_owned()),
+        };
+        let outcome = bridge.on_key_down(&down, AccessMode::FullControl, true, false);
+        assert_eq!(
+            outcome,
+            KeyDispatchOutcome::RemoteEvents(vec![ReliableInputEvent::Key {
+                scancode: expected_sc,
+                hid_usage: Some(expected_hid),
+                state: KeyState::Pressed,
+                modifiers: ModifierFlags::default(),
+            }])
+        );
+        assert_eq!(bridge.tracked_key_count(), 1);
+
+        // 模拟按下期间切换输入法，抬起时上报 ASCII 键名，仍能按物理 HID 精准配对释放
+        let up = Keystroke {
+            modifiers: Modifiers::none(),
+            key: ascii_key.to_owned(),
+            key_char: Some(ascii_key.to_owned()),
+        };
+        assert_eq!(
+            bridge.on_key_up(&up, AccessMode::FullControl),
+            Some(ReliableInputEvent::Key {
+                scancode: expected_sc,
+                hid_usage: Some(expected_hid),
+                state: KeyState::Released,
+                modifiers: ModifierFlags::default(),
+            })
+        );
+        assert_eq!(bridge.tracked_key_count(), 0);
+    }
+
+    // 2. Shift 先松开场景：GPUI 按下 `Shift+.` 上报 `key = ">"`，松开 Shift 后抬起 `.` 上报 `key = "."`，绝不卡键
+    let shifted_down = Keystroke {
+        modifiers: Modifiers::none(),
+        key: ">".to_owned(),
+        key_char: Some(">".to_owned()),
+    };
+    assert!(matches!(
+        bridge.on_key_down(&shifted_down, AccessMode::FullControl, true, false),
+        KeyDispatchOutcome::RemoteEvents(_)
+    ));
+    let unshifted_up = Keystroke {
+        modifiers: Modifiers::none(),
+        key: ".".to_owned(),
+        key_char: Some(".".to_owned()),
+    };
+    assert_eq!(
+        bridge.on_key_up(&unshifted_up, AccessMode::FullControl),
+        Some(ReliableInputEvent::Key {
+            scancode: 0x34,
+            hid_usage: Some(0x37),
+            state: KeyState::Released,
+            modifiers: ModifierFlags::default(),
+        })
+    );
+    assert_eq!(bridge.tracked_key_count(), 0);
+
+    // 3. 未收录到物理 HID 表的非 ASCII 可打印字符（如欧语重音 `é`）在无功能修饰键时回退 UnicodeText；
+    //    纯 ASCII 未知标识符仍保持 Ignored。
+    let accented = Keystroke {
+        modifiers: Modifiers::none(),
+        key: "é".to_owned(),
+        key_char: Some("é".to_owned()),
+    };
+    assert_eq!(
+        bridge.on_key_down(&accented, AccessMode::FullControl, true, false),
+        KeyDispatchOutcome::RemoteEvents(vec![ReliableInputEvent::UnicodeText {
+            text: "é".to_owned(),
+        }])
+    );
+    let unknown_ident = Keystroke {
+        modifiers: Modifiers::none(),
+        key: "UnknownKey".to_owned(),
+        key_char: None,
+    };
+    assert_eq!(
+        bridge.on_key_down(&unknown_ident, AccessMode::FullControl, true, false),
+        KeyDispatchOutcome::Ignored
+    );
+
+    // 4. 中文输入法下 `Ctrl+Alt+【` / `Ctrl+Alt+】` 仍能命中切屏本地快捷键
+    assert_eq!(
+        InputBridge::match_local_shortcut(&ctrl_alt_key("【")),
+        Some(LocalShortcutAction::PrevDisplay)
+    );
+    assert_eq!(
+        InputBridge::match_local_shortcut(&ctrl_alt_key("】")),
+        Some(LocalShortcutAction::NextDisplay)
+    );
+}

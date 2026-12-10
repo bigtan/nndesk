@@ -265,11 +265,11 @@ impl InputBridge {
         let mut mouse_held: Vec<(ProtocolMouseButton, u16)> =
             self.pressed_mouse_buttons.drain().collect();
         mouse_held.sort_by_key(|(btn, _)| *btn as u8);
-        let mut tracked: Vec<(String, TrackedKey)> = self.pressed_keys.drain().collect();
-        tracked.sort_by(|(name_a, key_a), (name_b, key_b)| {
+        let mut tracked: Vec<(u16, TrackedKey)> = self.pressed_keys.drain().collect();
+        tracked.sort_by(|(hid_a, key_a), (hid_b, key_b)| {
             is_modifier_hid(key_a.hid_usage)
                 .cmp(&is_modifier_hid(key_b.hid_usage))
-                .then_with(|| name_a.cmp(name_b))
+                .then_with(|| hid_a.cmp(hid_b))
         });
         let mut events = Vec::with_capacity(mouse_held.len() + tracked.len() + 1);
         for (button, display_id) in mouse_held {

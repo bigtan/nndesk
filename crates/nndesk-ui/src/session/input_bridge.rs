@@ -90,8 +90,8 @@ pub struct InputBridge {
     pub(super) mac_key_mapping: MacKeyMapping,
     pub(super) modifiers: Modifiers,
     pub(super) pressed_modifier_hids: [Option<TrackedKey>; 4],
-    pub(super) pressed_keys: HashMap<String, TrackedKey>,
-    pub(super) cmd_held_keys: Vec<String>,
+    pub(super) pressed_keys: HashMap<u16, TrackedKey>,
+    pub(super) cmd_held_keys: Vec<u16>,
     pub(super) pressed_mouse_buttons: HashMap<ProtocolMouseButton, u16>,
     pub(super) last_pointer: Option<NormalizedCoord>,
     pub(super) last_window_cursor: Option<(f32, f32)>,
@@ -211,8 +211,12 @@ impl InputBridge {
         }
         match key.as_str() {
             "f" => Some(LocalShortcutAction::ToggleFullscreen),
-            "left" | "arrowleft" | "[" | "bracketleft" => Some(LocalShortcutAction::PrevDisplay),
-            "right" | "arrowright" | "]" | "bracketright" => Some(LocalShortcutAction::NextDisplay),
+            "left" | "arrowleft" | "[" | "bracketleft" | "【" | "「" | "［" => {
+                Some(LocalShortcutAction::PrevDisplay)
+            }
+            "right" | "arrowright" | "]" | "bracketright" | "】" | "」" | "］" => {
+                Some(LocalShortcutAction::NextDisplay)
+            }
             "m" => Some(LocalShortcutAction::ToggleControlCenter),
             "enter" | "return" | "kp_enter" | "numpadenter" => {
                 Some(LocalShortcutAction::ToggleCursorMode)
@@ -265,6 +269,31 @@ impl InputBridge {
         }
 
         let Some(raw_hid) = resolve_key_name_to_hid(&keystroke.key) else {
+            // 对未命中物理 HID 键表、且未按住功能修饰键的可打印字符（如欧语重音字母或小众输入法字符）
+            // 回退至 `UnicodeText` 注入，避免静默吞键；非字符键名（如未知英文标识）仍保持忽略。
+            let m = keystroke.modifiers;
+            if !m.control && !m.alt && !m.platform && !m.function {
+                let fallback_text = keystroke
+                    .key_char
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && s.chars().all(|ch| !ch.is_control()))
+                    .or_else(|| {
+                        let mut chars = keystroke.key.chars();
+                        match (chars.next(), chars.next()) {
+                            (Some(ch), None) if !ch.is_ascii() && !ch.is_control() => {
+                                Some(keystroke.key.as_str())
+                            }
+                            _ => None,
+                        }
+                    });
+                if let Some(text) = fallback_text {
+                    let mut events = self.drain_synthetic_pinch_modifier();
+                    events.push(ReliableInputEvent::UnicodeText {
+                        text: text.to_owned(),
+                    });
+                    return KeyDispatchOutcome::RemoteEvents(events);
+                }
+            }
             return KeyDispatchOutcome::Ignored;
         };
         let mut events = self.drain_synthetic_pinch_modifier();
@@ -273,9 +302,9 @@ impl InputBridge {
         let scancode = hid_to_wire_scancode(mapped_hid);
         let mapped_flags = self.effective_mapped_flags(keystroke.modifiers, policy);
 
-        let normalized_key = keystroke.key.to_ascii_lowercase();
+        // 以物理 `raw_hid` 为键追踪按下态，确保 Shift 或输入法在按下与抬起之间切换（如 `>` 按下、`.` 抬起，或 `。` 按下、`.` 抬起）仍严格成对释放。
         self.pressed_keys.insert(
-            normalized_key.clone(),
+            raw_hid,
             TrackedKey {
                 scancode,
                 hid_usage: mapped_hid,
@@ -286,9 +315,9 @@ impl InputBridge {
         if self.local_os == DeviceOs::MacOs
             && (keystroke.modifiers.platform || self.modifiers.platform)
             && !is_modifier_hid(raw_hid)
-            && !self.cmd_held_keys.iter().any(|k| k == &normalized_key)
+            && !self.cmd_held_keys.contains(&raw_hid)
         {
-            self.cmd_held_keys.push(normalized_key);
+            self.cmd_held_keys.push(raw_hid);
         }
 
         events.push(ReliableInputEvent::Key {
@@ -300,15 +329,15 @@ impl InputBridge {
         KeyDispatchOutcome::RemoteEvents(events)
     }
 
-    /// 处理按键抬起事件；严格按按下时记录的 `(scancode, hid_usage)` 成对释放，观看模式直接忽略。
+    /// 处理按键抬起事件；严格按物理 `raw_hid` 匹配按下时记录的 `(scancode, hid_usage)` 成对释放，观看模式直接忽略。
     pub fn on_key_up(
         &mut self,
         keystroke: &Keystroke,
         access_mode: AccessMode,
     ) -> Option<ReliableInputEvent> {
-        let normalized_key = keystroke.key.to_ascii_lowercase();
-        self.cmd_held_keys.retain(|k| k != &normalized_key);
-        let tracked = self.pressed_keys.remove(&normalized_key)?;
+        let raw_hid = resolve_key_name_to_hid(&keystroke.key)?;
+        self.cmd_held_keys.retain(|&h| h != raw_hid);
+        let tracked = self.pressed_keys.remove(&raw_hid)?;
         if access_mode == AccessMode::ViewOnly {
             return None;
         }
@@ -363,9 +392,9 @@ impl InputBridge {
             && !self.cmd_held_keys.is_empty()
         {
             let release_flags = self.effective_mapped_flags(next, policy);
-            let pending: Vec<String> = self.cmd_held_keys.drain(..).rev().collect();
-            for key_name in pending {
-                if let Some(tracked) = self.pressed_keys.remove(&key_name) {
+            let pending: Vec<u16> = self.cmd_held_keys.drain(..).rev().collect();
+            for raw_hid in pending {
+                if let Some(tracked) = self.pressed_keys.remove(&raw_hid) {
                     events.push(ReliableInputEvent::Key {
                         scancode: tracked.scancode,
                         hid_usage: Some(tracked.hid_usage),

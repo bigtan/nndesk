@@ -75,6 +75,28 @@ fn scancode_and_hid_decoding_preserves_extended_flag() {
             extended: true,
         })
     );
+    // 标点键（如 Comma 0x36 -> 0x33、Period 0x37 -> 0x34）与功能键 F1/F12 同样可经 HID Usage 完整还原
+    assert_eq!(
+        decode_hardware_scancode(0, Some(0x36)),
+        Some(HardwareScancode {
+            code: 0x33,
+            extended: false,
+        })
+    );
+    assert_eq!(
+        decode_hardware_scancode(0, Some(0x37)),
+        Some(HardwareScancode {
+            code: 0x34,
+            extended: false,
+        })
+    );
+    assert_eq!(
+        decode_hardware_scancode(0, Some(0x3A)),
+        Some(HardwareScancode {
+            code: 0x3B,
+            extended: false,
+        })
+    );
     assert_eq!(decode_hardware_scancode(0, None), None);
 }
 
