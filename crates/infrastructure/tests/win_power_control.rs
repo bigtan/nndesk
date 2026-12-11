@@ -458,3 +458,46 @@ fn windows_ports_capabilities_and_cross_platform_factories() -> TestResult {
 
     Ok(())
 }
+
+/// 验证 Windows `SoftwareSASGeneration` 策略规划：
+/// - 缺失或为 `0` 时最小权限启用位 0（`1`，允许系统服务调用 `SendSAS(FALSE)`）；
+/// - 已为 `1` 或 `3` 时返回 `None` 零冗余写入且绝不降级已有 `3`；
+/// - 当前为 `2`（仅允许轻松访问应用）时按位合并为 `3`，完整保留既有策略位。
+#[test]
+fn software_sas_generation_policy_enables_service_bit_idempotently_without_downgrading() {
+    use nndesk_infrastructure::platform::win_power::{
+        SOFTWARE_SAS_ALLOW_ALL, SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS, SOFTWARE_SAS_ALLOW_SERVICES,
+        SOFTWARE_SAS_GENERATION_VALUE, WINDOWS_POLICIES_SYSTEM_SUBKEY,
+        plan_software_sas_generation_update,
+    };
+
+    assert_eq!(
+        WINDOWS_POLICIES_SYSTEM_SUBKEY,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+    );
+    assert_eq!(SOFTWARE_SAS_GENERATION_VALUE, "SoftwareSASGeneration");
+    assert_eq!(SOFTWARE_SAS_ALLOW_SERVICES, 1);
+    assert_eq!(SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS, 2);
+    assert_eq!(SOFTWARE_SAS_ALLOW_ALL, 3);
+
+    assert_eq!(
+        plan_software_sas_generation_update(None),
+        Some(SOFTWARE_SAS_ALLOW_SERVICES)
+    );
+    assert_eq!(
+        plan_software_sas_generation_update(Some(0)),
+        Some(SOFTWARE_SAS_ALLOW_SERVICES)
+    );
+    assert_eq!(
+        plan_software_sas_generation_update(Some(SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS)),
+        Some(SOFTWARE_SAS_ALLOW_ALL)
+    );
+    assert_eq!(
+        plan_software_sas_generation_update(Some(SOFTWARE_SAS_ALLOW_SERVICES)),
+        None
+    );
+    assert_eq!(
+        plan_software_sas_generation_update(Some(SOFTWARE_SAS_ALLOW_ALL)),
+        None
+    );
+}

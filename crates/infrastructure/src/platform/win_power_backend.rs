@@ -7,6 +7,39 @@ use nndesk_domain::PrivacyScreenMode;
 
 use crate::error::InfraError;
 
+/// Windows 系统策略注册表子键（`HKLM`），用于控制软件生成安全注意序列（`SendSAS`）。
+pub const WINDOWS_POLICIES_SYSTEM_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+/// Windows 允许软件调用 `sas.dll!SendSAS` 的 DWORD 策略值名称。
+pub const SOFTWARE_SAS_GENERATION_VALUE: &str = "SoftwareSASGeneration";
+/// 位 0：允许 Windows 系统服务调用 `SendSAS(FALSE)`（`1`）。
+pub const SOFTWARE_SAS_ALLOW_SERVICES: u32 = 1;
+/// 位 1：允许轻松访问应用程序调用 `SendSAS(TRUE)`（`2`）。
+pub const SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS: u32 = 2;
+/// 同时允许系统服务与轻松访问应用程序生成软件 SAS（`3`）。
+pub const SOFTWARE_SAS_ALLOW_ALL: u32 =
+    SOFTWARE_SAS_ALLOW_SERVICES | SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS;
+
+/// 计算 `HKLM\...\Policies\System\SoftwareSASGeneration` 的最小权限幂等更新目标值。
+///
+/// 设计原因与取舍：
+/// - Windows Server 默认未配置或为 `0`，此时 `sas.dll!SendSAS(FALSE)` 返回 `void` 并被系统静默丢弃，
+///   导致主控端误报「已发送 Ctrl+Alt+Del」但锁屏界面无法弹出密码输入框；
+/// - `SendSAS(FALSE)` 要求位 0（`SOFTWARE_SAS_ALLOW_SERVICES = 1`）置位：
+///   - 当前值为 `1` 或 `3`（位 0 已置位）时返回 `None`，零冗余写注册表且绝不降级已有 `3`；
+///   - 缺失或为 `0` 时返回 `Some(1)`；为 `2`（仅允许轻松访问应用）时返回 `Some(3)` 保留既有位。
+pub const fn plan_software_sas_generation_update(current: Option<u32>) -> Option<u32> {
+    let existing = match current {
+        Some(val) => val,
+        None => 0,
+    };
+    if (existing & SOFTWARE_SAS_ALLOW_SERVICES) != 0 {
+        None
+    } else {
+        Some(existing | SOFTWARE_SAS_ALLOW_SERVICES)
+    }
+}
+
 /// 操作系统电源与安全控制底层后端抽象，生产使用 `WindowsSystemControlBackend`，测试注入零副作用桩。
 pub trait SystemControlBackend: Send + Sync {
     /// 锁定当前交互式用户桌面（Win32 `LockWorkStation`）。

@@ -189,6 +189,15 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
         ensure_service_data_dir_acl(root)?;
     }
 
+    // 幂等启用 SoftwareSASGeneration（位 0），确保 Windows Server 锁屏下 SendSAS(FALSE) 可直接弹出密码框；
+    // 若域组策略只读锁定则仅记录告警，不阻断系统服务安装本身。
+    if let Err(err) = crate::platform::win_power_win32::ensure_software_sas_generation_enabled() {
+        tracing::warn!(
+            %err,
+            "安装 Windows 服务时自动启用 SoftwareSASGeneration 策略失败，锁屏 Ctrl+Alt+Del 可能受组策略限制"
+        );
+    }
+
     let cmd_line = config.build_service_command_line()?;
     let service_name_w = to_wide_null(&config.service_name);
     let display_name_w = to_wide_null(&config.display_name);
