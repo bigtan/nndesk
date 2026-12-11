@@ -110,6 +110,7 @@ pub fn run_native_windows(
     application.run(move |cx| {
         record_gui_thread();
         gpui_kit::init(cx);
+        nndesk_ui::bind_remote_passthrough_keys(cx);
         let registry = Rc::new(RefCell::new(WindowRegistry::default()));
         let quitting = Rc::new(Cell::new(false));
         let tray = if enable_tray {
