@@ -977,7 +977,7 @@ impl ScreenCapturer for StaticDesktopCapturer {
 
 /// 回归测试：
 /// 1) 静态桌面（持续 `CaptureOutcome::Unchanged`）上光标形状变更仍能即时下发；
-/// 2) 静帧收敛归于 0fps 静默后收到 `request_idr()`，必须立刻复用缓存静帧重编 IDR 关键帧，绝不永久冻结；
+/// 2) 静帧收敛进入静止保活态后收到 `request_idr()`，必须立刻复用缓存静帧重编 IDR 关键帧，绝不永久冻结；
 /// 3) 重建 `HostMediaRunner` 时传入旧实例 `next_frame_seq()`，新实例首帧序号严格单调递增不倒退。
 #[test]
 fn host_runner_reencodes_idr_delivers_cursor_on_static_desktop_and_keeps_seq_monotonic() {
@@ -1033,7 +1033,7 @@ fn host_runner_reencodes_idr_delivers_cursor_on_static_desktop_and_keeps_seq_mon
         .expect("静止画面上仅光标变更时必须通过 cursor_receiver 送达");
     assert_eq!((cursor.x, cursor.y), (120, 80));
 
-    // 2) 排空首帧与静帧细化帧，直至管线进入完全 0fps 静默。
+    // 2) 排空首帧与静帧细化帧，直至管线进入静止细化收敛/静态保活态。
     let mut last_seq = 0u64;
     let mut saw_initial_kf = false;
     let drain_deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -1060,20 +1060,39 @@ fn host_runner_reencodes_idr_delivers_cursor_on_static_desktop_and_keeps_seq_mon
     assert!(saw_initial_kf && last_seq >= 1, "应先产出首帧关键帧");
 
     // 3) 此时桌面完全静止（采集器永远只返回 Unchanged），下发 request_idr() 必须立即吐出新 IDR！
+    //    注意：高负载 CI（如 macOS Runner）上，下发 request_idr() 前夕可能已有在途的细化 P 帧或
+    //    750ms 静态保活脉冲 P 帧（KeepalivePFrame）落入队列，因此在超时窗口内持续校验序号单调递增，
+    //    直至收到带 KEY_FRAME 标志的补发 IDR 帧。
+    let seq_before_idr = last_seq;
     host.request_idr();
-    let recovery_idr = host
-        .encoded_receiver()
-        .recv_timeout(Duration::from_secs(2))
-        .expect("静止桌面收到 request_idr 后必须立即重编并输出关键帧，绝不能永久卡死");
-    assert!(
-        recovery_idr
-            .header
-            .frame_flags()
-            .is_ok_and(FrameFlags::is_key_frame),
-        "静止桌面补发帧必须带有 KEY_FRAME 标志"
+    let idr_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut recovery_idr = None;
+    while let Some(remaining) = idr_deadline.checked_duration_since(std::time::Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        match host.encoded_receiver().recv_timeout(remaining) {
+            Ok(pkt) => {
+                assert!(
+                    pkt.header.frame_seq > last_seq,
+                    "静止桌面重编/保活输出帧序号应严格递增（got {} <= {}）",
+                    pkt.header.frame_seq,
+                    last_seq
+                );
+                last_seq = pkt.header.frame_seq;
+                if pkt.header.frame_flags().is_ok_and(FrameFlags::is_key_frame) {
+                    recovery_idr = Some(pkt);
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let recovery_idr = recovery_idr.expect(
+        "静止桌面收到 request_idr 后必须立即重编并输出带 KEY_FRAME 标志的关键帧，绝不能永久卡死",
     );
     assert!(
-        recovery_idr.header.frame_seq > last_seq,
+        recovery_idr.header.frame_seq > seq_before_idr,
         "补发 IDR 帧序号应严格递增"
     );
 
