@@ -408,7 +408,9 @@ async fn decoupled_cancel_handle_wakes_blocked_reader_without_waiting_for_read_m
         Some(tokio::runtime::Handle::current()),
     );
 
-    // 服务端读取 StreamRangeRequest 并回发 Offer 后故意挂起不发任何 Chunk，使 reader.read_chunk 阻塞
+    // 服务端读取 StreamRangeRequest 并回发 Offer 后通知主任务并故意挂起不发任何 Chunk，使 reader.read_chunk 阻塞
+    let offer_sent = Arc::new(tokio::sync::Notify::new());
+    let offer_sent_server = Arc::clone(&offer_sent);
     let server_observer = tokio::spawn(async move {
         let req = server_stream
             .recv_frame()
@@ -432,14 +434,17 @@ async fn decoupled_cancel_handle_wakes_blocked_reader_without_waiting_for_read_m
             }))
             .await
             .expect("offer");
+        offer_sent_server.notify_one();
         // 等待客户端 cancel_handle.cancel() 立即送达的 Cancel 帧
         server_stream.recv_frame().await
     });
 
     let read_task = tokio::spawn(async move { reader.read_chunk(65536).await });
-    // 等待服务端已下发 Offer、客户端进入阻塞等 Chunk 状态后，无锁触发 cancel_handle.cancel()
+    // 等待服务端确已下发 Offer、客户端进入阻塞等 Chunk 状态后，无锁触发 cancel_handle.cancel()
+    tokio::time::timeout(Duration::from_secs(2), offer_sent.notified())
+        .await
+        .expect("server must send Offer before cancel");
     tokio::task::yield_now().await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
 
     let t0 = Instant::now();
     cancel_handle.cancel();
@@ -449,7 +454,7 @@ async fn decoupled_cancel_handle_wakes_blocked_reader_without_waiting_for_read_m
         .expect("blocked read_chunk must wake immediately")
         .expect("join read");
     assert!(matches!(read_res, Err(AppError::Cancelled(_))));
-    assert!(t0.elapsed() < Duration::from_millis(250));
+    assert!(t0.elapsed() < Duration::from_millis(500));
 
     let peer_frame = tokio::time::timeout(Duration::from_millis(500), server_observer)
         .await

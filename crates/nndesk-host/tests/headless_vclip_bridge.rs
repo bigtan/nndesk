@@ -245,7 +245,6 @@ fn cancel_during_blocking_window_pull_returns_immediately_and_dispatches_cancel_
         .expect("worker must enter blocking recv_frame");
 
     let started = Instant::now();
-    let wait_cancel = cancel_observed.notified();
     source.cancel(0);
     source.cancel(0);
 
@@ -256,13 +255,21 @@ fn cancel_during_blocking_window_pull_returns_immediately_and_dispatches_cancel_
         "阻塞期并发取消必须立即返回，不得等待 15s 超时"
     );
 
+    // 后台任务会依次执行 `send_frame(Cancel)` 与 `close()`，两者均唤醒 `cancel_observed`；
+    // 采用先订阅 `notified()` 再复查原子标志的双重检查循环，彻底消除多核调度下 `yield_now` 竞态。
     rt.block_on(async {
-        let _ = tokio::time::timeout(Duration::from_secs(1), wait_cancel).await;
-        for _ in 0..20 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !closed.load(Ordering::Acquire) {
+            let notified = cancel_observed.notified();
             if closed.load(Ordering::Acquire) {
                 break;
             }
-            tokio::task::yield_now().await;
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                break;
+            }
         }
     });
 
