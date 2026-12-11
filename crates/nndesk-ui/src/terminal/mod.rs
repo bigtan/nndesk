@@ -104,12 +104,13 @@ pub struct TerminalView {
     pub(crate) banner_note: Option<(u64, BannerTone, String)>,
     pub(crate) banner_gen: u64,
     pub(crate) focus_handle: FocusHandle,
+    _activation_sub: Subscription,
     _appearance_sub: Subscription,
     _rename_sub: Subscription,
 }
 
 impl TerminalView {
-    /// 创建远程终端窗口：自动拉取并附着远端已有持久会话，若远端尚无会话则默认新建首个 PowerShell 会话。
+    /// 恢复持久会话并订阅窗口激活，在用户切回终端时立即补回焦点，无需等待光标闪烁重绘。
     pub fn new(
         device_name: impl Into<String>,
         bridge: Arc<dyn TerminalSessionBridge>,
@@ -129,6 +130,7 @@ impl TerminalView {
             },
         );
         let appearance_sub = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
+        let activation_sub = cx.observe_window_activation(window, Self::restore_terminal_focus);
 
         let initial_dims = (28u16, 100u16);
         let mut view = Self {
@@ -148,12 +150,26 @@ impl TerminalView {
             banner_note: None,
             banner_gen: 0,
             focus_handle,
+            _activation_sub: activation_sub,
             _appearance_sub: appearance_sub,
             _rename_sub: rename_sub,
         };
         view.bootstrap_initial_sessions(cx);
         view.start_background_loops(cx);
         view
+    }
+
+    /// 重命名与菜单使用本地键位，只有普通终端输入态才参与焦点恢复及 PTY 透传。
+    fn terminal_passthrough(&self) -> bool {
+        !should_consume_terminal_escape(self.renaming_session_id.is_some(), self.shell_menu_open)
+    }
+
+    /// 激活回调与重绘共用补位条件，仅在前台窗口无焦点时接收首次按键。
+    fn restore_terminal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal_passthrough() && window.is_window_active() && window.focused(cx).is_none()
+        {
+            window.focus(&self.focus_handle, cx);
+        }
     }
 
     /// 供桌面宿主直接推送远端 `SessionsListed` 会话列表更新。
@@ -310,17 +326,11 @@ impl Render for TerminalView {
     /// 仅在终端可透传且活动窗口没有焦点时补位，使首次 Tab 到达 PTY，并尊重本地编辑与菜单焦点。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ThemeTokens::current(window, cx);
-        let terminal_passthrough = !should_consume_terminal_escape(
-            self.renaming_session_id.is_some(),
-            self.shell_menu_open,
-        );
-        if terminal_passthrough && window.is_window_active() && window.focused(cx).is_none() {
-            window.focus(&self.focus_handle, cx);
-        }
+        self.restore_terminal_focus(window, cx);
         div()
             .id("nndesk-terminal-window")
             .track_focus(&self.focus_handle)
-            .when(terminal_passthrough, |el| {
+            .when(self.terminal_passthrough(), |el| {
                 el.key_context(REMOTE_TERMINAL_KEY_CONTEXT)
             })
             .relative()
@@ -333,10 +343,7 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(|view, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.to_ascii_lowercase();
                 let is_esc = matches!(key.as_str(), "escape" | "esc");
-                if should_consume_terminal_escape(
-                    view.renaming_session_id.is_some(),
-                    view.shell_menu_open,
-                ) {
+                if !view.terminal_passthrough() {
                     if is_esc {
                         if view.renaming_session_id.take().is_some() {
                             window.focus(&view.focus_handle, cx);
@@ -357,15 +364,13 @@ impl Render for TerminalView {
                     return;
                 }
                 let m = ev.keystroke.modifiers;
-                if (m.control || m.platform)
-                    && key == "c"
-                    && (view.copy_active_selection(cx) || m.shift)
-                {
+                let clipboard_shortcut = (m.control || m.platform) && !m.alt;
+                if clipboard_shortcut && key == "c" && (view.copy_active_selection(cx) || m.shift) {
                     cx.stop_propagation();
                     window.prevent_default();
                     return;
                 }
-                if (m.control || m.platform) && key == "v" {
+                if clipboard_shortcut && key == "v" {
                     view.paste_from_clipboard(cx);
                     cx.stop_propagation();
                     window.prevent_default();

@@ -246,7 +246,7 @@ impl TerminalView {
         let _ = self.copy_active_selection(cx);
     }
 
-    /// 复制当前激活选区到剪贴板，返回是否实际复制了非空文本。
+    /// 有可复制文本就消费本次操作；写入失败时保留选区供重试，避免触发中断或右键粘贴。
     pub(crate) fn copy_active_selection(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(sel) = self.selection.filter(|s| s.is_non_empty()) else {
             return false;
@@ -264,13 +264,10 @@ impl TerminalView {
             Ok(()) => {
                 self.selection = None;
                 self.show_banner(BannerTone::Success, "已复制选中终端内容", cx);
-                true
             }
-            Err(err) => {
-                self.show_banner(BannerTone::Error, err, cx);
-                false
-            }
+            Err(err) => self.show_banner(BannerTone::Error, err, cx),
         }
+        true
     }
 
     /// 将本地剪贴板纯文本写入当前激活终端会话。

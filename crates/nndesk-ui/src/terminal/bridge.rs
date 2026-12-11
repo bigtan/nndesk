@@ -92,12 +92,15 @@ pub fn compute_terminal_grid_dimensions(
     (rows, cols)
 }
 
-/// 将 GPUI `Keystroke` 编码为标准 VT/xterm 终端输入字节序列（`Ctrl+C/V` 剪贴板快捷键由上层优先拦截）。
+/// 按 VT/xterm 约定编码 PTY 输入；Cmd/Win 组合键始终留在本地，包括方向键等特殊键。
 pub fn encode_terminal_keystroke(keystroke: &Keystroke) -> Option<Vec<u8>> {
     let m = keystroke.modifiers;
+    if m.platform {
+        return None;
+    }
     let key = keystroke.key.to_ascii_lowercase();
 
-    if m.control && !m.alt && !m.platform {
+    if m.control && !m.alt {
         if key.len() == 1 {
             let b = key.as_bytes()[0];
             if b.is_ascii_lowercase() {
@@ -154,7 +157,6 @@ pub fn encode_terminal_keystroke(keystroke: &Keystroke) -> Option<Vec<u8>> {
 
     if let Some(ch_str) = keystroke.key_char.as_deref()
         && !ch_str.is_empty()
-        && !m.platform
     {
         if m.alt {
             let mut out = Vec::with_capacity(1 + ch_str.len());
@@ -165,7 +167,7 @@ pub fn encode_terminal_keystroke(keystroke: &Keystroke) -> Option<Vec<u8>> {
         return Some(ch_str.as_bytes().to_vec());
     }
 
-    if key.len() == 1 && !m.platform {
+    if key.len() == 1 {
         let mut ch = key.as_bytes()[0] as char;
         if m.shift && ch.is_ascii_lowercase() {
             ch = ch.to_ascii_uppercase();
