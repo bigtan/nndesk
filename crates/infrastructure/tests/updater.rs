@@ -934,3 +934,83 @@ fn inno_setup_script_passes_char_nul_to_get_date_time_string() {
         }
     }
 }
+
+/// 安装器会在可取消的占用扫描阶段多次求值 Check；锁定纯谓词与 ssInstall 内停服、清理、替换的顺序，
+/// 避免取消升级损坏现有服务二进制，也避免正常升级无谓留下 .stale 文件。
+#[test]
+fn inno_setup_defers_host_binary_changes_until_install_after_service_stop() {
+    let script = include_str!("../../../resources/windows/nndesk.iss");
+    let code = script
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(line).trim())
+        .filter(|line| !line.starts_with(';'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let setup = code
+        .split_once("[Setup]")
+        .expect("Setup section")
+        .1
+        .split_once("[Languages]")
+        .expect("end of Setup section")
+        .0;
+    assert!(
+        setup
+            .lines()
+            .any(|line| line == "CloseApplicationsFilter={#MyAppExeName}"),
+        "Restart Manager 应只负责主客户端，宿主服务由安装生命周期显式停服"
+    );
+
+    let files = code
+        .split_once("[Files]")
+        .expect("Files section")
+        .1
+        .split_once("[Icons]")
+        .expect("end of Files section")
+        .0;
+    let host_entry = files
+        .lines()
+        .find(|line| line.contains("{#MyHostExeName}"))
+        .expect("host binary entry");
+    assert!(host_entry.contains("Check: ShouldInstallHostBinary"));
+    assert!(!code.contains("Check: PrepareHostBinaryForInstall"));
+    assert!(code.contains("SkipHostBinaryInstall: Boolean;"));
+
+    let predicate = code
+        .split_once("function ShouldInstallHostBinary(): Boolean;")
+        .expect("pure host predicate")
+        .1
+        .split_once("end;")
+        .expect("end of host predicate")
+        .0;
+    assert_eq!(
+        predicate.split_whitespace().collect::<Vec<_>>(),
+        ["begin", "Result", ":=", "not", "SkipHostBinaryInstall;"],
+        "Check 必须只读取跳过标志，不能执行任何文件变更"
+    );
+
+    let install = code
+        .split_once("procedure CurStepChanged(CurStep: TSetupStep);")
+        .expect("install lifecycle callback")
+        .1
+        .split_once("if CurStep = ssInstall then")
+        .expect("ssInstall branch")
+        .1
+        .split_once("end;")
+        .expect("end of ssInstall branch")
+        .0;
+    let stop = install
+        .find("StopHostServiceIfRunning(WasHostServiceRunning)")
+        .expect("stop host service");
+    let cleanup = install
+        .find("CleanupLegacyPerUserInstall();")
+        .expect("cleanup legacy install");
+    let prepare = install
+        .find("SkipHostBinaryInstall := not PrepareHostBinaryForInstall();")
+        .expect("prepare host binary and retain failure result");
+    assert!(stop < cleanup && cleanup < prepare);
+    assert_eq!(
+        code.matches("PrepareHostBinaryForInstall()").count(),
+        2,
+        "破坏性准备函数只能在 ssInstall 调用一次，禁止在预扫描或其他回调中调用"
+    );
+}

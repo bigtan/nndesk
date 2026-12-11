@@ -47,6 +47,7 @@ const KEY_SET_VALUE: u32 = 0x0002;
 const KEY_WOW64_64KEY: u32 = 0x0100;
 const REG_DWORD: u32 = 4;
 const ERROR_FILE_NOT_FOUND_CODE: i32 = 2;
+const ERROR_MORE_DATA_CODE: i32 = 234;
 
 const EWX_LOGOFF: u32 = 0x0000_0000;
 const SHTDN_REASON_MAJOR_OTHER: u32 = 0x0000_0000;
@@ -180,6 +181,8 @@ pub(crate) fn sign_out_session() -> Result<(), InfraError> {
 }
 
 /// 读取 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\SoftwareSASGeneration` 当前 DWORD 值。
+/// 固定四字节缓冲区只接受完整 DWORD；缺失、错误类型或超长数据视为未配置以触发覆盖修复，
+/// 真实访问错误仍向上传递，避免把损坏的 REG_SZ 误报为权限不足。
 fn read_software_sas_generation() -> Result<Option<u32>, i32> {
     let subkey_w = to_wide_null(WINDOWS_POLICIES_SYSTEM_SUBKEY);
     let value_w = to_wide_null(SOFTWARE_SAS_GENERATION_VALUE);
@@ -213,7 +216,7 @@ fn read_software_sas_generation() -> Result<Option<u32>, i32> {
             &mut cb_data,
         )
     };
-    if query_rc == ERROR_FILE_NOT_FOUND_CODE {
+    if query_rc == ERROR_FILE_NOT_FOUND_CODE || query_rc == ERROR_MORE_DATA_CODE {
         return Ok(None);
     }
     if query_rc != 0 {

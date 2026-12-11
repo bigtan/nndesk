@@ -58,6 +58,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+CloseApplicationsFilter={#MyAppExeName}
 RestartApplications=no
 AppMutex=Global\nnDesk_Running_Mutex,Local\nnDesk_PerUser_Running_Mutex
 UninstallDisplayIcon={app}\{#MyAppExeName}
@@ -86,7 +87,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#SourceDir}\{#MyAppExeName}"; DestDir: "{app}"; Components: main; Flags: ignoreversion
-Source: "{#SourceDir}\{#MyHostExeName}"; DestDir: "{app}"; Components: main; Flags: ignoreversion; Check: PrepareHostBinaryForInstall
+Source: "{#SourceDir}\{#MyHostExeName}"; DestDir: "{app}"; Components: main; Flags: ignoreversion; Check: ShouldInstallHostBinary
 Source: "{#SourceDir}\LICENSE.txt"; DestDir: "{app}"; Components: main; Flags: ignoreversion
 Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Components: main; Flags: ignoreversion
 #ifdef HasBundledVdd
@@ -143,6 +144,7 @@ type
 var
   WasHostServiceRunning: Boolean;
   HadMachineInstallBefore: Boolean;
+  SkipHostBinaryInstall: Boolean;
 
 function OpenSCManager(lpMachineName, lpDatabaseName: Longint; dwDesiredAccess: DWORD): THandle;
   external 'OpenSCManagerW@advapi32.dll stdcall';
@@ -361,7 +363,14 @@ begin
   end;
 end;
 
-// 若目标 nndesk-host.exe 仍被意外残留进程占用，利用同卷重命名移入 {app}\.stale\*.old 兜底，
+// Check 在可取消的 wpPreparing 扫描阶段也会求值，因此只读取默认 False 的跳过标志，绝不改动文件。
+function ShouldInstallHostBinary(): Boolean;
+begin
+  Result := not SkipHostBinaryInstall;
+end;
+
+// 仅在 ssInstall 停服与旧版清理后准备覆盖，避免可取消的预扫描阶段破坏现有服务二进制；
+// 若仍被意外残留进程占用，利用同卷重命名移入 {app}\.stale\*.old 兜底，
 // 防止极端锁文件阻断主客户端 nnDesk.exe 覆盖升级，残留由主程序下次启动自动回收。
 function PrepareHostBinaryForInstall(): Boolean;
 var
@@ -646,7 +655,8 @@ begin
   end;
 end;
 
-// 安装主生命周期钩子：安装前记录是否为已有系统级安装、停服并清理旧版每用户安装；
+// 安装主生命周期钩子：进入实际安装阶段才记录安装状态、停服、清理旧版并准备宿主二进制，
+// 避免可取消的预扫描提前删除或暂存运行中的文件；准备失败则保留宿主，只升级主客户端。
 // 服务启动统一收敛在 [Run] 阶段执行 `nndesk-host.exe --install-service`，避免重复启动竞态。
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
@@ -658,6 +668,7 @@ begin
     else
       WasHostServiceRunning := False;
     CleanupLegacyPerUserInstall();
+    SkipHostBinaryInstall := not PrepareHostBinaryForInstall();
   end;
 end;
 

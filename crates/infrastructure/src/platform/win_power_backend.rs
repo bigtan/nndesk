@@ -27,16 +27,14 @@ pub const SOFTWARE_SAS_ALLOW_ALL: u32 =
 ///   导致主控端误报「已发送 Ctrl+Alt+Del」但锁屏界面无法弹出密码输入框；
 /// - `SendSAS(FALSE)` 要求位 0（`SOFTWARE_SAS_ALLOW_SERVICES = 1`）置位：
 ///   - 当前值为 `1` 或 `3`（位 0 已置位）时返回 `None`，零冗余写注册表且绝不降级已有 `3`；
-///   - 缺失或为 `0` 时返回 `Some(1)`；为 `2`（仅允许轻松访问应用）时返回 `Some(3)` 保留既有位。
+///   - 为 `2`（仅允许轻松访问应用）时返回 `Some(3)` 保留既有授权；
+/// - 文档仅定义 `0..=3`，缺失、为 `0` 或越界损坏时一律修复为 `Some(1)`，
+///   不对任意 DWORD 按位合并，避免写入非法值或因位 0 已置位而漏修。
 pub const fn plan_software_sas_generation_update(current: Option<u32>) -> Option<u32> {
-    let existing = match current {
-        Some(val) => val,
-        None => 0,
-    };
-    if (existing & SOFTWARE_SAS_ALLOW_SERVICES) != 0 {
-        None
-    } else {
-        Some(existing | SOFTWARE_SAS_ALLOW_SERVICES)
+    match current {
+        Some(SOFTWARE_SAS_ALLOW_SERVICES | SOFTWARE_SAS_ALLOW_ALL) => None,
+        Some(SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS) => Some(SOFTWARE_SAS_ALLOW_ALL),
+        _ => Some(SOFTWARE_SAS_ALLOW_SERVICES),
     }
 }
 

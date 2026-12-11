@@ -462,7 +462,8 @@ fn windows_ports_capabilities_and_cross_platform_factories() -> TestResult {
 /// 验证 Windows `SoftwareSASGeneration` 策略规划：
 /// - 缺失或为 `0` 时最小权限启用位 0（`1`，允许系统服务调用 `SendSAS(FALSE)`）；
 /// - 已为 `1` 或 `3` 时返回 `None` 零冗余写入且绝不降级已有 `3`；
-/// - 当前为 `2`（仅允许轻松访问应用）时按位合并为 `3`，完整保留既有策略位。
+/// - 当前为 `2`（仅允许轻松访问应用）时提升为 `3`，保留既有授权；
+/// - 越界损坏值必须收敛到合法最小权限 `1`，不能按位合并或因位 0 已置位而漏修。
 #[test]
 fn software_sas_generation_policy_enables_service_bit_idempotently_without_downgrading() {
     use nndesk_infrastructure::platform::win_power::{
@@ -500,4 +501,11 @@ fn software_sas_generation_policy_enables_service_bit_idempotently_without_downg
         plan_software_sas_generation_update(Some(SOFTWARE_SAS_ALLOW_ALL)),
         None
     );
+    for invalid in [4, 5, u32::MAX] {
+        assert_eq!(
+            plan_software_sas_generation_update(Some(invalid)),
+            Some(SOFTWARE_SAS_ALLOW_SERVICES),
+            "损坏策略 {invalid} 必须自愈为合法的服务授权值"
+        );
+    }
 }
