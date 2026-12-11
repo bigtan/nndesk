@@ -340,7 +340,9 @@ impl LiveViewerSession {
             let resolution =
                 apply_force_relay_to_target(&mut req.target, true, local_relay.as_deref());
             if !resolution.has_relay() {
-                warn!("强制中转已开启但目标与本机均无可用中继，本次建链保留直连地址");
+                return Err(AppError::InvalidState(
+                    crate::viewer_force_relay::FORCE_RELAY_UNAVAILABLE_REASON.to_owned(),
+                ));
             }
         }
         if !self.prefer_hardware_decoder() && !req.capabilities.supported_codecs.is_empty() {
@@ -364,7 +366,7 @@ impl LiveViewerSession {
             self.orchestrator.connect(req.clone(), deadline).await
         };
 
-        match first {
+        let snapshot = match first {
             Ok(snapshot) => Ok(snapshot),
             Err(AppError::AuthFailed(first_err)) => {
                 let Some(alt_method) = fallback_method.filter(|m| *m != req.auth_method) else {
@@ -396,7 +398,12 @@ impl LiveViewerSession {
                 }
             }
             Err(other) => Err(other),
+        }?;
+        if self.active_transport_forced_relay.load(Ordering::Acquire) {
+            self.orchestrator.set_force_relay(true).await?;
+            return Ok(self.orchestrator.snapshot());
         }
+        Ok(snapshot)
     }
 
     /// 若启动请求指定了 `preferred_display_id` 且与初始协商显示器不同，立即下发切屏指令。

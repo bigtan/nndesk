@@ -55,11 +55,13 @@ impl PeerTransport for IrohPeerTransport {
     fn handle_p2p_upgrade_signal(&self, msg: nndesk_protocol::P2pUpgradeMessage) {
         IrohPeerTransport::handle_p2p_upgrade_signal(self, msg);
     }
-    /// UI 只读取本连接 actor 的状态，能力尚未协商时保持空闲。
+    /// UI 只读取本连接 actor 的状态，能力尚未协商时隐藏升级入口。
     fn p2p_upgrade_phase(&self) -> nndesk_domain::P2pUpgradePhase {
         self.upgrade
             .as_ref()
-            .map_or(nndesk_domain::P2pUpgradePhase::Idle, |actor| actor.phase())
+            .map_or(nndesk_domain::P2pUpgradePhase::Unavailable, |actor| {
+                actor.phase()
+            })
     }
 
     /// 请求通过同步单飞门闩，避免用户连点创建多轮套接字。
@@ -171,6 +173,7 @@ impl PeerTransport for IrohPeerTransport {
         tokio::select! {biased; item=rx.recv()=>Ok(item),_=self.conn.closed()=>Ok(None),_=self.shutdown.cancelled()=>Ok(None)}
     }
 
+    /// 在同一截止时间内等待升级演员释放直连套接字及四平面任务。
     async fn close(&self, reason: &str, deadline: Instant) -> Result<(), AppError> {
         let budget = ShutdownDeadline::at(deadline);
         let flush_deadline =
@@ -194,6 +197,12 @@ impl PeerTransport for IrohPeerTransport {
         let reason_bytes = truncate_utf8_bytes(reason, MAX_CLOSE_REASON_BYTES);
         self.conn.close(VarInt::from_u32(0), reason_bytes);
 
+        let upgrade_result = if let Some(actor) = &self.upgrade {
+            actor.join(budget).await
+        } else {
+            Ok(())
+        };
+
         let mut handles: Vec<JoinHandle<()>> = {
             let mut guard = self.tasks.lock().await;
             std::mem::take(&mut *guard)
@@ -202,6 +211,6 @@ impl PeerTransport for IrohPeerTransport {
         if await_or_abort_tasks(handles, budget).await {
             return Err(AppError::Timeout("关闭四平面复用后台任务超时".to_owned()));
         }
-        Ok(())
+        upgrade_result
     }
 }

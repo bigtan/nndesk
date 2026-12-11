@@ -163,6 +163,15 @@ struct SocketLease {
 
 #[derive(Debug)]
 struct LeasedSocket(Arc<Mutex<Option<SocketLease>>>);
+
+struct LeaseOwner(Arc<Mutex<Option<SocketLease>>>);
+
+impl Drop for LeaseOwner {
+    /// 从移交给 QUIC 前开始持有撤销权，握手中途取消时同样立即收回端口。
+    fn drop(&mut self) {
+        self.0.lock().unwrap().take();
+    }
+}
 #[derive(Debug)]
 struct LeasedSender(Weak<SenderSlot>);
 
@@ -295,7 +304,7 @@ pub fn sidecar_transport_config() -> noq_proto::TransportConfig {
 pub struct DirectQuicSidecar {
     connection: noq::Connection,
     endpoint: noq::Endpoint,
-    lease: Arc<Mutex<Option<SocketLease>>>,
+    lease: LeaseOwner,
     local: SocketAddr,
     remote: SocketAddr,
 }
@@ -383,12 +392,12 @@ impl DirectQuicSidecar {
         };
         let local = punched.socket.local_addr().map_err(transport)?;
         let remote = punched.remote_addr;
-        let lease = Arc::new(Mutex::new(None));
+        let lease = LeaseOwner(Arc::new(Mutex::new(None)));
         let endpoint = noq::Endpoint::new(
             noq::EndpointConfig::default(),
             server_cfg,
             punched.socket,
-            Arc::new(SidecarRuntime(lease.clone())),
+            Arc::new(SidecarRuntime(lease.0.clone())),
         )
         .map_err(transport)?;
         let connection = tokio::time::timeout(timeout, async {
@@ -458,7 +467,7 @@ impl DirectQuicSidecar {
     pub async fn close(&self, reason: &[u8]) {
         self.connection.close(0u32.into(), reason);
         self.endpoint.close(0u32.into(), reason);
-        self.endpoint.wait_idle().await;
-        self.lease.lock().unwrap().take();
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.endpoint.wait_idle()).await;
+        self.lease.0.lock().unwrap().take();
     }
 }

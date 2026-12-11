@@ -171,17 +171,11 @@ impl LiveViewerSession {
     /// 返回当前只读会话快照：优先保护在途乐观 `UpdateProfile` 不被 240ms 轮询闪回覆盖，收到 `NegotiateStream` 后平滑对齐权威参数。
     pub fn snapshot(&self) -> ViewerSessionSnapshot {
         let mut snap = self.orchestrator.snapshot();
-        if snap.phase == SessionPhase::Streaming
-            && let Some((generation, note)) = self
-                .path_note
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-            && *generation == snap.generation
-            && let Some(negotiated) = snap.negotiated.as_mut()
-        {
-            negotiated.adjustment_reasons.push(note.clone());
-        }
+        snap.force_relay = if snap.phase == SessionPhase::Streaming {
+            self.active_transport_forced_relay.load(Ordering::Acquire)
+        } else {
+            self.force_relay.load(Ordering::Acquire)
+        };
         let optimistic = self
             .optimistic_profile
             .lock()

@@ -198,6 +198,11 @@ impl SessionCommandBridge for DesktopSessionBridge {
         self.session.is_force_relay_enabled()
     }
 
+    /// 异步拨号完成后由 UI 轮询消费错误，避免同步派发被误判为切换成功。
+    fn take_force_relay_error(&self) -> Option<String> {
+        self.session.take_force_relay_error()
+    }
+
     fn request_idr(&self, reason: IdrReason) -> Result<(), String> {
         let orch = Arc::clone(&self.session.orchestrator);
         let sec_id = self.secondary_display_id;

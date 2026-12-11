@@ -183,9 +183,9 @@ pub trait PeerTransport: Send + Sync {
     /// 采样当前活跃传输路径（DirectLan / DirectWan / Relay）、RTT 与丢包率。
     fn stats(&self) -> PeerConnectionStats;
 
-    /// 不支持后台升级的传输端口保持空闲，便于旧适配器与测试桩复用。
+    /// 默认端口未实现升级，明确报告不可用以隐藏旧适配器的升级入口。
     fn p2p_upgrade_phase(&self) -> P2pUpgradePhase {
-        P2pUpgradePhase::Idle
+        P2pUpgradePhase::Unavailable
     }
 
     /// 仅在受理手动探测时返回真；不支持、正在探测或强制中转时返回假。

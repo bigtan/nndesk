@@ -214,6 +214,8 @@ impl RemoteSessionView {
             }
         }
         if gen_changed || left_streaming {
+            self.manual_p2p_upgrade_pending = None;
+            self.manual_p2p_upgrade_saw_probing = false;
             self.reset_os_input_hooks();
             self.release_input_guard(cx);
             ui_changed = true;
@@ -285,7 +287,26 @@ impl RemoteSessionView {
             self.reconnect_in_flight = false;
             ui_changed = true;
         }
-        if self.force_relay_enabled != next.force_relay {
+        let path_banner = if next.phase == SessionPhase::Streaming && !gen_changed {
+            super::path_feedback::path_banner(
+                &self.snapshot.telemetry,
+                &next.telemetry,
+                self.force_relay_enabled || next.force_relay,
+                &mut self.manual_p2p_upgrade_pending,
+                &mut self.manual_p2p_upgrade_saw_probing,
+                Instant::now(),
+            )
+        } else {
+            None
+        };
+        let relay_error = self.bridge.take_force_relay_error();
+        if relay_error.is_some()
+            || self.force_relay_pending == Some(next.force_relay)
+            || next.phase.is_terminal()
+        {
+            self.force_relay_pending = None;
+        }
+        if self.force_relay_pending.is_none() && self.force_relay_enabled != next.force_relay {
             self.force_relay_enabled = next.force_relay;
             ui_changed = true;
         }
@@ -380,6 +401,11 @@ impl RemoteSessionView {
             self.show_banner_with_tone(BannerTone::Info, reasons.join("；"), cx);
         } else if ui_changed {
             cx.notify();
+        }
+        if let Some(error) = relay_error {
+            self.show_error_banner(error, cx);
+        } else if let Some(note) = path_banner {
+            self.show_banner_with_tone(BannerTone::Info, note, cx);
         }
     }
 

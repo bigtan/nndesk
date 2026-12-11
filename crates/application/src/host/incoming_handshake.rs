@@ -181,13 +181,30 @@ impl HostSessionOrchestrator {
         )
         .await?;
 
-        let requested_profile = match recv_control_with_deadline(&transport, deadline).await? {
-            ControlMessage::UpdateProfile(profile) => {
-                profile.validate()?;
-                profile
+        let mut requested_profile = default_profile;
+        let mut initial_peer_capabilities_ext = None;
+        for _ in 0..4 {
+            match recv_control_with_deadline(&transport, deadline).await? {
+                ControlMessage::PeerCapabilitiesExt {
+                    feature_bits,
+                    hw_encode,
+                    capture_backend,
+                } => {
+                    transport.configure_p2p_upgrade(feature_bits);
+                    initial_peer_capabilities_ext = Some(crate::PeerCapabilitiesExtInfo {
+                        feature_bits,
+                        hw_encode,
+                        capture_backend,
+                    });
+                }
+                ControlMessage::UpdateProfile(profile) => {
+                    profile.validate()?;
+                    requested_profile = profile;
+                    break;
+                }
+                _ => break,
             }
-            _ => default_profile,
-        };
+        }
 
         let negotiated = negotiate_stream_parameters(
             &requested_profile,
@@ -256,7 +273,7 @@ impl HostSessionOrchestrator {
                 transport,
                 display_slots,
                 prefer_hardware_codec: true,
-                peer_capabilities_ext: None,
+                peer_capabilities_ext: initial_peer_capabilities_ext,
             },
         );
         Ok(record)

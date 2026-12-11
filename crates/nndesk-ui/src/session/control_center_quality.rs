@@ -339,7 +339,7 @@ pub(crate) fn render_quality_tab(
                 subtitle: Some(SharedString::from(
                     "直连丢包或抖动时切至加密中转，仅本次会话有效",
                 )),
-                checked: view.force_relay_enabled || view.snapshot.force_relay,
+                checked: view.force_relay_enabled,
                 disabled: false,
                 disabled_badge: None,
             },

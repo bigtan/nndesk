@@ -14,7 +14,7 @@ use nndesk_domain::EndpointIdentity;
 use crate::{
     endpoint::{CustomRelayHint, IrohTransportEndpoint},
     endpoint_builder::spawn_bounded_endpoint_close,
-    net_env::sanitize_direct_socket_addrs,
+    net_env::{detect_local_tun_ips, sanitize_direct_socket_addrs_excluding},
 };
 
 #[async_trait::async_trait]
@@ -23,14 +23,18 @@ impl TransportEndpoint for IrohTransportEndpoint {
         self.local_id.clone()
     }
 
+    /// 票据与带外穿透共用接口归属过滤，防止通告企业 VPN 地址。
     fn local_direct_addrs(&self) -> Vec<String> {
         let Ok(endpoint) = self.current_endpoint() else {
             return Vec::new();
         };
-        sanitize_direct_socket_addrs(endpoint.addr().ip_addrs().copied())
-            .into_iter()
-            .map(|sa| sa.to_string())
-            .collect()
+        sanitize_direct_socket_addrs_excluding(
+            endpoint.addr().ip_addrs().copied(),
+            &detect_local_tun_ips(),
+        )
+        .into_iter()
+        .map(|sa| sa.to_string())
+        .collect()
     }
 
     fn local_net_env_snapshot(&self) -> nndesk_domain::PeerNetEnvSnapshot {

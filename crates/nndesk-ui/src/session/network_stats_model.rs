@@ -250,15 +250,22 @@ pub struct P2pUpgradeActionModel {
 
 impl P2pUpgradeActionModel {
     /// 只为允许升级的中继提供操作；阶段可能滞后于真实路径，因此先检查路径和用户设置。
-    fn for_path(telemetry: &TelemetrySnapshot, force_relay: bool) -> Option<Self> {
+    pub fn for_path(
+        telemetry: &TelemetrySnapshot,
+        force_relay: bool,
+        optimistic_probing: bool,
+    ) -> Option<Self> {
         if force_relay || telemetry.path_kind != TransportPathKind::Relay {
             return None;
         }
         let (status_text, button_label, button_disabled) = match telemetry.p2p_upgrade_phase {
+            P2pUpgradePhase::Unavailable => return None,
+            _ if optimistic_probing => ("后台穿透中…", "穿透中…", true),
             P2pUpgradePhase::Probing => ("后台穿透中…", "穿透中…", true),
+            P2pUpgradePhase::Exhausted => ("自动尝试已暂停", "尝试切换 P2P", false),
             P2pUpgradePhase::Cooldown => ("后台将自动重试", "尝试切换 P2P", false),
             P2pUpgradePhase::Idle | P2pUpgradePhase::UpgradedDirect => {
-                ("可尝试直连优化", "尝试切换 P2P", false)
+                ("直连未建立", "尝试切换 P2P", false)
             }
         };
         Some(Self {
@@ -313,6 +320,14 @@ pub struct NetworkPopoverInput<'a> {
 impl NetworkPopoverModel {
     /// 从同一份遥测和策略生成操作入口与诊断摘要，避免迟到的阶段覆盖当前路径。
     pub fn build(input: NetworkPopoverInput<'_>) -> Self {
+        Self::build_with_pending(input, false)
+    }
+
+    /// 当前窗口受理手动操作后立即锁定按钮，不等待下一次遥测。
+    pub(super) fn build_with_pending(
+        input: NetworkPopoverInput<'_>,
+        optimistic_probing: bool,
+    ) -> Self {
         let NetworkPopoverInput {
             telemetry,
             force_relay,
@@ -389,7 +404,11 @@ impl NetworkPopoverModel {
             loss_severity,
             channel_label: format_encrypted_channel_label(telemetry.path_kind),
             channel_is_relay,
-            p2p_upgrade_action: P2pUpgradeActionModel::for_path(telemetry, force_relay),
+            p2p_upgrade_action: P2pUpgradeActionModel::for_path(
+                telemetry,
+                force_relay,
+                optimistic_probing,
+            ),
             channel_phase_suffix: match (telemetry.path_kind, telemetry.p2p_upgrade_phase) {
                 (TransportPathKind::Relay, P2pUpgradePhase::Probing) if !force_relay => " · 穿透中",
                 (

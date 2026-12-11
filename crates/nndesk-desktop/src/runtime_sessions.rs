@@ -41,6 +41,7 @@ struct ViewerEndpointAdapter {
     endpoint: Arc<IrohTransportEndpoint>,
     captured_peer: Arc<Mutex<Option<Arc<IrohPeerTransport>>>>,
     force_relay: Arc<AtomicBool>,
+    active_transport_forced_relay: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -57,6 +58,7 @@ impl TransportEndpoint for ViewerEndpointAdapter {
         self.endpoint.apply_relay_policy(policy).await
     }
 
+    /// 记录成功拨号实际使用的选项，避免以易变的当前路径推断策略。
     async fn connect(
         &self,
         target: PeerAddress,
@@ -68,6 +70,8 @@ impl TransportEndpoint for ViewerEndpointAdapter {
                 SelfLoopbackPeerTransport::connect_to_local(&self.endpoint, target, deadline)
                     .await?;
             *self.captured_peer.lock().unwrap_or_else(|p| p.into_inner()) = Some(peer);
+            self.active_transport_forced_relay
+                .store(false, Ordering::Release);
             return Ok(Box::new(loopback_transport));
         }
         let peer = Arc::new(
@@ -76,6 +80,8 @@ impl TransportEndpoint for ViewerEndpointAdapter {
                 .await?,
         );
         *self.captured_peer.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&peer));
+        self.active_transport_forced_relay
+            .store(force_relay, Ordering::Release);
         Ok(Box::new(SharedPeerTransport::new(peer)))
     }
 
@@ -308,13 +314,15 @@ impl DesktopRuntime {
 
         let captured_peer = Arc::new(Mutex::new(None));
         let force_relay_flag = Arc::new(AtomicBool::new(false));
+        let active_transport_forced_relay = Arc::new(AtomicBool::new(false));
         let endpoint_port: Arc<dyn TransportEndpoint> = Arc::new(ViewerEndpointAdapter {
             endpoint: Arc::clone(&self.endpoint),
             captured_peer: Arc::clone(&captured_peer),
             force_relay: Arc::clone(&force_relay_flag),
+            active_transport_forced_relay: active_transport_forced_relay.clone(),
         });
         let clip_port: Option<Arc<dyn ClipboardPort>> = Some(self.clipboard.clone());
-        let session = LiveViewerSession::create_with_force_relay(
+        let session = LiveViewerSession::create_with_dial_policy(
             ViewerSessionInit {
                 device_name,
                 runtime: self.runtime_handle.clone(),
@@ -327,6 +335,7 @@ impl DesktopRuntime {
                 enable_audio_playback: true,
             },
             force_relay_flag,
+            active_transport_forced_relay,
         )?;
         session.set_iroh_transport_slot(captured_peer);
         session.set_system_clipboard(Some(Arc::clone(&self.clipboard)));

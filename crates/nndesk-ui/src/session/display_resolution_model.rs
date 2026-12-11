@@ -25,6 +25,17 @@ use crate::session::{
 /// 「其他分辨率 ›」三级飞出面板紧凑宽度（适配纯净 `{W} × {H}` + 右侧勾选符 `✓`）。
 pub const OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX: f32 = 196.0;
 
+/// 控制中心分辨率档位选择状态。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResolutionPreset {
+    #[default]
+    Auto,
+    Native,
+    P1080,
+    P1440,
+    P2160,
+}
+
 /// 仅面向独占虚拟屏 / 扩展虚拟屏合并补充的标准 16:9、16:10 与 21:9 常用分辨率预设（默认 60Hz）。
 pub const VIRTUAL_DISPLAY_PRESET_MODES: [(u32, u32, u16); 13] = [
     (3840, 2160, 60),

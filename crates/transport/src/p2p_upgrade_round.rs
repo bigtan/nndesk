@@ -7,7 +7,7 @@ use crate::{
     oob_quic_sidecar::{
         DirectQuicSidecar, generate_ephemeral_sidecar_identity, sidecar_transport_config,
     },
-    stun::{DEFAULT_DOMESTIC_STUN_SERVERS, StunTopologyProbe, probe_stun_on_socket_with_extra},
+    stun::{StunTopologyProbe, probe_preferred_routes},
 };
 use nndesk_application::AppError;
 use nndesk_protocol::{ControlMessage, P2pUpgradeMessage as Signal, PunchMode};
@@ -21,11 +21,29 @@ use tokio::{net::UdpSocket, sync::mpsc};
 pub(crate) struct RoundContext {
     pub local: String,
     pub remote: String,
-    pub ips: Vec<IpAddr>,
-    pub cached: StunTopologyProbe,
-    pub symmetric: std::sync::atomic::AtomicBool,
-    pub stun: Vec<SocketAddr>,
+    pub endpoint: Arc<std::sync::RwLock<crate::endpoint::ActiveEndpointState>>,
+    pub remote_nat: std::sync::Mutex<(nndesk_domain::NatTopologyKind, Option<i32>)>,
     pub loopback: bool,
+}
+
+struct RoundEnvironment {
+    ips: Vec<IpAddr>,
+    excluded: std::collections::HashSet<IpAddr>,
+    stun: Vec<SocketAddr>,
+    cached: StunTopologyProbe,
+}
+
+/// 只为实际绑定的 IPv6 地址预留位置，纯 IPv4 轮次仍可用满线缆预算。
+fn append_ipv6(candidates: &mut Vec<String>, ips: &[IpAddr], port: u16) {
+    let ipv6: Vec<_> = ips
+        .iter()
+        .filter(|ip| ip.is_ipv6())
+        .map(|ip| SocketAddr::new(*ip, port).to_string())
+        .collect();
+    let limit = nndesk_protocol::MAX_P2P_UPGRADE_CANDIDATES;
+    candidates.truncate(limit - ipv6.len().min(2));
+    candidates.extend(ipv6);
+    candidates.truncate(limit);
 }
 
 /// 始终通过原会话传递证书指纹与切换标记。
@@ -66,16 +84,42 @@ pub(crate) async fn receive(rx: &mut mpsc::Receiver<Signal>, id: u64) -> Result<
 }
 
 impl RoundContext {
+    /// 端点缓存和中继端口来自同一代配置，网卡枚举与异步探测都在解锁后执行。
+    fn environment(&self) -> RoundEnvironment {
+        let (endpoint, stun, cached) = {
+            let state = self.endpoint.read().unwrap();
+            (
+                state.endpoint.clone(),
+                state.relay_hint.stun_addrs.clone(),
+                state.stun.snapshot(),
+            )
+        };
+        let excluded = crate::net_env::detect_local_tun_ips();
+        let ips = crate::net_env::sanitize_direct_socket_addrs_excluding(
+            endpoint.addr().ip_addrs().copied(),
+            &excluded,
+        )
+        .into_iter()
+        .map(|addr| addr.ip())
+        .collect();
+        RoundEnvironment {
+            ips,
+            excluded,
+            stun,
+            cached,
+        }
+    }
+
     /// 候选端口必须来自本轮实际持有的套接字；缓存只提供拓扑信息。
     async fn candidates(
         &self,
         socket: &UdpSocket,
+        env: &RoundEnvironment,
     ) -> Result<(StunTopologyProbe, Vec<String>), AppError> {
         let mut probe = if self.loopback {
             StunTopologyProbe::default()
         } else {
-            probe_stun_on_socket_with_extra(socket, &DEFAULT_DOMESTIC_STUN_SERVERS, &self.stun)
-                .await
+            probe_preferred_routes(socket, &env.stun).await
         };
         let port = socket
             .local_addr()
@@ -87,13 +131,13 @@ impl RoundContext {
             .into_iter()
             .chain(probe.predicted_external_addrs())
             .chain(
-                self.ips
+                env.ips
                     .iter()
                     .filter(|ip| ip.is_ipv4() && (!ip.is_loopback() || self.loopback))
                     .map(|ip| SocketAddr::new(*ip, port)),
             )
         {
-            if !addrs.contains(&addr) {
+            if !env.excluded.contains(&addr.ip()) && !addrs.contains(&addr) {
                 addrs.push(addr);
             }
         }
@@ -101,8 +145,9 @@ impl RoundContext {
             addrs.push(SocketAddr::from(([127, 0, 0, 1], port)));
         }
         if probe.topology == crate::stun::StunNatTopology::Unknown {
-            probe.topology = self.cached.topology;
-            probe.port_stride = self.cached.port_stride;
+            probe.topology = env.cached.topology;
+            probe.port_stride = env.cached.port_stride;
+            probe.confirmed_cone = env.cached.confirmed_cone;
         }
         Ok((
             probe,
@@ -120,14 +165,25 @@ impl RoundContext {
         mux: &SidecarMux,
         rx: &mut mpsc::Receiver<Signal>,
         id: u64,
-        mode: PunchMode,
+        failures: usize,
         offer: Option<Signal>,
         handshaking: impl FnOnce(),
     ) -> Result<(Arc<DirectQuicSidecar>, noq::SendStream, noq::RecvStream), AppError> {
         let initiator = offer.is_none();
-        let has_ipv6 = !self.loopback && self.ips.iter().any(IpAddr::is_ipv6);
-        let mut sockets = bind_punch_sockets(mode, if has_ipv6 { 127 } else { 128 }, false).await?;
-        let (probe, mut candidates) = self.candidates(&sockets[0]).await?;
+        let env = self.environment();
+        let has_ipv6 = !self.loopback && env.ips.iter().any(IpAddr::is_ipv6);
+        let mut sockets = bind_punch_sockets(PunchMode::ConeDirect, 1, false).await?;
+        let (probe, mut candidates) = self.candidates(&sockets[0], &env).await?;
+        let mode = if let Some(Signal::Offer { punch_mode, .. }) = &offer {
+            *punch_mode
+        } else {
+            let (remote, stride) = *self.remote_nat.lock().unwrap();
+            crate::oob_punch_wire::round_punch_mode(&probe, remote, stride, failures)
+        };
+        if mode == PunchMode::BirthdaySpray {
+            sockets
+                .extend(bind_punch_sockets(mode, if has_ipv6 { 126 } else { 127 }, false).await?);
+        }
         if has_ipv6 {
             match bind_punch_sockets(mode, 1, true).await {
                 Ok(ipv6) => {
@@ -135,13 +191,7 @@ impl RoundContext {
                         .local_addr()
                         .map_err(|err| AppError::Transport(err.to_string()))?
                         .port();
-                    candidates.extend(
-                        self.ips
-                            .iter()
-                            .filter(|ip| ip.is_ipv6())
-                            .map(|ip| SocketAddr::new(*ip, port).to_string()),
-                    );
-                    candidates.truncate(nndesk_protocol::MAX_P2P_UPGRADE_CANDIDATES);
+                    append_ipv6(&mut candidates, &env.ips, port);
                     sockets.extend(ipv6);
                 }
                 Err(err) => tracing::debug!(%err,"IPv6 候选不可用，沿用本轮 IPv4 映射"),
@@ -192,11 +242,7 @@ impl RoundContext {
             } if !initiator => (cert_sha256, direct_candidates, port_stride, nat_kind),
             _ => return Err(AppError::InvalidState("升级应答阶段不匹配".into())),
         };
-        self.symmetric.store(
-            probe.topology == crate::stun::StunNatTopology::Symmetric
-                || remote_nat == nndesk_domain::NatTopologyKind::Symmetric,
-            std::sync::atomic::Ordering::Release,
-        );
+        *self.remote_nat.lock().unwrap() = (remote_nat, stride);
         if initiator {
             signal(mux, Signal::Ready { session_nonce: id }).await?;
         } else if !matches!(receive(rx, id).await?, Signal::Ready { .. }) {
@@ -246,6 +292,10 @@ impl RoundContext {
         Ok((Arc::new(direct), send, recv))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/round_environment.rs"]
+mod tests;
 
 /// 在已认证直连流上交换路由标签与回声，以实际应用往返作为切换前置条件。
 async fn control_stream(

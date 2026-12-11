@@ -72,6 +72,7 @@ impl BulkStream for MemoryBulkStream {
 
 /// 内存成对模拟 `PeerTransport`，完整覆盖控制流、Datagram、视频帧与批量流四平面。
 pub struct MemoryPeerTransport {
+    pub configured_bits: Arc<std::sync::atomic::AtomicU64>,
     remote_id: EndpointIdentity,
     ctrl_tx: mpsc::UnboundedSender<ControlMessage>,
     ctrl_rx: Mutex<mpsc::UnboundedReceiver<ControlMessage>>,
@@ -97,6 +98,7 @@ impl MemoryPeerTransport {
         let (b_b_tx, b_a_rx) = mpsc::unbounded_channel();
 
         let viewer = Self {
+            configured_bits: Default::default(),
             remote_id: host_id,
             ctrl_tx: c_a_tx,
             ctrl_rx: Mutex::new(c_a_rx),
@@ -109,6 +111,7 @@ impl MemoryPeerTransport {
             closed: AtomicBool::new(false),
         };
         let host = Self {
+            configured_bits: Default::default(),
             remote_id: viewer_id,
             ctrl_tx: c_b_tx,
             ctrl_rx: Mutex::new(c_b_rx),
@@ -126,6 +129,10 @@ impl MemoryPeerTransport {
 
 #[async_trait::async_trait]
 impl PeerTransport for MemoryPeerTransport {
+    /// 观察握手是否把能力传到当前连接，避免仅检查会话记录。
+    fn configure_p2p_upgrade(&self, bits: u64) {
+        self.configured_bits.store(bits, Ordering::Release);
+    }
     fn remote_endpoint_id(&self) -> EndpointIdentity {
         self.remote_id.clone()
     }

@@ -54,6 +54,7 @@ mod lifecycle;
 pub mod network_popover;
 mod overlays;
 pub mod paste_and_drag_out;
+pub mod path_feedback;
 mod port_forward_modal;
 mod render;
 pub mod security_popover;
@@ -122,16 +123,7 @@ pub const DEFERRED_PRIORITY_MODAL: usize = 30;
 /// 窗口底部状态/置灰引导 Toast 的最高 `deferred` 绘制优先级，确保菜单展开时点击置灰项提示始终置顶可见。
 pub const DEFERRED_PRIORITY_TOAST: usize = 40;
 
-/// 控制中心分辨率档位选择状态。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ResolutionPreset {
-    #[default]
-    Auto,
-    Native,
-    P1080,
-    P1440,
-    P2160,
-}
+pub use display_resolution_model::ResolutionPreset;
 
 /// 远程会话顶栏单一互斥弹出层状态：在类型层面保证任意时刻至多一个顶栏浮层展开，
 /// 彻底根治多布尔字段分散维护导致的漏清、浮层重叠及切换页签/进入全屏后画布输入锁死缺陷。
@@ -184,6 +176,9 @@ pub struct RemoteSessionView {
     /// 缓存的本地麦克风输入设备列表（仅在打开控制中心或切入外设子菜单时刷新，杜绝渲染热路径每帧枚举 WASAPI）。
     pub(crate) cached_audio_input_devices: Vec<AudioDeviceItem>,
     pub(crate) force_relay_enabled: bool,
+    pub(crate) force_relay_pending: Option<bool>,
+    pub(crate) manual_p2p_upgrade_pending: Option<Instant>,
+    pub(crate) manual_p2p_upgrade_saw_probing: bool,
     pub(crate) preferred_desktop_cursor_mode: CursorMode,
     pub(crate) always_on_top: bool,
     pub(crate) pre_mini_always_on_top: Option<bool>,
@@ -439,6 +434,9 @@ impl RemoteSessionView {
             cached_audio_output_devices: Vec::new(),
             cached_audio_input_devices: Vec::new(),
             force_relay_enabled,
+            force_relay_pending: None,
+            manual_p2p_upgrade_pending: None,
+            manual_p2p_upgrade_saw_probing: false,
             preferred_desktop_cursor_mode,
             always_on_top: false,
             pre_mini_always_on_top: None,

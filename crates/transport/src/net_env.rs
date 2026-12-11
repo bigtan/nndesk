@@ -14,6 +14,7 @@
 //! @author kongweiguang
 
 use std::{
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
@@ -188,7 +189,33 @@ pub fn sanitize_direct_socket_addrs(
     deduped
 }
 
-/// 判断网卡名称是否属于 VPN / 代理 TUN 隧道适配器（如 `wintun`、`utun`、`tun`、`clash`、`mihomo`、`surge`）。
+/// 按接口归属剔除企业隧道，即使地址看似普通公网地址也不能用作物理候选。
+pub fn collect_tun_adapter_ips(samples: &[InterfaceAddrSample]) -> HashSet<IpAddr> {
+    samples
+        .iter()
+        .filter(|sample| is_tun_adapter_name(&sample.name))
+        .map(|sample| sample.ip)
+        .collect()
+}
+
+/// 每轮重新枚举以跟随 VPN 上下线。
+pub fn detect_local_tun_ips() -> HashSet<IpAddr> {
+    collect_tun_adapter_ips(&collect_os_interface_samples())
+}
+
+/// 先去除隧道再排序，避免隧道候选挤掉可用物理地址。
+pub fn sanitize_direct_socket_addrs_excluding(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    excluded_ips: &HashSet<IpAddr>,
+) -> Vec<SocketAddr> {
+    sanitize_direct_socket_addrs(
+        addrs
+            .into_iter()
+            .filter(|addr| !excluded_ips.contains(&addr.ip())),
+    )
+}
+
+/// 匹配企业 VPN 的驱动名，因为仅看地址段无法识别其路由归属。
 pub fn is_tun_adapter_name(raw_name: &str) -> bool {
     let name = raw_name.trim().to_ascii_lowercase();
     name.starts_with("utun")
@@ -206,6 +233,19 @@ pub fn is_tun_adapter_name(raw_name: &str) -> bool {
         || name.contains("zerotier")
         || name.contains("nekobox")
         || name.contains("nekoray")
+        || [
+            "atrust",
+            "sangfor",
+            "easyconnect",
+            "openvpn",
+            "anyconnect",
+            "globalprotect",
+            "fortinet",
+            "f5vpn",
+            "vnic",
+        ]
+        .iter()
+        .any(|marker| name.contains(marker))
 }
 
 /// 判断网卡名称是否属于任何虚拟网卡、容器网桥或 WSL / 虚拟机适配器（物理网卡枚举时应后置）。

@@ -83,7 +83,9 @@ pub(crate) type SharedIrohTransportSlot = Arc<Mutex<Option<Arc<IrohPeerTransport
 
 /// 单个主控端远程桌面连接绑定的实时会话运行时（支持单连接多屏独立拆窗共享同一实例）。
 pub struct LiveViewerSession {
-    pub(crate) path_note: Mutex<Option<(SessionGeneration, String)>>,
+    pub(crate) force_relay_error: Mutex<Option<(SessionGeneration, String)>>,
+    pub(crate) force_relay_lock: AsyncMutex<()>,
+    pub(crate) active_transport_forced_relay: Arc<AtomicBool>,
     pub(crate) device_name: RwLock<String>,
     pub(crate) device_id: Option<DeviceId>,
     pub(crate) runtime: tokio::runtime::Handle,
@@ -197,6 +199,15 @@ impl LiveViewerSession {
         init: ViewerSessionInit,
         force_relay: Arc<AtomicBool>,
     ) -> Result<Arc<Self>, AppError> {
+        Self::create_with_dial_policy(init, force_relay, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// 桌面组合根分别注入拨号意图和成功拨号的约束，避免普通中继被误报为强制中继。
+    pub(crate) fn create_with_dial_policy(
+        init: ViewerSessionInit,
+        force_relay: Arc<AtomicBool>,
+        active_transport_forced_relay: Arc<AtomicBool>,
+    ) -> Result<Arc<Self>, AppError> {
         let device_id = init.request.device_id;
         let audio_enabled = init.request.profile.audio_enabled && init.enable_audio_playback;
         let clipboard_sync = init.request.profile.clipboard_sync;
@@ -208,7 +219,9 @@ impl LiveViewerSession {
             init.request.profile.clone(),
         )?);
         Ok(Arc::new(Self {
-            path_note: Mutex::new(None),
+            force_relay_error: Mutex::new(None),
+            force_relay_lock: AsyncMutex::new(()),
+            active_transport_forced_relay,
             device_name: RwLock::new(init.device_name),
             device_id,
             runtime: init.runtime,

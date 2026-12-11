@@ -154,15 +154,18 @@ impl RemoteSessionView {
 
     /// 切换本次远控会话的「优先加密中转」开关。
     pub(crate) fn toggle_force_relay(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.force_relay_pending.is_some() {
+            return;
+        }
         match self.bridge.set_force_relay(enabled) {
             Ok(()) => {
                 self.force_relay_enabled = enabled;
-                self.snapshot.force_relay = enabled;
+                self.force_relay_pending = Some(enabled);
                 self.show_banner_note(
                     if enabled {
-                        "已开启优先加密中转（仅本次会话有效）"
+                        "正在切换至加密中转…"
                     } else {
-                        "已恢复直连优先模式"
+                        "正在恢复直连优先模式…"
                     },
                     cx,
                 );

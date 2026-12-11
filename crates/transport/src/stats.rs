@@ -424,7 +424,7 @@ impl ConnectionStatsTracker {
             tx_bitrate_kbps: self.last_tx_kbps,
             rx_bitrate_kbps: self.last_rx_kbps,
             remote_addr: path.remote_addr,
-            p2p_upgrade_phase: nndesk_domain::P2pUpgradePhase::Idle,
+            p2p_upgrade_phase: nndesk_domain::P2pUpgradePhase::Unavailable,
         }
     }
 }

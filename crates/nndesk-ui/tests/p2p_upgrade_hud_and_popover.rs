@@ -7,7 +7,9 @@ use nndesk_ui::session::{
     NetworkPopoverInput, NetworkPopoverModel, telemetry_hud::format_hud_path_badge,
 };
 
-const PHASES: [P2pUpgradePhase; 4] = [
+const PHASES: [P2pUpgradePhase; 6] = [
+    P2pUpgradePhase::Unavailable,
+    P2pUpgradePhase::Exhausted,
     P2pUpgradePhase::Idle,
     P2pUpgradePhase::Probing,
     P2pUpgradePhase::UpgradedDirect,
@@ -62,12 +64,7 @@ fn popover(
 #[test]
 fn relay_action_matches_phase_and_copy_summary() {
     for (phase, status, label, disabled) in [
-        (
-            P2pUpgradePhase::Idle,
-            "可尝试直连优化",
-            "尝试切换 P2P",
-            false,
-        ),
+        (P2pUpgradePhase::Idle, "直连未建立", "尝试切换 P2P", false),
         (P2pUpgradePhase::Probing, "后台穿透中…", "穿透中…", true),
         (
             P2pUpgradePhase::Cooldown,
@@ -77,7 +74,13 @@ fn relay_action_matches_phase_and_copy_summary() {
         ),
         (
             P2pUpgradePhase::UpgradedDirect,
-            "可尝试直连优化",
+            "直连未建立",
+            "尝试切换 P2P",
+            false,
+        ),
+        (
+            P2pUpgradePhase::Exhausted,
+            "自动尝试已暂停",
             "尝试切换 P2P",
             false,
         ),
@@ -104,6 +107,15 @@ fn relay_action_matches_phase_and_copy_summary() {
 /// 强制中继尊重用户策略；直连和建链路径在任意后台阶段均不占用操作行。
 #[test]
 fn popover_hides_inapplicable_actions() {
+    assert!(
+        popover(
+            TransportPathKind::Relay,
+            P2pUpgradePhase::Unavailable,
+            false
+        )
+        .p2p_upgrade_action
+        .is_none()
+    );
     for phase in PHASES {
         let forced = popover(TransportPathKind::Relay, phase, true);
         assert_eq!(forced.p2p_upgrade_action, None);
@@ -123,5 +135,62 @@ fn popover_hides_inapplicable_actions() {
                 );
             }
         }
+    }
+}
+
+/// 推进窗口本地时间，覆盖手动、自动回退以及错过探测帧的超时。
+#[test]
+fn optimistic_action_and_path_feedback() {
+    use nndesk_ui::session::{network_popover::P2pUpgradeActionModel, path_feedback::path_banner};
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let relay = TelemetrySnapshot {
+        path_kind: TransportPathKind::Relay,
+        rtt_ms: 80,
+        p2p_upgrade_phase: P2pUpgradePhase::Idle,
+        ..Default::default()
+    };
+    let direct = TelemetrySnapshot {
+        path_kind: TransportPathKind::DirectWan,
+        rtt_ms: 12,
+        ..Default::default()
+    };
+    let action = P2pUpgradeActionModel::for_path(&relay, false, true).unwrap();
+    assert!(action.button_disabled);
+    assert_eq!(action.button_label, "穿透中…");
+    let mut pending = Some(now);
+    let mut saw = false;
+    assert_eq!(
+        path_banner(&relay, &direct, false, &mut pending, &mut saw, now).as_deref(),
+        Some("已切换至 P2P 直连（延迟 80ms → 12ms）")
+    );
+    assert_eq!(
+        path_banner(&relay, &direct, false, &mut pending, &mut saw, now).as_deref(),
+        Some("已自动切换至 P2P 直连（延迟 80ms → 12ms）")
+    );
+    assert_eq!(
+        path_banner(&direct, &relay, false, &mut pending, &mut saw, now).as_deref(),
+        Some("直连链路波动，已无缝切回加密中转")
+    );
+    assert!(path_banner(&direct, &relay, true, &mut pending, &mut saw, now).is_none());
+    for observed in [true, false] {
+        pending = Some(now);
+        if observed {
+            let probing = TelemetrySnapshot {
+                p2p_upgrade_phase: P2pUpgradePhase::Probing,
+                ..relay.clone()
+            };
+            assert!(path_banner(&relay, &probing, false, &mut pending, &mut saw, now).is_none());
+        }
+        let next = if observed {
+            now
+        } else {
+            now + Duration::from_secs(12)
+        };
+        assert_eq!(
+            path_banner(&relay, &relay, false, &mut pending, &mut saw, next).as_deref(),
+            Some("本次直连穿透未成功，当前继续使用加密中转")
+        );
+        assert!(pending.is_none() && !saw);
     }
 }

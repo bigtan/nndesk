@@ -174,6 +174,11 @@ pub trait SessionCommandBridge: Send + Sync {
         false
     }
 
+    /// 异步桥按次交付策略切换错误，同步桥没有待处理回执。
+    fn take_force_relay_error(&self) -> Option<String> {
+        None
+    }
+
     /// 请求远端立即编码并发送 IDR 关键帧。
     fn request_idr(&self, reason: IdrReason) -> Result<(), String>;
 

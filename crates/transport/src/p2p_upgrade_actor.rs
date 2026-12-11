@@ -12,7 +12,7 @@ use nndesk_application::{
     ports::transport::{PeerConnectionStats, PeerTransport},
 };
 use nndesk_domain::{P2pUpgradePhase, TransportPathKind};
-use nndesk_protocol::{FEAT_OOB_P2P_UPGRADE, P2pUpgradeMessage as Signal, PunchMode};
+use nndesk_protocol::{FEAT_OOB_P2P_UPGRADE, P2pUpgradeMessage as Signal};
 use std::{
     sync::{
         Arc, Mutex,
@@ -28,6 +28,8 @@ pub struct OobUpgradeTimingConfig {
     pub exercise_loopback_relay: bool,
     pub initial_delay: Duration,
     pub backoff: [Duration; 3],
+    pub direct_heartbeat_interval: Duration,
+    pub direct_blackhole_timeout: Duration,
 }
 impl Default for OobUpgradeTimingConfig {
     /// 让出 Iroh 的首轮原生 QNT，随后最多追加三次重试。
@@ -36,6 +38,8 @@ impl Default for OobUpgradeTimingConfig {
             exercise_loopback_relay: false,
             initial_delay: Duration::from_millis(4500),
             backoff: [20, 60, 180].map(Duration::from_secs),
+            direct_heartbeat_interval: Duration::from_millis(250),
+            direct_blackhole_timeout: Duration::from_millis(1500),
         }
     }
 }
@@ -46,6 +50,7 @@ enum Stage {
     Handshaking,
     ActiveDirect,
     Cooldown,
+    Exhausted,
 }
 struct State {
     stage: Mutex<Stage>,
@@ -63,6 +68,14 @@ pub(crate) struct P2pUpgradeController {
     force: bool,
     policy: tokio::sync::watch::Sender<bool>,
     mux: Arc<SidecarMux>,
+    exercise_relay: bool,
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// 只在显式隔离环回测试中替代 Iroh 的实时路径判断。
+fn is_relayed_now(session: &SidecarMux, exercise_relay: bool) -> bool {
+    exercise_relay
+        || inspect_connection_path(&session.primary).path_kind == TransportPathKind::Relay
 }
 
 impl P2pUpgradeController {
@@ -83,7 +96,9 @@ impl P2pUpgradeController {
         });
         let actor = state.clone();
         let session = mux.clone();
-        tokio::spawn(async move {
+        let exercise_relay = timing.exercise_loopback_relay;
+        let task = tokio::spawn(async move {
+            let mut owned_sidecar = None;
             let run = async {
                 let mut attempts = 0usize;
                 let mut failures = 0usize;
@@ -93,7 +108,7 @@ impl P2pUpgradeController {
                         request=starts.recv()=>match request {Some(Start::Manual)=>None,Some(Start::Offer(msg))=>Some(msg),None=>break},
                         _=tokio::time::sleep_until(next),if initiator && !force && attempts<4=>{
                             let mut stage=actor.stage.lock().unwrap();
-                            let relay = (ctx.loopback && timing.exercise_loopback_relay) || inspect_connection_path(&session.primary).path_kind==TransportPathKind::Relay;
+                            let relay = is_relayed_now(&session, exercise_relay);
                             if *policy_rx.borrow() || !actor.enabled.load(Ordering::Acquire) || !matches!(*stage,Stage::Idle|Stage::Cooldown) || !relay {
                                 next=Instant::now()+Duration::from_millis(250);continue;
                             }
@@ -104,34 +119,25 @@ impl P2pUpgradeController {
                         .as_ref()
                         .map(nonce)
                         .unwrap_or_else(|| uuid::Uuid::new_v4().as_u128() as u64);
-                    let mode = match &offer {
-                        Some(Signal::Offer { punch_mode, .. }) => *punch_mode,
-                        _ if failures > 0 && ctx.symmetric.load(Ordering::Acquire) => {
-                            if failures == 1 {
-                                PunchMode::LinearStride
-                            } else {
-                                PunchMode::BirthdaySpray
-                            }
-                        }
-                        _ => PunchMode::ConeDirect,
-                    };
                     let round = async {
                         let sidecar = ctx
-                            .establish(&session, &mut rx, id, mode, offer, || {
+                            .establish(&session, &mut rx, id, failures, offer, || {
                                 *actor.stage.lock().unwrap() = Stage::Handshaking;
                             })
                             .await?;
-                        activate(&session, &actor, &mut rx, id, initiator, sidecar).await
+                        owned_sidecar = Some(sidecar.0.clone());
+                        activate(&session, &actor, &mut rx, id, initiator, sidecar, &timing).await
                     };
                     let result = tokio::select! { biased;
                         _ = policy_rx.wait_for(|forced|*forced) => Err(AppError::Cancelled("已切换为强制中继".into())),
                         result = round => result,
                     };
-                    if let (_, QuicConn::Noq(conn)) = session.route.snapshot() {
-                        conn.close(0u32.into(), b"force relay");
-                        session.switch(QuicConn::Iroh(session.primary.clone()));
-                    }
-                    *actor.stage.lock().unwrap() = Stage::Cooldown;
+                    restore_primary(&session, owned_sidecar.as_deref());
+                    *actor.stage.lock().unwrap() = if result.is_err() && attempts >= 4 {
+                        Stage::Exhausted
+                    } else {
+                        Stage::Cooldown
+                    };
                     if let Err(err) = session
                         .writer
                         .submit(crate::control_writer::WriteOp::Failback(id))
@@ -151,15 +157,23 @@ impl P2pUpgradeController {
                             },
                         )
                         .await;
+                    } else {
+                        failures = 0;
+                        attempts = 0;
                     }
+                    if let Some(sidecar) = owned_sidecar.as_ref() {
+                        sidecar.close(b"failback").await;
+                    }
+                    owned_sidecar = None;
                     next = Instant::now() + timing.backoff[attempts.saturating_sub(1).min(2)];
                 }
             };
             tokio::select! {_=run=>(),_=session.cancel.cancelled()=>(),_=session.primary.closed()=>()}
-            if let (_, QuicConn::Noq(conn)) = session.route.snapshot() {
-                conn.close(0u32.into(), b"primary closed");
-            }
             *actor.stage.lock().unwrap() = Stage::Idle;
+            restore_primary(&session, owned_sidecar.as_deref());
+            if let Some(sidecar) = owned_sidecar {
+                sidecar.close(b"session closed").await;
+            }
         });
         Self {
             state,
@@ -169,15 +183,43 @@ impl P2pUpgradeController {
             force,
             policy,
             mux,
+            exercise_relay,
+            task: tokio::sync::Mutex::new(Some(task)),
         }
     }
-    /// 暴露领域层稳定的四态投影。
+    /// 多个关闭请求共享同一次 join；预算耗尽时仍等待中止析构以保证端口已释放。
+    pub(crate) async fn join(
+        &self,
+        deadline: nndesk_application::ShutdownDeadline,
+    ) -> Result<(), AppError> {
+        let mut slot = self.task.lock().await;
+        let Some(task) = slot.as_mut() else {
+            return Ok(());
+        };
+        let result = match tokio::time::timeout(deadline.remaining(), &mut *task).await {
+            Ok(result) => result.map_err(|err| AppError::Transport(err.to_string())),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                restore_primary(&self.mux, None);
+                Err(AppError::Timeout("等待直连升级任务关闭超时".into()))
+            }
+        };
+        *slot = None;
+        result
+    }
+
+    /// 对端能力缺失时优先报告不可用，避免旧端点展示无效入口。
     pub(crate) fn phase(&self) -> P2pUpgradePhase {
+        if !self.state.enabled.load(Ordering::Acquire) {
+            return P2pUpgradePhase::Unavailable;
+        }
         match *self.state.stage.lock().unwrap() {
             Stage::Idle => P2pUpgradePhase::Idle,
             Stage::Probing | Stage::Handshaking => P2pUpgradePhase::Probing,
             Stage::ActiveDirect => P2pUpgradePhase::UpgradedDirect,
             Stage::Cooldown => P2pUpgradePhase::Cooldown,
+            Stage::Exhausted => P2pUpgradePhase::Exhausted,
         }
     }
     /// 能力、连接存活与阶段在预留轮次时共同检查。
@@ -188,7 +230,8 @@ impl P2pUpgradeController {
             || !self.state.enabled.load(Ordering::Acquire)
             || self.mux.cancel.is_cancelled()
             || self.mux.primary.close_reason().is_some()
-            || !matches!(*stage, Stage::Idle | Stage::Cooldown)
+            || (matches!(start, Start::Manual) && !is_relayed_now(&self.mux, self.exercise_relay))
+            || !matches!(*stage, Stage::Idle | Stage::Cooldown | Stage::Exhausted)
         {
             return false;
         }
@@ -208,6 +251,19 @@ impl P2pUpgradeController {
     }
 }
 
+/// 先终止直连 I/O 并恢复主路由，让排空等待不阻塞业务回退。
+fn restore_primary(
+    session: &SidecarMux,
+    sidecar: Option<&crate::oob_quic_sidecar::DirectQuicSidecar>,
+) {
+    if let Some(sidecar) = sidecar {
+        sidecar.connection().close(0u32.into(), b"failback");
+    }
+    if matches!(session.route.snapshot().1, QuicConn::Noq(_)) {
+        session.switch(QuicConn::Iroh(session.primary.clone()));
+    }
+}
+
 /// 被动端回送主动端的同一切换代次；两侧均消费主流栅栏后才交付直连业务。
 async fn activate(
     session: &SidecarMux,
@@ -220,8 +276,12 @@ async fn activate(
         noq::SendStream,
         noq::RecvStream,
     ),
+    timing: &OobUpgradeTimingConfig,
 ) -> Result<(), AppError> {
     let (sidecar, stream, recv) = sidecar;
+    if !is_relayed_now(session, timing.exercise_loopback_relay) {
+        return Err(AppError::Cancelled("原生直连已就绪".into()));
+    }
     let connection = sidecar.connection().clone();
     let epoch = if initiator {
         (session.route.snapshot().0 + 1) as u32
@@ -240,12 +300,12 @@ async fn activate(
     if initiator && marker(rx, id).await? != epoch {
         return Err(AppError::InvalidState("切换代次不匹配".into()));
     }
+    if !is_relayed_now(session, timing.exercise_loopback_relay) {
+        return Err(AppError::Cancelled("原生直连已就绪".into()));
+    }
     session.switch(QuicConn::Noq(connection.clone()));
     *state.stage.lock().unwrap() = Stage::ActiveDirect;
-    session.serve(connection, id, recv).await;
-    sidecar.connection().close(0u32.into(), b"failback");
-    session.switch(QuicConn::Iroh(session.primary.clone()));
-    tokio::spawn(async move { sidecar.close(b"failback").await });
+    session.serve(connection, id, recv, timing).await;
     Ok(())
 }
 

@@ -243,7 +243,10 @@ fn proxy_rule_and_ai_prompt_generators_cover_all_flavors_and_sanitize_inputs() {
 #[test]
 fn telemetry_snapshot_new_fields_default_cleanly() {
     let snap = TelemetrySnapshot::default();
-    assert_eq!(snap.p2p_upgrade_phase, nndesk_domain::P2pUpgradePhase::Idle);
+    assert_eq!(
+        snap.p2p_upgrade_phase,
+        nndesk_domain::P2pUpgradePhase::Unavailable
+    );
     assert_eq!(snap.tx_bitrate_kbps, 0);
     assert_eq!(snap.jitter_ms, 0);
     assert_eq!(snap.host_hw_encode, None);

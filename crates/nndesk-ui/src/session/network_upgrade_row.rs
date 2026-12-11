@@ -59,7 +59,13 @@ pub(super) fn render(
                 .when(!action.button_disabled, |button| {
                     button.on_click(cx.listener(|view, _, _, cx| {
                         cx.stop_propagation();
+                        if view.manual_p2p_upgrade_pending.is_some() {
+                            return;
+                        }
                         let message = if view.bridge.trigger_p2p_upgrade() {
+                            view.manual_p2p_upgrade_pending = Some(std::time::Instant::now());
+                            view.manual_p2p_upgrade_saw_probing = false;
+                            cx.notify();
                             "已开始尝试切换 P2P 直连…"
                         } else {
                             "当前暂无法发起切换，请稍后再试"

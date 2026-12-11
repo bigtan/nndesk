@@ -15,6 +15,13 @@ use tokio::sync::mpsc;
 #[path = "support/punch_proxy.rs"]
 mod punch_proxy;
 
+/// 显式模拟中继才能在环回环境测试热切换。
+fn relay_fixture() -> EndpointConfig {
+    let mut config = EndpointConfig::loopback();
+    config.oob_timing.exercise_loopback_relay = true;
+    config
+}
+
 /// 仿照组合根按真实主控制帧驱动协商，业务帧通过单一接收器观察顺序。
 fn pump(
     peer: Arc<IrohPeerTransport>,
@@ -56,12 +63,8 @@ async fn peers() -> (
     Arc<IrohPeerTransport>,
     Arc<IrohPeerTransport>,
 ) {
-    let host = IrohTransportEndpoint::bind(EndpointConfig::loopback())
-        .await
-        .unwrap();
-    let viewer = IrohTransportEndpoint::bind(EndpointConfig::loopback())
-        .await
-        .unwrap();
+    let host = IrohTransportEndpoint::bind(relay_fixture()).await.unwrap();
+    let viewer = IrohTransportEndpoint::bind(relay_fixture()).await.unwrap();
     let (client, server) = tokio::join!(
         viewer.connect_peer(
             host.local_peer_address().unwrap(),
@@ -104,9 +107,13 @@ async fn asymmetric_failback_delivers_epoch_two_on_primary() {
         }
         assert_eq!(client.p2p_upgrade_phase(), P2pUpgradePhase::Probing);
         assert!(server.close_direct_path());
-        while server.p2p_upgrade_phase() != P2pUpgradePhase::Cooldown {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_millis(10), async {
+            while server.p2p_upgrade_phase() != P2pUpgradePhase::Cooldown {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("显式关闭应直接唤醒回退，不等待心跳");
         for seq in 2..=4 {
             video(&server, &client, seq).await;
         }
@@ -199,12 +206,8 @@ async fn datagram(sender: &IrohPeerTransport, receiver: &IrohPeerTransport, seq:
 /// 在显式关闭前留下未确认控制帧，以连续序号验证重放去重与顺序。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn four_planes_survive_switch_and_direct_loss() {
-    let host = IrohTransportEndpoint::bind(EndpointConfig::loopback())
-        .await
-        .unwrap();
-    let viewer = IrohTransportEndpoint::bind(EndpointConfig::loopback())
-        .await
-        .unwrap();
+    let host = IrohTransportEndpoint::bind(relay_fixture()).await.unwrap();
+    let viewer = IrohTransportEndpoint::bind(relay_fixture()).await.unwrap();
     let (client, server) = tokio::join!(
         viewer.connect_peer(
             host.local_peer_address().unwrap(),
@@ -318,6 +321,8 @@ async fn automatic_round_survives_silent_udp_blackhole() {
     let mut config = EndpointConfig::loopback();
     config.oob_timing.exercise_loopback_relay = true;
     config.oob_timing.initial_delay = Duration::from_millis(35);
+    config.oob_timing.direct_heartbeat_interval = Duration::from_millis(15);
+    config.oob_timing.direct_blackhole_timeout = Duration::from_millis(75);
     let relay = std::env::var("NNDESK_TEST_RELAY_URL").ok();
     if let Some(url) = &relay {
         config.relay_policy =
@@ -378,6 +383,7 @@ async fn automatic_round_survives_silent_udp_blackhole() {
         let elapsed = start.elapsed();
         assert!(elapsed < Duration::from_millis(100), "{elapsed:?}");
         println!("双向 UDP 黑洞回退 {elapsed:?}");
+        proxy.resume();
         if relay.is_some() {
             assert_eq!(
                 client.stats().path_kind,
@@ -393,4 +399,5 @@ async fn automatic_round_survives_silent_udp_blackhole() {
     let deadline = Instant::now() + Duration::from_secs(3);
     client.close("done", deadline).await.unwrap();
     server.close("done", deadline).await.unwrap();
+    let _released = std::net::UdpSocket::bind(proxy.viewer_addr()).unwrap();
 }

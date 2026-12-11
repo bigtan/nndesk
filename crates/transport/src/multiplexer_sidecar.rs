@@ -19,9 +19,13 @@ use tokio_util::sync::CancellationToken;
 const HEARTBEAT: &[u8] = b"\xffNNDesk/sidecar/live";
 
 /// 利用认证后的入站 QUIC 计数覆盖静默 UDP 黑洞。专用保活包不进入业务队列。
-async fn watch_direct(conn: &noq::Connection) {
+async fn watch_direct(
+    conn: &noq::Connection,
+    heartbeat_interval: std::time::Duration,
+    blackhole_timeout: std::time::Duration,
+) {
     use std::time::Duration;
-    let mut tick = tokio::time::interval(Duration::from_millis(15));
+    let mut tick = tokio::time::interval(heartbeat_interval.max(Duration::from_millis(10)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_count = conn.stats().udp_rx.datagrams;
     let mut last_seen = tokio::time::Instant::now();
@@ -32,7 +36,18 @@ async fn watch_direct(conn: &noq::Connection) {
             last_count = count;
             last_seen = tokio::time::Instant::now();
         }
-        if last_seen.elapsed() >= Duration::from_millis(75)
+        let timeout = if blackhole_timeout >= Duration::from_millis(500) {
+            blackhole_timeout
+                .max(
+                    conn.rtt(noq::PathId::ZERO)
+                        .unwrap_or_default()
+                        .saturating_mul(4),
+                )
+                .min(Duration::from_secs(4))
+        } else {
+            blackhole_timeout
+        };
+        if last_seen.elapsed() >= timeout
             || conn
                 .send_datagram(bytes::Bytes::from_static(HEARTBEAT))
                 .is_err()
@@ -93,13 +108,19 @@ impl SidecarMux {
     }
 
     /// 所有直连读泵由同一 future 持有，关闭直连不会关闭主流队列。
-    pub(crate) async fn serve(&self, conn: noq::Connection, nonce: u64, recv: noq::RecvStream) {
+    pub(crate) async fn serve(
+        &self,
+        conn: noq::Connection,
+        nonce: u64,
+        recv: noq::RecvStream,
+        timing: &crate::p2p_upgrade_actor::OobUpgradeTimingConfig,
+    ) {
         let direct = QuicConn::Noq(conn.clone());
         let cancel = self.cancel.child_token();
         tokio::select! {
             _ = self.cancel.cancelled()=>(),
             _ = conn.closed()=>(),
-            _ = watch_direct(&conn)=>(),
+            _ = watch_direct(&conn, timing.direct_heartbeat_interval, timing.direct_blackhole_timeout)=>(),
             _ = self.primary.closed()=>(),
             _ = self.ingress.direct(nonce,recv,&self.writer.receipts)=>(),
             _ = run_bi_stream_router(direct.clone(),ControlPlane::pending(),self.bulk.clone(),cancel.clone())=>(),

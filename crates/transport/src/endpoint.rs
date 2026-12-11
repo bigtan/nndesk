@@ -5,7 +5,7 @@
 
 use std::{
     sync::{
-        RwLock as StdRwLock,
+        Arc, RwLock as StdRwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -59,7 +59,7 @@ pub struct IrohTransportEndpoint {
     secret_key: SecretKey,
     pub(crate) local_id: EndpointIdentity,
     config: EndpointConfig,
-    pub(crate) state: StdRwLock<ActiveEndpointState>,
+    pub(crate) state: Arc<StdRwLock<ActiveEndpointState>>,
     endpoint_swap_hook: std::sync::Mutex<Option<EndpointSwapHook>>,
     policy_swap_lock: AsyncMutex<()>,
     force_relay: AtomicBool,
@@ -103,12 +103,12 @@ impl IrohTransportEndpoint {
             secret_key,
             local_id,
             config: config.clone(),
-            state: StdRwLock::new(ActiveEndpointState {
+            state: Arc::new(StdRwLock::new(ActiveEndpointState {
                 endpoint,
                 relay_policy: config.relay_policy,
                 relay_hint: config.custom_relay_hint,
                 stun,
-            }),
+            })),
             endpoint_swap_hook: std::sync::Mutex::new(None),
             policy_swap_lock: AsyncMutex::new(()),
             force_relay: AtomicBool::new(initial_force_relay),
@@ -450,26 +450,16 @@ impl IrohTransportEndpoint {
 
     /// 将端点策略绑定到这一代会话，后续能力消息不能解除强制中继。
     fn attach_upgrade(&self, peer: &mut IrohPeerTransport, initiator: bool, force_relay: bool) {
-        use nndesk_application::ports::transport::TransportEndpoint;
         let context = crate::p2p_upgrade_round::RoundContext {
             local: self.local_id.to_string(),
             remote: peer.remote_id.to_string(),
-            stun: self.custom_stun_addrs(),
-            ips: self
-                .local_direct_addrs()
-                .iter()
-                .filter_map(|addr| {
-                    addr.parse::<std::net::SocketAddr>()
-                        .ok()
-                        .map(|addr| addr.ip())
-                })
-                .collect(),
-            cached: self.cached_stun_probe(),
-            symmetric: AtomicBool::new(self.cached_nat_topology() == StunNatTopology::Symmetric),
+            endpoint: self.state.clone(),
+            remote_nat: Default::default(),
             loopback: self.config.bind_loopback_only,
         };
         let mut timing = self.config.oob_timing.clone();
-        timing.exercise_loopback_relay &= self.relay_policy() == RelayPolicy::Disabled;
+        timing.exercise_loopback_relay &=
+            self.config.bind_loopback_only && self.relay_policy() == RelayPolicy::Disabled;
         peer.upgrade = Some(crate::p2p_upgrade_actor::P2pUpgradeController::start(
             peer.mux.clone(),
             context,

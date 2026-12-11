@@ -67,23 +67,41 @@ pub async fn probe_stun_on_socket_with_extra(
 }
 
 /// 两阶段共用同一源端口，海外出口仅在整轮没有有效映射时参与。
-async fn probe_preferred_routes(
+pub(crate) async fn probe_preferred_routes(
     socket: &UdpSocket,
     extra_stun_addrs: &[SocketAddr],
 ) -> StunTopologyProbe {
-    let primary =
-        probe_stun_on_socket_with_extra(socket, &DEFAULT_DOMESTIC_STUN_SERVERS, extra_stun_addrs)
-            .await;
-    if !primary.observations.is_empty() {
+    probe_routes(
+        socket,
+        &DEFAULT_DOMESTIC_STUN_SERVERS,
+        extra_stun_addrs,
+        &FALLBACK_OVERSEAS_STUN_SERVERS,
+    )
+    .await
+}
+
+/// 注入两组 STUN 路由，以便在同一个真实套接字上验证海外回退。
+async fn probe_routes(
+    socket: &UdpSocket,
+    domestic: &[&str],
+    extra_stun_addrs: &[SocketAddr],
+    overseas: &[&str],
+) -> StunTopologyProbe {
+    let primary = probe_stun_on_socket_with_extra(socket, domestic, extra_stun_addrs).await;
+    if primary.external_addr.is_some() {
         return primary;
     }
-    let fallback = probe_stun_on_socket(socket, &FALLBACK_OVERSEAS_STUN_SERVERS).await;
+    let fallback = probe_stun_on_socket(socket, overseas).await;
     if fallback.topology == StunNatTopology::Unknown {
         primary
     } else {
         fallback
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/stun_fallback.rs"]
+mod tests;
 
 /// 一次成功发送对应一条独立事务；保留发包顺序供 NAT 端口分配预测使用。
 async fn send_probe(

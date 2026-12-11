@@ -72,10 +72,13 @@ pub fn decode_mdns_user_data(raw: &str) -> Option<(String, DeviceOs)> {
 pub fn build_peer_address_from_endpoint(endpoint: &Endpoint) -> Result<PeerAddress, AppError> {
     let addr = endpoint.addr();
     let endpoint_id = EndpointIdentity::parse(addr.id.to_string())?;
-    let direct_addrs: Vec<String> = sanitize_direct_socket_addrs(addr.ip_addrs().copied())
-        .into_iter()
-        .map(|sa| sa.to_string())
-        .collect();
+    let direct_addrs: Vec<String> = crate::net_env::sanitize_direct_socket_addrs_excluding(
+        addr.ip_addrs().copied(),
+        &crate::net_env::detect_local_tun_ips(),
+    )
+    .into_iter()
+    .map(|sa| sa.to_string())
+    .collect();
     let statuses = endpoint.home_relay_status().get();
     let relay_url = addr
         .relay_urls()

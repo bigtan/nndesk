@@ -108,8 +108,6 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
         let mut smoothed_encode_ms: Option<f32> = None;
         let mut smoothed_decode_ms: Option<f32> = None;
         let mut ping_seq = 1u64;
-        let mut previous_rtt = 0;
-        let mut announced = false;
 
         loop {
             tokio::select! {
@@ -144,20 +142,6 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
                     let rx_bytes = args.rx_bytes_counter.swap(0, Ordering::Relaxed);
                     let bitrate_kbps = ((rx_bytes as f64 * 8.0) / (f64::from(dt) * 1000.0)) as u32;
                     let peer_stats = args.transport.stats();
-                    use nndesk_domain::TransportPathKind::{Relay, DirectLan, DirectWan};
-                    if !announced && last_path_kind == Some(Relay)
-                        && matches!(peer_stats.path_kind, DirectWan | DirectLan)
-                        && args.session.orchestrator.snapshot().phase == nndesk_domain::SessionPhase::Streaming
-                    {
-                        let note = if previous_rtt > 0 && peer_stats.rtt_ms > 0 {
-                            format!("已自动切换至 P2P 直连（延迟 {previous_rtt}ms → {}ms）", peer_stats.rtt_ms)
-                        } else {
-                            "已自动切换至 P2P 直连".to_owned()
-                        };
-                        *args.session.path_note.lock().unwrap_or_else(|p| p.into_inner()) = Some((args.generation, note));
-                        announced = true;
-                    }
-                    previous_rtt=peer_stats.rtt_ms;
                     if last_path_kind.is_some_and(|prev| prev != peer_stats.path_kind) {
                         args.clock_sync.clear_last_rtt();
                     }

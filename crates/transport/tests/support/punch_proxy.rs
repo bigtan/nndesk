@@ -74,6 +74,16 @@ impl PunchProxy {
     pub fn blackhole(&self) {
         self.blocked.store(true, Ordering::Release);
     }
+
+    /// 恢复转发以验证短暂接收间隙后的链路。
+    pub fn resume(&self) {
+        self.blocked.store(false, Ordering::Release);
+    }
+
+    /// 记录实际打洞源端口，供关闭后立即重绑验证。
+    pub fn viewer_addr(&self) -> SocketAddr {
+        self.endpoints.lock().unwrap()[0].unwrap()
+    }
 }
 
 impl Drop for PunchProxy {

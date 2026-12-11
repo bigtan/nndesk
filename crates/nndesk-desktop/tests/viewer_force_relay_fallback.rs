@@ -10,6 +10,66 @@ use nndesk_desktop::viewer_force_relay::{
 };
 use nndesk_domain::EndpointIdentity;
 
+/// 已走中继但未约束拨号仍能原生升级，必须重建，已约束的拨号则无需重复建链。
+#[test]
+fn rebind_checks_actual_dial_policy() {
+    use nndesk_desktop::viewer_force_relay::force_relay_requires_rebind;
+    use nndesk_domain::TransportPathKind::{DirectWan, Relay};
+    assert!(force_relay_requires_rebind(true, false, Relay));
+    assert!(!force_relay_requires_rebind(true, true, Relay));
+    assert!(force_relay_requires_rebind(false, true, Relay));
+    assert!(!force_relay_requires_rebind(false, false, DirectWan));
+}
+
+/// 未连接时由真实编排器拒绝下发，确保调用方与窗口分别收到对应的错误。
+#[tokio::test]
+async fn failed_toggle_rolls_back_and_reports_once() {
+    use nndesk_application::{
+        AuthMethod, CodecCapabilities, FileTransferService, ViewerConnectRequest,
+    };
+    use nndesk_desktop::viewer_session::{LiveViewerSession, ViewerSessionInit};
+    use nndesk_domain::{AccessMode, DeviceOs, StreamProfile};
+    use nndesk_transport::{EndpointConfig, IrohTransportEndpoint};
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let session = LiveViewerSession::create(ViewerSessionInit {
+        device_name: "viewer".into(),
+        runtime: tokio::runtime::Handle::current(),
+        endpoint: Arc::new(
+            IrohTransportEndpoint::bind(EndpointConfig::loopback())
+                .await
+                .unwrap(),
+        ),
+        request: ViewerConnectRequest {
+            target: sample_target(Some("https://relay.example/")),
+            device_id: None,
+            access_mode: AccessMode::ViewOnly,
+            profile: StreamProfile::balanced(),
+            auth_method: AuthMethod::TemporaryPin,
+            credential: Vec::new(),
+            capabilities: CodecCapabilities::baseline(),
+            client_name: "viewer".into(),
+            client_os: DeviceOs::Windows,
+        },
+        file_transfer: Arc::new(FileTransferService::new()),
+        clipboard: None,
+        diagnostics_dir: temp.path().into(),
+        prefer_hardware_decoder: false,
+        enable_audio_playback: false,
+    })
+    .unwrap();
+    let err = session.apply_force_relay(true).await.unwrap_err();
+    assert!(!session.is_force_relay_enabled());
+    assert!(!session.snapshot().force_relay);
+    assert!(
+        session
+            .take_force_relay_error()
+            .unwrap()
+            .contains(&err.to_string())
+    );
+    assert!(session.take_force_relay_error().is_none());
+}
+
 fn sample_target(relay: Option<&str>) -> PeerAddress {
     let endpoint = EndpointIdentity::parse("peer-endpoint-id").expect("合法测试节点标识");
     let mut target = PeerAddress::from_endpoint(endpoint);

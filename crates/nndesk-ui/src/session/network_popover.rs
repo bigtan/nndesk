@@ -170,17 +170,20 @@ pub fn render_network_stats_popover(
     window: &Window,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    let model = NetworkPopoverModel::build(NetworkPopoverInput {
-        telemetry: &view.snapshot.telemetry,
-        force_relay: view.force_relay_enabled || view.snapshot.force_relay,
-        negotiated: view.snapshot.negotiated.as_ref(),
-        effective_res: view.effective_resolution(),
-        remote_os: view.snapshot.remote_os,
-        hardware_codec_enabled: view.control_ack.hardware_codec_enabled,
-        local_os: current_local_os(),
-        local_arch: std::env::consts::ARCH,
-        client_version: env!("CARGO_PKG_VERSION"),
-    });
+    let model = NetworkPopoverModel::build_with_pending(
+        NetworkPopoverInput {
+            telemetry: &view.snapshot.telemetry,
+            force_relay: view.force_relay_enabled || view.snapshot.force_relay,
+            negotiated: view.snapshot.negotiated.as_ref(),
+            effective_res: view.effective_resolution(),
+            remote_os: view.snapshot.remote_os,
+            hardware_codec_enabled: view.control_ack.hardware_codec_enabled,
+            local_os: current_local_os(),
+            local_arch: std::env::consts::ARCH,
+            client_version: env!("CARGO_PKG_VERSION"),
+        },
+        view.manual_p2p_upgrade_pending.is_some(),
+    );
     let signal_color = signal_tone_color(model.signal.tone, theme);
     let rtt_color = match model.signal.tone {
         SignalQualityTone::Fair => theme.warning,

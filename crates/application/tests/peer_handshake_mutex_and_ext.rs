@@ -2,6 +2,8 @@
 //!
 //! @author kongweiguang
 
+#[path = "suites/early_peer_capabilities.rs"]
+mod early_peer_capabilities;
 mod support;
 
 use std::{

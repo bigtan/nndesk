@@ -112,10 +112,34 @@ pub fn select_punch_mode(
         })
     {
         PunchMode::LinearStride
-    } else if local_nat == Symmetric && remote_nat == Symmetric {
+    } else if local_nat == Symmetric || remote_nat == Symmetric {
         PunchMode::BirthdaySpray
     } else {
         PunchMode::ConeDirect
+    }
+}
+
+/// 首轮复用当前套接字的映射；单个 STUN 应答不能阻止失败后的策略升级。
+pub fn round_punch_mode(
+    local: &crate::stun::StunTopologyProbe,
+    remote: NatTopologyKind,
+    remote_stride: Option<i32>,
+    failures: usize,
+) -> PunchMode {
+    let local_nat = local.topology.into();
+    match failures {
+        0 => select_punch_mode(local_nat, local.port_stride, remote, remote_stride, false),
+        1 if local.port_stride.is_some() || remote_stride.is_some() => PunchMode::LinearStride,
+        1 if local.confirmed_cone
+            && !matches!(
+                remote,
+                NatTopologyKind::Symmetric | NatTopologyKind::Unknown
+            )
+            && local_nat == NatTopologyKind::Cone =>
+        {
+            PunchMode::ConeDirect
+        }
+        _ => PunchMode::BirthdaySpray,
     }
 }
 
