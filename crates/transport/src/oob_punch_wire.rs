@@ -24,16 +24,26 @@ pub struct PunchPacket {
     pub session_nonce: u64,
 }
 
-/// 排序消除主被叫差异，长度前缀消除字符串拼接边界歧义。
-pub fn derive_punch_key(session_nonce: u64, local_id: &str, remote_id: &str) -> [u8; 32] {
-    let mut ids = [local_id, remote_id];
-    ids.sort_unstable();
+/// 按身份排序绑定加密主流交换的临时指纹，公开的端点标识与轮号不足以生成 MAC。
+pub fn derive_punch_key(
+    session_nonce: u64,
+    local_id: &str,
+    remote_id: &str,
+    local_cert_sha256: &[u8; 32],
+    remote_cert_sha256: &[u8; 32],
+) -> [u8; 32] {
+    let mut peers = [
+        (local_id, local_cert_sha256),
+        (remote_id, remote_cert_sha256),
+    ];
+    peers.sort_unstable();
     let mut material = session_nonce.to_be_bytes().to_vec();
-    for id in ids {
+    for (id, cert) in peers {
         material.extend_from_slice(&(id.len() as u64).to_be_bytes());
         material.extend_from_slice(id.as_bytes());
+        material.extend_from_slice(cert);
     }
-    blake3::derive_key("nndesk-oob-punch-v1", &material)
+    blake3::derive_key("nndesk-oob-punch-v2", &material)
 }
 
 /// 固定零标志和十六位序号使请求与应答等长，完整报头均纳入认证。

@@ -333,7 +333,7 @@ impl ControlMessage {
                             reason: "直连候选地址为空".to_owned(),
                         });
                     }
-                    check(candidate.len(), 96)?;
+                    check(candidate.len(), crate::control_ext::MAX_CANDIDATE_BYTES)?;
                 }
                 Ok(())
             }

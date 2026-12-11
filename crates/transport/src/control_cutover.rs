@@ -20,7 +20,7 @@ fn failed(err: impl std::fmt::Display) -> AppError {
 }
 
 impl ControlPlane {
-    /// 主流写锁也是业务顺序锁，标记与新写端的发布之间没有可插入业务帧的空隙。
+    /// 业务顺序锁将栅栏与路由发布连为一次操作，主流锁只保护实际帧写入。
     pub(crate) async fn cutover(
         &self,
         nonce: u64,
@@ -28,18 +28,13 @@ impl ControlPlane {
         stream: noq::SendStream,
         connection: noq::Connection,
     ) -> Result<(), AppError> {
-        let mut primary = self.send.lock().await;
+        let mut direct = self.business_write_lock.lock().await;
         let marker = ControlMessage::P2pUpgradeSignal(Signal::DirectSwitchReady {
             session_nonce: nonce,
             switch_epoch: epoch,
         });
-        primary
-            .as_mut()
-            .ok_or_else(|| failed("主控制流未建立"))?
-            .write_all(&encode_control_frame(&marker)?)
-            .await
-            .map_err(failed)?;
-        *self.direct.lock().await = Some(DirectWriter {
+        self.write_primary(&encode_control_frame(&marker)?).await?;
+        *direct = Some(DirectWriter {
             nonce,
             stream,
             connection,
@@ -50,9 +45,9 @@ impl ControlPlane {
         Ok(())
     }
 
-    /// 只有同轮且落在已发送范围内的累计确认可以释放重放缓冲。
-    pub(crate) async fn receipt(&self, nonce: u64, delivered: u64) {
-        if let Some(writer) = self.direct.lock().await.as_mut()
+    /// 在下一次写入或回退前回收已确认前缀，主流读取因此无需争用业务锁。
+    fn apply_receipt(&self, writer: &mut DirectWriter) {
+        if let Some((nonce, delivered)) = *self.received_receipt.borrow()
             && writer.nonce == nonce
             && delivered <= writer.acknowledged + writer.pending.len() as u64
         {
@@ -64,7 +59,10 @@ impl ControlPlane {
     }
 
     /// 先声明重放起点，再按原写入顺序恢复所有未确认消息。
-    async fn replay(primary: &mut noq::SendStream, writer: DirectWriter) -> Result<(), AppError> {
+    async fn replay(&self, mut writer: DirectWriter) -> Result<(), AppError> {
+        self.apply_receipt(&mut writer);
+        let mut guard = self.send.lock().await;
+        let primary = guard.as_mut().ok_or_else(|| failed("主流不可用"))?;
         let resume = Signal::ResumePrimary {
             session_nonce: writer.nonce,
             acknowledged: writer.acknowledged,
@@ -83,16 +81,23 @@ impl ControlPlane {
 
     /// 旧轮的关闭事件不能撤销下一轮已发布的写端。
     pub(crate) async fn failback(&self, nonce: u64) -> Result<(), AppError> {
-        let mut primary = self.send.lock().await;
-        let mut direct = self.direct.lock().await;
+        let mut direct = self.business_write_lock.lock().await;
         if direct.as_ref().is_some_and(|writer| writer.nonce == nonce) {
-            Self::replay(
-                primary.as_mut().ok_or_else(|| failed("主流已关闭"))?,
-                direct.take().expect("已匹配轮次"),
-            )
-            .await?;
+            self.replay(direct.take().expect("已匹配轮次")).await?;
         }
         Ok(())
+    }
+
+    /// 主流上的完整帧不能交错，独立写锁允许直连流控期间继续发送信令。
+    async fn write_primary(&self, frame: &[u8]) -> Result<(), AppError> {
+        self.send
+            .lock()
+            .await
+            .as_mut()
+            .ok_or_else(|| failed("主流不可用"))?
+            .write_all(frame)
+            .await
+            .map_err(failed)
     }
 
     /// 保存完整帧后才写入可撤销的链路，写半帧时仍可在主流从帧头重放。
@@ -101,13 +106,12 @@ impl ControlPlane {
             return Err(failed("主控制流已关闭"));
         }
         let encoded = encode_control_frame(msg)?;
-        let mut guard = self.send.lock().await;
-        let primary = guard.as_mut().ok_or_else(|| failed("主流不可用"))?;
         if matches!(msg, ControlMessage::P2pUpgradeSignal(_)) {
-            return primary.write_all(&encoded).await.map_err(failed);
+            return self.write_primary(&encoded).await;
         }
-        let mut direct = self.direct.lock().await;
+        let mut direct = self.business_write_lock.lock().await;
         if let Some(writer) = direct.as_mut() {
+            self.apply_receipt(writer);
             if writer.pending.len() < 256 && writer.bytes + encoded.len() <= 8 * 1024 * 1024 {
                 writer.bytes += encoded.len();
                 writer.pending.push_back(encoded);
@@ -120,11 +124,11 @@ impl ControlPlane {
                     return Ok(());
                 }
                 writer.connection.close(0u32.into(), b"control write");
-                return Self::replay(primary, direct.take().expect("存在直连写端")).await;
+                return self.replay(direct.take().expect("存在直连写端")).await;
             }
             writer.connection.close(0u32.into(), b"control backlog");
-            Self::replay(primary, direct.take().expect("存在直连写端")).await?;
+            self.replay(direct.take().expect("存在直连写端")).await?;
         }
-        primary.write_all(&encoded).await.map_err(failed)
+        self.write_primary(&encoded).await
     }
 }

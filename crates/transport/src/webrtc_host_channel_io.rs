@@ -240,29 +240,17 @@ pub(crate) fn handle_reliable_cmd(
     (ctrl_queue, bulk_queue): (&mut ReliableChannelTxQueue, &mut ReliableChannelTxQueue),
     next_msg_id: &mut u32,
     shared: &LoopSharedState,
-    (signal_outbox, inbound_outbox): (
-        &mut LosslessMpscOutbox<ControlMessage>,
-        &mut LosslessMpscOutbox<WebRtcInboundEvent>,
-    ),
 ) -> bool {
     match cmd {
         ReliableBridgeCmd::Shutdown => {
             rtc.disconnect();
             false
         }
-        ReliableBridgeCmd::FallbackRelay(reason) => {
-            if reason == "soft_timeout" {
-                if !(shared.ctrl_ready.load(Ordering::Acquire)
-                    && shared.media_ready.load(Ordering::Acquire))
-                {
-                    shared.soft_delayed.store(true, Ordering::Release);
-                }
-                return true;
+        ReliableBridgeCmd::SoftFallback => {
+            if !shared.media_ready.load(Ordering::Acquire) {
+                shared.soft_delayed.store(true, Ordering::Release);
             }
-            shared.hard_terminated.store(true, Ordering::Release);
-            emit_fallback(signal_outbox, inbound_outbox, &reason);
-            rtc.disconnect();
-            false
+            true
         }
         ReliableBridgeCmd::RemoteIceCandidate(raw) => {
             let cleaned = raw.trim().trim_start_matches("a=");

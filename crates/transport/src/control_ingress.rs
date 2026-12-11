@@ -64,7 +64,9 @@ impl ControlIngress {
                         session_nonce,
                         delivered,
                     }) => {
-                        control.receipt(session_nonce, delivered).await;
+                        control
+                            .received_receipt
+                            .send_replace(Some((session_nonce, delivered)));
                         continue;
                     }
                     ControlMessage::P2pUpgradeSignal(Signal::ResumePrimary {
@@ -111,7 +113,7 @@ impl ControlIngress {
         &self,
         nonce: u64,
         mut recv: noq::RecvStream,
-        primary: &crate::control_writer::ControlWriter,
+        receipts: &tokio::sync::watch::Sender<Option<(u64, u64)>>,
     ) -> Result<(), AppError> {
         while let Some(msg) = next(&mut recv).await? {
             if matches!(msg, ControlMessage::P2pUpgradeSignal(_)) {
@@ -128,12 +130,7 @@ impl ControlIngress {
                 cursor.delivered += 1;
                 cursor.delivered
             };
-            primary
-                .write(ControlMessage::P2pUpgradeSignal(Signal::ControlReceipt {
-                    session_nonce: nonce,
-                    delivered,
-                }))
-                .await?;
+            receipts.send_replace(Some((nonce, delivered)));
         }
         Ok(())
     }

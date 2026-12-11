@@ -23,12 +23,15 @@ const NONCE: u64 = 0x0162_6384_8586_8788;
 /// 固定首部向量锁定字节序、字段宽度与截断 MAC 的覆盖边界。
 #[test]
 fn authenticated_wire_contract() {
-    let key = derive_punch_key(NONCE, "A", "B");
-    assert_eq!(key, derive_punch_key(NONCE, "B", "A"));
-    assert_ne!(key, derive_punch_key(NONCE + 1, "A", "B"));
+    let key = derive_punch_key(NONCE, "A", "B", &[1; 32], &[2; 32]);
+    assert_eq!(key, derive_punch_key(NONCE, "B", "A", &[2; 32], &[1; 32]));
     assert_ne!(
-        derive_punch_key(NONCE, "a", "bc"),
-        derive_punch_key(NONCE, "ab", "c")
+        key,
+        derive_punch_key(NONCE + 1, "A", "B", &[1; 32], &[2; 32])
+    );
+    assert_ne!(
+        derive_punch_key(NONCE, "a", "bc", &[1; 32], &[2; 32]),
+        derive_punch_key(NONCE, "ab", "c", &[1; 32], &[2; 32])
     );
     for kind in [PunchKind::Ping, PunchKind::Pong] {
         let bytes = encode_punch_packet(kind, 0xcafe, NONCE, &key);
@@ -55,6 +58,17 @@ fn authenticated_wire_contract() {
         assert!(decode_punch_packet(&bytes[..27], NONCE, &key).is_none());
         assert!(decode_punch_packet(&[bytes.as_slice(), &[0]].concat(), NONCE, &key).is_none());
         assert!(decode_punch_packet(&bytes, NONCE + 1, &key).is_none());
+    }
+}
+
+/// 固定全部公开输入，仅改变任一端加密交换的指纹，验证接收端拒绝认证。
+#[test]
+fn punch_mac_requires_both_negotiated_certificates() {
+    let key = derive_punch_key(NONCE, "A", "B", &[1; 32], &[2; 32]);
+    let packet = encode_punch_packet(PunchKind::Ping, 7, NONCE, &key);
+    for (local, remote) in [(1, 3), (3, 2)] {
+        let other = derive_punch_key(NONCE, "A", "B", &[local; 32], &[remote; 32]);
+        assert!(decode_punch_packet(&packet, NONCE, &other).is_none());
     }
 }
 
@@ -124,6 +138,8 @@ fn config(local: &str, remote: &str, target: SocketAddr, mode: PunchMode) -> Oob
         session_nonce: NONCE,
         local_id: local.into(),
         remote_id: remote.into(),
+        local_cert_sha256: if local == "A" { [1; 32] } else { [2; 32] },
+        remote_cert_sha256: if remote == "A" { [1; 32] } else { [2; 32] },
         mode,
         remote_candidates: vec![target],
         ..Default::default()
@@ -234,7 +250,7 @@ async fn birthday_collision_releases_other_sockets() {
 #[tokio::test]
 async fn duplicate_pong_timeout_and_cancel_release_pool() {
     let responder = socket().await;
-    let key = derive_punch_key(NONCE, "A", "B");
+    let key = derive_punch_key(NONCE, "A", "B", &[1; 32], &[2; 32]);
     let mut cfg = config("A", "B", responder.local_addr().unwrap(), ConeDirect);
     cfg.timeout = Duration::from_millis(250);
     let local = socket().await;

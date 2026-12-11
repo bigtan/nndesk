@@ -113,14 +113,7 @@ pub async fn run_video_receiver(
             },
         };
 
-        let direct = matches!(conn, QuicConn::Noq(_));
-        let conn_epoch = if direct {
-            epoch.load(std::sync::atomic::Ordering::Acquire)
-        } else {
-            0
-        };
-        let mut stream_seq =
-            (conn_epoch << 48) | (recv.stream_index() & crate::video_epoch::STREAM_MASK);
+        let mut stream_seq = recv.stream_index() & crate::video_epoch::STREAM_MASK;
         let permitted = epoch.clone();
         let queue = Arc::clone(&incoming_video);
         let metrics_backlog = Arc::clone(&backlog);
@@ -131,7 +124,7 @@ pub async fn run_video_receiver(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {}
-                outcome = read_namespaced_stream(recv.into_inner(), &mut stream_seq, (!direct).then_some(permitted.as_ref()), Arc::clone(&queue), metrics_backlog) => {
+                outcome = read_namespaced_stream(recv.into_inner(), &mut stream_seq, Some(permitted.as_ref()), Arc::clone(&queue), metrics_backlog) => {
                     if let VideoGopStreamOutcome::StreamReset {
                         display_id,
                         partial_frame_seq,
@@ -211,7 +204,7 @@ pub async fn read_video_gop_stream(
     read_namespaced_stream(recv, &mut stream_seq, None, incoming_video, backlog).await
 }
 
-/// 一条 GoP 自接受时即固定代次，迟到的旧帧不会覆盖新链路首帧。
+/// 两条认证连接共享对端发送代次，只由合法前导推进，独立于本端发送路径。
 async fn read_namespaced_stream(
     mut recv: RecvStream,
     stream_seq: &mut u64,
@@ -248,10 +241,17 @@ async fn read_namespaced_stream(
             && *stream_seq <= crate::video_epoch::STREAM_MASK
             && let Some(limit) = permitted
             && let Some(epoch) = crate::video_epoch::decode(&header_buf)
-            && epoch <= limit.load(std::sync::atomic::Ordering::Acquire)
         {
+            if epoch < limit.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel) {
+                return VideoGopStreamOutcome::Completed;
+            }
             *stream_seq |= epoch << 48;
             continue;
+        }
+        if permitted.is_some_and(|limit| {
+            *stream_seq >> 48 < limit.load(std::sync::atomic::Ordering::Acquire)
+        }) {
+            return VideoGopStreamOutcome::Completed;
         }
         let header = match VideoFrameHeader::decode(&header_buf) {
             Ok(header) => header,

@@ -206,6 +206,8 @@ impl RoundContext {
             session_nonce: id,
             local_id: self.local.clone(),
             remote_id: self.remote.clone(),
+            local_cert_sha256: identity.cert_sha256,
+            remote_cert_sha256: pin,
             mode,
             remote_candidates: remote
                 .iter()

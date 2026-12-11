@@ -36,6 +36,8 @@ use uuid::Uuid;
 
 #[path = "support/webrtc_fixtures.rs"]
 mod fixtures;
+#[path = "support/webrtc_lifecycle.rs"]
+mod lifecycle;
 use fixtures::{expect_fallback, make_video_header};
 
 /// 验证 `nndesk-media` PR-SCTP 配置为 `ordered = false, maxRetransmits = 0`，

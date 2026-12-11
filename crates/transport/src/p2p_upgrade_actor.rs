@@ -240,9 +240,9 @@ async fn activate(
     if initiator && marker(rx, id).await? != epoch {
         return Err(AppError::InvalidState("切换代次不匹配".into()));
     }
-    let local_epoch = session.switch(QuicConn::Noq(connection.clone()));
+    session.switch(QuicConn::Noq(connection.clone()));
     *state.stage.lock().unwrap() = Stage::ActiveDirect;
-    session.serve(connection, local_epoch, id, recv).await;
+    session.serve(connection, id, recv).await;
     sidecar.connection().close(0u32.into(), b"failback");
     session.switch(QuicConn::Iroh(session.primary.clone()));
     tokio::spawn(async move { sidecar.close(b"failback").await });

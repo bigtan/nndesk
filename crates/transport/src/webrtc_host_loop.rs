@@ -51,7 +51,7 @@ pub(crate) enum ReliableBridgeCmd {
         mux_bytes: Vec<u8>,
         ack: Option<ReliableWriteAck>,
     },
-    FallbackRelay(String),
+    SoftFallback,
     Shutdown,
 }
 
@@ -66,6 +66,7 @@ pub(crate) enum MediaBridgeCmd {
 }
 
 pub(crate) struct LoopSharedState {
+    pub(crate) teardown: tokio::sync::watch::Receiver<Option<String>>,
     pub(crate) hard_terminated: Arc<AtomicBool>,
     pub(crate) ctrl_ready: Arc<AtomicBool>,
     pub(crate) media_ready: Arc<AtomicBool>,
@@ -86,7 +87,7 @@ struct UdpDatagram {
 }
 
 /// 运行 `str0m` Sans-IO 宿主事件循环：排空全部 `Output` 直至 `Output::Timeout`，响应 `ChannelBufferedAmountLow`
-/// 软超时仅恢复中继视频，双通道可在硬截止前继续完成握手。
+/// 软超时仅恢复中继视频，三条通道必须在硬截止前完成握手。
 pub(crate) async fn run_webrtc_host_loop(
     mut rtc: Rtc,
     sockets: Vec<BoundIceSocket>,
@@ -96,7 +97,7 @@ pub(crate) async fn run_webrtc_host_loop(
     ),
     signal_out_tx: mpsc::Sender<ControlMessage>,
     inbound_tx: mpsc::Sender<WebRtcInboundEvent>,
-    shared: LoopSharedState,
+    mut shared: LoopSharedState,
 ) {
     let (udp_tx, mut udp_rx) = mpsc::channel::<UdpDatagram>(512);
     let mut readers = Vec::with_capacity(sockets.len());
@@ -186,6 +187,7 @@ pub(crate) async fn run_webrtc_host_loop(
         }
     };
 
+    let peer_reason;
     let exit_reason = 'outer: loop {
         if shared.hard_terminated.load(Ordering::Acquire) {
             break 'outer None;
@@ -221,7 +223,11 @@ pub(crate) async fn run_webrtc_host_loop(
                             }
                             _ => {}
                         }
-                        if !upgrade_announced && ctrl_cid.is_some() && media_cid.is_some() {
+                        if !upgrade_announced
+                            && ctrl_cid.is_some()
+                            && media_cid.is_some()
+                            && bulk_cid.is_some()
+                        {
                             upgrade_announced = true;
                             let displays = {
                                 let mut locks = shared
@@ -274,7 +280,9 @@ pub(crate) async fn run_webrtc_host_loop(
                             shared.bulk_ready.store(false, Ordering::Release);
                             bulk_tx_queue.fail_all("WebRTC nndesk-bulk 通道已关闭");
                         }
-                        if upgrade_announced && (ctrl_cid.is_none() || media_cid.is_none()) {
+                        if upgrade_announced
+                            && (ctrl_cid.is_none() || media_cid.is_none() || bulk_cid.is_none())
+                        {
                             break 'outer Some("datachannel_closed");
                         }
                     }
@@ -357,6 +365,11 @@ pub(crate) async fn run_webrtc_host_loop(
 
         tokio::select! {
             biased;
+            changed = shared.teardown.changed() => {
+                if changed.is_err() { break 'outer None; }
+                peer_reason = shared.teardown.borrow_and_update().clone();
+                break 'outer peer_reason.as_deref();
+            }
             res = signal_outbox.reserve_owned(), if signal_outbox.has_pending() => {
                 match res {
                     Ok(permit) => signal_outbox.commit_permit(permit),
@@ -401,7 +414,6 @@ pub(crate) async fn run_webrtc_host_loop(
                     (&mut ctrl_tx_queue, &mut bulk_tx_queue),
                     &mut next_msg_id,
                     &shared,
-                    (&mut signal_outbox, &mut inbound_outbox),
                 ) {
                     break 'outer None;
                 }

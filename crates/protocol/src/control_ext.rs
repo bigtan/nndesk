@@ -34,6 +34,7 @@ pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
 
 /// 限制一次协商可以提交的候选地址数，约束对端探测开销。
 pub const MAX_P2P_UPGRADE_CANDIDATES: usize = 32;
+pub(crate) const MAX_CANDIDATE_BYTES: usize = 96;
 /// 按 UTF-8 字节限制终止原因，以免诊断文本挤占控制流。
 pub const MAX_P2P_UPGRADE_REASON_BYTES: usize = 256;
 
@@ -54,6 +55,7 @@ pub enum P2pUpgradeMessage {
         nat_kind: nndesk_domain::NatTopologyKind,
         port_stride: Option<i32>,
         cert_sha256: [u8; 32],
+        #[serde(deserialize_with = "deserialize_bounded_candidates")]
         direct_candidates: Vec<String>,
         punch_mode: PunchMode,
     },
@@ -62,6 +64,7 @@ pub enum P2pUpgradeMessage {
         nat_kind: nndesk_domain::NatTopologyKind,
         port_stride: Option<i32>,
         cert_sha256: [u8; 32],
+        #[serde(deserialize_with = "deserialize_bounded_candidates")]
         direct_candidates: Vec<String>,
         punch_mode: PunchMode,
     },
@@ -74,6 +77,7 @@ pub enum P2pUpgradeMessage {
     },
     Abort {
         session_nonce: u64,
+        #[serde(deserialize_with = "deserialize_bounded_reason")]
         reason: String,
     },
     /// 累计确认已交付的业务帧，以便断路时只重放未确认尾部。
@@ -86,6 +90,76 @@ pub enum P2pUpgradeMessage {
         session_nonce: u64,
         acknowledged: u64,
     },
+}
+
+struct BoundedText(std::ops::RangeInclusive<usize>);
+
+impl serde::de::Visitor<'_> for BoundedText {
+    type Value = String;
+
+    /// 共用字节范围描述，让解码诊断与实际限制保持一致。
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "UTF-8 字节数在 {:?} 范围内的文本", self.0)
+    }
+
+    /// postcard 提供借用切片，其他格式可传临时文本，两者均在复制前校验。
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<String, E> {
+        if !self.0.contains(&text.len()) {
+            return Err(E::invalid_length(text.len(), &self));
+        }
+        Ok(text.to_owned())
+    }
+}
+
+/// 终止原因允许空文本，与发送端使用同一字节预算。
+fn deserialize_bounded_reason<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    de.deserialize_str(BoundedText(0..=MAX_P2P_UPGRADE_REASON_BYTES))
+}
+
+struct CandidateAt(usize);
+
+impl<'de> serde::de::DeserializeSeed<'de> for CandidateAt {
+    type Value = String;
+
+    /// 未知长度序列可在第 32 项后正常结束，但出现第 33 项时连文本都不读取。
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<String, D::Error> {
+        if self.0 >= MAX_P2P_UPGRADE_CANDIDATES {
+            return Err(serde::de::Error::custom("直连候选过多"));
+        }
+        de.deserialize_str(BoundedText(1..=MAX_CANDIDATE_BYTES))
+    }
+}
+
+/// 数量提示和逐项检查并用，未知长度的序列也只能分配协议预算内的候选。
+fn deserialize_bounded_candidates<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<String>, D::Error> {
+    struct Candidates;
+    impl<'de> serde::de::Visitor<'de> for Candidates {
+        type Value = Vec<String>;
+
+        /// 让非 postcard 的诊断工具也能说明失败字段。
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("有界直连候选列表")
+        }
+
+        /// postcard 字符串可直接借用，只在元素数量和字节长度均合法后申请所有权。
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let hint = seq.size_hint().unwrap_or(0);
+            if hint > MAX_P2P_UPGRADE_CANDIDATES {
+                return Err(serde::de::Error::custom("直连候选过多"));
+            }
+            let mut candidates = Vec::with_capacity(hint);
+            while let Some(candidate) = seq.next_element_seed(CandidateAt(candidates.len()))? {
+                candidates.push(candidate);
+            }
+            Ok(candidates)
+        }
+    }
+    de.deserialize_seq(Candidates)
 }
 
 /// 单次虚拟文件目录树供给允许携带的最大条目数，防止异常目录树撑爆 4 MiB 控制帧。

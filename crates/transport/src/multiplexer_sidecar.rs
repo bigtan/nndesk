@@ -12,10 +12,7 @@ use crate::{
 use iroh::endpoint::Connection;
 use nndesk_application::AppError;
 use nndesk_protocol::{BulkChannelKind, DatagramPacket};
-use std::sync::{
-    Arc, Mutex, RwLock,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Mutex, RwLock, atomic::AtomicU64};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -65,7 +62,7 @@ pub(crate) struct SidecarMux {
     pub writer: crate::control_writer::ControlWriter,
     pub ingress: Arc<ControlIngress>,
     pub route: MediaRoute,
-    pub primary_epoch: Arc<AtomicU64>,
+    pub received_epoch: Arc<AtomicU64>,
     pub video: Arc<VideoSendHub>,
     pub callbacks: IdrCallbackSlots,
     pub queue: Arc<IncomingVideoQueue>,
@@ -85,12 +82,6 @@ impl SidecarMux {
         let epoch = {
             let mut route = self.route.0.write().unwrap();
             let epoch = route.0 + 1;
-            let primary_epoch = if matches!(conn, QuicConn::Iroh(_)) {
-                epoch
-            } else {
-                epoch + 1
-            };
-            self.primary_epoch.store(primary_epoch, Ordering::Release);
             *route = (epoch, conn);
             epoch
         };
@@ -102,13 +93,7 @@ impl SidecarMux {
     }
 
     /// 所有直连读泵由同一 future 持有，关闭直连不会关闭主流队列。
-    pub(crate) async fn serve(
-        &self,
-        conn: noq::Connection,
-        epoch: u64,
-        nonce: u64,
-        recv: noq::RecvStream,
-    ) {
+    pub(crate) async fn serve(&self, conn: noq::Connection, nonce: u64, recv: noq::RecvStream) {
         let direct = QuicConn::Noq(conn.clone());
         let cancel = self.cancel.child_token();
         tokio::select! {
@@ -116,9 +101,9 @@ impl SidecarMux {
             _ = conn.closed()=>(),
             _ = watch_direct(&conn)=>(),
             _ = self.primary.closed()=>(),
-            _ = self.ingress.direct(nonce,recv,&self.writer)=>(),
+            _ = self.ingress.direct(nonce,recv,&self.writer.receipts)=>(),
             _ = run_bi_stream_router(direct.clone(),ControlPlane::pending(),self.bulk.clone(),cancel.clone())=>(),
-            _ = run_video_receiver(direct.clone(),Arc::new(AtomicU64::new(epoch)),self.queue.clone(),self.metrics.clone(),self.reset.clone(),cancel.clone())=>(),
+            _ = run_video_receiver(direct.clone(),self.received_epoch.clone(),self.queue.clone(),self.metrics.clone(),self.reset.clone(),cancel.clone())=>(),
             _ = pump_datagrams(direct.clone(), self.datagrams.clone(),cancel.clone())=>(),
         }
         cancel.cancel();

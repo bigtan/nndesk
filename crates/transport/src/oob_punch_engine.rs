@@ -40,6 +40,8 @@ pub struct OobPunchConfig {
     pub session_nonce: u64,
     pub local_id: String,
     pub remote_id: String,
+    pub local_cert_sha256: [u8; 32],
+    pub remote_cert_sha256: [u8; 32],
     pub mode: PunchMode,
     pub remote_candidates: Vec<SocketAddr>,
     pub remote_port_stride: Option<i32>,
@@ -56,6 +58,8 @@ impl Default for OobPunchConfig {
             session_nonce: 0,
             local_id: String::new(),
             remote_id: String::new(),
+            local_cert_sha256: [0; 32],
+            remote_cert_sha256: [0; 32],
             mode: PunchMode::ConeDirect,
             remote_candidates: Vec::new(),
             remote_port_stride: None,
@@ -289,6 +293,8 @@ pub async fn execute_oob_punch(
         || config.local_id.is_empty()
         || config.remote_id.is_empty()
         || config.local_id == config.remote_id
+        || config.local_cert_sha256 == [0; 32]
+        || config.remote_cert_sha256 == [0; 32]
         || config.max_packets_per_sec == 0
         || config.remote_candidates.iter().any(|addr| {
             addr.port() == 0
@@ -323,7 +329,13 @@ async fn drive(
     sockets: &[UdpSocket],
     config: &OobPunchConfig,
 ) -> Result<(Path, Duration), AppError> {
-    let key = derive_punch_key(config.session_nonce, &config.local_id, &config.remote_id);
+    let key = derive_punch_key(
+        config.session_nonce,
+        &config.local_id,
+        &config.remote_id,
+        &config.local_cert_sha256,
+        &config.remote_cert_sha256,
+    );
     let ipv6 = sockets
         .iter()
         .map(|socket| socket.local_addr().map(|addr| addr.is_ipv6()))

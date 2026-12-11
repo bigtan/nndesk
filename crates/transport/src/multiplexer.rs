@@ -170,7 +170,7 @@ impl IrohPeerTransport {
             writer,
             ingress,
             route,
-            primary_epoch: epoch,
+            received_epoch: epoch,
             video: video_hub.clone(),
             callbacks: idr_callbacks.clone(),
             queue: incoming_video.clone(),

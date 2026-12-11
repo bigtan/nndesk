@@ -38,11 +38,133 @@ fn pump(
                         break;
                     }
                 }
+                ControlMessage::ClipboardUpdate(nndesk_protocol::ClipboardPayload::Text(text)) => {
+                    assert_eq!(text.len(), 2 * 1024 * 1024);
+                    tx.send(u64::from(text.as_bytes()[0])).await.unwrap();
+                }
                 _ => panic!("意外控制帧"),
             }
         }
     });
     rx
+}
+
+/// 保留两个真实端点直到断言完成，避免端点析构与被测链路竞争。
+async fn peers() -> (
+    IrohTransportEndpoint,
+    IrohTransportEndpoint,
+    Arc<IrohPeerTransport>,
+    Arc<IrohPeerTransport>,
+) {
+    let host = IrohTransportEndpoint::bind(EndpointConfig::loopback())
+        .await
+        .unwrap();
+    let viewer = IrohTransportEndpoint::bind(EndpointConfig::loopback())
+        .await
+        .unwrap();
+    let (client, server) = tokio::join!(
+        viewer.connect_peer(
+            host.local_peer_address().unwrap(),
+            Instant::now() + Duration::from_secs(4)
+        ),
+        host.accept_peer()
+    );
+    let client = Arc::new(client.unwrap());
+    let server = Arc::new(server.unwrap());
+    client.configure_p2p_upgrade(KNOWN_FEATURE_BITS);
+    server.configure_p2p_upgrade(KNOWN_FEATURE_BITS);
+    (host, viewer, client, server)
+}
+
+/// 截住应答方的切换栅栏，保证主动端的视频路径停在零代，随后实际读取回退首帧。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asymmetric_failback_delivers_epoch_two_on_primary() {
+    let (_host, _viewer, client, server) = peers().await;
+    let _server_rx = pump(server.clone(), None);
+    let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = resets.clone();
+    client.set_on_recv_stream_reset(Arc::new(move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }));
+    tokio::time::timeout(Duration::from_secs(4), async {
+        assert!(client.trigger_p2p_upgrade());
+        while let Some(ControlMessage::P2pUpgradeSignal(signal)) =
+            client.recv_control().await.unwrap()
+        {
+            if matches!(
+                signal,
+                nndesk_protocol::P2pUpgradeMessage::DirectSwitchReady { .. }
+            ) {
+                break;
+            }
+            client.handle_p2p_upgrade_signal(signal);
+        }
+        while server.p2p_upgrade_phase() != P2pUpgradePhase::UpgradedDirect {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(client.p2p_upgrade_phase(), P2pUpgradePhase::Probing);
+        assert!(server.close_direct_path());
+        while server.p2p_upgrade_phase() != P2pUpgradePhase::Cooldown {
+            tokio::task::yield_now().await;
+        }
+        for seq in 2..=4 {
+            video(&server, &client, seq).await;
+        }
+        assert_eq!(resets.load(std::sync::atomic::Ordering::Relaxed), 0);
+        video(&client, &server, 1).await;
+    })
+    .await
+    .unwrap();
+    for peer in [&client, &server] {
+        peer.close("done", Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+}
+
+/// 单帧超过直连流接收窗口，让两侧同时写入并逐批核实交付顺序及路径。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_control_drains_bidirectionally_under_flow_control() {
+    let (_host, _viewer, client, server) = peers().await;
+    let mut client_rx = pump(client.clone(), None);
+    let mut server_rx = pump(server.clone(), None);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        assert!(client.trigger_p2p_upgrade());
+        while [client.p2p_upgrade_phase(), server.p2p_upgrade_phase()]
+            != [P2pUpgradePhase::UpgradedDirect; 2]
+        {
+            tokio::task::yield_now().await;
+        }
+        for round in 0..4 {
+            for seq in 0..2 {
+                let byte = b'A' + 2 * round + seq;
+                for (peer, offset) in [(&client, 0), (&server, 16)] {
+                    let text = char::from(byte + offset)
+                        .to_string()
+                        .repeat(2 * 1024 * 1024);
+                    assert!(peer.try_enqueue_control(ControlMessage::ClipboardUpdate(
+                        nndesk_protocol::ClipboardPayload::Text(text)
+                    )));
+                }
+            }
+            for seq in 0..2 {
+                let expected = u64::from(b'A' + 2 * round + seq);
+                assert_eq!(client_rx.recv().await, Some(expected + 16));
+                assert_eq!(server_rx.recv().await, Some(expected));
+            }
+            assert_eq!(
+                [client.p2p_upgrade_phase(), server.p2p_upgrade_phase()],
+                [P2pUpgradePhase::UpgradedDirect; 2]
+            );
+        }
+    })
+    .await
+    .unwrap();
+    for peer in [&client, &server] {
+        peer.close("done", Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
 }
 
 /// 每次接收后再开下一 GoP，保证前置流编号实际推进。

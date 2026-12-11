@@ -361,9 +361,7 @@ pub(crate) async fn run_video_sender_with_slot(
             continue;
         }
 
-        let needs_epoch_prefix = active_gop.is_none()
-            && epoch != 0
-            && matches!(conn, crate::quic_adapter::QuicConn::Iroh(_));
+        let needs_epoch_prefix = active_gop.is_none() && epoch != 0;
         if active_gop.is_none() {
             let open_res = tokio::select! {
                 biased;

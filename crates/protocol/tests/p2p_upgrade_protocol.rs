@@ -94,3 +94,19 @@ fn unknown_tag_56_preserves_next_frame() {
     assert_eq!((unknown, consumed), (None, 6));
     assert_eq!(decode_control_frame(&stream[consumed..]).unwrap(), next);
 }
+
+/// 只提供数量与无效元素，区分数量即时拒绝与尝试解码元素后的错误。
+#[test]
+fn rejects_declared_candidate_count_before_reading_first_string() {
+    for signal in proposals(Vec::new()) {
+        let message = ControlMessage::P2pUpgradeSignal(signal);
+        let mut payload = postcard::to_allocvec(&message).unwrap();
+        payload.truncate(payload.len() - 2);
+        payload.push(33);
+        payload.extend([0xff; 33]);
+        assert_eq!(
+            postcard::from_bytes::<ControlMessage>(&payload),
+            Err(postcard::Error::SerdeDeCustom)
+        );
+    }
+}

@@ -31,7 +31,8 @@ enum ControlState {
 
 /// Plane 0 可靠控制流共享句柄容器。
 pub(crate) struct ControlPlane {
-    pub(crate) direct: Mutex<Option<crate::control_cutover::DirectWriter>>,
+    pub(crate) business_write_lock: Mutex<Option<crate::control_cutover::DirectWriter>>,
+    pub(crate) received_receipt: watch::Sender<Option<(u64, u64)>>,
     pub(crate) send: Mutex<Option<SendStream>>,
     pub(crate) recv: Mutex<Option<RecvStream>>,
     ready_tx: watch::Sender<ControlState>,
@@ -43,7 +44,8 @@ impl ControlPlane {
     pub(crate) fn pending() -> Arc<Self> {
         let (ready_tx, ready_rx) = watch::channel(ControlState::Pending);
         Arc::new(Self {
-            direct: Mutex::new(None),
+            business_write_lock: Mutex::new(None),
+            received_receipt: watch::Sender::new(None),
             send: Mutex::new(None),
             recv: Mutex::new(None),
             ready_tx,
@@ -55,7 +57,8 @@ impl ControlPlane {
     pub(crate) fn ready(send: SendStream, recv: RecvStream) -> Arc<Self> {
         let (ready_tx, ready_rx) = watch::channel(ControlState::Ready);
         Arc::new(Self {
-            direct: Mutex::new(None),
+            business_write_lock: Mutex::new(None),
+            received_receipt: watch::Sender::new(None),
             send: Mutex::new(Some(send)),
             recv: Mutex::new(Some(recv)),
             ready_tx,

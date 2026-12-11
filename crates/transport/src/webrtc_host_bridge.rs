@@ -7,7 +7,7 @@
 //!    立即回传 `Answer`；
 //! 3. **1.8 秒初始憋帧（`WEBRTC_INITIAL_VIDEO_HOLD`）**：收到 `Offer` 后的前 `1.8s` 内若 P2P 仍在连通中，
 //!    `should_hold_relay_video()` 返回 `true` 暂缓向中继灌入巨型首帧 IDR，一旦 `nndesk-media` 就绪即 0 中继流量直出；
-//! 4. 软超时后恢复中继视频，继续 ICE 并允许双核心通道就绪后携带新 IDR 热升级。
+//! 4. 软超时后恢复中继视频，继续 ICE 并在三条通道就绪后携带新 IDR 热升级。
 //! 5. **有序可靠 `ChannelBufferedAmountLow` 端到端异步背压 + 视频 PR-SCTP 15KiB 分片自愈**：
 //!    `nndesk-ctrl` / `nndesk-bulk` 通过 `send_control` / `send_bulk_frame` 提供真正 `.await` 流控背压（零静默丢块），
 //!    `nndesk-media` 走 `ordered = false, maxRetransmits = 0`，丢片即按 `display_id` 锁死 P 帧直至新 IDR 自愈。
@@ -110,6 +110,7 @@ pub enum WebRtcInboundEvent {
 #[derive(Clone)]
 pub struct WebRtcHostBridge {
     reliable_cmd_tx: mpsc::Sender<ReliableBridgeCmd>,
+    teardown: tokio::sync::watch::Sender<Option<String>>,
     media_cmd_tx: mpsc::Sender<MediaBridgeCmd>,
     started_at: Instant,
     initial_hold_duration: Duration,
@@ -160,6 +161,7 @@ impl WebRtcHostBridge {
             .await;
 
         let (reliable_cmd_tx, reliable_cmd_rx) = mpsc::channel(RELIABLE_COMMAND_CHANNEL_CAPACITY);
+        let (teardown, teardown_rx) = tokio::sync::watch::channel(None);
         let (media_cmd_tx, media_cmd_rx) = mpsc::channel(config.command_queue_capacity.max(32));
         let hard_terminated = Arc::new(AtomicBool::new(false));
         let ctrl_ready = Arc::new(AtomicBool::new(false));
@@ -171,6 +173,7 @@ impl WebRtcHostBridge {
         let ice_stats = Arc::new(StdMutex::new(SharedIceStats::default()));
 
         let loop_shared = LoopSharedState {
+            teardown: teardown_rx,
             hard_terminated: Arc::clone(&hard_terminated),
             ctrl_ready: Arc::clone(&ctrl_ready),
             media_ready: Arc::clone(&media_ready),
@@ -194,6 +197,7 @@ impl WebRtcHostBridge {
 
         Ok((
             Self {
+                teardown,
                 reliable_cmd_tx,
                 media_cmd_tx,
                 started_at,
@@ -214,7 +218,7 @@ impl WebRtcHostBridge {
         ))
     }
 
-    /// 处理后续经 Plane 0 到达的 Trickle ICE 候选或对端主动发起的 `FallbackRelay` 信令。
+    /// 硬回退以独立的持久通知唤醒事件循环，可靠业务队列过载也能撤销会话。
     pub fn handle_signal(&self, kind: WebRtcSignalKind, payload: &str) {
         match kind {
             WebRtcSignalKind::IceCandidate => {
@@ -222,10 +226,13 @@ impl WebRtcHostBridge {
                     .reliable_cmd_tx
                     .try_send(ReliableBridgeCmd::RemoteIceCandidate(payload.to_owned()));
             }
-            WebRtcSignalKind::FallbackRelay => {
+            WebRtcSignalKind::FallbackRelay if payload == "soft_timeout" => {
                 let _ = self
                     .reliable_cmd_tx
-                    .try_send(ReliableBridgeCmd::FallbackRelay(payload.to_owned()));
+                    .try_send(ReliableBridgeCmd::SoftFallback);
+            }
+            WebRtcSignalKind::FallbackRelay => {
+                self.teardown.send_replace(Some(payload.to_owned()));
             }
             _ => {}
         }
@@ -244,7 +251,7 @@ impl WebRtcHostBridge {
         self.should_hold_relay_video_at(Instant::now())
     }
 
-    /// 软超时仅在双通道就绪前有效，终止状态由独立标志承载。
+    /// 软超时仅在所有通道就绪前有效，终止状态由独立标志承载。
     pub fn is_soft_fallback_active(&self) -> bool {
         self.soft_delayed.load(Ordering::Acquire)
     }
@@ -275,9 +282,9 @@ impl WebRtcHostBridge {
             && !self.is_soft_fallback_active()
     }
 
-    /// 返回控制与媒体双核心通道是否均已升级至 WebRTC P2P 直连。
+    /// 只有浏览器契约要求的三条通道均可用，双方才能同时结束升级。
     pub fn is_p2p_upgraded(&self) -> bool {
-        self.is_control_ready() && self.is_media_ready()
+        self.is_control_ready() && self.is_media_ready() && self.is_bulk_ready()
     }
 
     /// 返回启动阶段同端口原位探测到的 STUN `srflx` 公网候选（若启用且探测命中）。
