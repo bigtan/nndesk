@@ -103,6 +103,12 @@ impl QuicConn {
 }
 
 impl QuicSendStream {
+    /// 两种端点使用同一版本的流类型，交给已有 GoP 调度器后无需重复适配。
+    pub(crate) fn into_inner(self) -> noq::SendStream {
+        match self {
+            Self::Iroh(stream) | Self::Noq(stream) => stream,
+        }
+    }
     /// 当前版本的 Iroh 重导出同一 noq 流，使用可变借用即可零分配复用操作。
     fn inner(&mut self) -> &mut noq::SendStream {
         match self {
@@ -134,8 +140,14 @@ impl QuicSendStream {
 }
 
 impl QuicRecvStream {
+    /// 保留原生流的分段读取和复位语义。
+    pub(crate) fn into_inner(self) -> noq::RecvStream {
+        match self {
+            Self::Iroh(stream) | Self::Noq(stream) => stream,
+        }
+    }
     /// 两种来源共享底层读取约束，避免类型擦除。
-    fn inner(&mut self) -> &mut noq::RecvStream {
+    pub(crate) fn inner(&mut self) -> &mut noq::RecvStream {
         match self {
             Self::Iroh(stream) | Self::Noq(stream) => stream,
         }

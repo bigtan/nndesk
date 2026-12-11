@@ -6,7 +6,8 @@
 
 use std::sync::{Arc, Mutex as StdMutex};
 
-use iroh::endpoint::{Connection, ReadError, RecvStream, VarInt};
+use crate::quic_adapter::QuicConn;
+use iroh::endpoint::{ReadError, RecvStream, VarInt};
 use nndesk_application::ports::transport::IncomingVideoFrame;
 use nndesk_protocol::{FrameFlags, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, WireVideoCodec};
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -67,7 +68,8 @@ pub fn salvage_partial_header_attribution(header_prefix: &[u8]) -> (Option<u16>,
 /// 后台 Plane 2 视频帧接收循环：通过 `JoinSet` 监管所有入站 Uni-Stream 读取任务，
 /// 在检测到未被新关键帧覆盖的有效 `StreamReset` 时即时通知，并按 `500ms` 周期催促自愈。
 pub async fn run_video_receiver(
-    conn: Connection,
+    conn: QuicConn,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
     incoming_video: Arc<IncomingVideoQueue>,
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
     on_stream_reset: IdrNeededCallback,
@@ -111,7 +113,15 @@ pub async fn run_video_receiver(
             },
         };
 
-        let stream_seq = recv.id().index();
+        let direct = matches!(conn, QuicConn::Noq(_));
+        let conn_epoch = if direct {
+            epoch.load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            0
+        };
+        let mut stream_seq =
+            (conn_epoch << 48) | (recv.stream_index() & crate::video_epoch::STREAM_MASK);
+        let permitted = epoch.clone();
         let queue = Arc::clone(&incoming_video);
         let metrics_backlog = Arc::clone(&backlog);
         let reset_cb = Arc::clone(&on_stream_reset);
@@ -121,7 +131,7 @@ pub async fn run_video_receiver(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {}
-                outcome = read_video_gop_stream(recv, Arc::clone(&queue), metrics_backlog) => {
+                outcome = read_namespaced_stream(recv.into_inner(), &mut stream_seq, (!direct).then_some(permitted.as_ref()), Arc::clone(&queue), metrics_backlog) => {
                     if let VideoGopStreamOutcome::StreamReset {
                         display_id,
                         partial_frame_seq,
@@ -141,7 +151,9 @@ pub async fn run_video_receiver(
 
     active_readers.abort_all();
     while active_readers.join_next().await.is_some() {}
-    incoming_video.close();
+    if matches!(conn, QuicConn::Iroh(_)) {
+        incoming_video.close();
+    }
 }
 
 enum HeaderReadResult {
@@ -191,11 +203,22 @@ async fn read_header_preserving_prefix(recv: &mut RecvStream) -> HeaderReadResul
 /// 读取单条入站视频 GoP Uni-Stream：按 QUIC 单调流序号送入 `IncomingVideoQueue`，
 /// 确保 `draining_gop` 晚于新 IDR 到达的迟到旧帧被严密丢弃，并在 `Reset` 时精确回传屏幕与序号上下文。
 pub async fn read_video_gop_stream(
-    mut recv: RecvStream,
+    recv: RecvStream,
     incoming_video: Arc<IncomingVideoQueue>,
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
 ) -> VideoGopStreamOutcome {
-    let stream_seq = recv.id().index();
+    let mut stream_seq = recv.id().index();
+    read_namespaced_stream(recv, &mut stream_seq, None, incoming_video, backlog).await
+}
+
+/// 一条 GoP 自接受时即固定代次，迟到的旧帧不会覆盖新链路首帧。
+async fn read_namespaced_stream(
+    mut recv: RecvStream,
+    stream_seq: &mut u64,
+    permitted: Option<&std::sync::atomic::AtomicU64>,
+    incoming_video: Arc<IncomingVideoQueue>,
+    backlog: Arc<StdMutex<VideoFrameBacklog>>,
+) -> VideoGopStreamOutcome {
     let mut last_display_id: Option<u16> = None;
     let mut last_frame_seq: Option<u64> = None;
     loop {
@@ -221,6 +244,15 @@ pub async fn read_video_gop_stream(
             }
         };
 
+        if last_frame_seq.is_none()
+            && *stream_seq <= crate::video_epoch::STREAM_MASK
+            && let Some(limit) = permitted
+            && let Some(epoch) = crate::video_epoch::decode(&header_buf)
+            && epoch <= limit.load(std::sync::atomic::Ordering::Acquire)
+        {
+            *stream_seq |= epoch << 48;
+            continue;
+        }
         let header = match VideoFrameHeader::decode(&header_buf) {
             Ok(header) => header,
             Err(err) => {
@@ -254,6 +286,6 @@ pub async fn read_video_gop_stream(
             return VideoGopStreamOutcome::Completed;
         }
 
-        incoming_video.push_from_stream(Some(stream_seq), IncomingVideoFrame { header, payload });
+        incoming_video.push_from_stream(Some(*stream_seq), IncomingVideoFrame { header, payload });
     }
 }

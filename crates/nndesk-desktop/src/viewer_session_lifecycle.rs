@@ -11,9 +11,6 @@ use nndesk_application::{
     AppError, ControlMessage, PeerCapabilitiesExtInfo, ShutdownDeadline, ViewerSessionSnapshot,
 };
 use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
-use nndesk_protocol::{
-    FEAT_APPS_CATALOG_V2, FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_DIAG_PROBE, FEAT_REMOTE_FILE_OFFER,
-};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -25,10 +22,7 @@ use crate::{
 /// 构造桌面主控端建链/重连握手完成后向被控端声明的扩展能力集合。
 fn viewer_capabilities_ext() -> PeerCapabilitiesExtInfo {
     PeerCapabilitiesExtInfo {
-        feature_bits: FEAT_DIAG_PROBE
-            | FEAT_REMOTE_FILE_OFFER
-            | FEAT_APPS_CATALOG_V2
-            | FEAT_BIDIR_VIRTUAL_FILE_TREE,
+        feature_bits: nndesk_protocol::KNOWN_FEATURE_BITS,
         hw_encode: false,
         capture_backend: String::new(),
     }

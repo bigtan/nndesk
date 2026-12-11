@@ -12,6 +12,7 @@ fn matching_hint(
     urls: &[String],
     advertised: Option<&str>,
     quic_port: Option<u16>,
+    stun_ports: Option<[u16; 2]>,
     pem: Option<&str>,
 ) -> CustomRelayHint {
     if !advertised.is_some_and(|url| urls_contain_relay(urls, url)) {
@@ -20,12 +21,12 @@ fn matching_hint(
     CustomRelayHint {
         quic_port,
         extra_root_certs_der: parse_pem_certs_to_der(pem),
-        stun_addrs: Vec::new(),
+        ..CustomRelayHint::from_stun_ports(advertised, stun_ports)
     }
 }
 
 /// 首次绑定前即恢复匹配的固定证书，避免先绑定再热切换引入端口变化。
-pub(crate) fn extract_startup_custom_relay_hint(
+pub fn extract_startup_custom_relay_hint(
     saved_session_json: Option<&str>,
     policy: &RelayPolicy,
 ) -> CustomRelayHint {
@@ -41,6 +42,7 @@ pub(crate) fn extract_startup_custom_relay_hint(
         urls,
         stored.relay_url.as_deref(),
         stored.relay_quic_port,
+        stored.relay_stun_ports,
         stored.relay_quic_cert_pem.as_deref(),
     )
 }
@@ -55,6 +57,7 @@ impl AccountSyncManager {
                 urls,
                 discovered.relay_url.as_deref(),
                 discovered.relay_quic_port,
+                discovered.relay_stun_ports,
                 discovered.relay_quic_cert_pem.as_deref(),
             )
         } else if let Some(session) = &guard.session {
@@ -62,6 +65,7 @@ impl AccountSyncManager {
                 urls,
                 session.relay_url.as_deref(),
                 session.relay_quic_port,
+                session.relay_stun_ports,
                 session.relay_quic_cert_pem.as_deref(),
             )
         } else {

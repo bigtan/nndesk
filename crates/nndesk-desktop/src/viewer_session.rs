@@ -83,6 +83,7 @@ pub(crate) type SharedIrohTransportSlot = Arc<Mutex<Option<Arc<IrohPeerTransport
 
 /// 单个主控端远程桌面连接绑定的实时会话运行时（支持单连接多屏独立拆窗共享同一实例）。
 pub struct LiveViewerSession {
+    pub(crate) path_note: Mutex<Option<(SessionGeneration, String)>>,
     pub(crate) device_name: RwLock<String>,
     pub(crate) device_id: Option<DeviceId>,
     pub(crate) runtime: tokio::runtime::Handle,
@@ -177,6 +178,14 @@ pub struct ViewerSessionInit {
 }
 
 impl LiveViewerSession {
+    /// 查询当前代次传输，以免重连后向旧连接提交手动请求。
+    pub fn trigger_p2p_upgrade(&self) -> bool {
+        !self.is_force_relay_enabled()
+            && self
+                .orchestrator
+                .active_transport()
+                .is_some_and(|peer| peer.trigger_p2p_upgrade())
+    }
     /// 创建处于 `Idle` 态的主控端实时会话实例，后续通过 `connect_and_start` 启动真实 Iroh 建链与解码。
     pub fn create(init: ViewerSessionInit) -> Result<Arc<Self>, AppError> {
         Self::create_with_force_relay(init, Arc::new(AtomicBool::new(false)))
@@ -199,6 +208,7 @@ impl LiveViewerSession {
             init.request.profile.clone(),
         )?);
         Ok(Arc::new(Self {
+            path_note: Mutex::new(None),
             device_name: RwLock::new(init.device_name),
             device_id,
             runtime: init.runtime,

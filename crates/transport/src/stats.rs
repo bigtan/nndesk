@@ -210,6 +210,7 @@ pub fn aggregate_sliding_loss_pct(
 /// 基于连接与活跃路径累计计数器计算实时窗口丢包率、微秒浮点 RTT 与上下行码率的滑动采样器。
 #[derive(Debug)]
 pub struct ConnectionStatsTracker {
+    last_epoch: u64,
     last_sample_at: Instant,
     last_path_id: Option<PathId>,
     last_path_kind: TransportPathKind,
@@ -253,6 +254,7 @@ impl ConnectionStatsTracker {
         let _ = rtt_min_tracker.observe(now, path.rtt_ms_f32);
         Self {
             last_sample_at: now,
+            last_epoch: 0,
             last_path_id: path.path_id,
             last_path_kind: path.path_kind,
             last_tx_bytes: raw.udp_tx.bytes,
@@ -313,11 +315,23 @@ impl ConnectionStatsTracker {
 
     /// 采样当前连接最新路径、微秒级 RTT、1.5 秒滑动窗口丢包率与实时上下行码率。
     pub fn sample(&mut self, conn: &Connection) -> PeerConnectionStats {
-        let path = inspect_connection_path(conn);
+        self.sample_route(&crate::quic_adapter::QuicConn::Iroh(conn.clone()), 0)
+    }
+
+    /// 优先从实际承载业务的 QUIC 端点采样，不混算两条连接的累计字节。
+    pub(crate) fn sample_route(
+        &mut self,
+        conn: &crate::quic_adapter::QuicConn,
+        epoch: u64,
+    ) -> PeerConnectionStats {
+        let path = inspect_route(conn, epoch);
         self.last_jitter_ms =
             smooth_rtt_jitter_ms(self.last_jitter_ms, self.last_rtt_ms_f32, path.rtt_ms_f32);
         self.last_rtt_ms_f32 = path.rtt_ms_f32;
-        let raw = conn.stats();
+        let raw = match conn {
+            crate::quic_adapter::QuicConn::Iroh(primary) => primary.stats(),
+            crate::quic_adapter::QuicConn::Noq(direct) => direct.stats(),
+        };
         let now = Instant::now();
         let (cur_sent, cur_lost) = path
             .path_stats
@@ -327,8 +341,17 @@ impl ConnectionStatsTracker {
 
         // 活跃路径切换（含同为 DirectLan 的有线切 Wi-Fi path_id 变更）时立即重置滑动丢包桶与 RTT 基线，
         // 避免旧路径历史丢包或旧有线亚毫秒基线污染新路径。
-        if path.path_id != self.last_path_id || path.path_kind != self.last_path_kind {
+        if epoch != self.last_epoch
+            || path.path_id != self.last_path_id
+            || path.path_kind != self.last_path_kind
+        {
+            self.last_epoch = epoch;
+            self.last_sample_at = now;
             self.last_path_id = path.path_id;
+            self.last_tx_bytes = raw.udp_tx.bytes;
+            self.last_rx_bytes = raw.udp_rx.bytes;
+            self.last_tx_kbps = 0;
+            self.last_rx_kbps = 0;
             self.last_path_kind = path.path_kind;
             self.last_sent_packets = cur_sent;
             self.last_lost_packets = cur_lost;
@@ -402,6 +425,37 @@ impl ConnectionStatsTracker {
             rx_bitrate_kbps: self.last_rx_kbps,
             remote_addr: path.remote_addr,
             p2p_upgrade_phase: nndesk_domain::P2pUpgradePhase::Idle,
+        }
+    }
+}
+
+/// 使用高位代次隔离 sidecar 与 Iroh 的路径编号空间。
+pub(crate) fn inspect_route(
+    conn: &crate::quic_adapter::QuicConn,
+    epoch: u64,
+) -> ConnectionPathSnapshot {
+    match conn {
+        crate::quic_adapter::QuicConn::Iroh(primary) => inspect_connection_path(primary),
+        crate::quic_adapter::QuicConn::Noq(direct) => {
+            let path_stats = direct.path_stats(noq::PathId::ZERO);
+            let rtt = path_stats
+                .as_ref()
+                .map(|stats| stats.rtt)
+                .unwrap_or_default();
+            let remote = direct
+                .path(noq::PathId::ZERO)
+                .and_then(|path| path.remote_address().ok());
+            ConnectionPathSnapshot {
+                path_id: Some(noq::PathId::MAX.saturating_sub(epoch as u32)),
+                path_kind: remote.map_or(TransportPathKind::Connecting, |addr| {
+                    classify_ip_path_kind(addr.ip())
+                }),
+                rtt,
+                rtt_ms: duration_to_ceil_millis_u32(rtt),
+                rtt_ms_f32: duration_to_millis_f32(rtt),
+                remote_addr: remote.map(|addr| format_display_ip(addr.ip())),
+                path_stats,
+            }
         }
     }
 }

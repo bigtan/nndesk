@@ -253,7 +253,12 @@ fn build_endpoint_builder(
         builder = builder.alpns(vec![PROTOCOL_ALPN.to_vec()]);
     }
 
-    if config.bind_loopback_only {
+    if config.bind_loopback_only
+        && config.oob_timing.exercise_loopback_relay
+        && matches!(mode, ValidatedRelayMode::Custom(_))
+    {
+        builder = builder.clear_ip_transports();
+    } else if config.bind_loopback_only {
         builder = builder
             .clear_ip_transports()
             .bind_addr((Ipv4Addr::LOCALHOST, 0))

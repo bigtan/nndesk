@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::{
-    stats::inspect_connection_path,
+    multiplexer_sidecar::MediaRoute,
     video_display_hub::DisplaySlotBackpressureHandle,
     video_gop_stream::{
         ActiveGopStream, DrainingGopAdjudication, DrainingGopSlot, GopBudgetWaitCtx,
@@ -88,7 +88,7 @@ pub async fn run_video_sender(
         target_bitrate_kbps: Arc::new(AtomicU32::new(0)),
     };
     run_video_sender_with_slot(
-        conn,
+        MediaRoute::new(conn),
         backlog,
         video_notify,
         preempt_notify,
@@ -101,7 +101,7 @@ pub async fn run_video_sender(
 
 /// 内部带屏幕槽位背压上报与单槽 `draining_gop` 保活的发送主循环。
 pub(crate) async fn run_video_sender_with_slot(
-    conn: Connection,
+    route: MediaRoute,
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
     video_notify: Arc<Notify>,
     preempt_notify: Arc<Notify>,
@@ -119,6 +119,7 @@ pub(crate) async fn run_video_sender_with_slot(
     let mut active_gop: Option<ActiveGopStream> = None;
     let mut draining_gop = DrainingGopSlot::new();
     let mut idr_state = SenderIdrDemandState::new();
+    let mut last_epoch = 0;
 
     loop {
         let wake = video_notify.notified();
@@ -134,7 +135,16 @@ pub(crate) async fn run_video_sender_with_slot(
             &on_idr_needed,
         );
 
-        let link_snap = inspect_connection_path(&conn);
+        let (epoch, conn) = route.snapshot();
+        if epoch != last_epoch {
+            if let Some(old) = active_gop.take() {
+                old.reset_corrupted(reset_code);
+            }
+            draining_gop.reset_on_shutdown(reset_code);
+            idr_state.on_gop_broken(now);
+            last_epoch = epoch;
+        }
+        let link_snap = crate::stats::inspect_route(&conn, epoch);
         let (_, max_bytes) = in_flight_budget_for_link(link_snap.path_kind, link_snap.rtt_ms);
         let cwnd_bytes = link_snap.path_stats.as_ref().map(|s| s.cwnd);
         let slots_now = active_slot_count.load(Ordering::Acquire).max(1);
@@ -351,6 +361,9 @@ pub(crate) async fn run_video_sender_with_slot(
             continue;
         }
 
+        let needs_epoch_prefix = active_gop.is_none()
+            && epoch != 0
+            && matches!(conn, crate::quic_adapter::QuicConn::Iroh(_));
         if active_gop.is_none() {
             let open_res = tokio::select! {
                 biased;
@@ -358,8 +371,11 @@ pub(crate) async fn run_video_sender_with_slot(
                 res = tokio::time::timeout(open_budget, conn.open_uni()) => res,
             };
             let send = match open_res {
-                Ok(Ok(stream)) => stream,
+                Ok(Ok(stream)) => stream.into_inner(),
                 Ok(Err(err)) => {
+                    if matches!(conn, crate::quic_adapter::QuicConn::Noq(_)) {
+                        continue;
+                    }
                     debug!(error = %err, "打开 Plane 2 视频 GoP Uni-Stream 失败，退出发送循环");
                     break;
                 }
@@ -404,6 +420,9 @@ pub(crate) async fn run_video_sender_with_slot(
         let write_outcome = {
             let send = &mut gop.send;
             let write_fut = async {
+                if needs_epoch_prefix {
+                    send.write_all(&crate::video_epoch::prefix(epoch)).await?;
+                }
                 send.write_all(&header_bytes).await?;
                 send.write_all(&frame.payload).await?;
                 Ok::<(), iroh::endpoint::WriteError>(())
@@ -446,6 +465,9 @@ pub(crate) async fn run_video_sender_with_slot(
             VideoWriteOutcome::ConnectionClosed => {
                 if let Some(old) = active_gop.take() {
                     old.reset_corrupted(reset_code);
+                }
+                if matches!(conn, crate::quic_adapter::QuicConn::Noq(_)) {
+                    continue;
                 }
                 break;
             }

@@ -5,7 +5,8 @@
 //!
 //! @author kongweiguang
 
-use iroh::endpoint::{ReadError, ReadExactError, RecvStream, SendStream};
+use crate::quic_adapter::{QuicRecvStream, QuicSendStream};
+use iroh::endpoint::{ReadError, ReadExactError, RecvStream};
 use nndesk_application::{AppError, ports::transport::BulkStream};
 use nndesk_protocol::{
     BulkFrame, MAX_BULK_FRAME_BYTES, ProtocolError, decode_bulk_frame, encode_bulk_frame,
@@ -20,14 +21,14 @@ pub const BULK_WRITE_SLICE_BYTES: usize = 16 * 1024;
 
 /// 基于 Iroh 独立低优先级 Bi-Stream 的 Plane 3 批量子流实现。
 pub struct IrohBulkStream {
-    send: Mutex<SendStream>,
-    recv: Mutex<RecvStream>,
+    send: Mutex<QuicSendStream>,
+    recv: Mutex<QuicRecvStream>,
     write_slice_bytes: usize,
 }
 
 impl IrohBulkStream {
     /// 使用已完成路由首字节交换并设置低优先级的双工流构造批量子流句柄。
-    pub(crate) fn new(send: SendStream, recv: RecvStream) -> Self {
+    pub(crate) fn new(send: QuicSendStream, recv: QuicRecvStream) -> Self {
         Self {
             send: Mutex::new(send),
             recv: Mutex::new(recv),
@@ -73,7 +74,7 @@ impl BulkStream for IrohBulkStream {
     /// 从独立接收流读取下一条完整 `BulkFrame`；对端优雅关闭返回 `Ok(None)`。
     async fn recv_frame(&self) -> Result<Option<BulkFrame>, AppError> {
         let mut recv = self.recv.lock().await;
-        let Some(framed) = read_length_prefixed_frame(&mut recv, MAX_BULK_FRAME_BYTES).await?
+        let Some(framed) = read_length_prefixed_frame(recv.inner(), MAX_BULK_FRAME_BYTES).await?
         else {
             return Ok(None);
         };

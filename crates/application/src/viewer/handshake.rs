@@ -165,6 +165,7 @@ pub async fn execute_viewer_stream_negotiation(
                 hw_encode,
                 capture_backend,
             } => {
+                transport.configure_p2p_upgrade(feature_bits);
                 remote_capabilities_ext = Some(PeerCapabilitiesExtInfo {
                     feature_bits,
                     hw_encode,

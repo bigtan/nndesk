@@ -42,6 +42,18 @@ impl SharedPeerTransport {
 }
 
 impl PeerTransport for SharedPeerTransport {
+    /// 策略热更新作用于底层会话，不需要重建包装器。
+    fn set_p2p_force_relay(&self, enabled: bool) {
+        self.inner.set_p2p_force_relay(enabled);
+    }
+    /// 保持能力绑定于实际连接，包装器没有独立轮次。
+    fn configure_p2p_upgrade(&self, bits: u64) {
+        self.inner.configure_p2p_upgrade(bits);
+    }
+    /// 与媒体泵共用同一份握手状态。
+    fn handle_p2p_upgrade_signal(&self, msg: nndesk_protocol::P2pUpgradeMessage) {
+        self.inner.handle_p2p_upgrade_signal(msg);
+    }
     /// 与底层传输共享同一个升级状态，避免宿主读取包装器默认值。
     fn p2p_upgrade_phase(&self) -> nndesk_application::P2pUpgradePhase {
         self.inner.p2p_upgrade_phase()

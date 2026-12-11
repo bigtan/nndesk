@@ -5,23 +5,18 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use iroh::endpoint::{ConnectionError, VarInt};
+use iroh::endpoint::VarInt;
 use nndesk_application::{
     AppError,
     executor::ShutdownDeadline,
     ports::transport::{BulkStream, IncomingVideoFrame, PeerConnectionStats, PeerTransport},
 };
 use nndesk_domain::EndpointIdentity;
-use nndesk_protocol::{
-    BulkChannelKind, ControlMessage, DatagramPacket, MAX_CONTROL_FRAME_BYTES, VideoFrameHeader,
-    encode_control_frame,
-};
+use nndesk_protocol::{BulkChannelKind, ControlMessage, DatagramPacket, VideoFrameHeader};
 use tokio::task::JoinHandle;
-use tracing::warn;
 
 use crate::{
-    bulk_stream::{IrohBulkStream, read_length_prefixed_frame},
-    control_decode::{ControlFrameDecode, decode_control_frame_tolerant},
+    bulk_stream::IrohBulkStream,
     control_plane::{BULK_STREAM_PRIORITY, await_or_abort_tasks, truncate_utf8_bytes},
     multiplexer::IrohPeerTransport,
 };
@@ -46,63 +41,65 @@ impl Drop for IrohPeerTransport {
 
 #[async_trait::async_trait]
 impl PeerTransport for IrohPeerTransport {
+    /// 手动强制中继会撤销在途探测并使已发布的直连进入回退。
+    fn set_p2p_force_relay(&self, enabled: bool) {
+        if let Some(actor) = &self.upgrade {
+            actor.force_relay(enabled);
+        }
+    }
+    /// 将动态端口调用分派至同一具象会话控制器。
+    fn configure_p2p_upgrade(&self, bits: u64) {
+        IrohPeerTransport::configure_p2p_upgrade(self, bits);
+    }
+    /// 只通过本会话信令队列驱动探测。
+    fn handle_p2p_upgrade_signal(&self, msg: nndesk_protocol::P2pUpgradeMessage) {
+        IrohPeerTransport::handle_p2p_upgrade_signal(self, msg);
+    }
+    /// UI 只读取本连接 actor 的状态，能力尚未协商时保持空闲。
+    fn p2p_upgrade_phase(&self) -> nndesk_domain::P2pUpgradePhase {
+        self.upgrade
+            .as_ref()
+            .map_or(nndesk_domain::P2pUpgradePhase::Idle, |actor| actor.phase())
+    }
+
+    /// 请求通过同步单飞门闩，避免用户连点创建多轮套接字。
+    fn trigger_p2p_upgrade(&self) -> bool {
+        self.upgrade.as_ref().is_some_and(|actor| actor.trigger())
+    }
     fn remote_endpoint_id(&self) -> EndpointIdentity {
         self.remote_id.clone()
     }
 
+    /// 使用与 ABR 一致的当前路由采样。
     fn stats(&self) -> PeerConnectionStats {
         let mut tracker = self
             .stats_tracker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tracker.sample(&self.conn)
+        self.sample_active(&mut tracker)
     }
 
+    /// 所有业务发送入口与切换标记共用一把顺序锁。
     async fn send_control(&self, message: &ControlMessage) -> Result<(), AppError> {
-        if !self.control.wait_ready().await? {
-            return Err(AppError::Transport("Plane 0 控制通道已关闭".to_owned()));
-        }
-        let encoded = encode_control_frame(message)?;
-        let mut guard = self.control.send.lock().await;
-        let send = guard
-            .as_mut()
-            .ok_or_else(|| AppError::Transport("Plane 0 控制发送流不可用".to_owned()))?;
-        send.write_all(&encoded)
-            .await
-            .map_err(|err| AppError::Transport(format!("发送 Plane 0 控制消息失败：{err}")))
+        self.mux.writer.write(message.clone()).await
     }
 
     /// 读取下一条已知控制消息：对端新版本末尾追加的未知变体记录 `warn!` 后跳过继续读取，
     /// 绝不因前向扩展炸断整条会话；帧长超限、已知变体畸形与流 EOF 保持原有报错/结束语义。
     async fn recv_control(&self) -> Result<Option<ControlMessage>, AppError> {
-        if !self.control.wait_ready().await? {
-            return Ok(None);
+        let mut rx = self.control_rx.lock().await;
+        let next = tokio::select! {biased; next=rx.recv()=>next.unwrap_or(Ok(None)),_=self.shutdown.cancelled()=>Ok(None)};
+        if !matches!(next, Ok(Some(_))) {
+            rx.close();
         }
-        let mut guard = self.control.recv.lock().await;
-        let Some(recv) = guard.as_mut() else {
-            return Ok(None);
-        };
-        loop {
-            let Some(framed) = read_length_prefixed_frame(recv, MAX_CONTROL_FRAME_BYTES).await?
-            else {
-                return Ok(None);
-            };
-            match decode_control_frame_tolerant(&framed)? {
-                ControlFrameDecode::Known(msg) => return Ok(Some(msg)),
-                ControlFrameDecode::UnknownVariant(tag) => {
-                    warn!(
-                        variant_tag = tag,
-                        frame_bytes = framed.len(),
-                        "收到对端新版本扩展的未知 Plane 0 控制消息变体，已安全跳过该帧"
-                    );
-                }
-            }
-        }
+        next
     }
 
+    /// 报文整体写入；若直连已关闭可安全地在主路径重试失败的提交。
     async fn send_datagram(&self, packet: &DatagramPacket) -> Result<(), AppError> {
+        let (_, conn) = self.mux.route.snapshot();
         let encoded = packet.to_bytes()?;
-        if let Some(max_size) = self.conn.max_datagram_size()
+        if let Some(max_size) = conn.max_datagram_size()
             && encoded.len() > max_size
         {
             return Err(AppError::Transport(format!(
@@ -111,22 +108,28 @@ impl PeerTransport for IrohPeerTransport {
                 max_size
             )));
         }
-        self.conn
-            .send_datagram(Bytes::from(encoded))
+        let bytes = Bytes::from(encoded);
+        conn.send_datagram(bytes.clone())
+            .or_else(|err| {
+                if matches!(conn, crate::quic_adapter::QuicConn::Noq(_))
+                    && conn.close_reason().is_some()
+                {
+                    self.conn.send_datagram(bytes)
+                } else {
+                    Err(err)
+                }
+            })
             .map_err(|err| AppError::Transport(format!("发送 Plane 1 Datagram 失败：{err}")))
     }
 
+    /// 单个消费者可同时收到两个端点的数据报。
     async fn recv_datagram(&self) -> Result<Option<DatagramPacket>, AppError> {
-        match self.conn.read_datagram().await {
-            Ok(raw) => {
-                let packet = DatagramPacket::decode(&raw)?;
-                Ok(Some(packet))
-            }
-            Err(ConnectionError::ApplicationClosed(_) | ConnectionError::LocallyClosed) => Ok(None),
-            Err(err) => Err(AppError::Transport(format!(
-                "接收 Plane 1 Datagram 失败：{err}"
-            ))),
+        let mut rx = self.datagram_rx.lock().await;
+        let next = tokio::select! {biased; next=rx.recv()=>next.unwrap_or(Ok(None)),_=self.shutdown.cancelled()=>Ok(None)};
+        if matches!(next, Ok(None)) {
+            rx.close();
         }
+        next
     }
 
     async fn send_video_frame(
@@ -141,12 +144,16 @@ impl PeerTransport for IrohPeerTransport {
         Ok(self.incoming_video.pop().await)
     }
 
+    /// 流在打开时固定路由，切换不会迁移已打开的双工流。
     async fn open_bulk_stream(
         &self,
         kind: BulkChannelKind,
     ) -> Result<Box<dyn BulkStream>, AppError> {
         let (mut send, recv) = self
-            .conn
+            .mux
+            .route
+            .snapshot()
+            .1
             .open_bi()
             .await
             .map_err(|err| AppError::Transport(format!("打开 Plane 3 批量子流失败：{err}")))?;
@@ -161,10 +168,7 @@ impl PeerTransport for IrohPeerTransport {
         &self,
     ) -> Result<Option<(BulkChannelKind, Box<dyn BulkStream>)>, AppError> {
         let mut rx = self.bulk_rx.lock().await;
-        Ok(rx
-            .recv()
-            .await
-            .map(|(kind, stream)| (kind, Box::new(stream) as Box<dyn BulkStream>)))
+        tokio::select! {biased; item=rx.recv()=>Ok(item),_=self.conn.closed()=>Ok(None),_=self.shutdown.cancelled()=>Ok(None)}
     }
 
     async fn close(&self, reason: &str, deadline: Instant) -> Result<(), AppError> {

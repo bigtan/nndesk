@@ -237,6 +237,7 @@ impl ViewerSessionOrchestrator {
             guard.force_relay = enabled;
             transport
         };
+        transport.set_p2p_force_relay(enabled);
         transport
             .send_control(&ControlMessage::SetForceRelay { enabled })
             .await

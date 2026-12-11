@@ -8,7 +8,7 @@
 mod relay;
 #[path = "account_sync_tasks.rs"]
 mod tasks;
-pub(crate) use relay::extract_startup_custom_relay_hint;
+pub use relay::extract_startup_custom_relay_hint;
 #[path = "account_sync_trust.rs"]
 mod trust;
 
@@ -53,6 +53,8 @@ pub(crate) struct StoredAccountSession {
     #[serde(default)]
     pub(crate) relay_quic_port: Option<u16>,
     #[serde(default)]
+    pub(crate) relay_stun_ports: Option<[u16; 2]>,
+    #[serde(default)]
     pub(crate) relay_quic_cert_pem: Option<String>,
 }
 
@@ -60,6 +62,7 @@ pub(crate) struct StoredAccountSession {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DiscoveredRelayInfo {
     pub(crate) relay_url: Option<String>,
+    pub(crate) relay_stun_ports: Option<[u16; 2]>,
     pub(crate) relay_quic_port: Option<u16>,
     pub(crate) relay_quic_cert_pem: Option<String>,
 }
@@ -149,6 +152,7 @@ impl AccountSyncManager {
             guard.discovered_relay = DiscoveredRelayInfo {
                 relay_url: stored.relay_url.clone(),
                 relay_quic_port: stored.relay_quic_port,
+                relay_stun_ports: stored.relay_stun_ports,
                 relay_quic_cert_pem: stored.relay_quic_cert_pem.clone(),
             };
             guard.session = Some(stored.clone());

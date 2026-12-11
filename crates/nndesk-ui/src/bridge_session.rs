@@ -159,6 +159,11 @@ pub trait SessionCommandBridge: Send + Sync {
     /// 在推流中热更新串流画质、帧率、编码器与外设策略。
     fn update_profile(&self, profile: StreamProfile) -> Result<(), String>;
 
+    /// 允许支持带外升级的会话受理一次即时重试，旧桥保持兼容。
+    fn trigger_p2p_upgrade(&self) -> bool {
+        false
+    }
+
     /// 仅针对本次远控会话开启或关闭强制安全中转连接（画面卡顿时可提升跨网弱网流畅度）。
     fn set_force_relay(&self, _enabled: bool) -> Result<(), String> {
         Ok(())

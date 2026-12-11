@@ -20,6 +20,8 @@ pub struct StoredHostAccountSession {
     #[serde(default)]
     pub relay_quic_port: Option<u16>,
     #[serde(default)]
+    pub relay_stun_ports: Option<[u16; 2]>,
+    #[serde(default)]
     pub relay_quic_cert_pem: Option<String>,
 }
 
@@ -44,7 +46,7 @@ impl StoredHostAccountSession {
         CustomRelayHint {
             quic_port: self.relay_quic_port,
             extra_root_certs_der: parse_pem_certs_to_der(self.relay_quic_cert_pem.as_deref()),
-            stun_addrs: Vec::new(),
+            ..CustomRelayHint::from_stun_ports(self.relay_url.as_deref(), self.relay_stun_ports)
         }
     }
 }
@@ -88,10 +90,12 @@ impl HostCloudSyncManager {
         if let Ok((health, _)) = self.api.health(&stored.server_url).await {
             let changed = stored.relay_url != health.relay_url
                 || stored.relay_quic_port != health.relay_quic_port
+                || stored.relay_stun_ports != health.relay_stun_ports
                 || stored.relay_quic_cert_pem != health.relay_quic_cert_pem;
             if changed {
                 stored.relay_url = health.relay_url;
                 stored.relay_quic_port = health.relay_quic_port;
+                stored.relay_stun_ports = health.relay_stun_ports;
                 stored.relay_quic_cert_pem = health.relay_quic_cert_pem;
                 self.state.lock().unwrap_or_else(|p| p.into_inner()).session = Some(stored.clone());
                 match serde_json::to_vec(&stored) {

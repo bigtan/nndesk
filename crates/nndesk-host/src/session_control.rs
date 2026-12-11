@@ -219,6 +219,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             let msg = tokio::select! {
                 _ = ctx.cancel.cancelled() => break,
                 maybe_p2p = webrtc_ctrl_rx.recv(), if webrtc_open => match maybe_p2p {
+                    Some(ControlMessage::P2pUpgradeSignal(_)) => continue,
                     Some(msg) => msg,
                     None => {
                         webrtc_open = false;

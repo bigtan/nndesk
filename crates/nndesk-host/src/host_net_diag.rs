@@ -19,10 +19,7 @@ use std::{
 use nndesk_application::ports::transport::PeerTransport;
 use nndesk_domain::{NatTopologyKind, PeerNetEnvSnapshot};
 use nndesk_infrastructure::HostFileAccessGuard;
-use nndesk_protocol::{
-    ControlMessage, FEAT_APPS_CATALOG_V2, FEAT_BIDIR_VIRTUAL_FILE_TREE, FEAT_DIAG_PROBE,
-    FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL,
-};
+use nndesk_protocol::ControlMessage;
 use nndesk_transport::{
     IrohPeerTransport, build_diag_probe_response, collect_os_interface_samples,
     detect_local_network_env, inspect_interface_samples, probe_stun_topology,
@@ -31,12 +28,7 @@ use nndesk_transport::{
 use crate::host_ext_handlers::WebRtcSessionSlot;
 
 /// 无头被控端对外声明支持的扩展特性位全集。
-pub const HOST_EXT_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
-    | FEAT_REMOTE_FILE_OFFER
-    | FEAT_MOBILE_VIEWPORT_FIT
-    | FEAT_APPS_CATALOG_V2
-    | FEAT_WEBRTC_SIGNAL
-    | FEAT_BIDIR_VIRTUAL_FILE_TREE;
+pub const HOST_EXT_FEATURE_BITS: u64 = nndesk_protocol::KNOWN_FEATURE_BITS;
 
 const STATIC_NIC_REFRESH_TTL: Duration = Duration::from_secs(15);
 const STUN_ENV_CACHE_TTL: Duration = Duration::from_secs(30);

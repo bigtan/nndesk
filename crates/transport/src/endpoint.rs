@@ -68,7 +68,8 @@ pub struct IrohTransportEndpoint {
 
 impl IrohTransportEndpoint {
     /// 按给定配置绑定本地 Iroh QUIC 端点；支持持久 Ed25519 私钥或临时密钥启动。
-    pub async fn bind(config: EndpointConfig) -> Result<Self, AppError> {
+    pub async fn bind(mut config: EndpointConfig) -> Result<Self, AppError> {
+        config.custom_relay_hint.resolve_stun_host().await;
         let validated_mode = validate_relay_policy(&config.relay_policy)?;
         let secret_key = match config.secret_key {
             Some(bytes) => SecretKey::from_bytes(&bytes),
@@ -194,11 +195,12 @@ impl IrohTransportEndpoint {
             ));
         }
 
-        let effective_hint = if matches!(policy, RelayPolicy::Custom(_)) {
+        let mut effective_hint = if matches!(policy, RelayPolicy::Custom(_)) {
             hint
         } else {
             CustomRelayHint::default()
         };
+        effective_hint.resolve_stun_host().await;
 
         {
             let guard = self
@@ -397,7 +399,10 @@ impl IrohTransportEndpoint {
 
         match IrohPeerTransport::from_initiator(conn.clone(), self.config.video_queue, budget).await
         {
-            Ok(transport) => Ok(transport),
+            Ok(mut transport) => {
+                self.attach_upgrade(&mut transport, true, options.force_relay);
+                Ok(transport)
+            }
             Err(err) => {
                 conn.close(VarInt::from_u32(2), b"control init failed");
                 Err(err)
@@ -437,8 +442,41 @@ impl IrohTransportEndpoint {
                 continue;
             }
 
-            return IrohPeerTransport::from_acceptor(conn, self.config.video_queue);
+            let mut transport = IrohPeerTransport::from_acceptor(conn, self.config.video_queue)?;
+            self.attach_upgrade(&mut transport, false, self.is_force_relay());
+            return Ok(transport);
         }
+    }
+
+    /// 将端点策略绑定到这一代会话，后续能力消息不能解除强制中继。
+    fn attach_upgrade(&self, peer: &mut IrohPeerTransport, initiator: bool, force_relay: bool) {
+        use nndesk_application::ports::transport::TransportEndpoint;
+        let context = crate::p2p_upgrade_round::RoundContext {
+            local: self.local_id.to_string(),
+            remote: peer.remote_id.to_string(),
+            stun: self.custom_stun_addrs(),
+            ips: self
+                .local_direct_addrs()
+                .iter()
+                .filter_map(|addr| {
+                    addr.parse::<std::net::SocketAddr>()
+                        .ok()
+                        .map(|addr| addr.ip())
+                })
+                .collect(),
+            cached: self.cached_stun_probe(),
+            symmetric: AtomicBool::new(self.cached_nat_topology() == StunNatTopology::Symmetric),
+            loopback: self.config.bind_loopback_only,
+        };
+        let mut timing = self.config.oob_timing.clone();
+        timing.exercise_loopback_relay &= self.relay_policy() == RelayPolicy::Disabled;
+        peer.upgrade = Some(crate::p2p_upgrade_actor::P2pUpgradeController::start(
+            peer.mux.clone(),
+            context,
+            initiator,
+            force_relay,
+            timing,
+        ));
     }
 
     fn snapshot_endpoint_and_policy(&self) -> Result<(Endpoint, RelayPolicy), AppError> {

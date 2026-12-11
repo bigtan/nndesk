@@ -1,0 +1,274 @@
+//! 真实双端点与临时双向 TLS 直连的四平面交接回归。@author kongweiguang
+
+use nndesk_application::ports::transport::PeerTransport;
+use nndesk_domain::P2pUpgradePhase;
+use nndesk_protocol::{
+    BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, FrameFlags, KNOWN_FEATURE_BITS,
+    PortForwardFrame, VideoFrameHeader, WireVideoCodec,
+};
+use nndesk_transport::{EndpointConfig, IrohPeerTransport, IrohTransportEndpoint};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+#[path = "support/punch_proxy.rs"]
+mod punch_proxy;
+
+/// 仿照组合根按真实主控制帧驱动协商，业务帧通过单一接收器观察顺序。
+fn pump(
+    peer: Arc<IrohPeerTransport>,
+    proxy: Option<Arc<punch_proxy::PunchProxy>>,
+) -> mpsc::Receiver<u64> {
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        while let Ok(Some(msg)) = peer.recv_control().await {
+            match msg {
+                ControlMessage::P2pUpgradeSignal(mut signal) => {
+                    if let Some(proxy) = &proxy {
+                        proxy.redirect(&mut signal);
+                    }
+                    peer.handle_p2p_upgrade_signal(signal);
+                }
+                ControlMessage::PeerCapabilitiesExt { feature_bits, .. } => {
+                    peer.configure_p2p_upgrade(feature_bits)
+                }
+                ControlMessage::Ping { seq, .. } => {
+                    if tx.send(seq).await.is_err() {
+                        break;
+                    }
+                }
+                _ => panic!("意外控制帧"),
+            }
+        }
+    });
+    rx
+}
+
+/// 每次接收后再开下一 GoP，保证前置流编号实际推进。
+async fn video(sender: &IrohPeerTransport, receiver: &IrohPeerTransport, seq: u64) {
+    let header = VideoFrameHeader::new(
+        seq,
+        seq,
+        1,
+        WireVideoCodec::Hevc,
+        FrameFlags::empty()
+            .with(FrameFlags::KEY_FRAME)
+            .with(FrameFlags::END_OF_ACCESS_UNIT),
+        1,
+    );
+    sender.send_video_frame(&header, &[17]).await.unwrap();
+    assert_eq!(
+        receiver.recv_video_frame().await.unwrap().unwrap().header,
+        header
+    );
+}
+
+/// 对每个阶段实收一个完整无序报文，避免只验证发送 API。
+async fn datagram(sender: &IrohPeerTransport, receiver: &IrohPeerTransport, seq: u64) {
+    let packet = DatagramPacket::TelemetryPing {
+        seq,
+        client_ts_us: 0,
+    };
+    sender.send_datagram(&packet).await.unwrap();
+    assert_eq!(receiver.recv_datagram().await.unwrap(), Some(packet));
+}
+
+/// 在显式关闭前留下未确认控制帧，以连续序号验证重放去重与顺序。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_planes_survive_switch_and_direct_loss() {
+    let host = IrohTransportEndpoint::bind(EndpointConfig::loopback())
+        .await
+        .unwrap();
+    let viewer = IrohTransportEndpoint::bind(EndpointConfig::loopback())
+        .await
+        .unwrap();
+    let (client, server) = tokio::join!(
+        viewer.connect_peer(
+            host.local_peer_address().unwrap(),
+            Instant::now() + Duration::from_secs(4)
+        ),
+        host.accept_peer()
+    );
+    let client = Arc::new(client.unwrap());
+    let server = Arc::new(server.unwrap());
+    let mut received = pump(server.clone(), None);
+    let _other = pump(client.clone(), None);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let caps = ControlMessage::PeerCapabilitiesExt {
+            feature_bits: KNOWN_FEATURE_BITS,
+            hw_encode: false,
+            capture_backend: String::new(),
+        };
+        client.send_control(&caps).await.unwrap();
+        server.send_control(&caps).await.unwrap();
+        for seq in 0..8 {
+            video(&client, &server, seq).await;
+        }
+        datagram(&client, &server, 0).await;
+        let old = client
+            .open_bulk_stream(BulkChannelKind::PortForward)
+            .await
+            .unwrap();
+        let (_, old_rx) = server.accept_bulk_stream().await.unwrap().unwrap();
+        client
+            .send_control(&ControlMessage::Ping {
+                seq: 0,
+                client_ts_us: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(received.recv().await, Some(0));
+        assert!(client.trigger_p2p_upgrade());
+        assert!(!client.trigger_p2p_upgrade());
+        assert!(!server.trigger_p2p_upgrade());
+        for seq in 1..=10 {
+            assert!(client.try_enqueue_control(ControlMessage::Ping {
+                seq,
+                client_ts_us: 0
+            }));
+        }
+        while [client.p2p_upgrade_phase(), server.p2p_upgrade_phase()]
+            != [P2pUpgradePhase::UpgradedDirect; 2]
+        {
+            tokio::task::yield_now().await;
+        }
+        video(&client, &server, 8).await;
+        datagram(&client, &server, 1).await;
+        let frame = BulkFrame::PortForward(PortForwardFrame::Data {
+            stream_id: 1,
+            payload: vec![23],
+        });
+        old.send_frame(&frame).await.unwrap();
+        old.close().await.unwrap();
+        assert_eq!(old_rx.recv_frame().await.unwrap(), Some(frame.clone()));
+        assert!(old_rx.recv_frame().await.unwrap().is_none());
+        let direct = client
+            .open_bulk_stream(BulkChannelKind::PortForward)
+            .await
+            .unwrap();
+        let (_, direct_rx) = server.accept_bulk_stream().await.unwrap().unwrap();
+        direct.send_frame(&frame).await.unwrap();
+        assert_eq!(direct_rx.recv_frame().await.unwrap(), Some(frame.clone()));
+        for seq in 11..21 {
+            client
+                .send_control(&ControlMessage::Ping {
+                    seq,
+                    client_ts_us: 0,
+                })
+                .await
+                .unwrap();
+        }
+        let start = Instant::now();
+        assert!(client.close_direct_path());
+        while [client.p2p_upgrade_phase(), server.p2p_upgrade_phase()]
+            .contains(&P2pUpgradePhase::UpgradedDirect)
+        {
+            tokio::task::yield_now().await;
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
+        println!("双方主动关闭回退 {elapsed:?}");
+        assert!(direct.send_frame(&frame).await.is_err());
+        client
+            .send_control(&ControlMessage::Ping {
+                seq: 21,
+                client_ts_us: 0,
+            })
+            .await
+            .unwrap();
+        for seq in 1..=21 {
+            assert_eq!(received.recv().await, Some(seq));
+        }
+        video(&client, &server, 9).await;
+        datagram(&client, &server, 2).await;
+    })
+    .await
+    .expect("四平面未在两秒内完成");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    client.close("done", deadline).await.unwrap();
+    server.close("done", deadline).await.unwrap();
+}
+
+/// 在环回隔离模式快速推进中继触发条件，直接丢弃线上 UDP 包测量静默故障检测时延。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_round_survives_silent_udp_blackhole() {
+    let mut config = EndpointConfig::loopback();
+    config.oob_timing.exercise_loopback_relay = true;
+    config.oob_timing.initial_delay = Duration::from_millis(35);
+    let relay = std::env::var("NNDESK_TEST_RELAY_URL").ok();
+    if let Some(url) = &relay {
+        config.relay_policy =
+            nndesk_application::ports::transport::RelayPolicy::Custom(vec![url.clone()]);
+        config.custom_relay_hint.quic_port = Some(0);
+        config.online_timeout = Duration::from_secs(3);
+        config.strict_online_check = true;
+    }
+    let viewer = IrohTransportEndpoint::bind(config.clone()).await.unwrap();
+    let host = IrohTransportEndpoint::bind(config).await.unwrap();
+    let (client, server) = tokio::join!(
+        viewer.connect_peer(
+            host.local_peer_address().unwrap(),
+            Instant::now() + Duration::from_secs(4)
+        ),
+        host.accept_peer()
+    );
+    let client = Arc::new(client.unwrap());
+    let server = Arc::new(server.unwrap());
+    let proxy = punch_proxy::PunchProxy::start().await;
+    if relay.is_some() {
+        assert_eq!(
+            client.stats().path_kind,
+            nndesk_domain::TransportPathKind::Relay
+        );
+    }
+    let _client_rx = pump(client.clone(), Some(proxy.clone()));
+    let mut host_rx = pump(server.clone(), Some(proxy.clone()));
+    client.configure_p2p_upgrade(KNOWN_FEATURE_BITS);
+    server.configure_p2p_upgrade(KNOWN_FEATURE_BITS);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while [
+            client.stats().p2p_upgrade_phase,
+            server.stats().p2p_upgrade_phase,
+        ] != [P2pUpgradePhase::UpgradedDirect; 2]
+        {
+            tokio::task::yield_now().await;
+        }
+        datagram(&client, &server, 4).await;
+        assert_eq!(
+            client.stats().path_kind,
+            nndesk_domain::TransportPathKind::DirectLan
+        );
+        let start = Instant::now();
+        proxy.blackhole();
+        client
+            .send_control(&ControlMessage::Ping {
+                seq: 33,
+                client_ts_us: 0,
+            })
+            .await
+            .unwrap();
+        while [client.p2p_upgrade_phase(), server.p2p_upgrade_phase()]
+            .contains(&P2pUpgradePhase::UpgradedDirect)
+        {
+            tokio::task::yield_now().await;
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(100), "{elapsed:?}");
+        println!("双向 UDP 黑洞回退 {elapsed:?}");
+        if relay.is_some() {
+            assert_eq!(
+                client.stats().path_kind,
+                nndesk_domain::TransportPathKind::Relay
+            );
+        }
+        assert_eq!(host_rx.recv().await, Some(33));
+        video(&client, &server, 2).await;
+        datagram(&client, &server, 5).await;
+    })
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    client.close("done", deadline).await.unwrap();
+    server.close("done", deadline).await.unwrap();
+}

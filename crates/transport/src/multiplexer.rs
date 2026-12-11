@@ -29,10 +29,9 @@ use tracing::debug;
 
 use crate::{
     abr::{AbrLinkActivity, AbrSample},
-    bulk_stream::IrohBulkStream,
     control_plane::{
         AbrMetricsCursor, CONTROL_STREAM_PRIORITY, ControlPlane, STREAM_TAG_CONTROL,
-        build_throttled_recv_reset_hook, run_async_control_writer, run_bi_stream_router,
+        build_throttled_recv_reset_hook, run_bi_stream_router,
     },
     stats::ConnectionStatsTracker,
     video_display_hub::{
@@ -44,20 +43,27 @@ use crate::{
 };
 
 const BULK_ACCEPT_QUEUE_CAPACITY: usize = 32;
-const CONTROL_ASYNC_TX_CAPACITY: usize = 64;
 
 /// 基于单条 Iroh `Connection` 的四平面 QUIC 复用传输适配器。
 pub struct IrohPeerTransport {
+    pub(crate) mux: Arc<crate::multiplexer_sidecar::SidecarMux>,
+    pub(crate) upgrade: Option<crate::p2p_upgrade_actor::P2pUpgradeController>,
+    pub(crate) control_rx: Mutex<mpsc::Receiver<crate::control_ingress::ControlItem>>,
+    pub(crate) datagram_rx: Mutex<mpsc::Receiver<crate::multiplexer_sidecar::DatagramItem>>,
     pub(crate) conn: Connection,
     pub(crate) remote_id: EndpointIdentity,
     pub(crate) control: Arc<ControlPlane>,
-    pub(crate) control_async_tx: mpsc::Sender<ControlMessage>,
     pub(crate) video_hub: Arc<VideoSendHub>,
     pub(crate) idr_callbacks: IdrCallbackSlots,
     pub(crate) rx_metrics: Arc<StdMutex<VideoFrameBacklog>>,
     pub(crate) incoming_video: Arc<IncomingVideoQueue>,
     pub(crate) receiver_reset_cb: Arc<std::sync::RwLock<Option<IdrNeededCallback>>>,
-    pub(crate) bulk_rx: Mutex<mpsc::Receiver<(BulkChannelKind, IrohBulkStream)>>,
+    pub(crate) bulk_rx: Mutex<
+        mpsc::Receiver<(
+            BulkChannelKind,
+            Box<dyn nndesk_application::ports::transport::BulkStream>,
+        )>,
+    >,
     pub(crate) stats_tracker: StdMutex<ConnectionStatsTracker>,
     pub(crate) abr_cursor: StdMutex<AbrMetricsCursor>,
     pub(crate) shutdown: CancellationToken,
@@ -116,41 +122,72 @@ impl IrohPeerTransport {
         let receiver_reset_cb: Arc<std::sync::RwLock<Option<IdrNeededCallback>>> =
             Arc::new(std::sync::RwLock::new(None));
         let (bulk_tx, bulk_rx) = mpsc::channel(BULK_ACCEPT_QUEUE_CAPACITY);
-        let (control_async_tx, control_async_rx) = mpsc::channel(CONTROL_ASYNC_TX_CAPACITY);
         let shutdown = CancellationToken::new();
 
+        let route = crate::multiplexer_sidecar::MediaRoute::new(conn.clone());
         let video_hub = Arc::new(VideoSendHub::new(
-            conn.clone(),
+            route.clone(),
             video_config,
             shutdown.clone(),
             idr_callbacks.clone(),
         ));
-        let control_write_task = tokio::spawn(run_async_control_writer(
-            Arc::clone(&control),
-            control_async_rx,
-            shutdown.clone(),
-        ));
+        let (writer, control_write_task) =
+            crate::control_writer::ControlWriter::start(control.clone(), shutdown.clone());
         let bi_task = tokio::spawn(run_bi_stream_router(
-            conn.clone(),
+            crate::quic_adapter::QuicConn::Iroh(conn.clone()),
             Arc::clone(&control),
-            bulk_tx,
+            bulk_tx.clone(),
             shutdown.clone(),
         ));
         let recv_hook = build_throttled_recv_reset_hook(Arc::clone(&receiver_reset_cb));
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let primary = crate::quic_adapter::QuicConn::Iroh(conn.clone());
         let video_recv_task = tokio::spawn(run_video_receiver(
-            conn.clone(),
+            primary.clone(),
+            epoch.clone(),
             Arc::clone(&incoming_video),
             Arc::clone(&rx_metrics),
-            recv_hook,
+            recv_hook.clone(),
             shutdown.clone(),
         ));
 
         let stats_tracker = StdMutex::new(ConnectionStatsTracker::new(&conn));
+        let (datagrams, datagram_rx) = mpsc::channel(256);
+        let dg_task = tokio::spawn(crate::multiplexer_sidecar::pump_datagrams(
+            primary,
+            datagrams.clone(),
+            shutdown.clone(),
+        ));
+        let (ingress, control_rx) = crate::control_ingress::ControlIngress::new();
+        let reader = ingress.clone();
+        let read_control = control.clone();
+        let read_cancel = shutdown.clone();
+        let read_task = tokio::spawn(async move {
+            tokio::select! {_=reader.primary(read_control)=>(),_=read_cancel.cancelled()=>()}
+        });
+        let mux = Arc::new(crate::multiplexer_sidecar::SidecarMux {
+            primary: conn.clone(),
+            writer,
+            ingress,
+            route,
+            primary_epoch: epoch,
+            video: video_hub.clone(),
+            callbacks: idr_callbacks.clone(),
+            queue: incoming_video.clone(),
+            metrics: rx_metrics.clone(),
+            reset: recv_hook,
+            bulk: bulk_tx,
+            datagrams,
+            cancel: shutdown.clone(),
+        });
         Ok(Self {
+            mux,
+            upgrade: None,
+            control_rx: Mutex::new(control_rx),
+            datagram_rx: Mutex::new(datagram_rx),
             conn,
             remote_id,
             control,
-            control_async_tx,
             video_hub,
             idr_callbacks,
             rx_metrics,
@@ -160,7 +197,13 @@ impl IrohPeerTransport {
             stats_tracker,
             abr_cursor: StdMutex::new(AbrMetricsCursor::default()),
             shutdown,
-            tasks: Mutex::new(vec![control_write_task, bi_task, video_recv_task]),
+            tasks: Mutex::new(vec![
+                control_write_task,
+                bi_task,
+                video_recv_task,
+                dg_task,
+                read_task,
+            ]),
         })
     }
 
@@ -170,7 +213,7 @@ impl IrohPeerTransport {
         if self.shutdown.is_cancelled() || self.conn.close_reason().is_some() {
             return false;
         }
-        self.control_async_tx.try_send(message).is_ok()
+        self.mux.writer.enqueue(message)
     }
 
     /// 绑定旧版无参发送端 GoP 断链自愈回调（任一屏幕断链即触发）。
@@ -305,7 +348,7 @@ impl IrohPeerTransport {
                 .stats_tracker
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let stats = tracker.sample(&self.conn);
+            let stats = self.sample_active(&mut tracker);
             (
                 stats,
                 tracker.last_rtt_ms_f32(),

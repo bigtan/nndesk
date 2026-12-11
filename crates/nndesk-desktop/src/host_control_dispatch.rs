@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, atomic::Ordering};
 
-use nndesk_application::{ControlMessage, SystemControlKind};
+use nndesk_application::{ControlMessage, SystemControlKind, ports::transport::PeerTransport};
 use nndesk_domain::AccessMode;
 use nndesk_transport::IrohPeerTransport;
 
@@ -100,6 +100,9 @@ pub(super) fn dispatch_authorized_side_effects(
     clip_writer: Option<&LatestClipboardWriter>,
     msg: ControlMessage,
 ) {
+    if ctx.peer_ctrl.route_p2p_control(&msg) {
+        return;
+    }
     match msg {
         ControlMessage::RequestIdr { display_id, .. } => {
             let hit_sub = ctx.subordinate_runners.request_idr_for(display_id);
@@ -322,7 +325,6 @@ pub(super) fn dispatch_authorized_side_effects(
                 );
             }
         }
-        ControlMessage::P2pUpgradeSignal(_) => tracing::debug!("带外升级尚未接入，忽略本帧"),
         ControlMessage::WebRtcSignal { kind, payload, .. } => {
             ctx.webrtc_slot.handle_signal(
                 kind,

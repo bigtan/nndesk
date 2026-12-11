@@ -76,6 +76,16 @@ pub enum P2pUpgradeMessage {
         session_nonce: u64,
         reason: String,
     },
+    /// 累计确认已交付的业务帧，以便断路时只重放未确认尾部。
+    ControlReceipt {
+        session_nonce: u64,
+        delivered: u64,
+    },
+    /// 主路径上紧跟重放尾部，接收方跳过已交付但确认尚在途的前缀。
+    ResumePrimary {
+        session_nonce: u64,
+        acknowledged: u64,
+    },
 }
 
 /// 单次虚拟文件目录树供给允许携带的最大条目数，防止异常目录树撑爆 4 MiB 控制帧。

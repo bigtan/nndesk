@@ -13,6 +13,7 @@ const DEFAULT_ONLINE_TIMEOUT: Duration = Duration::from_secs(4);
 /// 构造 `IrohTransportEndpoint` 所需的启动参数。
 #[derive(Clone, Debug)]
 pub struct EndpointConfig {
+    pub oob_timing: crate::p2p_upgrade_actor::OobUpgradeTimingConfig,
     pub secret_key: Option<[u8; 32]>,
     pub relay_policy: RelayPolicy,
     pub custom_relay_hint: CustomRelayHint,
@@ -31,6 +32,7 @@ impl Default for EndpointConfig {
     fn default() -> Self {
         Self {
             secret_key: None,
+            oob_timing: Default::default(),
             relay_policy: RelayPolicy::DefaultN0,
             custom_relay_hint: CustomRelayHint::default(),
             proxy_url: None,
@@ -52,6 +54,7 @@ impl EndpointConfig {
         Self {
             secret_key: None,
             relay_policy: RelayPolicy::Disabled,
+            oob_timing: Default::default(),
             custom_relay_hint: CustomRelayHint::default(),
             proxy_url: None,
             accept_incoming: true,

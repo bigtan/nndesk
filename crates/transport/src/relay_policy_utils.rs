@@ -82,12 +82,57 @@ pub fn parse_relay_policy_urls(raw_entries: &[String]) -> Result<Vec<RelayUrl>, 
 /// 自定义中继附加连接提示：指定非默认 QUIC QAD UDP 端口及自建服下发的精确固定证书（DER）。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CustomRelayHint {
+    /// 域名只在异步绑定时解析，避免账号状态锁内发生 DNS I/O。
+    pub stun_host: Option<(String, [u16; 2])>,
     /// 自建 STUN 双端口直接寻址，避免云端地址发现依赖公共 DNS。
     pub stun_addrs: Vec<std::net::SocketAddr>,
     /// 自定义 QUIC 地址发现（QAD）UDP 端口；`None` 时沿用默认端口 `7842`（`Some(0)` 显式关闭 QAD）。
     pub quic_port: Option<u16>,
     /// 额外信任的 X.509 证书 DER 字节列表（与内置 Mozilla 根证书合并，绝不跳过 TLS 校验）。
     pub extra_root_certs_der: Vec<Vec<u8>>,
+}
+
+impl CustomRelayHint {
+    /// 字面地址立即可用，保留域名以便在重新绑定时刷新 DNS。
+    pub fn from_stun_ports(url: Option<&str>, ports: Option<[u16; 2]>) -> Self {
+        let mut hint = Self::default();
+        if let (Some(url), Some(ports)) = (url.and_then(|url| url.parse::<RelayUrl>().ok()), ports)
+            && let Some(host) = url.host_str()
+        {
+            let host = host.trim_matches(['[', ']']);
+            if let Ok(ip) = host.parse() {
+                hint.add_ports(ip, ports);
+            } else {
+                hint.stun_host = Some((host.into(), ports));
+            }
+        }
+        hint
+    }
+
+    /// 忽略禁用端口与重复记录，保留通告顺序供步长分析。
+    fn add_ports(&mut self, ip: std::net::IpAddr, ports: [u16; 2]) {
+        for port in ports {
+            let addr = std::net::SocketAddr::new(ip, port);
+            if port != 0 && !self.stun_addrs.contains(&addr) {
+                self.stun_addrs.push(addr);
+            }
+        }
+    }
+
+    /// 对端点绑定施加独立 DNS 预算，离线时沿用国内 STUN 回退。
+    pub(crate) async fn resolve_stun_host(&mut self) {
+        if let Some((host, ports)) = self.stun_host.clone()
+            && let Ok(Ok(addrs)) = tokio::time::timeout(
+                std::time::Duration::from_millis(350),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+        {
+            for addr in addrs {
+                self.add_ports(addr.ip(), ports);
+            }
+        }
+    }
 }
 
 /// 按 Cloudflare 无 QAD 识别结果与 `CustomRelayHint` 构造单条 `RelayConfig`。

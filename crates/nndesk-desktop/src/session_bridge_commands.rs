@@ -25,6 +25,10 @@ use super::{DesktopSessionBridge, ReliableInputQueueItem, os_state::HIDDEN_CURSO
 use crate::runtime::WindowCommand;
 
 impl SessionCommandBridge for DesktopSessionBridge {
+    /// 将重试交给实际活跃会话，桥层不缓存轮次。
+    fn trigger_p2p_upgrade(&self) -> bool {
+        self.session.trigger_p2p_upgrade()
+    }
     /// 投递 Plane 0 可靠键鼠事件：仅在携带权威点击坐标的 `MouseButton { pos: Some(..), .. }` 前清空陈旧待发绝对移动，
     /// 避免覆盖滚轮或锁鼠无坐标点击前尚未发出的有效移动。
     fn send_reliable_input(&self, event: ReliableInputEvent) -> Result<(), String> {

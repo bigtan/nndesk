@@ -213,6 +213,9 @@ impl AccountSyncManager {
             token,
             relay_url: relay_url.clone(),
             relay_quic_port,
+            relay_stun_ports: health_opt
+                .as_ref()
+                .and_then(|health| health.relay_stun_ports),
             relay_quic_cert_pem,
         };
         let encoded =
@@ -243,6 +246,7 @@ impl AccountSyncManager {
         guard.discovered_relay = DiscoveredRelayInfo {
             relay_url: health.relay_url.clone(),
             relay_quic_port: health.relay_quic_port,
+            relay_stun_ports: health.relay_stun_ports,
             relay_quic_cert_pem: health.relay_quic_cert_pem.clone(),
         };
     }
@@ -260,12 +264,14 @@ impl AccountSyncManager {
             };
             let changed = sess.relay_url != health.relay_url
                 || sess.relay_quic_port != health.relay_quic_port
+                || sess.relay_stun_ports != health.relay_stun_ports
                 || sess.relay_quic_cert_pem != health.relay_quic_cert_pem;
             if !changed {
                 return;
             }
             sess.relay_url = health.relay_url.clone();
             sess.relay_quic_port = health.relay_quic_port;
+            sess.relay_stun_ports = health.relay_stun_ports;
             sess.relay_quic_cert_pem = health.relay_quic_cert_pem.clone();
             sess.clone()
         };

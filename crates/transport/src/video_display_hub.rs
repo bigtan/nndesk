@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use iroh::endpoint::Connection;
+use crate::multiplexer_sidecar::MediaRoute;
 use nndesk_application::ports::transport::VideoSendBackpressureToken;
 use tokio::{runtime::Handle, sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -80,7 +80,7 @@ impl IdrCallbackSlots {
 
 /// 按屏幕分槽的 Plane 2 发送枢纽：惰性为新 `display_id` 创建独立队列、背压槽位与发送协程。
 pub(crate) struct VideoSendHub {
-    conn: Connection,
+    conn: MediaRoute,
     config: VideoQueueConfig,
     runtime: Handle,
     shutdown: CancellationToken,
@@ -96,7 +96,7 @@ pub(crate) struct VideoSendHub {
 impl VideoSendHub {
     /// 创建空发送枢纽；必须在 Tokio 运行时上下文内调用以捕获 `Handle`。
     pub(crate) fn new(
-        conn: Connection,
+        conn: MediaRoute,
         config: VideoQueueConfig,
         shutdown: CancellationToken,
         callbacks: IdrCallbackSlots,

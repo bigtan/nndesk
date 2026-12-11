@@ -4,9 +4,9 @@
 
 use std::{sync::Arc, time::Duration};
 
-use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
-use nndesk_application::AppError;
-use nndesk_protocol::{BulkChannelKind, ControlMessage, encode_control_frame};
+use iroh::endpoint::{RecvStream, SendStream, VarInt};
+use nndesk_application::{AppError, ports::transport::BulkStream};
+use nndesk_protocol::BulkChannelKind;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -31,6 +31,7 @@ enum ControlState {
 
 /// Plane 0 可靠控制流共享句柄容器。
 pub(crate) struct ControlPlane {
+    pub(crate) direct: Mutex<Option<crate::control_cutover::DirectWriter>>,
     pub(crate) send: Mutex<Option<SendStream>>,
     pub(crate) recv: Mutex<Option<RecvStream>>,
     ready_tx: watch::Sender<ControlState>,
@@ -42,6 +43,7 @@ impl ControlPlane {
     pub(crate) fn pending() -> Arc<Self> {
         let (ready_tx, ready_rx) = watch::channel(ControlState::Pending);
         Arc::new(Self {
+            direct: Mutex::new(None),
             send: Mutex::new(None),
             recv: Mutex::new(None),
             ready_tx,
@@ -53,6 +55,7 @@ impl ControlPlane {
     pub(crate) fn ready(send: SendStream, recv: RecvStream) -> Arc<Self> {
         let (ready_tx, ready_rx) = watch::channel(ControlState::Ready);
         Arc::new(Self {
+            direct: Mutex::new(None),
             send: Mutex::new(Some(send)),
             recv: Mutex::new(Some(recv)),
             ready_tx,
@@ -109,44 +112,11 @@ impl ControlPlane {
     }
 }
 
-/// 单连接唯一顺序 Plane 0 非阻塞异步发送协程：
-/// 消费 `try_enqueue_control` 投递的有界 FIFO 队列并严格原子写完每条长度前缀帧，
-/// 既保证 `Pong` / `SystemControlAck` / UIPI 状态边沿严格保序且零并发抢锁，又杜绝半帧取消破坏线缆帧边界。
-pub(crate) async fn run_async_control_writer(
-    control: Arc<ControlPlane>,
-    mut rx: mpsc::Receiver<ControlMessage>,
-    shutdown: CancellationToken,
-) {
-    loop {
-        let msg = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => break,
-            maybe = rx.recv() => match maybe {
-                Some(msg) => msg,
-                None => break,
-            },
-        };
-        if !control.wait_ready().await.unwrap_or(false) {
-            break;
-        }
-        let Ok(encoded) = encode_control_frame(&msg) else {
-            continue;
-        };
-        let mut guard = control.send.lock().await;
-        let Some(send) = guard.as_mut() else {
-            break;
-        };
-        if send.write_all(&encoded).await.is_err() {
-            break;
-        }
-    }
-}
-
 /// 后台路由所有入站 Bi-Stream：首字节 `0x00` 交给 Plane 0 控制面，`1/2/3` 分发给 Plane 3 批量子流。
 pub(crate) async fn run_bi_stream_router(
-    conn: Connection,
+    conn: crate::quic_adapter::QuicConn,
     control: Arc<ControlPlane>,
-    bulk_tx: mpsc::Sender<(BulkChannelKind, IrohBulkStream)>,
+    bulk_tx: mpsc::Sender<(BulkChannelKind, Box<dyn BulkStream>)>,
     shutdown: CancellationToken,
 ) {
     loop {
@@ -177,20 +147,28 @@ pub(crate) async fn run_bi_stream_router(
             Ok(Err(err)) => {
                 debug!(error = %err, "读取入站 Bi-Stream 路由标签失败，忽略该子流");
                 let _ = send.reset(VarInt::from_u32(INVALID_STREAM_TAG_ERROR_CODE));
-                let _ = recv.stop(VarInt::from_u32(INVALID_STREAM_TAG_ERROR_CODE));
+                let _ = recv
+                    .inner()
+                    .stop(VarInt::from_u32(INVALID_STREAM_TAG_ERROR_CODE));
                 continue;
             }
             Err(_) => {
                 warn!("入站半开 Bi-Stream 读取首字节路由标签超时，立即 reset 防止阻塞");
                 let _ = send.reset(VarInt::from_u32(INVALID_STREAM_TAG_ERROR_CODE));
-                let _ = recv.stop(VarInt::from_u32(INVALID_STREAM_TAG_ERROR_CODE));
+                let _ = recv
+                    .inner()
+                    .stop(VarInt::from_u32(INVALID_STREAM_TAG_ERROR_CODE));
                 continue;
             }
         }
 
         if tag[0] == STREAM_TAG_CONTROL {
             let _ = send.set_priority(CONTROL_STREAM_PRIORITY);
-            if !control.attach_incoming(send, recv).await {
+            if !matches!(conn, crate::quic_adapter::QuicConn::Iroh(_))
+                || !control
+                    .attach_incoming(send.into_inner(), recv.into_inner())
+                    .await
+            {
                 warn!("收到重复的 Plane 0 控制流，已忽略");
             }
             continue;
@@ -214,17 +192,19 @@ pub(crate) async fn run_bi_stream_router(
                         Err(_) => {
                             warn!(?kind, "Plane 3 批量子流接收队列持续满载，立即 reset 拒绝过载子流");
                             let _ = send.reset(VarInt::from_u32(BULK_OVERLOAD_ERROR_CODE));
-                            let _ = recv.stop(VarInt::from_u32(BULK_OVERLOAD_ERROR_CODE));
+                            let _ = recv.inner().stop(VarInt::from_u32(BULK_OVERLOAD_ERROR_CODE));
                             continue;
                         }
                     },
                 };
-                permit.send((kind, IrohBulkStream::new(send, recv)));
+                permit.send((kind, Box::new(IrohBulkStream::new(send, recv))));
             }
             Err(err) => {
                 warn!(tag = tag[0], error = %err, "收到未知 Bi-Stream 路由标签，立即 reset");
                 let _ = send.reset(VarInt::from_u32(INVALID_STREAM_TAG_ERROR_CODE));
-                let _ = recv.stop(VarInt::from_u32(INVALID_STREAM_TAG_ERROR_CODE));
+                let _ = recv
+                    .inner()
+                    .stop(VarInt::from_u32(INVALID_STREAM_TAG_ERROR_CODE));
             }
         }
     }

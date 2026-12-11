@@ -156,6 +156,27 @@ pub trait BulkStream: Send + Sync {
 /// 单条 P2P 对端四平面复用连接端口。
 #[async_trait::async_trait]
 pub trait PeerTransport: Send + Sync {
+    /// 实时策略可以在既有中继连接上开启，必须立即约束正在准备的升级轮次。
+    fn set_p2p_force_relay(&self, _enabled: bool) {}
+    /// 三个组合入口共用相同分派，能力帧继续交给应用层保存，专属升级信令在此消费。
+    fn route_p2p_control(&self, message: &ControlMessage) -> bool {
+        match message {
+            ControlMessage::SetForceRelay { enabled } => self.set_p2p_force_relay(*enabled),
+            ControlMessage::PeerCapabilitiesExt { feature_bits, .. } => {
+                self.configure_p2p_upgrade(*feature_bits)
+            }
+            ControlMessage::P2pUpgradeSignal(signal) => {
+                self.handle_p2p_upgrade_signal(signal.clone());
+                return true;
+            }
+            _ => (),
+        }
+        false
+    }
+    /// 由当前连接持有端点策略，编排层仅提供鉴权后收到的能力位。
+    fn configure_p2p_upgrade(&self, _bits: u64) {}
+    /// 在线路实现之外保持空操作，旧传输可以继续复用会话编排。
+    fn handle_p2p_upgrade_signal(&self, _msg: nndesk_protocol::P2pUpgradeMessage) {}
     /// 返回经 TLS 1.3 公钥验证的对端节点标识。
     fn remote_endpoint_id(&self) -> EndpointIdentity;
 
