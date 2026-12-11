@@ -239,7 +239,7 @@ pub struct RemoteSessionView {
 }
 
 impl RemoteSessionView {
-    /// 创建独立远程桌面会话窗口，初始化连续码率/音量滑块订阅、失焦防卡键与纹理安全回收钩子。
+    /// 创建会话并区分控件焦点与窗口失活，仅在切出整个窗口时结束全屏浮栏交互。
     pub fn new(
         device_name: impl Into<String>,
         snapshot: ViewerSessionSnapshot,
@@ -352,6 +352,10 @@ impl RemoteSessionView {
         let activation_sub = cx.observe_window_activation(window, move |view, window, cx| {
             let is_active = window.is_window_active();
             if !is_active {
+                if view.fullscreen_hud.is_active() {
+                    view.close_control_center(cx);
+                    view.fullscreen_hud.reset_interaction();
+                }
                 view.local_pointer_canvas = None;
                 view.sync_local_cursor_visibility();
                 view.reset_os_input_hooks();

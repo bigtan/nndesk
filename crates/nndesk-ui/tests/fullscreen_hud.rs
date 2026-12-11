@@ -2,7 +2,154 @@
 //!
 //! @author kongweiguang
 
+use nndesk_ui::session::fullscreen_hud::{FULLSCREEN_HOVER_LEAVE_GRACE, HoverUpdate};
 use nndesk_ui::{FULLSCREEN_INITIAL_REVEAL_DURATION, FullscreenHudState};
+
+/// 只接受首次离栏发出的令牌，测试直接驱动相同回调以确定性验证期限和迟到任务。
+fn leave_token(update: HoverUpdate) -> (u64, u64) {
+    let HoverUpdate::StartGrace {
+        generation,
+        leave_generation,
+    } = update
+    else {
+        panic!("预期进入离栏宽限，收到 {update:?}");
+    };
+    (generation, leave_generation)
+}
+
+/// 从左右顶边斜向进入按钮，宽限允许穿过画布空隙；旧回调既不能收起按钮，也不能提前结束下一次宽限。
+#[test]
+fn full_width_edge_reveals_and_measured_toolbar_retains_hover() {
+    use gpui_kit::{Bounds, point, px, size};
+    let width = px(1536.5);
+    let bar = Bounds::new(point(px(550.), px(0.)), size(px(436.5), px(36.)));
+    let mut hud = FullscreenHudState::default();
+    let generation = hud.set_active(true);
+    hud.on_initial_reveal_timeout(generation);
+    hud.set_hide_trigger_strip(true);
+    assert_eq!(FULLSCREEN_HOVER_LEAVE_GRACE.as_millis(), 450);
+    for x in [0., 768., 1536.25] {
+        assert_eq!(
+            hud.pointer_moved(point(px(x), px(3.9)), width, None, false),
+            HoverUpdate::Reveal
+        );
+        let gap = point(px(if x < 768. { 220. } else { 1200. }), px(5.));
+        let first = leave_token(hud.pointer_moved(gap, width, Some(bar), false));
+        assert!(hud.is_revealed());
+        assert_eq!(
+            hud.pointer_moved(gap, width, Some(bar), false),
+            HoverUpdate::Unchanged
+        );
+        assert_eq!(
+            hud.pointer_moved(point(px(970.), px(25.)), width, Some(bar), false),
+            HoverUpdate::Unchanged
+        );
+        assert!(!hud.on_hover_leave_timeout(first.0, first.1));
+        assert!(hud.is_revealed());
+        let second =
+            leave_token(hud.pointer_moved(point(px(970.), px(36.)), width, Some(bar), false));
+        assert!(!hud.on_hover_leave_timeout(first.0, first.1));
+        assert!(hud.is_revealed());
+        assert!(hud.on_hover_leave_timeout(second.0, second.1));
+        assert!(!hud.is_revealed());
+    }
+    for (x, y) in [(-0.5, 0.), (1536.5, 1.), (550., -0.5), (550., 4.)] {
+        assert_eq!(
+            hud.pointer_moved(point(px(x), px(y)), width, None, false),
+            HoverUpdate::Unchanged
+        );
+    }
+    assert_eq!(
+        hud.pointer_moved(point(px(700.), px(1.)), width, None, true),
+        HoverUpdate::Unchanged
+    );
+    assert!(!hud.is_revealed());
+}
+
+/// 离窗、会话清理与原生全屏退出均同步撤销宽限，过期回调不能影响当前代次。
+#[test]
+fn leaving_window_reset_and_exit_cancel_grace_immediately() {
+    use gpui_kit::{Bounds, point, px, size};
+    let mut hud = FullscreenHudState::default();
+    let generation = hud.set_active(true);
+    hud.on_initial_reveal_timeout(generation);
+    let bar = Bounds::new(point(px(300.), px(0.)), size(px(400.), px(36.)));
+    let clear_events: [fn(&mut FullscreenHudState); 3] = [
+        FullscreenHudState::reset_interaction,
+        |hud| {
+            hud.set_hovered(false);
+        },
+        |hud| {
+            hud.set_active(false);
+        },
+    ];
+    for clear in clear_events {
+        hud.pointer_moved(point(px(310.), px(1.)), px(1000.), Some(bar), false);
+        let token =
+            leave_token(hud.pointer_moved(point(px(310.), px(37.)), px(1000.), Some(bar), false));
+        assert!(hud.is_revealed());
+        clear(&mut hud);
+        assert!(!hud.is_revealed());
+        assert!(!hud.on_hover_leave_timeout(token.0, token.1));
+    }
+}
+
+/// 失焦和断线会结束一次悬停交互，下一次可通过鼠标唤出，迟到的初次展示回调不可重开旧栏。
+#[test]
+fn reset_releases_menu_hover_and_pin_without_exiting_native_fullscreen() {
+    let mut hud = FullscreenHudState::default();
+    let generation = hud.set_active(true);
+    hud.set_hide_trigger_strip(true);
+    hud.set_hovered(true);
+    hud.toggle_pinned();
+    hud.set_menu_open(true);
+    hud.reset_interaction();
+    assert!(hud.is_active());
+    assert!(hud.is_trigger_strip_hidden());
+    assert!(!hud.is_revealed());
+    assert!(!hud.on_initial_reveal_timeout(generation));
+    assert!(hud.set_hovered(true));
+}
+
+/// 从顶边快速滑向按钮时，两次移动可能共用收起态的帧；只有新布局可以判定指针是否已经离栏。
+#[test]
+fn rapid_edge_to_button_move_survives_until_first_expanded_layout() {
+    use gpui_kit::{Bounds, point, px, size};
+    let mut hud = FullscreenHudState::default();
+    let generation = hud.set_active(true);
+    let bar = Bounds::new(point(px(300.), px(0.)), size(px(400.), px(36.)));
+    let button = point(px(660.), px(19.));
+    let width = px(1000.);
+    hud.pointer_moved(button, width, Some(bar), false);
+    hud.on_initial_reveal_timeout(generation);
+    assert!(hud.is_revealed());
+    let token = leave_token(hud.pointer_moved(point(px(800.), px(19.)), width, Some(bar), false));
+    assert!(hud.on_hover_leave_timeout(token.0, token.1));
+    assert_eq!(
+        hud.pointer_moved(point(px(660.), px(0.)), width, None, false),
+        HoverUpdate::Reveal
+    );
+    assert_eq!(
+        hud.pointer_moved(button, width, None, false),
+        HoverUpdate::Unchanged
+    );
+    assert!(hud.is_revealed());
+    assert_eq!(
+        hud.pointer_moved(button, width, Some(bar), false),
+        HoverUpdate::Unchanged
+    );
+    let token = leave_token(hud.pointer_moved(point(px(660.), px(50.)), width, Some(bar), false));
+    assert!(hud.on_hover_leave_timeout(token.0, token.1));
+}
+
+/// 发出原生请求后必须等窗口确认才替换标题栏，否则被系统延迟或拒绝时会呈现错误的退出入口。
+#[test]
+fn pending_native_toggle_keeps_current_toolbar_until_confirmed() {
+    let mut hud = FullscreenHudState::default();
+    let now = std::time::Instant::now();
+    hud.request_toggle(false, now);
+    assert!(!hud.is_active());
+}
 
 #[test]
 fn entering_fullscreen_reveals_then_hides_on_matching_generation_timeout() {
@@ -134,8 +281,7 @@ fn hide_trigger_strip_hides_collapsed_bar_while_preserving_hover_reveal() {
     assert!(hud.should_render_trigger_strip());
 }
 
-/// 回归测试：主动切换全屏后 600ms 意图守卫期间忽略 `window.is_fullscreen()` 异步滞后旧值（消除闪烁），
-/// 待 OS 抵达目标态时自动解除守卫；若超时未生效则诚实回落窗口真实状态。
+/// OS 异步期间去重，确认即允许反向操作；若退出被系统拒绝，退出按钮仍在且守卫到期可重试。
 #[test]
 fn async_fullscreen_toggle_guard_prevents_stale_window_state_flicker() {
     use std::time::{Duration, Instant};
@@ -144,36 +290,15 @@ fn async_fullscreen_toggle_guard_prevents_stale_window_state_flicker() {
 
     let mut hud = FullscreenHudState::default();
     let t0 = Instant::now();
-    let gen_enter = hud.begin_toggle_at(true, t0);
-    assert!(hud.is_active());
+    assert!(hud.request_toggle(false, t0));
+    assert!(!hud.request_toggle(false, t0 + Duration::from_millis(100)));
+    assert_eq!(hud.sync_with_window_fullscreen(false), None);
+    assert_eq!(hud.sync_with_window_fullscreen(true), Some(1));
+    let t1 = t0 + Duration::from_millis(250);
+    assert!(hud.request_toggle(true, t1));
     assert!(hud.is_revealed());
-
-    // 100ms 后 OS 尚未完成全屏动画，`window.is_fullscreen()` 仍返回 false：守卫必须拦截避免打回闪烁
-    assert_eq!(
-        hud.sync_with_window_fullscreen_at(false, t0 + Duration::from_millis(100)),
-        None
-    );
-    assert!(hud.is_active());
-    assert_eq!(hud.generation(), gen_enter);
-
-    // 250ms 后 OS 真正进入全屏：清除守卫，无额外代次抖动
-    assert_eq!(
-        hud.sync_with_window_fullscreen_at(true, t0 + Duration::from_millis(250)),
-        None
-    );
-    assert!(hud.is_active());
-
-    // 发起退出全屏意图，但假设 OS 拒绝切换：超过 600ms 守卫期后诚实回落为窗口真实态
-    let t1 = t0 + Duration::from_secs(1);
-    let _ = hud.begin_toggle_at(false, t1);
+    assert!(!hud.request_toggle(true, t1 + Duration::from_millis(200)));
+    assert!(hud.request_toggle(true, t1 + FULLSCREEN_TRANSITION_GUARD_DURATION));
+    assert_eq!(hud.sync_with_window_fullscreen(false), Some(2));
     assert!(!hud.is_active());
-    assert_eq!(
-        hud.sync_with_window_fullscreen_at(true, t1 + Duration::from_millis(200)),
-        None
-    );
-    assert!(
-        hud.sync_with_window_fullscreen_at(true, t1 + FULLSCREEN_TRANSITION_GUARD_DURATION)
-            .is_some()
-    );
-    assert!(hud.is_active());
 }

@@ -225,14 +225,14 @@ pub fn compute_control_center_panel_geometry_with_hud(
 }
 
 /// 渲染现代分段面板式控制中心：带 `.occlude()` 防穿透遮罩、顶部 5 项 Apple Segmented Tabs、
-/// 独立滚动正文区与永久可见底栏动作条。
+/// 独立滚动正文区与永久可见底栏动作条。面板与顶栏共享同一帧已确认的全屏布局。
 pub fn render(
     view: &RemoteSessionView,
     theme: ThemeTokens,
     window: &Window,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    let fullscreen = window.is_fullscreen() || view.fullscreen_hud.is_active();
+    let fullscreen = view.fullscreen_hud.is_active();
     let viewport = window.viewport_size();
     let vw = f32::from(viewport.width).max(320.0);
     let vh = f32::from(viewport.height).max(160.0);

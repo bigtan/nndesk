@@ -120,24 +120,29 @@ impl RemoteSessionView {
         .detach();
     }
 
-    /// 与操作系统原生窗口全屏态保持单一真值同步；进出全屏均清理顶栏浮层，退出全屏时一并收起控制中心。
-    fn sync_window_fullscreen(&mut self, window_fullscreen: bool, cx: &mut Context<Self>) {
+    /// 原生切换与本地切换共用入口；外部退出时收起菜单并归还捕获，外部进入时保活已打开的控制中心。
+    fn sync_window_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let window_fullscreen = window.is_fullscreen();
         if let Some(generation) = self
             .fullscreen_hud
             .sync_with_window_fullscreen(window_fullscreen)
         {
-            self.close_topbar_popovers();
+            let closed_popover = self.close_topbar_popovers();
             if window_fullscreen {
+                self.fullscreen_hud.set_menu_open(self.control_center.open);
                 self.schedule_fullscreen_auto_hide(generation, cx);
-            } else {
-                self.close_control_center(cx);
+            } else if self.control_center.open {
+                self.close_control_center_with_focus(window, cx);
+            }
+            if closed_popover && !self.has_blocking_overlay() {
+                self.restore_canvas_capture_state(window, cx);
             }
         }
     }
 }
 
 impl Render for RemoteSessionView {
-    /// 绘制前回收退休视频/光标纹理、同步 DPI 与 OS 输入钩子、消费待处理 Ack，再组合整窗界面。
+    /// 按窗口报告的全屏、悬停与 DPI 同步布局；原生鼠标离窗即使未产生最后一次移动也须清除悬停。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame_store.flush_retired(window);
         self.cursor_overlay.flush_retired(window);
@@ -159,7 +164,10 @@ impl Render for RemoteSessionView {
             }
         }
         self.drain_and_apply_system_control_acks(cx);
-        self.sync_window_fullscreen(window.is_fullscreen(), cx);
+        self.sync_window_fullscreen(window, cx);
+        if !window.is_window_hovered() || self.has_modal_dialog() {
+            self.fullscreen_hud.set_hovered(false);
+        }
         if window.is_window_active() && window.focused(cx).is_none() {
             window.focus(&self.focus_handle, cx);
         }

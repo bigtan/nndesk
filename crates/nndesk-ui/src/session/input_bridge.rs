@@ -198,6 +198,7 @@ impl InputBridge {
     /// 彻底消灭平行字符串别名表，自动覆盖 `【`/`「`/`『`/`〔`/`［` 与全角字母等所有输入法变体：
     /// - 兼容 MacBook 无物理 `End`/`Break`：额外支持 `Backspace` / `Delete` 发送 `Ctrl+Alt+Del`；
     /// - 兼容 Linux 桌面占用 `Ctrl+Alt+←/→` 切工作区：额外支持 `[` / `]` 切换上一个 / 下一个屏幕；
+    /// - 截图工具占用 `Ctrl+Alt+F` 时可用 `Ctrl+Alt+F11` 切换全屏，单独的 F11 仍走远端输入。
     /// - 支持 `Ctrl+Alt+U` 切换紧凑小窗模式、`Alt+Shift+V` 切换只读观看模式。
     pub fn match_local_shortcut(keystroke: &Keystroke) -> Option<LocalShortcutAction> {
         let m = keystroke.modifiers;
@@ -209,15 +210,15 @@ impl InputBridge {
             return None;
         }
         match raw_hid {
-            0x09 => Some(LocalShortcutAction::ToggleFullscreen), // F
-            0x50 | 0x2F => Some(LocalShortcutAction::PrevDisplay), // Left / [
-            0x4F | 0x30 => Some(LocalShortcutAction::NextDisplay), // Right / ]
-            0x10 => Some(LocalShortcutAction::ToggleControlCenter), // M
+            0x09 | 0x44 => Some(LocalShortcutAction::ToggleFullscreen), // F / F11
+            0x50 | 0x2F => Some(LocalShortcutAction::PrevDisplay),      // Left / [
+            0x4F | 0x30 => Some(LocalShortcutAction::NextDisplay),      // Right / ]
+            0x10 => Some(LocalShortcutAction::ToggleControlCenter),     // M
             0x28 | 0x58 => Some(LocalShortcutAction::ToggleCursorMode), // Enter / NumpadEnter
             0x0A => Some(LocalShortcutAction::ToggleHideFullscreenStrip), // G
-            0x0B => Some(LocalShortcutAction::ToggleTelemetryHud), // H
-            0x18 => Some(LocalShortcutAction::ToggleMiniWindow), // U
-            0x17 => Some(LocalShortcutAction::OpenRemoteTerminal), // T
+            0x0B => Some(LocalShortcutAction::ToggleTelemetryHud),      // H
+            0x18 => Some(LocalShortcutAction::ToggleMiniWindow),        // U
+            0x17 => Some(LocalShortcutAction::OpenRemoteTerminal),      // T
             0x4D | 0x48 | 0x2A | 0x4C => Some(LocalShortcutAction::SendCtrlAltDel), // End / Pause / Backspace / Delete
             _ => None,
         }

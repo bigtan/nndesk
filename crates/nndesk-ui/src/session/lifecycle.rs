@@ -198,12 +198,21 @@ impl RemoteSessionView {
     ///
     /// 设计约束（GPU/CPU 节能）：
     /// - 仅在快照视觉字段（阶段、分辨率、遥测有效展示位、端口规则、设备名或整秒计时）实际发生变化时调用 `cx.notify()`，
-    ///   杜绝 240ms 空闲轮询持续触发 GPUI Metal/DX12 重绘。
+    ///   杜绝 240ms 空闲轮询持续触发 GPUI Metal/DX12 重绘；仅在离开推流、进入终态或换代时清理全屏交互。
     pub fn apply_snapshot(&mut self, next: ViewerSessionSnapshot, cx: &mut Context<Self>) {
         let mut ui_changed = false;
         let gen_changed = next.generation != self.snapshot.generation;
         let left_streaming =
             self.snapshot.phase == SessionPhase::Streaming && next.phase != SessionPhase::Streaming;
+        if gen_changed
+            || left_streaming
+            || (next.phase.is_terminal() && !self.snapshot.phase.is_terminal())
+        {
+            self.fullscreen_hud.reset_interaction();
+            if self.fullscreen_hud.is_active() && self.control_center.open {
+                self.close_control_center(cx);
+            }
+        }
         if gen_changed || left_streaming {
             self.reset_os_input_hooks();
             self.release_input_guard(cx);

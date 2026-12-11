@@ -159,17 +159,17 @@ impl RemoteSessionView {
         }
     }
 
-    /// 切换独占全屏模式并启动 `2500ms` 顶部悬浮栏自动淡出计时器；
-    /// 进入与退出全屏均统一收起顶栏弹层与控制中心，登记异步防抖意图守卫消除 OS 过渡期闪烁，并恢复画布捕获态。
+    /// 鼠标与快捷键共享同一原生请求入口；合并在途请求，由窗口确认后的渲染帧统一切换布局。
     pub(crate) fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next_active = !window.is_fullscreen();
+        if !self
+            .fullscreen_hud
+            .request_toggle(window.is_fullscreen(), std::time::Instant::now())
+        {
+            return;
+        }
         self.close_topbar_popovers();
         self.close_control_center(cx);
         window.toggle_fullscreen();
-        let generation = self.fullscreen_hud.begin_toggle(next_active);
-        if next_active {
-            self.schedule_fullscreen_auto_hide(generation, cx);
-        }
         self.restore_canvas_capture_state(window, cx);
     }
 

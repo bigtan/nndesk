@@ -2,17 +2,18 @@
 //!
 //! 设计约束：
 //! - 每次进入或退出全屏均递增 `generation`，确保迟到的旧定时器回调绝不收起新一轮全屏悬浮栏；
-//! - 引入短时 `pending_transition` 守卫窗口（600ms），彻底消除异步全屏切换期间 `window.is_fullscreen()`
-//!   短暂返回旧值导致的来回闪烁；
-//! - 折叠/隐藏态顶边触发区极细（3px）且仅响应悬停唤出，绝不吞噬远端顶边菜单栏或浏览器标签页点击/滚轮。
+//! - 窗口报告实际状态后才切换布局；`pending_transition` 只用于合并尚未确认的重复请求；
+//! - 折叠态保留全宽 4px 非阻断感应区，离开时短暂保活以便从顶边两侧移向中央按钮。
 //!
 //! @author kongweiguang
 
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, Context, FontWeight, MouseButton,
+    Animation, AnimationExt as _, AnyElement, Bounds, Context, DispatchPhase, FontWeight,
+    MouseExitEvent, MouseMoveEvent, Pixels, Point,
     assets::IconName,
+    canvas,
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -33,13 +34,37 @@ pub const FULLSCREEN_INITIAL_REVEAL_DURATION: Duration = Duration::from_millis(2
 /// 主动调用 `window.toggle_fullscreen()` 后的异步状态防抖守卫时长，避免 OS 动画未落地前被旧值打回闪烁。
 pub const FULLSCREEN_TRANSITION_GUARD_DURATION: Duration = Duration::from_millis(600);
 
+pub const FULLSCREEN_HOVER_LEAVE_GRACE: Duration = Duration::from_millis(450);
+const EDGE_HEIGHT: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum HoverState {
+    #[default]
+    Outside,
+    Inside,
+    Leaving,
+}
+
+/// 一次指针采样至多触发一次重绘或一份延迟任务，连续的画布移动无需重设期限。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HoverUpdate {
+    Unchanged,
+    Reveal,
+    StartGrace {
+        generation: u64,
+        leave_generation: u64,
+    },
+}
+
 /// 独占全屏顶部悬浮栏纯状态机，独立于 GPUI 渲染循环以便在 `tests/fullscreen_hud.rs` 全面验证。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FullscreenHudState {
     active: bool,
     initial_reveal: bool,
     generation: u64,
-    hovered: bool,
+    hover: HoverState,
+    leave_generation: u64,
+    awaiting_bar_layout: bool,
     pinned: bool,
     menu_open: bool,
     hide_trigger_strip: bool,
@@ -47,49 +72,87 @@ pub struct FullscreenHudState {
 }
 
 impl FullscreenHudState {
+    /// 原生切换是异步 toggle；在旧请求落地前合并重复点击，否则第二次 toggle 会撤销第一次请求。
+    pub fn request_toggle(&mut self, native: bool, now: Instant) -> bool {
+        if self.pending_transition.is_some_and(|(target, started)| {
+            target != native
+                && now.saturating_duration_since(started) < FULLSCREEN_TRANSITION_GUARD_DURATION
+        }) {
+            return false;
+        }
+        self.pending_transition = Some((!native, now));
+        true
+    }
+
+    /// 失活或会话换代时清掉这次交互的保活理由，保留原生全屏状态和用户的提示条偏好。
+    pub fn reset_interaction(&mut self) {
+        self.initial_reveal = false;
+        self.hover = HoverState::Outside;
+        self.awaiting_bar_layout = false;
+        self.pinned = false;
+        self.menu_open = false;
+    }
+
+    /// 以本帧逻辑坐标判定悬停，第一次移出才启动宽限；重入可取消旧任务，远端拖拽经过顶边不唤出。
+    pub fn pointer_moved(
+        &mut self,
+        position: Point<Pixels>,
+        width: Pixels,
+        bar: Option<Bounds<Pixels>>,
+        dragging: bool,
+    ) -> HoverUpdate {
+        if bar.is_some() {
+            self.awaiting_bar_layout = false;
+        } else if self.awaiting_bar_layout && self.hover == HoverState::Inside {
+            return HoverUpdate::Unchanged;
+        }
+        let edge = position.x >= px(0.)
+            && position.x < width
+            && position.y >= px(0.)
+            && position.y < px(EDGE_HEIGHT);
+        let over_bar = bar.is_some_and(|bounds| bounds.contains(&position));
+        if self.active && (edge || over_bar) && (!dragging || self.hover == HoverState::Inside) {
+            if self.set_hovered(true) {
+                self.awaiting_bar_layout = bar.is_none();
+                return HoverUpdate::Reveal;
+            }
+        } else if self.hover == HoverState::Inside {
+            self.hover = HoverState::Leaving;
+            self.leave_generation = self.leave_generation.wrapping_add(1);
+            return HoverUpdate::StartGrace {
+                generation: self.generation,
+                leave_generation: self.leave_generation,
+            };
+        }
+        HoverUpdate::Unchanged
+    }
+
+    /// 仅匹配当前全屏与本次离栏的回调可释放保活，让后续悬停、固定和菜单各自决定可见性。
+    pub fn on_hover_leave_timeout(&mut self, generation: u64, leave_generation: u64) -> bool {
+        self.hover == HoverState::Leaving
+            && self.generation == generation
+            && self.leave_generation == leave_generation
+            && self.set_hovered(false)
+    }
+
     /// 切换独占全屏激活态，强制递增 `generation` 并返回最新代次供调用方绑定延时回调。
     pub fn set_active(&mut self, active: bool) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.active = active;
         self.initial_reveal = active;
-        self.hovered = false;
+        self.awaiting_bar_layout = active;
+        self.hover = HoverState::Outside;
         self.pinned = false;
         self.menu_open = false;
         self.generation
     }
 
-    /// 记录用户主动发起的全屏切换意图并挂载异步防抖守卫，消除下一帧 `window.is_fullscreen()` 滞后导致的闪烁。
-    pub fn begin_toggle(&mut self, target_active: bool) -> u64 {
-        self.begin_toggle_at(target_active, Instant::now())
-    }
-
-    /// 在指定时间戳登记全屏切换意图（便于单元测试确定性校验守卫窗口边界）。
-    pub fn begin_toggle_at(&mut self, target_active: bool, now: Instant) -> u64 {
-        self.pending_transition = Some((target_active, now));
-        self.set_active(target_active)
-    }
-
-    /// 按系统窗口真实全屏状态对齐 HUD：一致时返回 `None`，不一致时切换状态并返回新代次。
+    /// 系统确认本地请求或自行改变全屏状态时共用一次状态转换，旧状态与渲染帧均无需超时回滚。
     pub fn sync_with_window_fullscreen(&mut self, window_fullscreen: bool) -> Option<u64> {
-        self.sync_with_window_fullscreen_at(window_fullscreen, Instant::now())
-    }
-
-    /// 在指定时间戳按窗口真实全屏状态对齐 HUD：
-    /// - 存在未过期切换意图守卫且 OS 尚未落地目标态时静默等待（绝不打回旧态造成闪烁）；
-    /// - OS 抵达目标态时清除守卫；守卫超时仍未生效时诚实回落为窗口实际状态。
-    pub fn sync_with_window_fullscreen_at(
-        &mut self,
-        window_fullscreen: bool,
-        now: Instant,
-    ) -> Option<u64> {
-        if let Some((target, started_at)) = self.pending_transition {
-            if window_fullscreen == target {
-                self.pending_transition = None;
-                return None;
-            }
-            if now.saturating_duration_since(started_at) < FULLSCREEN_TRANSITION_GUARD_DURATION {
-                return None;
-            }
+        if self
+            .pending_transition
+            .is_some_and(|(target, _)| target == window_fullscreen)
+        {
             self.pending_transition = None;
         }
         if self.active == window_fullscreen {
@@ -107,13 +170,15 @@ impl FullscreenHudState {
         false
     }
 
-    /// 更新鼠标悬停状态，返回展开可见性是否发生变化。
+    /// 直接进入或结束悬停，离窗或模态接管时同时撤销未到期宽限和布局采样。
     pub fn set_hovered(&mut self, hovered: bool) -> bool {
-        if self.hovered == hovered {
-            return false;
-        }
         let before = self.is_revealed();
-        self.hovered = hovered;
+        self.hover = if hovered {
+            HoverState::Inside
+        } else {
+            self.awaiting_bar_layout = false;
+            HoverState::Outside
+        };
         self.is_revealed() != before
     }
 
@@ -164,15 +229,46 @@ impl FullscreenHudState {
         self.pinned
     }
 
-    /// 返回当前悬浮栏是否应处于展开态；四类保活条件全部释放后才收起为顶部细条。
+    /// 悬停含短暂的离栏宽限，与首次展示、固定和菜单共同决定可见性。
     pub const fn is_revealed(&self) -> bool {
-        self.active && (self.initial_reveal || self.hovered || self.pinned || self.menu_open)
+        self.active
+            && (self.initial_reveal
+                || !matches!(self.hover, HoverState::Outside)
+                || self.pinned
+                || self.menu_open)
+    }
+}
+
+/// 在视图层执行状态机的一次性副作用，实测布局和鼠标事件共用同一套计时与重绘规则。
+fn apply_hover_update(update: HoverUpdate, cx: &mut Context<RemoteSessionView>) {
+    match update {
+        HoverUpdate::Unchanged => {}
+        HoverUpdate::Reveal => cx.notify(),
+        HoverUpdate::StartGrace {
+            generation,
+            leave_generation,
+        } => {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(FULLSCREEN_HOVER_LEAVE_GRACE)
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view
+                        .fullscreen_hud
+                        .on_hover_leave_timeout(generation, leave_generation)
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 }
 
 /// 渲染绝对定位的全屏顶部悬浮栏：
-/// - 展开时渲染完整胶囊栏并阻断栏内点击/滚轮透传画布；
-/// - 收起时仅在顶边保留极细 `3px` 悬停唤醒区（不绑定点击与滚轮拦截），确保用户可正常点击远端顶部标签栏与菜单栏。
+/// - 由布局测量层在捕获阶段旁听移动，覆盖顶边和按钮子树，不依赖被胶囊遮住的父命中框；
+/// - 折叠时让测量层占满整条顶边，隐藏提示条也保有可绘制尺寸；仅实际胶囊遮挡远端输入。
 pub fn render(
     view: &RemoteSessionView,
     theme: ThemeTokens,
@@ -184,27 +280,75 @@ pub fn render(
     let timer_text = view.formatted_elapsed();
     let allow_motion = is_motion_allowed(cx);
 
+    let track_pointer = cx.listener(|view, (position, bar, dragging), window, cx| {
+        if window.is_window_active() && window.is_window_hovered() && !view.has_modal_dialog() {
+            let update = view.fullscreen_hud.pointer_moved(
+                *position,
+                window.viewport_size().width,
+                *bar,
+                *dragging,
+            );
+            apply_hover_update(update, cx);
+        }
+    });
+    let leave_window = cx.listener(|view, _: &MouseExitEvent, _, cx| {
+        if view.fullscreen_hud.set_hovered(false) {
+            cx.notify();
+        }
+    });
+    let awaiting_layout = revealed && view.fullscreen_hud.awaiting_bar_layout;
+    let measure_bar = cx.listener(|view, bounds, window, cx| {
+        if !view.fullscreen_hud.awaiting_bar_layout {
+            return;
+        }
+        view.fullscreen_hud.awaiting_bar_layout = false;
+        if window.is_window_active() && window.is_window_hovered() && !view.has_modal_dialog() {
+            let update = view.fullscreen_hud.pointer_moved(
+                window.mouse_position(),
+                window.viewport_size().width,
+                Some(*bounds),
+                cx.has_active_drag() || !view.input_bridge.pressed_mouse_buttons.is_empty(),
+            );
+            apply_hover_update(update, cx);
+        }
+    });
+    let sensor = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, cx| {
+            if awaiting_layout {
+                window.defer(cx, move |window, cx| measure_bar(&bounds, window, cx));
+            }
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    track_pointer(
+                        &(
+                            event.position,
+                            revealed.then_some(bounds),
+                            event.pressed_button.is_some() || cx.has_active_drag(),
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+            });
+            window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    leave_window(event, window, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full();
     let mut hud = div()
         .id("nndesk-fullscreen-hud")
+        .relative()
         .flex()
         .items_center()
-        .justify_center()
-        .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
-            if view.fullscreen_hud.set_hovered(*hovered) {
-                cx.notify();
-            }
-        }));
+        .justify_center();
 
     if revealed {
-        hud = hud
-            .on_mouse_move(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()));
-        for button in MouseButton::all() {
-            hud = hud
-                .on_mouse_down(button, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                .on_mouse_up(button, cx.listener(|_, _, _, cx| cx.stop_propagation()));
-        }
-
         let bar = div()
             .id("nndesk-fullscreen-bar")
             .occlude()
@@ -241,6 +385,13 @@ pub fn render(
                     ),
             )
             .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .bg(theme.popup_border),
+            )
+            .child(
                 Button::new("fs-hud-control-center")
                     .ghost()
                     .xsmall()
@@ -271,7 +422,7 @@ pub fn render(
             )
             .child(
                 Button::new("fs-hud-exit-fullscreen")
-                    .ghost()
+                    .secondary()
                     .xsmall()
                     .icon(IconName::Minimize2)
                     .label("退出全屏")
@@ -296,18 +447,20 @@ pub fn render(
             hud = hud.child(bar);
         }
     } else {
-        // 折叠/隐藏态极细 3px 顶边仅监听 on_hover 唤出，绝不吞噬远端顶部标签栏与菜单栏的鼠标点击与滚轮。
         let show_strip = view.fullscreen_hud.should_render_trigger_strip();
         hud = hud
-            .w(px(220.0))
-            .h(px(if show_strip { 5.0 } else { 3.0 }))
+            .w_full()
+            .h(px(EDGE_HEIGHT))
             .when(show_strip, |strip_host| {
                 strip_host.child(
                     div()
-                        .w(px(72.0))
-                        .h(px(3.0))
+                        .w(px(68.0))
+                        .h(px(4.0))
                         .rounded_full()
-                        .bg(theme.subtle.opacity(0.55)),
+                        .bg(theme.popup_surface.opacity(0.82))
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .shadow_sm(),
                 )
             });
     }
@@ -319,6 +472,6 @@ pub fn render(
         .w_full()
         .flex()
         .justify_center()
-        .child(hud)
+        .child(hud.child(sensor))
         .into_any_element()
 }
