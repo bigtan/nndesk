@@ -225,7 +225,7 @@ pub fn build_local_ai_troubleshoot_prompt(
     let focus = local_prompt_focus(local_diag);
     match role {
         AiPromptRole::Agent => format!(
-            "你是一名具备本机终端与文件读写权限的网络配置与排障 Agent，运行环境为 {os}。我正在对远程桌面软件 NNDesk 执行本机单端网络预检，数据如下：\n{facts}\n\n请按以下步骤自动处理：\n1. {focus}\n2. 若本机运行着代理客户端（Clash Verge / Mihomo / Surge / sing-box 等），修改前必须先把原配置完整备份为「原文件名.nndesk-bak-时间戳」，并告知备份路径。\n3. 只在规则列表最顶部追加上述进程名、域名、IP 的 DIRECT 规则；Clash/Mihomo 还要把域名追加进 dns.fake-ip-filter；绝不删除或改写我已有的任何规则。\n4. 重载代理配置后，验证 `stun.qq.com` 解析出真实公网 IP（非 198.18.x.x）且 NNDesk 进程流量走 DIRECT。\n5. 任一步失败立即用备份回滚，并输出失败原因与人工处理建议。"
+            "你是一名具备本机终端与文件读写权限的网络配置与排障 Agent，运行环境为 {os}。我正在对远程桌面软件 NNDesk 执行本机单端网络预检，数据如下：\n{facts}\n\n请按以下步骤自动处理：\n1. {focus}\n2. 若本机运行着代理客户端（Clash Verge / Mihomo / Surge / sing-box 等），修改前必须先把原配置完整备份为「原文件名.nndesk-bak-时间戳」，并告知备份路径。\n3. 只在规则列表最顶部追加上述进程名、域名、IP 的 DIRECT 规则；Clash/Mihomo 还要把域名追加进 dns.fake-ip-filter；绝不删除或改写我已有的任何规则。\n4. 重载代理配置后，验证上述 STUN 域名解析出真实公网 IP（非 198.18.x.x）且 NNDesk 进程流量走 DIRECT。\n5. 任一步失败立即用备份回滚，并输出失败原因与人工处理建议。"
         ),
         AiPromptRole::Chat => format!(
             "我在用远程桌面软件 NNDesk（本机系统：{os}），目前尚未连接远端设备，先做了本机单端网络预检，数据如下：\n{facts}\n\n请你像耐心的网络工程师一样一步步指导我检查或优化本机直连环境：\n1. {focus}\n2. 先确认我本机是否开启了代理软件，或我使用的是哪款路由器/光猫型号，再给出对应界面的具体操作路径。\n3. 每次只给我一个步骤，等我回复结果后再继续。\n4. 修改任何配置前提醒我先备份；代理规则只新增 DIRECT 直连项，不要让我删除已有规则。\n5. 最后告诉我如何确认设置已生效（例如重新点击 NNDesk「无感诊断」查看本机 NAT 与 IPv6 状态）。"

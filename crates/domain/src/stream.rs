@@ -225,6 +225,16 @@ impl Default for StreamProfile {
     }
 }
 
+/// 后台 P2P 直连升级阶段，独立于当前承载媒体的路径，供 HUD 与手动重试入口使用。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum P2pUpgradePhase {
+    #[default]
+    Idle,
+    Probing,
+    UpgradedDirect,
+    Cooldown,
+}
+
 /// 端到端实时遥测快照，直接驱动会话顶栏信号格、网络详情浮层与性能监控 HUD。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
@@ -259,6 +269,8 @@ pub struct TelemetrySnapshot {
     /// 被控端屏幕采集后端（如 `DXGI` / `WGC` / `SCK` / `PipeWire`；旧版对端未上报时为 `None`）。
     #[serde(default)]
     pub capture_backend: Option<String>,
+    #[serde(default)]
+    pub p2p_upgrade_phase: P2pUpgradePhase,
 }
 
 impl TelemetrySnapshot {

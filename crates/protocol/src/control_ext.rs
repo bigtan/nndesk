@@ -21,13 +21,62 @@ pub const FEAT_APPS_CATALOG_V2: u64 = 1 << 3;
 pub const FEAT_WEBRTC_SIGNAL: u64 = 1 << 4;
 /// 特性位：支持双向虚拟文件/文件夹目录树剪贴板供给 `ClipboardVirtualFilesOffer` 与 8 MiB 窗口流请求 `StreamRangeRequest`。
 pub const FEAT_BIDIR_VIRTUAL_FILE_TREE: u64 = 1 << 5;
+/// 特性位：双方可经既有控制流协商带外 UDP 直连升级。
+pub const FEAT_OOB_P2P_UPGRADE: u64 = 1 << 6;
 /// 当前版本已定义的全部特性位（未来新增位只许追加更高位）。
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER
     | FEAT_MOBILE_VIEWPORT_FIT
     | FEAT_APPS_CATALOG_V2
     | FEAT_WEBRTC_SIGNAL
-    | FEAT_BIDIR_VIRTUAL_FILE_TREE;
+    | FEAT_BIDIR_VIRTUAL_FILE_TREE
+    | FEAT_OOB_P2P_UPGRADE;
+
+/// 限制一次协商可以提交的候选地址数，约束对端探测开销。
+pub const MAX_P2P_UPGRADE_CANDIDATES: usize = 32;
+/// 按 UTF-8 字节限制终止原因，以免诊断文本挤占控制流。
+pub const MAX_P2P_UPGRADE_REASON_BYTES: usize = 256;
+
+/// 双方协商的带外探测方式；枚举顺序属于线缆契约。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum PunchMode {
+    #[default]
+    ConeDirect,
+    LinearStride,
+    BirthdaySpray,
+}
+
+/// 同一轮协商共享随机标识与对端证书指纹；就绪与实际切换分离，避免单侧抢先切流。
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum P2pUpgradeMessage {
+    Offer {
+        session_nonce: u64,
+        nat_kind: nndesk_domain::NatTopologyKind,
+        port_stride: Option<i32>,
+        cert_sha256: [u8; 32],
+        direct_candidates: Vec<String>,
+        punch_mode: PunchMode,
+    },
+    Answer {
+        session_nonce: u64,
+        nat_kind: nndesk_domain::NatTopologyKind,
+        port_stride: Option<i32>,
+        cert_sha256: [u8; 32],
+        direct_candidates: Vec<String>,
+        punch_mode: PunchMode,
+    },
+    Ready {
+        session_nonce: u64,
+    },
+    DirectSwitchReady {
+        session_nonce: u64,
+        switch_epoch: u32,
+    },
+    Abort {
+        session_nonce: u64,
+        reason: String,
+    },
+}
 
 /// 单次虚拟文件目录树供给允许携带的最大条目数，防止异常目录树撑爆 4 MiB 控制帧。
 pub const MAX_VIRTUAL_FILE_TREE_ENTRIES: usize = 32_768;

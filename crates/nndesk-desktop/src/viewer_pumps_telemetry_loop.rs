@@ -205,6 +205,7 @@ pub(in crate::viewer_pumps) fn spawn_telemetry_and_watchdog_task(
                         .map_or(0, |iroh| iroh.rtt_jitter_ms().round().max(0.0) as u32);
                     let snapshot = TelemetrySnapshot {
                         path_kind: peer_stats.path_kind,
+                        p2p_upgrade_phase: peer_stats.p2p_upgrade_phase,
                         rtt_ms: measured_rtt,
                         encode_ms,
                         decode_ms,

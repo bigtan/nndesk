@@ -7,15 +7,16 @@ use nndesk_protocol::{
     AppCatalogEntryV2, BulkChannelKind, BulkFrame, ControlMessage, FEAT_APPS_CATALOG_V2,
     FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL,
     FileTransferFrame, FrameFlags, InstalledAppDescriptor, KNOWN_FEATURE_BITS,
-    MAX_CONTROL_MESSAGE_DISCRIMINANT, MAX_DIAG_PROBE_PAYLOAD_BYTES, MobileViewportFitParams,
-    OfferedRemoteFile, PeerCapabilitiesExtInfo, ProtocolError, VIDEO_FRAME_HEADER_SIZE,
-    WEBRTC_BULK_MUX_PREFIX_SIZE, WEBRTC_CHUNK_HEADER_SIZE, WEBRTC_DC_BULK, WEBRTC_DC_CTRL,
-    WEBRTC_DC_MEDIA, WEBRTC_MAX_CHUNK_BYTES, WEBRTC_MAX_CHUNKS_PER_MESSAGE, WebRtcChannelKind,
-    WebRtcChunkHeader, WebRtcReassembler, WebRtcSignalKind, compute_auth_proof_digest,
-    decode_control_frame, decode_webrtc_bulk_mux, encode_control_frame, encode_webrtc_bulk_mux,
-    split_webrtc_message, try_decode_control_frame_tolerant, xorshift64_payload,
+    MAX_DIAG_PROBE_PAYLOAD_BYTES, MobileViewportFitParams, OfferedRemoteFile,
+    PeerCapabilitiesExtInfo, ProtocolError, VIDEO_FRAME_HEADER_SIZE, WEBRTC_BULK_MUX_PREFIX_SIZE,
+    WEBRTC_CHUNK_HEADER_SIZE, WEBRTC_DC_BULK, WEBRTC_DC_CTRL, WEBRTC_DC_MEDIA,
+    WEBRTC_MAX_CHUNK_BYTES, WEBRTC_MAX_CHUNKS_PER_MESSAGE, WebRtcChannelKind, WebRtcChunkHeader,
+    WebRtcReassembler, WebRtcSignalKind, compute_auth_proof_digest, decode_control_frame,
+    decode_webrtc_bulk_mux, encode_control_frame, encode_webrtc_bulk_mux, split_webrtc_message,
+    try_decode_control_frame_tolerant, xorshift64_payload,
 };
 
+/// 用固定字节锁住旧标签，后续新增变体时仍可识别错误插入。
 #[test]
 fn existing_variant_wire_indices_and_frame_flags_remain_100_percent_frozen() {
     assert_eq!(VIDEO_FRAME_HEADER_SIZE, 28);
@@ -35,7 +36,6 @@ fn existing_variant_wire_indices_and_frame_flags_remain_100_percent_frozen() {
         "既有末尾变体 RequestInputElevation 的 postcard 判别子必须严格保持 44"
     );
 
-    // 校验既有 `WebRtcSignal` 判别子冻结为 53，且当前最后一个扩展变体 `ClipboardVirtualFilesOffer` 与 `MAX_CONTROL_MESSAGE_DISCRIMINANT` (54) 严格一致
     let webrtc_wire = encode_control_frame(&ControlMessage::WebRtcSignal {
         kind: WebRtcSignalKind::FallbackRelay,
         payload: String::new(),
@@ -54,7 +54,7 @@ fn existing_variant_wire_indices_and_frame_flags_remain_100_percent_frozen() {
         total_bytes: None,
     })
     .expect("encode last variant");
-    assert_eq!(u32::from(last_wire[4]), MAX_CONTROL_MESSAGE_DISCRIMINANT);
+    assert_eq!(last_wire[4], 54);
 
     // `InstalledAppDescriptor` 既有 3 字段线缆字节保持冻结
     let legacy_apps = ControlMessage::InstalledAppsList {

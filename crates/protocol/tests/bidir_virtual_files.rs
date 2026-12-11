@@ -2,7 +2,7 @@
 //!
 //! 覆盖要点：
 //! 1. `postcard` 铁律：`WebRtcSignal` (53) 与 `DownloadRequest` (7) 既有判别子冻结不变，
-//!    新增 `ClipboardVirtualFilesOffer` (54 == `MAX_CONTROL_MESSAGE_DISCRIMINANT`) 与 `StreamRangeRequest` (8) 严格位于末尾；
+//!    `ClipboardVirtualFilesOffer` (54) 与 `StreamRangeRequest` (8) 的线缆编号冻结；
 //! 2. 特性位门控：`FEAT_BIDIR_VIRTUAL_FILE_TREE = 1 << 5` 并入 `KNOWN_FEATURE_BITS`，`required_feature_bit()` 精确返回该位；
 //! 3. 旧版桌面端/移动端兼容降级：未声明 `FEAT_BIDIR_VIRTUAL_FILE_TREE` 时绝不发新变体，仅筛选顶层普通文件降级为
 //!    `RemoteFilesOffered`（零文件夹、零 `/` 或 `\` 路径分隔符注入）；C→H 对旧被控端直接返回 `None`；
@@ -13,11 +13,11 @@
 use nndesk_domain::TransferId;
 use nndesk_protocol::{
     BulkFrame, ControlMessage, DEFAULT_VIRTUAL_STREAM_WINDOW_BYTES, FEAT_BIDIR_VIRTUAL_FILE_TREE,
-    FEAT_REMOTE_FILE_OFFER, FileTransferFrame, KNOWN_FEATURE_BITS,
-    MAX_CONTROL_MESSAGE_DISCRIMINANT, OfferedRemoteFile, PeerCapabilitiesExtInfo, ProtocolError,
-    VirtualClipboardTopItem, VirtualClipboardTreeEntry, WebRtcSignalKind, decode_bulk_frame,
-    decode_control_frame, encode_bulk_frame, encode_control_frame,
-    negotiate_virtual_files_offer_for_peer, try_decode_control_frame_tolerant,
+    FEAT_REMOTE_FILE_OFFER, FileTransferFrame, KNOWN_FEATURE_BITS, OfferedRemoteFile,
+    PeerCapabilitiesExtInfo, ProtocolError, VirtualClipboardTopItem, VirtualClipboardTreeEntry,
+    WebRtcSignalKind, decode_bulk_frame, decode_control_frame, encode_bulk_frame,
+    encode_control_frame, negotiate_virtual_files_offer_for_peer,
+    try_decode_control_frame_tolerant,
 };
 
 type SampleTree = (
@@ -71,11 +71,11 @@ fn sample_clipboard_tree() -> SampleTree {
     (tops, entries, (Some(2), Some(5120)))
 }
 
+/// 单独固定旧消息的编号，使后续扩展可以继续追加。
 #[test]
 fn postcard_appended_discriminants_and_feature_bits_remain_strictly_backward_compatible() {
     assert_eq!(FEAT_BIDIR_VIRTUAL_FILE_TREE, 1 << 5);
     assert_ne!(KNOWN_FEATURE_BITS & FEAT_BIDIR_VIRTUAL_FILE_TREE, 0);
-    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 54);
     assert_eq!(DEFAULT_VIRTUAL_STREAM_WINDOW_BYTES, 8 * 1024 * 1024);
 
     // 1. 既有末尾变体 WebRtcSignal 判别子冻结为 53，新追加的 ClipboardVirtualFilesOffer 为 54
@@ -103,7 +103,7 @@ fn postcard_appended_discriminants_and_feature_bits_remain_strictly_backward_com
     );
 
     let offer_wire = encode_control_frame(&offer_msg).expect("encode ClipboardVirtualFilesOffer");
-    assert_eq!(u32::from(offer_wire[4]), MAX_CONTROL_MESSAGE_DISCRIMINANT);
+    assert_eq!(offer_wire[4], 54);
     assert_eq!(
         decode_control_frame(&offer_wire).expect("decode offer"),
         offer_msg
@@ -255,6 +255,7 @@ fn peer_capability_downgrade_filters_folders_and_nested_paths_for_legacy_peers()
     );
 }
 
+/// 已知变体的非法载荷必须报错，容错跳过仅适用于未知的外层编号。
 #[test]
 fn wire_validation_rejects_traversal_backslashes_drive_letters_and_corrupted_known_tag() {
     for bad_rel in [
@@ -315,15 +316,14 @@ fn wire_validation_rejects_traversal_backslashes_drive_letters_and_corrupted_kno
         );
     }
 
-    // 判别子 54 已纳入已知范围，截断损坏帧必须报错，而未来未知变体 55 才被容错跳过
     let truncated_54 = [0_u8, 0, 0, 1, 54];
     assert!(matches!(
         try_decode_control_frame_tolerant(&truncated_54),
         Err(ProtocolError::Codec(_))
     ));
-    let future_55 = [0_u8, 0, 0, 2, 55, 0x00];
+    let future_56 = [0_u8, 0, 0, 2, 56, 0x00];
     assert_eq!(
-        try_decode_control_frame_tolerant(&future_55).expect("future 55 skipped"),
+        try_decode_control_frame_tolerant(&future_56).expect("future 56 skipped"),
         Some((None, 6))
     );
 }

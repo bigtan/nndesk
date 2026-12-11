@@ -25,7 +25,9 @@ chrono.workspace = true
 futures-core.workspace = true
 iroh.workspace = true
 iroh-mdns-address-lookup.workspace = true
+noq.workspace = true
 noq-proto.workspace = true
+rcgen.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -41,3 +43,6 @@ uuid.workspace = true
 # Android 11+ SELinux 禁止第三方应用调用 NETLINK_ROUTE getifaddrs，仅非 Android 平台引入网卡枚举依赖。
 [target.'cfg(not(target_os = "android"))'.dependencies]
 if-addrs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_System_IO"] }

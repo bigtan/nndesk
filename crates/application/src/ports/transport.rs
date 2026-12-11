@@ -11,7 +11,9 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use nndesk_domain::{DeviceOs, EndpointIdentity, PeerNetEnvSnapshot, TransportPathKind};
+use nndesk_domain::{
+    DeviceOs, EndpointIdentity, P2pUpgradePhase, PeerNetEnvSnapshot, TransportPathKind,
+};
 use nndesk_protocol::{
     BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, VideoFrameHeader,
 };
@@ -57,6 +59,7 @@ pub struct PeerConnectionStats {
     pub rx_bitrate_kbps: u32,
     /// 当前活跃路径的对端 IP（直连时为已去映射的纯 IP，中继时为活跃中继主机名）。
     pub remote_addr: Option<String>,
+    pub p2p_upgrade_phase: P2pUpgradePhase,
 }
 
 /// 默认视频发送积压背压触发阈值（25ms）：当某屏幕全部活跃订阅发送槽位的最旧待发帧滞留均超过该阈值时，
@@ -158,6 +161,16 @@ pub trait PeerTransport: Send + Sync {
 
     /// 采样当前活跃传输路径（DirectLan / DirectWan / Relay）、RTT 与丢包率。
     fn stats(&self) -> PeerConnectionStats;
+
+    /// 不支持后台升级的传输端口保持空闲，便于旧适配器与测试桩复用。
+    fn p2p_upgrade_phase(&self) -> P2pUpgradePhase {
+        P2pUpgradePhase::Idle
+    }
+
+    /// 仅在受理手动探测时返回真；不支持、正在探测或强制中转时返回假。
+    fn trigger_p2p_upgrade(&self) -> bool {
+        false
+    }
 
     /// Plane 0：发送最高优先级可靠控制消息（鉴权、按键、光标形状、配置热切、PLI）。
     async fn send_control(&self, message: &ControlMessage) -> Result<(), AppError>;

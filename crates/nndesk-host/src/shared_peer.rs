@@ -42,6 +42,16 @@ impl SharedPeerTransport {
 }
 
 impl PeerTransport for SharedPeerTransport {
+    /// 与底层传输共享同一个升级状态，避免宿主读取包装器默认值。
+    fn p2p_upgrade_phase(&self) -> nndesk_application::P2pUpgradePhase {
+        self.inner.p2p_upgrade_phase()
+    }
+
+    /// 由底层传输裁定重试是否受理，多个包装句柄不会各自启动探测。
+    fn trigger_p2p_upgrade(&self) -> bool {
+        self.inner.trigger_p2p_upgrade()
+    }
+
     fn remote_endpoint_id(&self) -> EndpointIdentity {
         self.inner.remote_endpoint_id()
     }

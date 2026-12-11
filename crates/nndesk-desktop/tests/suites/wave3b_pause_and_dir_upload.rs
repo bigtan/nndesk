@@ -147,6 +147,7 @@ impl PeerTransport for MockUploadDirTransport {
         self.endpoint_id.clone()
     }
 
+    /// 文件传输测试使用固定路径，排除后台升级的影响。
     fn stats(&self) -> PeerConnectionStats {
         PeerConnectionStats {
             path_kind: TransportPathKind::DirectLan,
@@ -155,6 +156,7 @@ impl PeerTransport for MockUploadDirTransport {
             tx_bitrate_kbps: 0,
             rx_bitrate_kbps: 0,
             remote_addr: None,
+            p2p_upgrade_phase: Default::default(),
         }
     }
 

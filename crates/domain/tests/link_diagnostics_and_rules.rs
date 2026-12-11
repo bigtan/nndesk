@@ -64,6 +64,7 @@ fn rtt_stats_computes_first_difference_jitter_and_throughput_guards_zero_elapsed
     assert!((mbps - 40.0).abs() < 0.01);
 }
 
+/// 同时约束诊断优先级与对称 NAT 的建议，避免把自动探测误报为必然失败。
 #[test]
 fn decision_tree_evaluates_all_eight_priority_branches_in_strict_order() {
     // 0. 直连健康态（且若本机存在 TUN 仍附带温和提示但不误判为中继故障）
@@ -122,6 +123,7 @@ fn decision_tree_evaluates_all_eight_priority_branches_in_strict_order() {
     b6.remote_env.nat_kind = NatTopologyKind::Symmetric;
     let d6 = diagnose_link(&b6);
     assert_eq!(d6.cause, LinkRootCause::BothSymmetricNat);
+    assert!(d6.detail.contains("生日碰撞"));
 
     // ⑦ 单端对称 NAT4（分别验证本机与对端）
     let mut b7_local = base_relay_report();
@@ -129,6 +131,7 @@ fn decision_tree_evaluates_all_eight_priority_branches_in_strict_order() {
     let d7_local = diagnose_link(&b7_local);
     assert_eq!(d7_local.cause, LinkRootCause::SingleSymmetricNat);
     assert!(d7_local.headline.contains("本机"));
+    assert!(d7_local.detail.contains("端口步长"));
 
     let mut b7_remote = base_relay_report();
     b7_remote.remote_env.nat_kind = NatTopologyKind::Symmetric;
@@ -168,6 +171,7 @@ fn link_quality_verdict_prioritizes_jitter_loss_then_latency_then_bandwidth() {
     );
 }
 
+/// 确保代理规则与两个排障入口使用同一组国内 STUN 目标。
 #[test]
 fn proxy_rule_and_ai_prompt_generators_cover_all_flavors_and_sanitize_inputs() {
     let endpoints = vec![
@@ -195,7 +199,13 @@ fn proxy_rule_and_ai_prompt_generators_cover_all_flavors_and_sanitize_inputs() {
     assert!(clash.contains("IP-CIDR,203.0.113.42/32,DIRECT,no-resolve"));
     assert!(clash.contains("IP-CIDR6,2001:db8::88/128,DIRECT,no-resolve"));
     assert!(clash.contains("fake-ip-filter:"));
-    assert!(build_fake_ip_filter(&endpoints).contains("'stun.qq.com'"));
+    let filter = build_fake_ip_filter(&endpoints);
+    for host in ["stun.miwifi.com", "stun.chat.bilibili.com"] {
+        assert!(filter.contains(host));
+    }
+    for removed in ["stun.qq.com", "stun.cloudflare.com"] {
+        assert!(!filter.contains(removed));
+    }
 
     let surge = build_proxy_direct_rules(ProxyRuleFlavor::Surge, &endpoints);
     assert!(surge.contains("[Rule]"));
@@ -223,11 +233,17 @@ fn proxy_rule_and_ai_prompt_generators_cover_all_flavors_and_sanitize_inputs() {
         build_ai_troubleshoot_prompt(AiPromptRole::Chat, &report, &diag, &endpoints, "macOS 15");
     assert!(chat_prompt.contains("一步步指导"));
     assert!(chat_prompt.contains("每次只给我一个步骤"));
+    for prompt in [agent_prompt, chat_prompt] {
+        assert!(prompt.contains("UDP 7842 / 3478 / 3479"));
+        assert!(!prompt.contains("stun.qq.com"));
+    }
 }
 
+/// 空快照不应触发升级中的 HUD 提示。
 #[test]
 fn telemetry_snapshot_new_fields_default_cleanly() {
     let snap = TelemetrySnapshot::default();
+    assert_eq!(snap.p2p_upgrade_phase, nndesk_domain::P2pUpgradePhase::Idle);
     assert_eq!(snap.tx_bitrate_kbps, 0);
     assert_eq!(snap.jitter_ms, 0);
     assert_eq!(snap.host_hw_encode, None);

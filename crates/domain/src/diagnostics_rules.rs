@@ -21,12 +21,7 @@ pub const NNDESK_DIRECT_PROCESS_NAMES: [&str; 4] = [
 ];
 
 /// 国内可用的公共 STUN 服务器，必须直连，否则 NAT 类型探测会被代理污染。
-pub const DOMESTIC_STUN_HOSTS: [&str; 4] = [
-    "stun.miwifi.com",
-    "stun.qq.com",
-    "stun.chat.bilibili.com",
-    "stun.cloudflare.com",
-];
+pub const DOMESTIC_STUN_HOSTS: [&str; 2] = ["stun.miwifi.com", "stun.chat.bilibili.com"];
 
 /// 直连规则目标集合（已去重、已规范化为小写）。
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -120,7 +115,7 @@ pub fn build_ai_troubleshoot_prompt(
         host_os.trim()
     };
     let facts = format!(
-        "【诊断结论】{}：{}\n【本机网络】{}，公网 IPv6：{}，TUN：{}，系统代理：{}\n【对端网络】{}，公网 IPv6：{}，TUN：{}\n【链路】路径 {:?}，RTT {}/{}/{} ms（均/最小/最大），抖动 {} ms，丢包 {:.1}%\n【需直连进程】{}\n【需直连域名/IP】{}",
+        "【诊断结论】{}：{}\n【本机网络】{}，公网 IPv6：{}，TUN：{}，系统代理：{}\n【对端网络】{}，公网 IPv6：{}，TUN：{}\n【链路】路径 {:?}，RTT {}/{}/{} ms（均/最小/最大），抖动 {} ms，丢包 {:.1}%\n【需直连进程】{}\n【需直连域名/IP】{}\n如使用自建服务器，请检查服务器防火墙及安全组是否放行 UDP 7842 / 3478 / 3479。",
         diagnosis.headline,
         diagnosis.detail,
         report.local_env.nat_kind.label_zh(),
@@ -142,7 +137,7 @@ pub fn build_ai_troubleshoot_prompt(
     let focus = prompt_focus(diagnosis.cause);
     match role {
         AiPromptRole::Agent => format!(
-            "你是一名具备本机终端与文件读写权限的网络排障 Agent，运行环境为 {os}。远程桌面软件 NNDesk 无法 P2P 直连，诊断数据如下：\n{facts}\n\n请按以下步骤自动处理：\n1. {focus}\n2. 定位正在运行的代理客户端（Clash Verge / Mihomo / Surge / sing-box 等）及其当前生效的配置文件路径。\n3. 修改前必须先把原配置完整备份为「原文件名.nndesk-bak-时间戳」，并告诉我备份路径。\n4. 只在规则列表最顶部追加上述进程名、域名、IP 的 DIRECT 规则；Clash/Mihomo 还要把域名追加进 dns.fake-ip-filter；绝不删除或改写我已有的任何规则。\n5. 重载代理配置后，验证 `stun.qq.com` 解析出真实 IP（非 198.18.x.x）且 NNDesk 进程流量走 DIRECT。\n6. 任一步失败立即用备份回滚，并输出失败原因与人工处理建议。"
+            "你是一名具备本机终端与文件读写权限的网络排障 Agent，运行环境为 {os}。远程桌面软件 NNDesk 无法 P2P 直连，诊断数据如下：\n{facts}\n\n请按以下步骤自动处理：\n1. {focus}\n2. 定位正在运行的代理客户端（Clash Verge / Mihomo / Surge / sing-box 等）及其当前生效的配置文件路径。\n3. 修改前必须先把原配置完整备份为「原文件名.nndesk-bak-时间戳」，并告诉我备份路径。\n4. 只在规则列表最顶部追加上述进程名、域名、IP 的 DIRECT 规则；Clash/Mihomo 还要把域名追加进 dns.fake-ip-filter；绝不删除或改写我已有的任何规则。\n5. 重载代理配置后，验证上述 STUN 域名解析出真实 IP（非 198.18.x.x）且 NNDesk 进程流量走 DIRECT。\n6. 任一步失败立即用备份回滚，并输出失败原因与人工处理建议。"
         ),
         AiPromptRole::Chat => format!(
             "我在用远程桌面软件 NNDesk（系统：{os}），它没能 P2P 直连，只能走中继。诊断数据如下：\n{facts}\n\n请你像耐心的网络工程师一样一步步指导我：\n1. {focus}\n2. 先问我用的是哪款代理软件或路由器/光猫型号，再给出对应界面的具体操作路径。\n3. 每次只给我一个步骤，等我回复结果后再继续。\n4. 修改配置前提醒我先备份；只新增 DIRECT 直连规则，不要让我删除已有规则。\n5. 最后告诉我如何确认修改已生效（例如重新运行 NNDesk 无感诊断显示为直连）。"

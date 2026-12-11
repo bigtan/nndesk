@@ -47,8 +47,8 @@ pub use session::{RemoteSession, SessionGeneration, SessionId, SessionPhase, Ses
 pub use stream::{
     AccessMode, AudioDeviceBrief, ChromaSubsampling, ColorDepth, CursorMode,
     MAX_EXTEND_VIRTUAL_DISPLAYS, MAX_STREAM_BITRATE_KBPS, MAX_TOTAL_DISPLAYS,
-    MIN_STREAM_BITRATE_KBPS, PrivacyScreenMode, QualityPreset, StreamProfile, TelemetrySnapshot,
-    TransportPathKind, VideoCodecKind, VirtualDisplayMode,
+    MIN_STREAM_BITRATE_KBPS, P2pUpgradePhase, PrivacyScreenMode, QualityPreset, StreamProfile,
+    TelemetrySnapshot, TransportPathKind, VideoCodecKind, VirtualDisplayMode,
 };
 pub use terminal::{
     MAX_PERSISTENT_TERMINAL_SESSIONS, MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, MIN_TERMINAL_COLS,

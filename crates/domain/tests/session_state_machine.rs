@@ -67,6 +67,7 @@ fn session_follows_legal_lifecycle_and_rejects_illegal_jumps() {
     assert_eq!(session.profile(), &game);
 }
 
+/// 重连后必须按代次隔离遥测，包括上一代已升级的路径状态。
 #[test]
 fn generation_advances_on_reconnect_and_disconnect_and_rejects_stale_telemetry() {
     let now = Utc::now();
@@ -114,6 +115,7 @@ fn generation_advances_on_reconnect_and_disconnect_and_rejects_stale_telemetry()
         jitter_ms: 2,
         host_hw_encode: Some(true),
         capture_backend: Some("DXGI".to_owned()),
+        p2p_upgrade_phase: nndesk_domain::P2pUpgradePhase::UpgradedDirect,
     };
     session
         .record_telemetry(gen1, snapshot.clone(), now)

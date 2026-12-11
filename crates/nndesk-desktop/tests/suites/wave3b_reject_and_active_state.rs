@@ -51,6 +51,7 @@ impl PeerTransport for MockRejectTransferTransport {
         self.endpoint_id.clone()
     }
 
+    /// 返回固定样本，避免链路状态变化影响会话断言。
     fn stats(&self) -> PeerConnectionStats {
         PeerConnectionStats {
             path_kind: TransportPathKind::DirectLan,
@@ -59,6 +60,7 @@ impl PeerTransport for MockRejectTransferTransport {
             tx_bitrate_kbps: 0,
             rx_bitrate_kbps: 0,
             remote_addr: None,
+            p2p_upgrade_phase: Default::default(),
         }
     }
 

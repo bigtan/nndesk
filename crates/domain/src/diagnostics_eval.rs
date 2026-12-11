@@ -178,9 +178,9 @@ fn classify_relay_cause(report: &LinkDiagReport, v6_note: &str) -> (LinkRootCaus
     if local_sym && remote_sym {
         return (
             LinkRootCause::BothSymmetricNat,
-            "双方都是对称 NAT4，无法打洞".to_owned(),
+            "双方都是对称 NAT4，直连取决于两端的端口映射".to_owned(),
             format!(
-                "两端网络都是最严格的对称型 NAT（NAT4），每次连接端口都会变化，P2P 打洞几乎不可能成功。可在路由器开启 UPnP/改桥接拨号，或改用 IPv6。{v6_note}"
+                "两端的公网端口都可能随目的地址变化。支持直连升级的双方会保持中继会话，在后台按端口步长或生日碰撞策略自动尝试直连。若仍经中继，可启用 IPv6 或检查路由器的 UPnP 设置。{v6_note}"
             ),
         );
     }
@@ -190,7 +190,7 @@ fn classify_relay_cause(report: &LinkDiagReport, v6_note: &str) -> (LinkRootCaus
             LinkRootCause::SingleSymmetricNat,
             format!("{side}是对称 NAT4，打洞困难"),
             format!(
-                "{side}网络为对称型 NAT（NAT4），与对方打洞成功率很低。建议{side}路由器开启 UPnP、改桥接拨号或启用 IPv6。{v6_note}"
+                "{side}的公网端口可能随目的地址变化。支持直连升级的双方会在后台按端口步长或生日碰撞策略自动尝试直连，期间继续使用中继。若仍经中继，可在{side}启用 IPv6 或检查路由器的 UPnP 设置。{v6_note}"
             ),
         );
     }

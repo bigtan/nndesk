@@ -29,6 +29,7 @@ pub mod stats_rtt_window;
 pub mod stun;
 pub(crate) mod stun_wire;
 pub(crate) mod ticket_addr;
+pub mod udp_socket;
 pub mod video_backpressure_hub;
 pub mod video_display_hub;
 pub mod video_gop_stream;
@@ -115,6 +116,9 @@ pub use stun::{
     classify_stun_topology_with_reachability, parse_stun_binding_response,
     probe_domestic_stun_mapping, probe_stun_on_socket, probe_stun_on_socket_with_tcp_targets,
     probe_stun_topology, probe_stun_topology_with_servers, select_cone_external_addr,
+};
+pub use udp_socket::{
+    bind_resilient_udp_socket, disable_udp_connreset, is_transient_udp_recv_error, try_set_low_ttl,
 };
 pub use video_display_hub::{
     DISPLAY_SLOT_IDLE_RETIRE, DisplayIdrNeededCallback, DisplaySlotBackpressureHandle,

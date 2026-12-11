@@ -130,6 +130,7 @@ impl PeerTransport for MemoryPeerTransport {
         self.remote_id.clone()
     }
 
+    /// 固定链路状态，以便用例只受显式注入的传输事件影响。
     fn stats(&self) -> PeerConnectionStats {
         PeerConnectionStats {
             path_kind: TransportPathKind::DirectLan,
@@ -138,6 +139,7 @@ impl PeerTransport for MemoryPeerTransport {
             tx_bitrate_kbps: 20_000,
             rx_bitrate_kbps: 20_000,
             remote_addr: None,
+            p2p_upgrade_phase: Default::default(),
         }
     }
 

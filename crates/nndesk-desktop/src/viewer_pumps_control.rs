@@ -177,6 +177,9 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                 continue;
             }
             match msg {
+                ControlMessage::P2pUpgradeSignal(_) => {
+                    tracing::debug!("带外升级尚未接入，忽略本帧")
+                }
                 ControlMessage::PeerCapabilitiesExt {
                     feature_bits,
                     hw_encode,
