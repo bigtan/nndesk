@@ -9,8 +9,10 @@ use nndesk_application::{
 use nndesk_domain::AccessMode;
 use nndesk_ui::{
     InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, LocalShortcutAction,
+    REMOTE_CANVAS_KEY_CONTEXT, REMOTE_TERMINAL_KEY_CONTEXT,
     gpui_kit::{Keystroke, Modifiers, MouseButton as GpuiMouseButton, NavigationDirection},
-    key_name_to_scancode, map_mouse_button, to_modifier_flags,
+    gpui_pre::{KeyBinding, KeyContext, Keymap},
+    key_name_to_scancode, map_mouse_button, remote_passthrough_key_bindings, to_modifier_flags,
 };
 
 /// 构造仅开启 Ctrl+Alt 的按键事件，用于验证最高优先级本地保留组合键。
@@ -488,4 +490,126 @@ fn macos_cjk_ime_punctuation_and_shifted_release_work_without_stuck_keys() {
         InputBridge::match_local_shortcut(&ctrl_alt_key("Ｆ")),
         Some(LocalShortcutAction::ToggleFullscreen)
     );
+}
+
+#[test]
+fn tab_and_shift_tab_passthrough_suppresses_root_focus_bindings_and_maps_hid_0x2b() {
+    nndesk_ui::gpui_pre::actions!(test_root_tab, [RootTab, RootTabPrev]);
+
+    // 1. 验证 GPUI Keymap 优先级：Root 绑定了 tab/shift-tab，但子上下文 NndeskRemoteCanvas / NndeskRemoteTerminal
+    //    上的 NoAction 必须彻底屏蔽 Root 动作，使事件继续流向元素的 on_key_down；
+    //    而在仅有 Root 上下文（如主控制台/弹窗/控制中心）时仍保留正常焦点导航。
+    let mut bindings = vec![
+        KeyBinding::new("tab", RootTab, Some("Root")),
+        KeyBinding::new("shift-tab", RootTabPrev, Some("Root")),
+    ];
+    bindings.extend(remote_passthrough_key_bindings());
+    let keymap = Keymap::new(bindings);
+
+    let root_ctx = KeyContext::parse("Root").expect("parse Root context");
+    let canvas_ctx = KeyContext::parse(REMOTE_CANVAS_KEY_CONTEXT).expect("parse canvas context");
+    let canvas_captured_ctx = KeyContext::parse(&format!(
+        "{REMOTE_CANVAS_KEY_CONTEXT} {LOCAL_CAPTURE_KEY_CONTEXT}"
+    ))
+    .expect("parse captured canvas context");
+    let terminal_ctx =
+        KeyContext::parse(REMOTE_TERMINAL_KEY_CONTEXT).expect("parse terminal context");
+
+    let tab_ks = Keystroke::parse("tab").expect("parse tab");
+    let shift_tab_ks = Keystroke::parse("shift-tab").expect("parse shift-tab");
+
+    assert_eq!(
+        keymap
+            .bindings_for_input(
+                std::slice::from_ref(&tab_ks),
+                std::slice::from_ref(&root_ctx)
+            )
+            .0
+            .len(),
+        1,
+        "主控制台与弹窗等 Root 上下文必须保留默认 Tab 焦点导航"
+    );
+    assert_eq!(
+        keymap
+            .bindings_for_input(
+                std::slice::from_ref(&shift_tab_ks),
+                std::slice::from_ref(&root_ctx)
+            )
+            .0
+            .len(),
+        1,
+        "主控制台与弹窗等 Root 上下文必须保留默认 Shift+Tab 反向焦点导航"
+    );
+
+    for child_ctx in [canvas_ctx, canvas_captured_ctx, terminal_ctx] {
+        let stack = [root_ctx.clone(), child_ctx];
+        assert!(
+            keymap
+                .bindings_for_input(std::slice::from_ref(&tab_ks), &stack)
+                .0
+                .is_empty(),
+            "远程画布与远程终端聚焦时 Tab 必须压制 Root 绑定，禁止切走本地焦点"
+        );
+        assert!(
+            keymap
+                .bindings_for_input(std::slice::from_ref(&shift_tab_ks), &stack)
+                .0
+                .is_empty(),
+            "远程画布与远程终端聚焦时 Shift+Tab 必须压制 Root 绑定"
+        );
+    }
+
+    // 2. 验证 InputBridge 将 Tab 与 Shift+Tab 精确映射为 USB HID 0x2B / PS2 0x0F 且成对释放
+    let mut bridge = InputBridge::new();
+    let plain_tab = Keystroke {
+        modifiers: Modifiers::none(),
+        key: "tab".to_owned(),
+        key_char: Some("\t".to_owned()),
+    };
+    assert_eq!(
+        bridge.on_key_down(&plain_tab, AccessMode::FullControl, true, false),
+        KeyDispatchOutcome::RemoteEvents(vec![ReliableInputEvent::Key {
+            scancode: 0x0F,
+            hid_usage: Some(0x2B),
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags::default(),
+        }])
+    );
+    assert_eq!(
+        bridge.on_key_up(&plain_tab, AccessMode::FullControl),
+        Some(ReliableInputEvent::Key {
+            scancode: 0x0F,
+            hid_usage: Some(0x2B),
+            state: KeyState::Released,
+            modifiers: ModifierFlags::default(),
+        })
+    );
+
+    let shift_tab = Keystroke {
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        },
+        key: "tab".to_owned(),
+        key_char: None,
+    };
+    assert_eq!(
+        bridge.on_key_down(&shift_tab, AccessMode::FullControl, true, false),
+        KeyDispatchOutcome::RemoteEvents(vec![ReliableInputEvent::Key {
+            scancode: 0x0F,
+            hid_usage: Some(0x2B),
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags(ModifierFlags::SHIFT),
+        }])
+    );
+    assert_eq!(
+        bridge.on_key_up(&shift_tab, AccessMode::FullControl),
+        Some(ReliableInputEvent::Key {
+            scancode: 0x0F,
+            hid_usage: Some(0x2B),
+            state: KeyState::Released,
+            modifiers: ModifierFlags(ModifierFlags::SHIFT),
+        })
+    );
+    assert_eq!(bridge.tracked_key_count(), 0);
 }

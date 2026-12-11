@@ -27,6 +27,40 @@ pub use keymap::{
 /// 会话画布获焦且处于完全控制态时的 GPUI 按键上下文标识符（严格对齐 `design.md` §5）。
 pub const LOCAL_CAPTURE_KEY_CONTEXT: &str = "NndeskRemoteCaptured";
 
+/// 远程桌面画布处于可操控态（非遮挡弹层）时的 GPUI 透传上下文标识符，
+/// 用于屏蔽 `gpui-kit` 根容器在 `"Root"` 上下文绑定的 `Tab`/`Shift+Tab`/`Copy` 焦点导航与复制动作。
+pub const REMOTE_CANVAS_KEY_CONTEXT: &str = "NndeskRemoteCanvas";
+
+/// 远程终端窗口处于正常输入态（非重命名/菜单展开）时的 GPUI 透传上下文标识符，
+/// 确保 `Tab`/`Shift+Tab` 正常透传给远端 Shell 补全而非被 `Root` 吞作本地焦点切换。
+pub const REMOTE_TERMINAL_KEY_CONTEXT: &str = "NndeskRemoteTerminal";
+
+/// 构造远程画布与远程终端用于压制 `Root` 焦点切换/复制拦截的 `NoAction` 键位绑定清单。
+///
+/// 设计原因：
+/// - `gpui-base` 的 `Root` 在 `"Root"` 上下文默认绑定了 `tab -> Tab`、`shift-tab -> TabPrev` 与 `cmd-c/ctrl-c -> Copy`；
+/// - GPUI 会先于元素 `.on_key_down` 派发 KeyBinding 动作，导致 `Tab`/`Shift+Tab` 被 `Root` 吞掉并切走本地焦点；
+/// - 在更深层的子上下文（`REMOTE_CANVAS_KEY_CONTEXT` / `REMOTE_TERMINAL_KEY_CONTEXT`）绑定 `NoAction`，
+///   即可精确压制 `Root` 拦截并把事件放行至 `.on_key_down`，同时不影响弹窗、控制中心与主控制台的正常 Tab 导航。
+pub fn remote_passthrough_key_bindings() -> Vec<gpui_pre::KeyBinding> {
+    use gpui_pre::{KeyBinding, NoAction};
+    vec![
+        KeyBinding::new("tab", NoAction, Some(REMOTE_CANVAS_KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", NoAction, Some(REMOTE_CANVAS_KEY_CONTEXT)),
+        KeyBinding::new("tab", NoAction, Some(REMOTE_TERMINAL_KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", NoAction, Some(REMOTE_TERMINAL_KEY_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", NoAction, Some(REMOTE_CANVAS_KEY_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-c", NoAction, Some(REMOTE_CANVAS_KEY_CONTEXT)),
+    ]
+}
+
+/// 在 `gpui_kit::init(cx)` 之后注册远程画布与远程终端的 `NoAction` 键位屏蔽规则。
+pub fn bind_remote_passthrough_keys(cx: &mut gpui_pre::App) {
+    cx.bind_keys(remote_passthrough_key_bindings());
+}
+
 /// 最高优先级本地保留组合键动作，命中后绝不向远端透传按键并强制先释放已按下键与修饰键。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum LocalShortcutAction {

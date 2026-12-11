@@ -21,7 +21,7 @@ use nndesk_application::{
 };
 
 use crate::{
-    session::capabilities::BannerTone,
+    session::{capabilities::BannerTone, input_bridge::REMOTE_TERMINAL_KEY_CONTEXT},
     theme::{ThemeTokens, is_motion_allowed},
 };
 
@@ -309,9 +309,16 @@ pub const fn should_consume_terminal_escape(renaming: bool, shell_menu_open: boo
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ThemeTokens::current(window, cx);
+        let terminal_passthrough = !should_consume_terminal_escape(
+            self.renaming_session_id.is_some(),
+            self.shell_menu_open,
+        );
         div()
             .id("nndesk-terminal-window")
             .track_focus(&self.focus_handle)
+            .when(terminal_passthrough, |el| {
+                el.key_context(REMOTE_TERMINAL_KEY_CONTEXT)
+            })
             .relative()
             .size_full()
             .flex()

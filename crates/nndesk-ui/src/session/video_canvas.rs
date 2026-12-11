@@ -28,7 +28,7 @@ pub use store::{CursorOverlayStore, VideoFrameStore};
 use crate::{
     session::{
         RemoteSessionView,
-        input_bridge::{LOCAL_CAPTURE_KEY_CONTEXT, map_mouse_button},
+        input_bridge::{LOCAL_CAPTURE_KEY_CONTEXT, REMOTE_CANVAS_KEY_CONTEXT, map_mouse_button},
     },
     theme::ThemeTokens,
 };
@@ -148,7 +148,8 @@ pub fn render(
     .inset_0();
 
     let accent = theme.accent;
-    let captured = view.input_bridge.is_capturing() && view.can_control_remote();
+    let passthrough = view.can_control_remote() && !view.has_blocking_overlay();
+    let captured = view.input_bridge.is_capturing() && passthrough;
 
     let mut area = div()
         .id("nndesk-session-canvas")
@@ -159,7 +160,13 @@ pub fn render(
         .overflow_hidden()
         .bg(theme.hero_canvas_bg)
         .track_focus(&view.focus_handle)
-        .when(captured, |el| el.key_context(LOCAL_CAPTURE_KEY_CONTEXT))
+        .when(captured, |el| {
+            let ctx = format!("{REMOTE_CANVAS_KEY_CONTEXT} {LOCAL_CAPTURE_KEY_CONTEXT}");
+            el.key_context(ctx.as_str())
+        })
+        .when(passthrough && !captured, |el| {
+            el.key_context(REMOTE_CANVAS_KEY_CONTEXT)
+        })
         .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_2().border_color(accent))
         .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, window, cx| {
             let raw_paths: Vec<String> = paths
