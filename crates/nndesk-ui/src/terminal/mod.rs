@@ -307,12 +307,16 @@ pub const fn should_consume_terminal_escape(renaming: bool, shell_menu_open: boo
 }
 
 impl Render for TerminalView {
+    /// 仅在终端可透传且活动窗口没有焦点时补位，使首次 Tab 到达 PTY，并尊重本地编辑与菜单焦点。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = ThemeTokens::current(window, cx);
         let terminal_passthrough = !should_consume_terminal_escape(
             self.renaming_session_id.is_some(),
             self.shell_menu_open,
         );
+        if terminal_passthrough && window.is_window_active() && window.focused(cx).is_none() {
+            window.focus(&self.focus_handle, cx);
+        }
         div()
             .id("nndesk-terminal-window")
             .track_focus(&self.focus_handle)
@@ -355,9 +359,8 @@ impl Render for TerminalView {
                 let m = ev.keystroke.modifiers;
                 if (m.control || m.platform)
                     && key == "c"
-                    && (m.shift || view.copy_active_selection(cx))
+                    && (view.copy_active_selection(cx) || m.shift)
                 {
-                    let _ = view.copy_active_selection(cx);
                     cx.stop_propagation();
                     window.prevent_default();
                     return;

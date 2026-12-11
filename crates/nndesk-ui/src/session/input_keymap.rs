@@ -13,6 +13,35 @@ use nndesk_domain::DeviceOs;
 
 use super::{InputBridge, LocalShortcutAction, TrackedKey};
 
+/// 会话画布获焦且处于完全控制态时的按键上下文（见 `design.md` §5）。
+pub const LOCAL_CAPTURE_KEY_CONTEXT: &str = "NndeskRemoteCaptured";
+/// 可操控画布使用此上下文屏蔽 Root 的焦点导航与复制动作。
+pub const REMOTE_CANVAS_KEY_CONTEXT: &str = "NndeskRemoteCanvas";
+/// 捕获态同时匹配透传与本地快捷键，静态组合避免渲染时拼接字符串。
+pub const REMOTE_CANVAS_CAPTURED_KEY_CONTEXT: &str = "NndeskRemoteCanvas NndeskRemoteCaptured";
+/// 终端仅在正常输入时屏蔽 Root，让重命名和菜单保留本地行为。
+pub const REMOTE_TERMINAL_KEY_CONTEXT: &str = "NndeskRemoteTerminal";
+
+/// 两种远程输入上下文共用同一组 NoAction，使按键绕过 Root 动作并到达 on_key_down。
+pub fn remote_passthrough_key_bindings() -> Vec<gpui_pre::KeyBinding> {
+    use gpui_pre::{KeyBinding, NoAction};
+    #[cfg(target_os = "macos")]
+    let copy_key = "cmd-c";
+    #[cfg(not(target_os = "macos"))]
+    let copy_key = "ctrl-c";
+    [REMOTE_CANVAS_KEY_CONTEXT, REMOTE_TERMINAL_KEY_CONTEXT]
+        .into_iter()
+        .flat_map(|context| {
+            ["tab", "shift-tab", copy_key].map(|key| KeyBinding::new(key, NoAction, Some(context)))
+        })
+        .collect()
+}
+
+/// 在 gpui-kit 初始化后注册，使远程上下文能覆盖已安装的 Root 默认绑定。
+pub fn bind_remote_passthrough_keys(cx: &mut gpui_pre::App) {
+    cx.bind_keys(remote_passthrough_key_bindings());
+}
+
 /// 返回编译目标对应的本机操作系统，用于驱动默认修饰键策略、AltGr 过滤、Cmd 补偿与快捷键文案。
 pub const fn current_local_os() -> DeviceOs {
     #[cfg(target_os = "windows")]

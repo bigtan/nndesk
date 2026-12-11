@@ -9,7 +9,8 @@ use nndesk_application::{
 use nndesk_domain::AccessMode;
 use nndesk_ui::{
     InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, LocalShortcutAction,
-    REMOTE_CANVAS_KEY_CONTEXT, REMOTE_TERMINAL_KEY_CONTEXT,
+    REMOTE_CANVAS_CAPTURED_KEY_CONTEXT, REMOTE_CANVAS_KEY_CONTEXT, REMOTE_TERMINAL_KEY_CONTEXT,
+    encode_terminal_keystroke,
     gpui_kit::{Keystroke, Modifiers, MouseButton as GpuiMouseButton, NavigationDirection},
     gpui_pre::{KeyBinding, KeyContext, Keymap},
     key_name_to_scancode, map_mouse_button, remote_passthrough_key_bindings, to_modifier_flags,
@@ -492,74 +493,75 @@ fn macos_cjk_ime_punctuation_and_shifted_release_work_without_stuck_keys() {
     );
 }
 
+/// 通过 GPUI 实际的上下文匹配验证：仅远程输入层应屏蔽 Root 的导航与复制动作。
 #[test]
-fn tab_and_shift_tab_passthrough_suppresses_root_focus_bindings_and_maps_hid_0x2b() {
-    nndesk_ui::gpui_pre::actions!(test_root_tab, [RootTab, RootTabPrev]);
-
-    // 1. 验证 GPUI Keymap 优先级：Root 绑定了 tab/shift-tab，但子上下文 NndeskRemoteCanvas / NndeskRemoteTerminal
-    //    上的 NoAction 必须彻底屏蔽 Root 动作，使事件继续流向元素的 on_key_down；
-    //    而在仅有 Root 上下文（如主控制台/弹窗/控制中心）时仍保留正常焦点导航。
+fn remote_contexts_suppress_root_navigation_and_copy() {
+    nndesk_ui::gpui_pre::actions!(test_root_keys, [RootTab, RootTabPrev, RootCopy]);
+    let copy_key = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
     let mut bindings = vec![
         KeyBinding::new("tab", RootTab, Some("Root")),
         KeyBinding::new("shift-tab", RootTabPrev, Some("Root")),
+        KeyBinding::new(copy_key, RootCopy, Some("Root")),
     ];
     bindings.extend(remote_passthrough_key_bindings());
     let keymap = Keymap::new(bindings);
 
     let root_ctx = KeyContext::parse("Root").expect("parse Root context");
     let canvas_ctx = KeyContext::parse(REMOTE_CANVAS_KEY_CONTEXT).expect("parse canvas context");
-    let canvas_captured_ctx = KeyContext::parse(&format!(
-        "{REMOTE_CANVAS_KEY_CONTEXT} {LOCAL_CAPTURE_KEY_CONTEXT}"
-    ))
-    .expect("parse captured canvas context");
+    assert_eq!(
+        REMOTE_CANVAS_CAPTURED_KEY_CONTEXT,
+        format!("{REMOTE_CANVAS_KEY_CONTEXT} {LOCAL_CAPTURE_KEY_CONTEXT}")
+    );
+    let canvas_captured_ctx = KeyContext::parse(REMOTE_CANVAS_CAPTURED_KEY_CONTEXT)
+        .expect("parse captured canvas context");
     let terminal_ctx =
         KeyContext::parse(REMOTE_TERMINAL_KEY_CONTEXT).expect("parse terminal context");
 
-    let tab_ks = Keystroke::parse("tab").expect("parse tab");
-    let shift_tab_ks = Keystroke::parse("shift-tab").expect("parse shift-tab");
-
-    assert_eq!(
-        keymap
-            .bindings_for_input(
-                std::slice::from_ref(&tab_ks),
-                std::slice::from_ref(&root_ctx)
-            )
-            .0
-            .len(),
-        1,
-        "主控制台与弹窗等 Root 上下文必须保留默认 Tab 焦点导航"
-    );
-    assert_eq!(
-        keymap
-            .bindings_for_input(
-                std::slice::from_ref(&shift_tab_ks),
-                std::slice::from_ref(&root_ctx)
-            )
-            .0
-            .len(),
-        1,
-        "主控制台与弹窗等 Root 上下文必须保留默认 Shift+Tab 反向焦点导航"
-    );
-
-    for child_ctx in [canvas_ctx, canvas_captured_ctx, terminal_ctx] {
-        let stack = [root_ctx.clone(), child_ctx];
-        assert!(
+    for key in ["tab", "shift-tab", copy_key] {
+        let input = [Keystroke::parse(key).expect("parse keystroke")];
+        assert_eq!(
             keymap
-                .bindings_for_input(std::slice::from_ref(&tab_ks), &stack)
+                .bindings_for_input(&input, std::slice::from_ref(&root_ctx))
                 .0
-                .is_empty(),
-            "远程画布与远程终端聚焦时 Tab 必须压制 Root 绑定，禁止切走本地焦点"
+                .len(),
+            1,
+            "Root 应保留 {key}"
         );
-        assert!(
-            keymap
-                .bindings_for_input(std::slice::from_ref(&shift_tab_ks), &stack)
-                .0
-                .is_empty(),
-            "远程画布与远程终端聚焦时 Shift+Tab 必须压制 Root 绑定"
+        for remote in [&canvas_ctx, &canvas_captured_ctx, &terminal_ctx] {
+            let stack = [root_ctx.clone(), remote.clone()];
+            assert!(
+                keymap.bindings_for_input(&input, &stack).0.is_empty(),
+                "{remote:?} 应压制 {key}"
+            );
+        }
+    }
+}
+
+/// 锁定终端补全和中断的 PTY 字节，并防止本地 Cmd+C 在无选区时输入字符。
+#[test]
+fn terminal_passthrough_encodes_navigation_and_interrupt() {
+    for (key, expected) in [
+        ("tab", Some(b"\t".as_slice())),
+        ("shift-tab", Some(b"\x1b[Z".as_slice())),
+        ("ctrl-c", Some([0x03].as_slice())),
+        ("cmd-c", None),
+    ] {
+        let stroke = Keystroke::parse(key).expect("parse keystroke");
+        assert_eq!(
+            encode_terminal_keystroke(&stroke).as_deref(),
+            expected,
+            "{key}"
         );
     }
+}
 
-    // 2. 验证 InputBridge 将 Tab 与 Shift+Tab 精确映射为 USB HID 0x2B / PS2 0x0F 且成对释放
+/// 画布使用 HID 与扫描码，按下和释放必须成对以免远端卡键。
+#[test]
+fn canvas_tab_and_shift_tab_map_to_hid_0x2b() {
     let mut bridge = InputBridge::new();
     let plain_tab = Keystroke {
         modifiers: Modifiers::none(),
