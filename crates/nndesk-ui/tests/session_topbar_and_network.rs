@@ -188,6 +188,7 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
     assert_eq!(format_bandwidth_label(342), "342 Kbps");
     assert_eq!(format_bandwidth_label(20_900), "20.9 Mbps");
     let conn_model = NetworkPopoverModel::build(NetworkPopoverInput {
+        force_relay: false,
         telemetry: &connecting,
         negotiated: None,
         effective_res: (0, 0),
@@ -230,6 +231,7 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
     assert_eq!(q_relay.bars, 2);
     assert_eq!(q_relay.tone, SignalQualityTone::Fair);
     let relay_model = NetworkPopoverModel::build(NetworkPopoverInput {
+        force_relay: false,
         telemetry: &relay,
         negotiated: None,
         effective_res: (1920, 1080),
@@ -276,6 +278,7 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
         adjustment_reasons: Vec::new(),
     };
     let model = NetworkPopoverModel::build(NetworkPopoverInput {
+        force_relay: false,
         telemetry: &snap,
         negotiated: Some(&negotiated),
         effective_res: (2560, 1440),
@@ -341,6 +344,7 @@ fn network_popover_signal_quality_and_model_format_truthfully() {
         ..TelemetrySnapshot::default()
     };
     let sw_model = NetworkPopoverModel::build(NetworkPopoverInput {
+        force_relay: false,
         telemetry: &sw_snap,
         negotiated: None,
         effective_res: (1920, 1080),

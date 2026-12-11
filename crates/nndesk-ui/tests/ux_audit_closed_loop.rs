@@ -359,6 +359,7 @@ fn hud_and_network_popover_truthfully_surface_asymmetric_hw_sw_and_connecting_pl
 
     let connecting = TelemetrySnapshot::default();
     let conn_model = NetworkPopoverModel::build(NetworkPopoverInput {
+        force_relay: false,
         telemetry: &connecting,
         negotiated: None,
         effective_res: (0, 0),

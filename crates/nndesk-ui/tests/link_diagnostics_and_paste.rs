@@ -23,6 +23,7 @@ use nndesk_ui::{
     },
 };
 
+/// 两侧编解码能力以实测上报为准，独立于中继策略。
 #[test]
 fn peer_capabilities_ext_authoritatively_drives_hw_encode_and_capture_backend_without_chinese_guessing()
  {
@@ -39,6 +40,7 @@ fn peer_capabilities_ext_authoritatively_drives_hw_encode_and_capture_backend_wi
     };
     let model = NetworkPopoverModel::build(NetworkPopoverInput {
         telemetry: &snap,
+        force_relay: false,
         negotiated: None,
         effective_res: (2560, 1440),
         remote_os: Some(DeviceOs::Windows),
@@ -62,6 +64,7 @@ fn peer_capabilities_ext_authoritatively_drives_hw_encode_and_capture_backend_wi
     };
     let hw_model = NetworkPopoverModel::build(NetworkPopoverInput {
         telemetry: &hw_snap,
+        force_relay: false,
         negotiated: None,
         effective_res: (1920, 1080),
         remote_os: Some(DeviceOs::Linux),

@@ -45,7 +45,7 @@ pub(crate) fn resolve_window_local_display_spec(
 }
 
 /// 比较两份 `ViewerSessionSnapshot` 的所有 UI 展示相关字段（含 `PeerCapabilitiesExt` 扩展的硬编/采集后端与抖动指标），
-/// 避免未发生任何可见变化的轮询滴答触发无意义的 GPUI 重绘，同时确保 `PeerCapabilitiesExt` 异步抵达时立即刷新顶栏弹层。
+/// 即使路径与性能数值未变，升级阶段变化也要刷新 HUD 后缀与浮层按钮。
 pub(super) fn viewer_snapshot_visibly_equal(
     a: &ViewerSessionSnapshot,
     b: &ViewerSessionSnapshot,
@@ -66,6 +66,7 @@ pub(super) fn viewer_snapshot_visibly_equal(
         && a.remote_capabilities == b.remote_capabilities
         && a.last_error == b.last_error
         && a.telemetry.path_kind == b.telemetry.path_kind
+        && a.telemetry.p2p_upgrade_phase == b.telemetry.p2p_upgrade_phase
         && a.telemetry.rtt_ms == b.telemetry.rtt_ms
         && a.telemetry.jitter_ms == b.telemetry.jitter_ms
         && a.telemetry.e2e_est_ms == b.telemetry.e2e_est_ms

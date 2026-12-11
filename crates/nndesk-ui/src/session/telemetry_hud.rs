@@ -8,7 +8,9 @@
 //! @author kongweiguang
 
 use gpui_kit::{AnyElement, FontWeight, Hsla, div, prelude::*, px};
-use nndesk_domain::{ChromaSubsampling, TelemetrySnapshot, TransportPathKind, VideoCodecKind};
+use nndesk_domain::{
+    ChromaSubsampling, P2pUpgradePhase, TelemetrySnapshot, TransportPathKind, VideoCodecKind,
+};
 
 use crate::{
     session::network_popover::{format_bandwidth_label, format_resolution_label},
@@ -100,6 +102,20 @@ pub fn should_render_telemetry_hud(
 /// 性能遥测浮窗（HUD）在标准高度视口中预留给右下角卡片的垂直净空（卡片高度 + 底边距 + 呼吸间距）。
 pub const TELEMETRY_HUD_BOTTOM_RESERVE_PX: f32 = 144.0;
 
+/// 主标签始终表示实际承载画面的路径，只有中继探测需要同行补充进度。
+pub const fn format_hud_path_badge(
+    path_kind: TransportPathKind,
+    phase: P2pUpgradePhase,
+) -> (&'static str, Option<&'static str>) {
+    match (path_kind, phase) {
+        (TransportPathKind::Relay, P2pUpgradePhase::Probing) => ("加密中转", Some("· 穿透中")),
+        (TransportPathKind::Relay, _) => ("加密中转", None),
+        (TransportPathKind::DirectLan, _) => ("P2P 局域网", None),
+        (TransportPathKind::DirectWan, _) => ("P2P 直连", None),
+        (TransportPathKind::Connecting, _) => ("连接中…", None),
+    }
+}
+
 /// 渲染位于画布右下角的 nnDesk 原创紧凑磨砂双列性能遥测卡片（鼠标事件完全穿透）。
 ///
 /// 始终稳固锚定在画布右下角（`right: 12px`, `bottom: 18px`），绝不因控制中心展开而漂移至屏幕中央。
@@ -109,11 +125,12 @@ pub fn render(
     telemetry: &TelemetrySnapshot,
     theme: ThemeTokens,
 ) -> AnyElement {
-    let (path_text, path_color) = match telemetry.path_kind {
-        TransportPathKind::DirectLan => ("P2P 局域网", theme.hud_accent),
-        TransportPathKind::DirectWan => ("P2P 直连", theme.hud_accent),
-        TransportPathKind::Relay => ("加密中转", theme.hud_warning),
-        TransportPathKind::Connecting => ("连接中…", theme.subtle),
+    let (path_text, suffix) =
+        format_hud_path_badge(telemetry.path_kind, telemetry.p2p_upgrade_phase);
+    let path_color = match telemetry.path_kind {
+        TransportPathKind::DirectLan | TransportPathKind::DirectWan => theme.hud_accent,
+        TransportPathKind::Relay => theme.hud_warning,
+        TransportPathKind::Connecting => theme.subtle,
     };
 
     let is_connecting = telemetry.path_kind == TransportPathKind::Connecting;
@@ -217,7 +234,15 @@ pub fn render(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(path_color)
                                 .child(path_text),
-                        ),
+                        )
+                        .when_some(suffix, |row, suffix| {
+                            row.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(label_color)
+                                    .child(suffix),
+                            )
+                        }),
                 )
                 .child(
                     div()

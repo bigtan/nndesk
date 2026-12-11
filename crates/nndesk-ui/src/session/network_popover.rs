@@ -6,10 +6,12 @@
 
 #[path = "network_stats_model.rs"]
 mod model;
+#[path = "network_upgrade_row.rs"]
+mod upgrade_row;
 
 pub use model::{
-    MetricSeverity, NetworkPopoverInput, NetworkPopoverModel, SignalQualitySummary,
-    SignalQualityTone, build_signal_trigger_tooltip, evaluate_signal_quality,
+    MetricSeverity, NetworkPopoverInput, NetworkPopoverModel, P2pUpgradeActionModel,
+    SignalQualitySummary, SignalQualityTone, build_signal_trigger_tooltip, evaluate_signal_quality,
     format_bandwidth_label, format_capture_method_label, format_codec_accel_label,
     format_codec_mode_label, format_encrypted_channel_label, format_local_os_label_for,
     format_remote_os_label, format_resolution_label, resolve_capture_method_label,
@@ -170,6 +172,7 @@ pub fn render_network_stats_popover(
 ) -> AnyElement {
     let model = NetworkPopoverModel::build(NetworkPopoverInput {
         telemetry: &view.snapshot.telemetry,
+        force_relay: view.force_relay_enabled || view.snapshot.force_relay,
         negotiated: view.snapshot.negotiated.as_ref(),
         effective_res: view.effective_resolution(),
         remote_os: view.snapshot.remote_os,
@@ -312,6 +315,9 @@ pub fn render_network_stats_popover(
                     channel_color,
                     theme,
                 ))
+                .when_some(model.p2p_upgrade_action, |section, action| {
+                    section.child(upgrade_row::render(action, theme, cx))
+                })
                 .child(stat_row(
                     model.remote_addr_row_label,
                     model.remote_ip_label,

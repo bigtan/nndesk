@@ -6,7 +6,8 @@
 
 use nndesk_application::StreamNegotiation;
 use nndesk_domain::{
-    ChromaSubsampling, ColorDepth, DeviceOs, TelemetrySnapshot, TransportPathKind, VideoCodecKind,
+    ChromaSubsampling, ColorDepth, DeviceOs, P2pUpgradePhase, TelemetrySnapshot, TransportPathKind,
+    VideoCodecKind,
 };
 
 use crate::session::telemetry_hud::{
@@ -239,6 +240,35 @@ pub fn build_signal_trigger_tooltip(telemetry: &TelemetrySnapshot) -> String {
     }
 }
 
+/// 手动直连入口的状态与操作文案由同一阶段派生，避免探测期间重复发起。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct P2pUpgradeActionModel {
+    pub status_text: &'static str,
+    pub button_label: &'static str,
+    pub button_disabled: bool,
+}
+
+impl P2pUpgradeActionModel {
+    /// 只为允许升级的中继提供操作；阶段可能滞后于真实路径，因此先检查路径和用户设置。
+    fn for_path(telemetry: &TelemetrySnapshot, force_relay: bool) -> Option<Self> {
+        if force_relay || telemetry.path_kind != TransportPathKind::Relay {
+            return None;
+        }
+        let (status_text, button_label, button_disabled) = match telemetry.p2p_upgrade_phase {
+            P2pUpgradePhase::Probing => ("后台穿透中…", "穿透中…", true),
+            P2pUpgradePhase::Cooldown => ("后台将自动重试", "尝试切换 P2P", false),
+            P2pUpgradePhase::Idle | P2pUpgradePhase::UpgradedDirect => {
+                ("可尝试直连优化", "尝试切换 P2P", false)
+            }
+        };
+        Some(Self {
+            status_text,
+            button_label,
+            button_disabled,
+        })
+    }
+}
+
 /// 顶栏「网络与画面详情」浮层的纯只读展示模型，无 GPUI 依赖以便外置回归测试完整验证。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkPopoverModel {
@@ -252,6 +282,8 @@ pub struct NetworkPopoverModel {
     pub loss_severity: MetricSeverity,
     pub channel_label: &'static str,
     pub channel_is_relay: bool,
+    pub p2p_upgrade_action: Option<P2pUpgradeActionModel>,
+    channel_phase_suffix: &'static str,
     pub remote_addr_row_label: &'static str,
     pub remote_ip_label: String,
     pub local_ip_label: String,
@@ -268,6 +300,7 @@ pub struct NetworkPopoverModel {
 #[derive(Clone, Copy, Debug)]
 pub struct NetworkPopoverInput<'a> {
     pub telemetry: &'a TelemetrySnapshot,
+    pub force_relay: bool,
     pub negotiated: Option<&'a StreamNegotiation>,
     pub effective_res: (u32, u32),
     pub remote_os: Option<DeviceOs>,
@@ -278,10 +311,11 @@ pub struct NetworkPopoverInput<'a> {
 }
 
 impl NetworkPopoverModel {
-    /// 从结构化会话遥测输入构造完整的网络与画面详情展示模型。
+    /// 从同一份遥测和策略生成操作入口与诊断摘要，避免迟到的阶段覆盖当前路径。
     pub fn build(input: NetworkPopoverInput<'_>) -> Self {
         let NetworkPopoverInput {
             telemetry,
+            force_relay,
             negotiated,
             effective_res,
             remote_os,
@@ -355,6 +389,15 @@ impl NetworkPopoverModel {
             loss_severity,
             channel_label: format_encrypted_channel_label(telemetry.path_kind),
             channel_is_relay,
+            p2p_upgrade_action: P2pUpgradeActionModel::for_path(telemetry, force_relay),
+            channel_phase_suffix: match (telemetry.path_kind, telemetry.p2p_upgrade_phase) {
+                (TransportPathKind::Relay, P2pUpgradePhase::Probing) if !force_relay => " · 穿透中",
+                (
+                    TransportPathKind::DirectLan | TransportPathKind::DirectWan,
+                    P2pUpgradePhase::UpgradedDirect,
+                ) => " · 已升级直连",
+                _ => "",
+            },
             remote_addr_row_label: if channel_is_relay {
                 "中继节点："
             } else {
@@ -379,13 +422,14 @@ impl NetworkPopoverModel {
     /// 生成便于粘贴反馈或排查网络问题的结构化单段纯文本摘要（一键复制功能单一真值）。
     pub fn format_copy_summary(&self) -> String {
         format!(
-            "网络延时：{} | 帧延时：{} | 帧率：{} | 带宽占用：{} | 丢包率：{}\n加密通道：{} | {}{} | 控制端 IP：{}\n客户端版本：{} | 控制端系统：{} | 被控端系统：{}\n画面分辨率：{} | 编解码器：{} | 编码模式：{} | 采集方式：{}",
+            "网络延时：{} | 帧延时：{} | 帧率：{} | 带宽占用：{} | 丢包率：{}\n加密通道：{}{} | {}{} | 控制端 IP：{}\n客户端版本：{} | 控制端系统：{} | 被控端系统：{}\n画面分辨率：{} | 编解码器：{} | 编码模式：{} | 采集方式：{}",
             self.rtt_label,
             self.frame_delay_label,
             self.fps_label,
             self.bandwidth_label,
             self.loss_label,
             self.channel_label,
+            self.channel_phase_suffix,
             self.remote_addr_row_label,
             self.remote_ip_label,
             self.local_ip_label,
