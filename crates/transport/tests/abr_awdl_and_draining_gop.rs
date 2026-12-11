@@ -162,11 +162,14 @@ async fn loopback_unwritten_delta_overflow_preserves_inflight_4k_idr_in_draining
 
     let idr_demands = Arc::new(StdMutex::new(Vec::<u16>::new()));
     let demands_log = Arc::clone(&idr_demands);
+    let idr_notify = Arc::new(tokio::sync::Notify::new());
+    let idr_notify_cb = Arc::clone(&idr_notify);
     host.set_on_display_idr_needed(Arc::new(move |display_id| {
         demands_log
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(display_id);
+        idr_notify_cb.notify_waiters();
     }));
 
     let big_4k_idr = vec![0xA7_u8; 512 * 1024];
@@ -188,7 +191,30 @@ async fn loopback_unwritten_delta_overflow_preserves_inflight_4k_idr_in_draining
         (1, big_4k_idr.len())
     );
 
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let idr_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if idr_demands
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&0)
+        {
+            break;
+        }
+        let notified = idr_notify.notified();
+        if idr_demands
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&0)
+        {
+            break;
+        }
+        let Some(remaining) = idr_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if tokio::time::timeout(remaining, notified).await.is_err() {
+            break;
+        }
+    }
     assert!(
         idr_demands
             .lock()
@@ -288,10 +314,12 @@ async fn receiver_drops_late_draining_gop_frames_and_salvages_partial_header_dis
 
     let pair = LoopbackPair::connect(VideoQueueConfig::default()).await?;
     let (viewer, host) = (&pair.viewer, &pair.host);
+    // 写入 22 字节半截帧头后以 finish() 正常截断流：QUIC 保证前 22 字节可靠有序送达后再以 EOF 触发
+    // `HeaderReadResult::ResetOrTruncated`，避免 `sleep(15ms) + reset()` 在高负载 CI 上因 RFC 9000 允许
+    // `RESET_STREAM` 丢弃未确认前缀而偶发丢失 `display_id` 归因。
     let mut raw_uni = host.connection().open_uni().await?;
     raw_uni.write_all(&full_hdr[..22]).await?;
-    tokio::time::sleep(Duration::from_millis(15)).await;
-    let _ = raw_uni.reset(VarInt::from_u32(VIDEO_RESET_ERROR_CODE));
+    raw_uni.finish()?;
     let ev = tokio::time::timeout(Duration::from_secs(2), viewer.recv_video_event()).await??;
     assert!(matches!(
         ev,
