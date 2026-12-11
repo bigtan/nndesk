@@ -404,9 +404,10 @@ impl RemoteSessionView {
         self.pending_power_confirm.is_some() || self.port_forward_modal_open
     }
 
-    /// 判断当前是否应在画布内叠加绘制 0ms 远端硬件光标并隐藏冗余本地系统光标。
+    /// 本地浮栏遮住画布时交还系统光标，即使底层画布尚未收到离开事件。
     pub fn should_render_custom_cursor(&self) -> bool {
-        if !self.bridge.supports_local_cursor_hiding() {
+        if self.fullscreen_hud.is_pointer_over_bar() || !self.bridge.supports_local_cursor_hiding()
+        {
             return false;
         }
         evaluate_custom_cursor_render(CustomCursorGateInput {

@@ -316,7 +316,7 @@ fn input_elevation_required_ack_is_silent_in_tracker() {
 }
 
 /// 回归测试：设置页功能快捷键一览必须完整补齐控制中心 (`Ctrl+Alt+M` / `⌃⌥M`) 与 `Ctrl+Alt+Del`，
-/// 并统一更正为「隐藏全屏顶部提示条」而非过期「悬浮球」文案。
+/// 同时锁定各平台的全屏备用键提示，让快捷键冲突时仍可从设置发现替代路径。
 #[test]
 fn settings_shortcut_labels_cover_control_center_ctrl_alt_del_and_top_strip_copy() {
     use nndesk_domain::DeviceOs;
@@ -324,10 +324,7 @@ fn settings_shortcut_labels_cover_control_center_ctrl_alt_del_and_top_strip_copy
 
     let win = settings_shortcut_labels_for_os(DeviceOs::Windows);
     assert_eq!(win.len(), 10);
-    assert!(
-        win.iter()
-            .any(|(l, k)| l.contains("控制中心") && *k == "Ctrl + Alt + M")
-    );
+    assert!(win.contains(&("打开 / 关闭控制中心", "Ctrl + Alt + M")));
     assert!(
         win.iter()
             .any(|(l, k)| l.contains("Ctrl+Alt+Del") && *k == "Ctrl + Alt + End")
@@ -336,10 +333,7 @@ fn settings_shortcut_labels_cover_control_center_ctrl_alt_del_and_top_strip_copy
     assert!(win.iter().all(|(l, _)| !l.contains("悬浮球")));
 
     let mac = settings_shortcut_labels_for_os(DeviceOs::MacOs);
-    assert!(
-        mac.iter()
-            .any(|(l, k)| l.contains("控制中心") && *k == "⌃⌥M")
-    );
+    assert!(mac.contains(&("打开 / 关闭控制中心", "⌃⌥M")));
     assert!(
         mac.iter()
             .any(|(l, k)| l.contains("Ctrl+Alt+Del") && *k == "⌃⌥⌫")
@@ -347,11 +341,14 @@ fn settings_shortcut_labels_cover_control_center_ctrl_alt_del_and_top_strip_copy
     assert!(mac.iter().any(|(l, _)| *l == "隐藏全屏顶部提示条"));
 
     let linux = settings_shortcut_labels_for_os(DeviceOs::Linux);
-    assert!(
-        linux
-            .iter()
-            .any(|(l, k)| l.contains("控制中心") && *k == "Ctrl + Alt + M")
-    );
+    for (rows, label) in [
+        (win, "Ctrl + Alt + F / F11"),
+        (linux, "Ctrl + Alt + F / F11"),
+        (mac, "⌃⌥F / F11"),
+    ] {
+        assert!(rows.contains(&("切换独占全屏", label)));
+    }
+    assert!(linux.contains(&("打开 / 关闭控制中心", "Ctrl + Alt + M")));
     assert!(
         linux
             .iter()

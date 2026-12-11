@@ -40,7 +40,7 @@ use crate::{
 ///   确保窗口拖入不同 DPI 显示器时必定走 `update_canvas_bounds()` 触发自适应分辨率同步；
 /// - 当存在任何打开的顶栏互斥浮层（`active_topbar_popover`）或控制中心菜单时，
 ///   首次点击画布仅收起浮层并调用 `restore_canvas_capture_state` 归还焦点，绝不将点击穿透发送给远端造成误点；
-/// - 正常点击画布分支同样统一调用 `restore_canvas_capture_state`，确保 `input_bridge.capturing` 100% 恢复激活。
+/// - 正常点击画布会结束浮栏的临时显示，同时恢复输入捕获并向远端发送本次按下。
 pub fn render(
     view: &mut RemoteSessionView,
     current_scale_factor: f32,
@@ -217,6 +217,9 @@ pub fn render(
                     if view.dismiss_open_menus_with_focus(window, cx) {
                         cx.stop_propagation();
                         return;
+                    }
+                    if view.fullscreen_hud.dismiss_transient_reveal() {
+                        cx.notify();
                     }
                     view.restore_canvas_capture_state(window, cx);
                     view.handle_mouse_button(event.button, KeyState::Pressed, event.position, cx);

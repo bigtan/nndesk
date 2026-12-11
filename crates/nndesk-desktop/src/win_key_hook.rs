@@ -219,7 +219,7 @@ pub fn register_session_keyboard_hook(
 }
 
 /// 纯函数判定指定虚拟键码与修饰键组合是否应由低级钩子拦截并映射为远端 HID Usage ID：
-/// - 显式放行 NNDesk 本地保留快捷键（`Ctrl+Alt + F/Left/Right/M/G/H/U/End/Delete/Backspace/[ / ]`），交由 GPUI 处理；
+/// - 将本地保留组合交给 GPUI，保留动作与窗口输入共用 HID 分类；
 /// - 拦截会被 Windows Shell/DWM 抢占的系统热键：`LWin`/`RWin`、`Alt(+Shift)+Tab`、`Alt/Ctrl+Esc`、`Alt+F4`、`PrintScreen`；
 /// - 返回 `Some(hid_usage)` 表示拦截并转发到远端，返回 `None` 表示原样透传给本地窗口与操作系统。
 pub fn classify_system_hook_key(vk_code: u32, ctrl: bool, alt: bool, shift: bool) -> Option<u16> {
@@ -248,23 +248,23 @@ pub fn classify_system_hook_key(vk_code: u32, ctrl: bool, alt: bool, shift: bool
     }
 }
 
-/// 判断虚拟键码是否属于 NNDesk 本地保留的 `Ctrl+Alt+<Key>` 控制快捷键集合。
-fn is_local_reserved_ctrl_alt_vk(vk_code: u32) -> bool {
-    matches!(
-        vk_code,
-        0x46 // F（全屏切换）
-            | 0x25 // Left（上一显示器）
-            | 0x27 // Right（下一显示器）
-            | 0x4D // M（切换工具栏/菜单）
-            | 0x47 // G（指针锁/捕获切换）
-            | 0x48 // H（快捷键帮助）
-            | 0x55 // U（上传/文件）
-            | 0x23 // End（断开会话）
-            | 0x2E // Delete（发送 Ctrl+Alt+Del）
-            | 0x08 // Backspace（发送特殊组合）
-            | 0xDB // [ (VK_OEM_4)
-            | 0xDD // ] (VK_OEM_6)
-    )
+/// 将 Windows 字母、功能键和控制键转换为 HID 后查询 UI 的动作表，避免重复维护快捷键语义。
+pub fn is_local_reserved_ctrl_alt_vk(vk_code: u32) -> bool {
+    let usage = match vk_code {
+        0x41..=0x5A => 0x04 + (vk_code - 0x41) as u16,
+        0x70..=0x7B => 0x3A + (vk_code - 0x70) as u16,
+        0x0D => 0x28, // Enter
+        0x13 => 0x48, // Pause
+        0x23 => 0x4D, // End
+        0x2E => 0x4C, // Delete
+        0x08 => 0x2A, // Backspace
+        0x25 => 0x50, // Left
+        0x27 => 0x4F, // Right
+        0xDB => 0x2F, // [
+        0xDD => 0x30, // ]
+        _ => return false,
+    };
+    nndesk_ui::InputBridge::ctrl_alt_action_for_hid(usage).is_some()
 }
 
 /// 物理修饰键瞬时采样状态，由 Windows 低级键盘钩子通过 `GetAsyncKeyState` 采集后传入纯决策逻辑。

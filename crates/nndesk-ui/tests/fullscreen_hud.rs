@@ -17,7 +17,7 @@ fn leave_token(update: HoverUpdate) -> (u64, u64) {
     (generation, leave_generation)
 }
 
-/// 从左右顶边斜向进入按钮，宽限允许穿过画布空隙；旧回调既不能收起按钮，也不能提前结束下一次宽限。
+/// 从超宽屏两端斜向进入按钮时留足反应和移动时间，旧回调不能提前结束下一次宽限。
 #[test]
 fn full_width_edge_reveals_and_measured_toolbar_retains_hover() {
     use gpui_kit::{Bounds, point, px, size};
@@ -27,7 +27,7 @@ fn full_width_edge_reveals_and_measured_toolbar_retains_hover() {
     let generation = hud.set_active(true);
     hud.on_initial_reveal_timeout(generation);
     hud.set_hide_trigger_strip(true);
-    assert_eq!(FULLSCREEN_HOVER_LEAVE_GRACE.as_millis(), 450);
+    assert_eq!(FULLSCREEN_HOVER_LEAVE_GRACE.as_millis(), 800);
     for x in [0., 768., 1536.25] {
         assert_eq!(
             hud.pointer_moved(point(px(x), px(3.9)), width, None, false),
@@ -64,6 +64,63 @@ fn full_width_edge_reveals_and_measured_toolbar_retains_hover() {
         HoverUpdate::Unchanged
     );
     assert!(!hud.is_revealed());
+}
+
+/// 画布点击撤销临时展示和对应回调，其他三个可见性理由仍可独立持有栏体。
+#[test]
+fn canvas_click_dismisses_only_transient_reveals() {
+    use gpui_kit::{point, px};
+    let mut hud = FullscreenHudState::default();
+    let generation = hud.set_active(true);
+    assert!(hud.dismiss_transient_reveal());
+    assert!(!hud.is_revealed());
+    assert!(!hud.on_initial_reveal_timeout(generation));
+    hud.set_hovered(true);
+    assert!(!hud.dismiss_transient_reveal());
+    let leaving = leave_token(hud.pointer_moved(point(px(20.), px(100.)), px(1200.), None, false));
+    assert!(hud.dismiss_transient_reveal());
+    assert!(!hud.is_revealed());
+    assert!(!hud.on_hover_leave_timeout(leaving.0, leaving.1));
+    hud.toggle_pinned();
+    assert!(!hud.dismiss_transient_reveal());
+    assert!(hud.is_revealed());
+    hud.toggle_pinned();
+    hud.set_menu_open(true);
+    assert!(!hud.dismiss_transient_reveal());
+    assert!(hud.is_revealed());
+}
+
+/// 顶边触发与真实栏体命中属于不同光标区域，键盘展开后的静止指针也必须根据首次布局归属。
+#[test]
+fn measured_bar_owns_cursor_only_while_pointer_is_on_visible_bar() {
+    use gpui_kit::{Bounds, point, px, size};
+    let mut hud = FullscreenHudState::default();
+    let width = px(1920.);
+    let button = point(px(1050.), px(16.));
+    let edge = point(px(5.), px(1.));
+    let bar = Some(Bounds::new(
+        point(px(760.), px(0.)),
+        size(px(400.), px(36.)),
+    ));
+    hud.set_active(true);
+    hud.pointer_moved(button, width, bar, false);
+    assert!(hud.is_pointer_over_bar());
+    hud.pointer_moved(edge, width, bar, false);
+    assert!(!hud.is_pointer_over_bar());
+    hud.pointer_moved(button, width, bar, false);
+    hud.set_hovered(false);
+    assert!(!hud.is_pointer_over_bar());
+    hud.pointer_moved(button, width, bar, false);
+    assert!(hud.is_pointer_over_bar());
+    hud.reset_interaction();
+    hud.pointer_moved(button, width, bar, false);
+    assert!(!hud.is_pointer_over_bar());
+    hud.pointer_moved(edge, width, None, false);
+    assert!(!hud.is_pointer_over_bar());
+    hud.pointer_moved(button, width, bar, false);
+    assert!(hud.is_pointer_over_bar());
+    hud.set_active(false);
+    assert!(!hud.is_pointer_over_bar());
 }
 
 /// 离窗、会话清理与原生全屏退出均同步撤销宽限，过期回调不能影响当前代次。

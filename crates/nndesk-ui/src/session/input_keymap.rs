@@ -68,7 +68,7 @@ pub const fn format_local_shortcut(action: LocalShortcutAction) -> &'static str 
     format_shortcut_for_os(action, current_local_os())
 }
 
-/// 返回设置页「功能快捷键」一览所需的平台自适应文案列表（完整涵盖控制中心与 Ctrl+Alt+Del）。
+/// 设置页同时展示全屏主键和备用键，便于与截图工具共用，紧凑的主快捷键标签独立保留。
 pub const fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static str); 10] {
     match os {
         DeviceOs::MacOs => [
@@ -81,7 +81,7 @@ pub const fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'
             ("显示 / 隐藏性能监控浮窗", "⌃⌥H"),
             ("隐藏全屏顶部提示条", "⌃⌥G"),
             ("发送 Ctrl+Alt+Del", "⌃⌥⌫"),
-            ("切换独占全屏", "⌃⌥F"),
+            ("切换独占全屏", "⌃⌥F / F11"),
         ],
         DeviceOs::Linux => [
             ("打开 / 关闭控制中心", "Ctrl + Alt + M"),
@@ -93,7 +93,7 @@ pub const fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'
             ("显示 / 隐藏性能监控浮窗", "Ctrl + Alt + H"),
             ("隐藏全屏顶部提示条", "Ctrl + Alt + G"),
             ("发送 Ctrl+Alt+Del", "Ctrl + Alt + End"),
-            ("切换独占全屏", "Ctrl + Alt + F"),
+            ("切换独占全屏", "Ctrl + Alt + F / F11"),
         ],
         DeviceOs::Windows | DeviceOs::Unknown => [
             ("打开 / 关闭控制中心", "Ctrl + Alt + M"),
@@ -105,7 +105,7 @@ pub const fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'
             ("显示 / 隐藏性能监控浮窗", "Ctrl + Alt + H"),
             ("隐藏全屏顶部提示条", "Ctrl + Alt + G"),
             ("发送 Ctrl+Alt+Del", "Ctrl + Alt + End"),
-            ("切换独占全屏", "Ctrl + Alt + F"),
+            ("切换独占全屏", "Ctrl + Alt + F / F11"),
         ],
     }
 }

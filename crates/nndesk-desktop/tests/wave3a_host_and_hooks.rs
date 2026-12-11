@@ -92,7 +92,7 @@ impl HostPowerControlPort for RecordingPowerPort {
     }
 }
 
-/// 验证低级键盘钩子分类函数对系统热键的拦截映射与对 NNDesk 本地保留热键的严格放行。
+/// 同时验证保留动作分类与钩子放行，防止普通键默认放行掩盖动作表漏项。
 #[test]
 fn classify_system_hook_key_intercepts_os_combos_and_preserves_local_shortcuts() {
     // 1. 系统级热键必须被拦截并映射为正确 HID Usage ID。
@@ -136,6 +136,10 @@ fn classify_system_hook_key_intercepts_os_combos_and_preserves_local_shortcuts()
     // 2. NNDesk 本地保留控制快捷键（Ctrl+Alt+<Key>）必须返回 None 交由 GPUI 处理。
     let local_reserved = [
         0x46, // F
+        0x7A, // F11
+        0x0D, // Enter
+        0x54, // T
+        0x13, // Pause
         0x4D, // M
         0x47, // G
         0x48, // H
@@ -149,6 +153,9 @@ fn classify_system_hook_key_intercepts_os_combos_and_preserves_local_shortcuts()
         0xDD, // ]
     ];
     for vk in local_reserved {
+        assert!(nndesk_desktop::win_key_hook::is_local_reserved_ctrl_alt_vk(
+            vk
+        ));
         assert_eq!(
             classify_system_hook_key(vk, true, true, false),
             None,

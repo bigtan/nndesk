@@ -209,6 +209,11 @@ impl InputBridge {
         if !(m.control && m.alt && !m.shift && !m.platform && !m.function) {
             return None;
         }
+        Self::ctrl_alt_action_for_hid(raw_hid)
+    }
+
+    /// UI 与 Windows 低级钩子共享保留动作表，平台适配只需转换物理键码。
+    pub const fn ctrl_alt_action_for_hid(raw_hid: u16) -> Option<LocalShortcutAction> {
         match raw_hid {
             0x09 | 0x44 => Some(LocalShortcutAction::ToggleFullscreen), // F / F11
             0x50 | 0x2F => Some(LocalShortcutAction::PrevDisplay),      // Left / [
