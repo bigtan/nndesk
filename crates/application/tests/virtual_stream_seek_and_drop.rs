@@ -238,3 +238,95 @@ async fn dropping_reader_mid_window_sends_cancel_so_server_stops_immediately() {
     assert_consumer_cancel(&wait_first_outcome(&fx.outcomes).await);
     assert_eq!(fx.opens.load(Ordering::Acquire), 1);
 }
+
+/// 按请求偏移返回两字节文件的剩余内容；可关闭服务端读半部以精确注入末块 Ack 写失败。
+async fn serve_tiny_window(server: &BackpressuredBulkStream, fail_ack: bool) -> u64 {
+    let Some(BulkFrame::FileTransfer(FileTransferFrame::StreamRangeRequest {
+        transfer_id,
+        offset,
+        ..
+    })) = server.recv_frame().await.expect("request")
+    else {
+        panic!("expected range request")
+    };
+    if fail_ack {
+        server.rx.lock().await.close();
+    }
+    let data = [7, 8][offset as usize..].to_vec();
+    let hash = *blake3::hash(&data).as_bytes();
+    for frame in [
+        FileTransferFrame::Offer {
+            transfer_id,
+            file_name: "tiny".into(),
+            remote_path: "tiny".into(),
+            total_bytes: 2,
+            chunk_size: 2,
+            blake3_hash: [0; 32],
+        },
+        FileTransferFrame::Chunk {
+            transfer_id,
+            offset,
+            data,
+        },
+        FileTransferFrame::Complete {
+            transfer_id,
+            blake3_hash: hash,
+        },
+    ] {
+        server
+            .send_frame(&BulkFrame::FileTransfer(frame))
+            .await
+            .expect("frame");
+    }
+    offset
+}
+
+/// 每次开窗交付独立子流，使旧窗口的背压或故障不影响重试窗口。
+fn tiny_reader(clients: Vec<Arc<BackpressuredBulkStream>>) -> WindowedVirtualStreamReader {
+    let clients = StdMutex::new(clients.into_iter());
+    let opener: VirtualStreamOpener = Arc::new(move || {
+        let stream: Arc<dyn BulkStream> = clients.lock().unwrap().next().expect("unused stream");
+        Box::pin(async move { Ok(stream) })
+    });
+    WindowedVirtualStreamReader::new(opener, "tiny".into(), 2, WINDOW, None).0
+}
+
+/// 第一字节已经交付，尾块 Ack 写失败后必须从第二字节重新发起请求。
+#[tokio::test]
+async fn failed_final_ack_retries_from_last_delivered_offset() {
+    let (first, failed_peer) = BackpressuredBulkStream::pair(3);
+    let (second, retry_peer) = BackpressuredBulkStream::pair(3);
+    let mut reader = tiny_reader(vec![first, second]);
+    let (head, offset) = tokio::join!(reader.read_chunk(1), serve_tiny_window(&failed_peer, true));
+    assert_eq!((head.unwrap(), offset), (vec![7], 0));
+    assert!(matches!(
+        reader.read_chunk(1).await,
+        Err(AppError::Transport(_))
+    ));
+    assert_eq!(reader.position(), 1);
+    let (tail, offset) = tokio::join!(reader.read_chunk(1), serve_tiny_window(&retry_peer, false));
+    assert_eq!((tail.unwrap(), offset, reader.position()), (vec![8], 1, 2));
+}
+
+/// 旧窗口的反向流完全写满时，重定位仍可完成，随后恢复流量时旧请求收到取消。
+#[tokio::test]
+async fn seek_is_independent_of_old_window_write_capacity() {
+    let (client, peer) = BackpressuredBulkStream::pair(3);
+    let mut reader = tiny_reader(vec![client.clone()]);
+    let (head, _) = tokio::join!(reader.read_chunk(1), serve_tiny_window(&peer, false));
+    assert_eq!(head.unwrap(), vec![7]);
+    let held = client.tx.reserve_many(3).await.unwrap();
+    tokio::time::timeout(Duration::from_millis(500), reader.seek_to(0))
+        .await
+        .expect("seek blocked")
+        .unwrap();
+    assert_eq!(reader.position(), 0);
+    drop(held);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_millis(500), peer.recv_frame())
+            .await
+            .expect("Cancel")
+            .unwrap(),
+        Some(BulkFrame::FileTransfer(FileTransferFrame::Cancel { .. }))
+    ));
+}

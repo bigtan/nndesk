@@ -205,7 +205,8 @@ fn windowed_bridge_reads_across_offsets_eof_and_shelf_rejects_unoffered_paths() 
 }
 
 /// 验证当 `WindowedBulkVirtualFileSource::read_chunk` 阻塞等待对端窗口数据时，
-/// 并发线程调用 `cancel(0)` 能在毫秒级返回 `Cancelled` 并向对端发出唯一一条 `FileTransferFrame::Cancel` + `close()`。
+/// 并发线程调用 `cancel(0)` 能在毫秒级返回 `Cancelled`，向对端只发出一条匹配的取消帧并关闭子流。
+/// 后台发送和关闭都可能唤醒观察者，只有关闭标志才能证明收尾完成。
 #[test]
 fn cancel_during_blocking_window_pull_returns_immediately_and_dispatches_cancel_frame() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -255,22 +256,20 @@ fn cancel_during_blocking_window_pull_returns_immediately_and_dispatches_cancel_
         "阻塞期并发取消必须立即返回，不得等待 15s 超时"
     );
 
-    // 后台任务会依次执行 `send_frame(Cancel)` 与 `close()`，两者均唤醒 `cancel_observed`；
-    // 采用先订阅 `notified()` 再复查原子标志的双重检查循环，彻底消除多核调度下 `yield_now` 竞态。
     rt.block_on(async {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !closed.load(Ordering::Acquire) {
-            let notified = cancel_observed.notified();
-            if closed.load(Ordering::Acquire) {
-                break;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = cancel_observed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if closed.load(Ordering::Acquire) {
+                    return;
+                }
+                notified.await;
             }
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                break;
-            }
-        }
+        })
+        .await
+        .expect("cancel must close the stream");
     });
 
     let frames = sent_frames.lock().unwrap_or_else(|p| p.into_inner());
@@ -293,10 +292,7 @@ fn cancel_during_blocking_window_pull_returns_immediately_and_dispatches_cancel_
             )
         })
         .count();
-    assert!(
-        cancel_count >= 1,
-        "并发取消必须携带请求 transfer_id 立即发出 Cancel 帧（实测 {cancel_count}）"
-    );
+    assert_eq!(cancel_count, 1, "并发取消只能发送一次匹配的 Cancel 帧");
     assert!(closed.load(Ordering::Acquire));
 }
 

@@ -130,6 +130,7 @@ impl InputInjector for RecordingInjector {
 /// 1. Plane 0 控制接收与 `MuteHostAudio` 往返 Ack 及 Plane 2 视频帧均保持畅通；
 /// 2. 挂起期间后续到达的 `ClipboardUpdate` 按最新值覆盖，释放后串行落盘最新文本；
 /// 3. 被控端异步 `Ping -> Pong` 与真实 `MouseButton` 可靠输入全部精准送达输入注入器。
+/// 只有首次剪贴板写入等待放行，保留一个许可即可覆盖写任务尚未订阅的窗口。
 #[tokio::test]
 async fn blocking_viewer_clipboard_does_not_stall_plane0_and_inputs_deliver_end_to_end() {
     let temp = TempDir::new().expect("temp dir");
@@ -347,7 +348,7 @@ async fn blocking_viewer_clipboard_does_not_stall_plane0_and_inputs_deliver_end_
 
     // 3. 稍待第二/第三条远端剪贴板到达后再放行首写，验证最新值 `clip-latest` 胜出且无倒序覆盖。
     tokio::time::sleep(Duration::from_millis(600)).await;
-    clip_release.notify_waiters();
+    clip_release.notify_one();
     let latest_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < latest_deadline {
         let is_latest = recorded_clips

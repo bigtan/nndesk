@@ -293,7 +293,17 @@ pub(super) fn spawn_abr_task(
     })
 }
 
-/// 生成支持会话中热启停与设备热切换的系统音频环回采集发送任务。
+/// 先订阅广播再取设备快照，使快照之后的改动在本轮采集器的整个生命周期内都可观察。
+fn observe_output_device<'a>(
+    selected: &Mutex<Option<String>>,
+    changes: &'a Notify,
+) -> (Option<String>, tokio::sync::futures::Notified<'a>) {
+    let changed = changes.notified();
+    let device = selected.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    (device, changed)
+}
+
+/// 每轮采集共用同一设备变更订阅，以覆盖配置采集器及异步发送数据报期间的热切换。
 pub(super) fn spawn_audio_tx_task(
     peer_audio: Arc<IrohPeerTransport>,
     webrtc_slot: WebRtcSessionSlot,
@@ -329,10 +339,9 @@ pub(super) fn spawn_audio_tx_task(
                     _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
                 }
             };
-            let target_dev = selected_output_device
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
+            let (target_dev, changed) =
+                observe_output_device(&selected_output_device, &audio_notify);
+            tokio::pin!(changed);
             if target_dev.is_some() {
                 let _ = capturer.select_device(target_dev.as_deref());
             }
@@ -356,15 +365,12 @@ pub(super) fn spawn_audio_tx_task(
 
             let mut transport_closed = false;
             loop {
-                let notified = audio_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
                 if !audio_enabled.load(Ordering::SeqCst) {
                     break;
                 }
                 tokio::select! {
                     _ = audio_stop.cancelled() => break,
-                    _ = notified => break,
+                    _ = &mut changed => break,
                     maybe = rx.recv() => match maybe {
                         Some(frame) => {
                             let pkt = DatagramPacket::OpusAudio {
@@ -396,3 +402,7 @@ pub(super) fn spawn_audio_tx_task(
         }
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/suites/audio_device_change.rs"]
+mod audio_device_change;

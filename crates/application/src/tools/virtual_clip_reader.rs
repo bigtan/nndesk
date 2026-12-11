@@ -12,10 +12,8 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{
-        Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
 };
 
 use nndesk_domain::TransferId;
@@ -35,44 +33,76 @@ pub type VirtualStreamOpener = Arc<
         + Sync,
 >;
 
-type ActiveCancelSlot = Arc<StdMutex<Option<(TransferId, Arc<dyn BulkStream>)>>>;
+type CancelTarget = (TransferId, Arc<dyn BulkStream>);
+
+const CANCEL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct CancelSlot {
+    target: Option<CancelTarget>,
+    runtime: Option<tokio::runtime::Handle>,
+}
 
 /// 与读取锁彻底解耦的无阻塞取消令牌：支持从同步回调或会话退出路径 0ms 触发。
 #[derive(Clone)]
 pub struct VirtualStreamCancelHandle {
-    cancelled: Arc<AtomicBool>,
-    cancel_tx: Arc<watch::Sender<bool>>,
-    active_target: ActiveCancelSlot,
-    runtime: Option<tokio::runtime::Handle>,
+    cancel_tx: watch::Sender<bool>,
+    slot: Arc<StdMutex<CancelSlot>>,
 }
 
 impl VirtualStreamCancelHandle {
-    /// 查询该文件流是否已被取消。
+    /// 与异步等待者读取同一份取消状态，避免原子标志与唤醒通道分歧。
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        *self.cancel_tx.borrow()
     }
 
-    /// 0ms 同步触发取消：置位原子标记、唤醒本地阻塞读取，并在后台立即向对端发送 `FileTransferFrame::Cancel`。
+    /// 先取得唯一的网络清理权再唤醒读取者，让同步取消和本地读返回均不受传输背压影响。
     pub fn cancel(&self) {
-        if self.cancelled.swap(true, Ordering::AcqRel) {
-            return;
+        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        slot.dispatch();
+        if !self.is_cancelled() {
+            self.cancel_tx.send_replace(true);
         }
-        let _ = self.cancel_tx.send_replace(true);
-        let target = self
-            .active_target
+    }
+
+    /// 只有完整请求才允许随后发送 Cancel；同步取消若先到，登记方负责收尾。
+    fn register(&self, target: CancelTarget) {
+        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.runtime.is_none() {
+            slot.runtime = tokio::runtime::Handle::try_current().ok();
+        }
+        slot.target = Some(target);
+        if self.is_cancelled() {
+            slot.dispatch();
+        }
+    }
+
+    /// 取消、重定位及协议终帧共用同一槽位，取走之后其余路径不得再写终帧。
+    fn take_target(&self) -> Option<CancelTarget> {
+        self.slot
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .take();
-        if let Some((transfer_id, stream)) = target {
-            let handle = self
-                .runtime
-                .clone()
-                .or_else(|| tokio::runtime::Handle::try_current().ok());
-            if let Some(rt) = handle {
-                rt.spawn(async move {
-                    send_best_effort_cancel(&stream, transfer_id).await;
-                });
-            }
+            .target
+            .take()
+    }
+
+    /// 握手 future 被外部丢弃时，下一次开窗及析构均能回收已经发过请求的旧流。
+    fn abandon_window(&self) {
+        self.slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .dispatch();
+    }
+}
+
+impl CancelSlot {
+    /// 注册时保留读任务的运行时，支持从 Explorer 等同步线程发起清理。
+    fn dispatch(&mut self) {
+        if let Some(runtime) = self.runtime.as_ref()
+            && let Some((transfer_id, stream)) = self.target.take()
+        {
+            runtime.spawn(async move {
+                send_best_effort_cancel(&stream, transfer_id).await;
+            });
         }
     }
 }
@@ -96,12 +126,11 @@ pub struct WindowedVirtualStreamReader {
     window_bytes: u64,
     current_offset: u64,
     window: Option<ActiveRangeWindow>,
-    cancel_rx: watch::Receiver<bool>,
     cancel_handle: VirtualStreamCancelHandle,
 }
 
 impl WindowedVirtualStreamReader {
-    /// 使用自定义子流打开器构造 `8 MiB` 滑动窗口读取器，并返回解耦的 `VirtualStreamCancelHandle`。
+    /// 读取器和同步取消句柄共享窗口清理权；可选运行时在首次开窗时补全。
     pub fn new(
         opener: VirtualStreamOpener,
         remote_path: String,
@@ -109,12 +138,13 @@ impl WindowedVirtualStreamReader {
         window_bytes: u64,
         runtime: Option<tokio::runtime::Handle>,
     ) -> (Self, VirtualStreamCancelHandle) {
-        let (tx, rx) = watch::channel(false);
+        let (cancel_tx, _) = watch::channel(false);
         let cancel_handle = VirtualStreamCancelHandle {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            cancel_tx: Arc::new(tx),
-            active_target: Arc::new(StdMutex::new(None)),
-            runtime,
+            cancel_tx,
+            slot: Arc::new(StdMutex::new(CancelSlot {
+                target: None,
+                runtime,
+            })),
         };
         let reader = Self {
             opener,
@@ -123,7 +153,6 @@ impl WindowedVirtualStreamReader {
             window_bytes: window_bytes.clamp(1024, VIRTUAL_STREAM_WINDOW_BYTES),
             current_offset: 0,
             window: None,
-            cancel_rx: rx,
             cancel_handle: cancel_handle.clone(),
         };
         (reader, cancel_handle)
@@ -160,7 +189,7 @@ impl WindowedVirtualStreamReader {
     /// 将读取游标重定位至 `offset`（允许等于 `declared_size` 表示 EOF）。
     ///
     /// 设计原因：同 `offer_id` 二次 `Ctrl+V` 会从 `0` 重读，消费端也可能跨偏移读取；偏移变化时先对尚未完结的
-    /// 活动窗口子流优雅发送 `Cancel` 并关闭，再由下一次 `read_chunk` 按新偏移重新开窗；偏移未变时保留当前窗口零开销。
+    /// 活动窗口在后台独立收尾，新位置的读取无需等待旧子流解除背压；偏移未变时保留当前窗口。
     pub async fn seek_to(&mut self, offset: u64) -> Result<(), AppError> {
         if self.cancel_handle.is_cancelled() {
             return Err(AppError::Cancelled("虚拟文件流已被取消".to_owned()));
@@ -174,9 +203,8 @@ impl WindowedVirtualStreamReader {
         if offset == self.current_offset {
             return Ok(());
         }
-        if let Some((stream, transfer_id)) = self.detach_unfinished_window() {
-            send_best_effort_cancel(&stream, transfer_id).await;
-        }
+        self.window = None;
+        self.cancel_handle.abandon_window();
         self.current_offset = offset;
         Ok(())
     }
@@ -192,11 +220,24 @@ impl WindowedVirtualStreamReader {
         self.read_chunk(max_len).await
     }
 
-    /// 读取下一块不超过 `max_len` 的字节（跨 `8 MiB` 窗口边界时自动无缝续窗，到达文件末尾返回空切片）。
+    /// 在整次读取外等待取消，覆盖请求写入、握手及分块读取，同时避免在半截请求后追加 Cancel。
     pub async fn read_chunk(&mut self, max_len: usize) -> Result<Vec<u8>, AppError> {
-        if self.cancel_handle.is_cancelled() {
-            return Err(AppError::Cancelled("虚拟文件流已被取消".to_owned()));
+        let mut cancelled = self.cancel_handle.cancel_tx.subscribe();
+        tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut cancelled) => {
+                self.window = None;
+                if let Some((transfer_id, stream)) = self.cancel_handle.take_target() {
+                    send_best_effort_cancel(&stream, transfer_id).await;
+                }
+                Err(AppError::Cancelled("虚拟文件流已被取消".to_owned()))
+            }
+            result = self.read_window_chunk(max_len) => result,
         }
+    }
+
+    /// 仅在本次读取成功交付时推进游标，以便完整性校验或确认失败后从原偏移重试。
+    async fn read_window_chunk(&mut self, max_len: usize) -> Result<Vec<u8>, AppError> {
         if max_len == 0 || self.current_offset >= self.declared_size {
             return Ok(Vec::new());
         }
@@ -206,14 +247,20 @@ impl WindowedVirtualStreamReader {
                 if self.current_offset >= self.declared_size {
                     return Ok(Vec::new());
                 }
-                self.window = Some(self.open_next_window().await?);
+                self.cancel_handle.abandon_window();
+                match self.open_next_window().await {
+                    Ok(window) => self.window = Some(window),
+                    Err(error) => {
+                        self.clear_active_window();
+                        return Err(error);
+                    }
+                }
             }
 
             let win = self.window.as_mut().expect("active window");
             if win.pending_pos >= win.pending.len()
                 && !win.window_done
-                && let Err(err) =
-                    Self::pull_window_frame(win, &mut self.cancel_rx, &self.cancel_handle).await
+                && let Err(err) = Self::pull_window_frame(win, &self.cancel_handle).await
             {
                 self.clear_active_window();
                 return Err(err);
@@ -225,12 +272,11 @@ impl WindowedVirtualStreamReader {
                 let take = avail.min(max_len);
                 let out = win.pending[win.pending_pos..win.pending_pos + take].to_vec();
                 win.pending_pos += take;
-                self.current_offset = self.current_offset.saturating_add(take as u64);
+                let next_offset = self.current_offset + take as u64;
 
-                if self.current_offset == win.window_end
+                if next_offset == win.window_end
                     && !win.window_done
-                    && let Err(err) =
-                        Self::pull_window_frame(win, &mut self.cancel_rx, &self.cancel_handle).await
+                    && let Err(err) = Self::pull_window_frame(win, &self.cancel_handle).await
                 {
                     self.clear_active_window();
                     return Err(err);
@@ -242,6 +288,7 @@ impl WindowedVirtualStreamReader {
                 {
                     self.clear_active_window();
                 }
+                self.current_offset = next_offset;
                 return Ok(out);
             }
 
@@ -252,42 +299,17 @@ impl WindowedVirtualStreamReader {
         }
     }
 
-    /// 清理当前窗口游标并解除取消槽位对已结束子流的引用。
+    /// 结束窗口后释放两处流引用，已被取消句柄接管的子流不会再次收尾。
     fn clear_active_window(&mut self) {
-        *self
-            .cancel_handle
-            .active_target
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
+        self.cancel_handle.take_target();
         self.window = None;
     }
 
-    /// 摘除当前活动窗口并清空取消槽位；若窗口尚未收到 `Complete`，返回其子流与传输 ID 供调用方补发取消。
-    fn detach_unfinished_window(&mut self) -> Option<(Arc<dyn BulkStream>, TransferId)> {
-        let win = self.window.take();
-        *self
-            .cancel_handle
-            .active_target
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
-        win.filter(|w| !w.window_done)
-            .map(|w| (w.stream, w.transfer_id))
-    }
-
-    /// 打开下一条 Plane 3 批量子流并发送 `StreamRangeRequest` 发起新 `8 MiB` 滑动窗口握手。
+    /// 完整写出请求后才登记取消目标，避免取消帧抢在请求前或插入半截帧。
     async fn open_next_window(&mut self) -> Result<ActiveRangeWindow, AppError> {
         let req_bytes = (self.declared_size - self.current_offset).min(self.window_bytes);
-        let stream = tokio::select! {
-            biased;
-            _ = wait_watch_true(&mut self.cancel_rx) => return Err(AppError::Cancelled("打开窗口流前已取消".to_owned())),
-            res = (self.opener)() => res?,
-        };
+        let stream = (self.opener)().await?;
         let transfer_id = TransferId::new();
-        *self
-            .cancel_handle
-            .active_target
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some((transfer_id, Arc::clone(&stream)));
 
         stream
             .send_frame(&BulkFrame::FileTransfer(
@@ -300,14 +322,9 @@ impl WindowedVirtualStreamReader {
             ))
             .await?;
 
-        let frame = tokio::select! {
-            biased;
-            _ = wait_watch_true(&mut self.cancel_rx) => {
-                send_best_effort_cancel(&stream, transfer_id).await;
-                return Err(AppError::Cancelled("等待窗口 Offer 时已取消".to_owned()));
-            }
-            res = stream.recv_frame() => res?,
-        };
+        self.cancel_handle
+            .register((transfer_id, Arc::clone(&stream)));
+        let frame = stream.recv_frame().await?;
 
         match frame {
             Some(BulkFrame::FileTransfer(FileTransferFrame::Offer {
@@ -316,7 +333,9 @@ impl WindowedVirtualStreamReader {
                 ..
             })) if id == transfer_id => {
                 if total_bytes != self.declared_size {
-                    send_best_effort_cancel(&stream, transfer_id).await;
+                    if let Some((id, target)) = self.cancel_handle.take_target() {
+                        send_best_effort_cancel(&target, id).await;
+                    }
                     return Err(AppError::Transport(format!(
                         "远端虚拟文件长度已变化（期望 {}，当前 {}）",
                         self.declared_size, total_bytes
@@ -342,24 +361,15 @@ impl WindowedVirtualStreamReader {
         }
     }
 
-    /// 从当前窗口流拉取下一帧 `Chunk` 或 `Complete`，执行连续偏移与窗口级 BLAKE3 校验。
+    /// 校验偏移与 BLAKE3；写出终帧前先取清理权，避免与并发取消交错写入。
     async fn pull_window_frame(
         win: &mut ActiveRangeWindow,
-        cancel_rx: &mut watch::Receiver<bool>,
         cancel_handle: &VirtualStreamCancelHandle,
     ) -> Result<(), AppError> {
         win.pending.clear();
         win.pending_pos = 0;
-        let frame = tokio::select! {
-            biased;
-            _ = wait_watch_true(cancel_rx) => {
-                send_best_effort_cancel(&win.stream, win.transfer_id).await;
-                return Err(AppError::Cancelled("拉取窗口分块时已取消".to_owned()));
-            }
-            res = win.stream.recv_frame() => res?,
-        };
+        let frame = win.stream.recv_frame().await?;
         if cancel_handle.is_cancelled() {
-            send_best_effort_cancel(&win.stream, win.transfer_id).await;
             return Err(AppError::Cancelled("虚拟文件流已取消".to_owned()));
         }
 
@@ -371,7 +381,9 @@ impl WindowedVirtualStreamReader {
             })) if transfer_id == win.transfer_id => {
                 let end = offset.checked_add(data.len() as u64);
                 if offset != win.received_offset || end.is_none_or(|e| e > win.window_end) {
-                    send_best_effort_cancel(&win.stream, win.transfer_id).await;
+                    if let Some((id, target)) = cancel_handle.take_target() {
+                        send_best_effort_cancel(&target, id).await;
+                    }
                     return Err(AppError::Transport(
                         "收到越界或乱序的窗口数据分块".to_owned(),
                     ));
@@ -385,6 +397,9 @@ impl WindowedVirtualStreamReader {
                 transfer_id,
                 blake3_hash,
             })) if transfer_id == win.transfer_id => {
+                if cancel_handle.take_target().is_none() {
+                    return Err(AppError::Cancelled("虚拟文件流已被取消".to_owned()));
+                }
                 if win.received_offset != win.window_end
                     || *win.hasher.finalize().as_bytes() != blake3_hash
                 {
@@ -400,15 +415,14 @@ impl WindowedVirtualStreamReader {
                         "窗口长度或 BLAKE3 完整性校验不匹配".to_owned(),
                     ));
                 }
-                win.window_done = true;
-                let _ = win
-                    .stream
+                win.stream
                     .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Ack {
                         transfer_id,
                         next_offset: win.window_end,
                     }))
-                    .await;
-                let _ = win.stream.close().await;
+                    .await?;
+                win.stream.close().await?;
+                win.window_done = true;
                 Ok(())
             }
             Some(BulkFrame::FileTransfer(
@@ -425,19 +439,7 @@ impl Drop for WindowedVirtualStreamReader {
     /// 读取器提前释放（Explorer 释放 `IStream`、同 `offer_id` 二次粘贴替换旧读取器等）时，
     /// 若仍有未完结活动窗口，在后台运行时补发 `Cancel` 并关闭子流，避免远端继续推流占用带宽与文件句柄。
     fn drop(&mut self) {
-        let Some((stream, transfer_id)) = self.detach_unfinished_window() else {
-            return;
-        };
-        let runtime = self
-            .cancel_handle
-            .runtime
-            .clone()
-            .or_else(|| tokio::runtime::Handle::try_current().ok());
-        if let Some(rt) = runtime {
-            rt.spawn(async move {
-                send_best_effort_cancel(&stream, transfer_id).await;
-            });
-        }
+        self.cancel_handle.abandon_window();
     }
 }
 
@@ -454,13 +456,12 @@ pub(crate) async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
-/// 尽最大努力向对端发送 `FileTransferFrame::Cancel` 并关闭当前窗口批量子流。
+/// 对端停止读包时取消帧可能永远不可写；限定写入预算，并独立尝试关闭半部以释放对端句柄。
 async fn send_best_effort_cancel(stream: &Arc<dyn BulkStream>, transfer_id: TransferId) {
-    let _ = stream
-        .send_frame(&BulkFrame::FileTransfer(FileTransferFrame::Cancel {
-            transfer_id,
-            reason: "消费端取消虚拟文件窗口拉流".to_owned(),
-        }))
-        .await;
-    let _ = stream.close().await;
+    let cancel = BulkFrame::FileTransfer(FileTransferFrame::Cancel {
+        transfer_id,
+        reason: "消费端取消虚拟文件窗口拉流".to_owned(),
+    });
+    let _ = tokio::time::timeout(CANCEL_IO_TIMEOUT, stream.send_frame(&cancel)).await;
+    let _ = tokio::time::timeout(CANCEL_IO_TIMEOUT, stream.close()).await;
 }

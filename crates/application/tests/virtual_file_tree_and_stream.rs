@@ -391,10 +391,12 @@ async fn blocked_sender_aborts_and_closes_file_handle_immediately_on_cancel_fram
     fs::remove_file(&src_path).expect("local source File handle must already be closed");
 }
 
-#[tokio::test]
+/// 单线程运行时中，Offer 腾出队列槽后读任务会一直运行到挂起；此时仍持有接收锁才说明它已在等 Chunk。
+/// 占住反向写队列后从同步线程重复取消，要求本地先返回，放行后对端也只能收到一帧。
+#[tokio::test(flavor = "current_thread")]
 async fn decoupled_cancel_handle_wakes_blocked_reader_without_waiting_for_read_mutex() {
-    let (client_stream, server_stream) = BackpressuredBulkStream::pair(4);
-    let client_for_opener: Arc<dyn BulkStream> = client_stream;
+    let (client_stream, server_stream) = BackpressuredBulkStream::pair(1);
+    let client_for_opener: Arc<dyn BulkStream> = client_stream.clone();
     let opener: VirtualStreamOpener = Arc::new(move || {
         let s = Arc::clone(&client_for_opener);
         Box::pin(async move { Ok(s) })
@@ -405,13 +407,11 @@ async fn decoupled_cancel_handle_wakes_blocked_reader_without_waiting_for_read_m
         "/remote/stalled.bin".to_owned(),
         1024 * 1024,
         VIRTUAL_STREAM_WINDOW_BYTES,
-        Some(tokio::runtime::Handle::current()),
+        None,
     );
 
-    // 服务端读取 StreamRangeRequest 并回发 Offer 后通知主任务并故意挂起不发任何 Chunk，使 reader.read_chunk 阻塞
-    let offer_sent = Arc::new(tokio::sync::Notify::new());
-    let offer_sent_server = Arc::clone(&offer_sent);
-    let server_observer = tokio::spawn(async move {
+    let read_task = tokio::spawn(async move { reader.read_chunk(65536).await });
+    let transfer_id = tokio::time::timeout(Duration::from_secs(2), async {
         let req = server_stream
             .recv_frame()
             .await
@@ -434,37 +434,94 @@ async fn decoupled_cancel_handle_wakes_blocked_reader_without_waiting_for_read_m
             }))
             .await
             .expect("offer");
-        offer_sent_server.notify_one();
-        // 等待客户端 cancel_handle.cancel() 立即送达的 Cancel 帧
-        server_stream.recv_frame().await
-    });
-
-    let read_task = tokio::spawn(async move { reader.read_chunk(65536).await });
-    // 等待服务端确已下发 Offer、客户端进入阻塞等 Chunk 状态后，无锁触发 cancel_handle.cancel()
-    tokio::time::timeout(Duration::from_secs(2), offer_sent.notified())
-        .await
-        .expect("server must send Offer before cancel");
-    tokio::task::yield_now().await;
+        let _slot = server_stream.tx.reserve().await.expect("client alive");
+        assert!(client_stream.rx.try_lock().is_err(), "pending chunk recv");
+        tid
+    })
+    .await
+    .expect("reader must consume Offer and block on Chunk");
 
     let t0 = Instant::now();
-    cancel_handle.cancel();
+    let blocked_write = client_stream
+        .tx
+        .reserve()
+        .await
+        .expect("hold write capacity");
+    std::thread::spawn(move || {
+        cancel_handle.cancel();
+        cancel_handle.cancel();
+    })
+    .join()
+    .expect("cancel thread");
 
     let read_res = tokio::time::timeout(Duration::from_millis(500), read_task)
         .await
-        .expect("blocked read_chunk must wake immediately")
-        .expect("join read");
-    assert!(matches!(read_res, Err(AppError::Cancelled(_))));
+        .expect("cancelled read must return even while Cancel cannot be written");
+    assert!(matches!(
+        read_res.expect("join read"),
+        Err(AppError::Cancelled(_))
+    ));
     assert!(t0.elapsed() < Duration::from_millis(500));
 
-    let peer_frame = tokio::time::timeout(Duration::from_millis(500), server_observer)
+    drop(blocked_write);
+    drop(client_stream);
+    let peer_frame = tokio::time::timeout(Duration::from_millis(500), server_stream.recv_frame())
         .await
-        .expect("Cancel frame must be delivered immediately")
-        .expect("join observer")
-        .expect("recv ok");
+        .expect("Cancel must drain");
     assert!(matches!(
-        peer_frame,
-        Some(BulkFrame::FileTransfer(FileTransferFrame::Cancel { .. }))
+        peer_frame.expect("recv ok"),
+        Some(BulkFrame::FileTransfer(FileTransferFrame::Cancel { transfer_id: id, .. })) if id == transfer_id
     ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), server_stream.recv_frame())
+            .await
+            .expect("sender must close")
+            .expect("recv ok")
+            .is_none()
+    );
+}
+
+/// 请求写入被背压阻塞时取消读取，要求放行后对端也不会收到脱离请求的 Cancel 帧。
+#[tokio::test]
+async fn cancelling_a_blocked_request_does_not_append_a_cancel_frame() {
+    let (client, server) = BackpressuredBulkStream::pair(1);
+    let permit = client
+        .tx
+        .clone()
+        .reserve_owned()
+        .await
+        .expect("hold request");
+    let opener: VirtualStreamOpener = Arc::new(move || {
+        let stream: Arc<dyn BulkStream> = client.clone();
+        Box::pin(async move { Ok(stream) })
+    });
+    let (mut reader, cancel) =
+        WindowedVirtualStreamReader::new(opener, "stalled".into(), 1024, 1024, None);
+    {
+        let read = reader.read_chunk(1024);
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            result = &mut read => panic!("request must be pending: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        cancel.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_millis(500), read)
+                .await
+                .expect("local cancel"),
+            Err(AppError::Cancelled(_))
+        ));
+    }
+    drop(permit);
+    drop(reader);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), server.recv_frame())
+            .await
+            .expect("peer EOF")
+            .expect("recv ok")
+            .is_none()
+    );
 }
 
 /// 在测试目录下构造目录符号链接（Unix）或无需管理员权限的 NTFS 目录联接（Windows `mklink /J`）。

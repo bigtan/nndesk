@@ -47,7 +47,7 @@ struct StallingBulkStream {
     stage: StallStage,
     offer_transfer_id: TransferId,
     entered_stall_tx: Mutex<Option<std_mpsc::SyncSender<()>>>,
-    cancel_frame_observed: Arc<Notify>,
+    close_observed: Arc<Notify>,
     sent_frames: Arc<Mutex<Vec<BulkFrame>>>,
     closed: Arc<AtomicBool>,
     offer_delivered: AtomicBool,
@@ -55,18 +55,12 @@ struct StallingBulkStream {
 
 #[async_trait::async_trait]
 impl BulkStream for StallingBulkStream {
-    /// 记录外发帧并在收到 `Cancel` 帧时即时唤醒测试断言等待器。
+    /// 保留外发帧供关闭后核对，避免仅发出 Cancel 就误判为已完成关闭。
     async fn send_frame(&self, frame: &BulkFrame) -> Result<(), AppError> {
         self.sent_frames
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(frame.clone());
-        if matches!(
-            frame,
-            BulkFrame::FileTransfer(FileTransferFrame::Cancel { .. })
-        ) {
-            self.cancel_frame_observed.notify_waiters();
-        }
         Ok(())
     }
 
@@ -98,10 +92,10 @@ impl BulkStream for StallingBulkStream {
         Ok(None)
     }
 
-    /// 记录子流写半部关闭并唤醒测试等待器。
+    /// 关闭是断言的完成条件，保留一个许可让尚未开始等待的测试也能观察到它。
     async fn close(&self) -> Result<(), AppError> {
         self.closed.store(true, Ordering::Release);
-        self.cancel_frame_observed.notify_waiters();
+        self.close_observed.notify_one();
         Ok(())
     }
 }
@@ -110,7 +104,7 @@ struct StallingTransport {
     stage: StallStage,
     offer_transfer_id: TransferId,
     entered_stall_tx: Mutex<Option<std_mpsc::SyncSender<()>>>,
-    cancel_frame_observed: Arc<Notify>,
+    close_observed: Arc<Notify>,
     sent_frames: Arc<Mutex<Vec<BulkFrame>>>,
     closed: Arc<AtomicBool>,
     opened_streams: AtomicUsize,
@@ -162,7 +156,7 @@ impl PeerTransport for StallingTransport {
             stage: self.stage,
             offer_transfer_id: self.offer_transfer_id,
             entered_stall_tx: Mutex::new(tx),
-            cancel_frame_observed: Arc::clone(&self.cancel_frame_observed),
+            close_observed: Arc::clone(&self.close_observed),
             sent_frames: Arc::clone(&self.sent_frames),
             closed: Arc::clone(&self.closed),
             offer_delivered: AtomicBool::new(false),
@@ -199,14 +193,14 @@ fn cancel_during_in_flight_chunk_pull_immediately_sends_cancel_frame_and_closes_
 
     let expected_offer_id = TransferId::new();
     let (stall_tx, stall_rx) = std_mpsc::sync_channel(1);
-    let cancel_observed = Arc::new(Notify::new());
+    let close_observed = Arc::new(Notify::new());
     let sent_frames = Arc::new(Mutex::new(Vec::new()));
     let closed = Arc::new(AtomicBool::new(false));
     let transport: Arc<dyn PeerTransport> = Arc::new(StallingTransport {
         stage: StallStage::WaitingChunk,
         offer_transfer_id: expected_offer_id,
         entered_stall_tx: Mutex::new(Some(stall_tx)),
-        cancel_frame_observed: Arc::clone(&cancel_observed),
+        close_observed: Arc::clone(&close_observed),
         sent_frames: Arc::clone(&sent_frames),
         closed: Arc::clone(&closed),
         opened_streams: AtomicUsize::new(0),
@@ -231,7 +225,6 @@ fn cancel_during_in_flight_chunk_pull_immediately_sends_cancel_frame_and_closes_
         .expect("reader must enter blocking recv_frame");
 
     let cancel_started = Instant::now();
-    let wait_cancel_fut = cancel_observed.notified();
     source.cancel(0);
     // 重复调用 `cancel(0)` 必须幂等，不得重复发送多条 `Cancel` 帧。
     source.cancel(0);
@@ -244,14 +237,9 @@ fn cancel_during_in_flight_chunk_pull_immediately_sends_cancel_frame_and_closes_
     );
 
     rt.block_on(async {
-        let _ = tokio::time::timeout(Duration::from_secs(1), wait_cancel_fut).await;
-        // 给紧随 `send_frame` 之后的 `stream.close().await` 一个调度片完成置位。
-        for _ in 0..20 {
-            if closed.load(Ordering::Acquire) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(1), close_observed.notified())
+            .await
+            .expect("cancel must close the stream");
     });
 
     let cancel_ids: Vec<TransferId> = sent_frames
@@ -286,14 +274,14 @@ fn cancel_during_initial_offer_handshake_sends_cancel_and_closes_stream() {
         .expect("tokio runtime");
 
     let (stall_tx, stall_rx) = std_mpsc::sync_channel(1);
-    let cancel_observed = Arc::new(Notify::new());
+    let close_observed = Arc::new(Notify::new());
     let sent_frames = Arc::new(Mutex::new(Vec::new()));
     let closed = Arc::new(AtomicBool::new(false));
     let transport: Arc<dyn PeerTransport> = Arc::new(StallingTransport {
         stage: StallStage::WaitingOffer,
         offer_transfer_id: TransferId::new(),
         entered_stall_tx: Mutex::new(Some(stall_tx)),
-        cancel_frame_observed: Arc::clone(&cancel_observed),
+        close_observed: Arc::clone(&close_observed),
         sent_frames: Arc::clone(&sent_frames),
         closed: Arc::clone(&closed),
         opened_streams: AtomicUsize::new(0),
@@ -316,20 +304,15 @@ fn cancel_during_initial_offer_handshake_sends_cancel_and_closes_stream() {
         .recv_timeout(Duration::from_secs(3))
         .expect("reader must stall waiting for Offer");
 
-    let wait_cancel_fut = cancel_observed.notified();
     source.cancel(0);
 
     let read_res = reader_thread.join().expect("reader thread join");
     assert_eq!(read_res, Err(VirtualFileError::Cancelled { file_index: 0 }));
 
     rt.block_on(async {
-        let _ = tokio::time::timeout(Duration::from_secs(1), wait_cancel_fut).await;
-        for _ in 0..20 {
-            if closed.load(Ordering::Acquire) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(1), close_observed.notified())
+            .await
+            .expect("cancel must close the stream");
     });
 
     let frames = sent_frames.lock().unwrap_or_else(|p| p.into_inner());

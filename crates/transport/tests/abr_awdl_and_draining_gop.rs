@@ -3,7 +3,7 @@
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, Mutex as StdMutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -149,6 +149,7 @@ fn gop_estimator_monotonic_drain_immune_to_loss_regression_and_crosstalk() {
 
 /// 真实双 Iroh QUIC 环回测试：发送大体积 4K IDR（512 KiB）后瞬间涌入 8 帧高刷 P 帧挤满队列淘汰未入流 P 帧，
 /// 在途首帧 4K IDR 必须通过 `draining_gop` 完整送达出画面（严禁被 `reset(0x1002)` 误杀成黑屏），并在新 IDR 后恢复。
+/// 仅主屏回调满足恢复条件；单个观察者可直接消费回调提前留下的许可。
 #[tokio::test]
 async fn loopback_unwritten_delta_overflow_preserves_inflight_4k_idr_in_draining_gop()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -160,28 +161,33 @@ async fn loopback_unwritten_delta_overflow_preserves_inflight_4k_idr_in_draining
     let pair = LoopbackPair::connect(tight_cfg).await?;
     let (viewer, host) = (&pair.viewer, &pair.host);
 
-    let idr_demands = Arc::new(StdMutex::new(Vec::<u16>::new()));
-    let demands_log = Arc::clone(&idr_demands);
     let idr_notify = Arc::new(tokio::sync::Notify::new());
     let idr_notify_cb = Arc::clone(&idr_notify);
     host.set_on_display_idr_needed(Arc::new(move |display_id| {
-        demands_log
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(display_id);
-        idr_notify_cb.notify_waiters();
+        if display_id == 0 {
+            idr_notify_cb.notify_one();
+        }
     }));
 
     let big_4k_idr = vec![0xA7_u8; 512 * 1024];
     host.send_video_frame(&make_header(1, 0, true, big_4k_idr.len()), &big_4k_idr)
         .await?;
-    tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !host
+            .display_video_queue_metrics(0)
+            .is_some_and(|metrics| metrics.sent_frames > 0)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
 
     let delta = vec![0x3C_u8; 16 * 1024];
     for seq in 2..=9 {
         host.send_video_frame(&make_header(seq, 0, false, delta.len()), &delta)
             .await?;
     }
+    assert!(host.video_queue_metrics().dropped_backlog_frames > 0);
 
     let first_frame = tokio::time::timeout(Duration::from_secs(3), viewer.recv_video_frame())
         .await??
@@ -191,36 +197,7 @@ async fn loopback_unwritten_delta_overflow_preserves_inflight_4k_idr_in_draining
         (1, big_4k_idr.len())
     );
 
-    let idr_deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if idr_demands
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&0)
-        {
-            break;
-        }
-        let notified = idr_notify.notified();
-        if idr_demands
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&0)
-        {
-            break;
-        }
-        let Some(remaining) = idr_deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        if tokio::time::timeout(remaining, notified).await.is_err() {
-            break;
-        }
-    }
-    assert!(
-        idr_demands
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&0)
-    );
+    tokio::time::timeout(Duration::from_secs(2), idr_notify.notified()).await?;
 
     let recovery_idr = vec![0xB8_u8; 64 * 1024];
     host.send_video_frame(&make_header(20, 0, true, recovery_idr.len()), &recovery_idr)
@@ -287,6 +264,7 @@ async fn large_4k_keyframe_dynamically_extends_budget_and_syncs_through_peer_slo
 }
 
 /// 验证接收端丢弃 `draining_gop` 旧流迟到帧、过滤陈旧 `StreamReset`，并在半截 22B 帧头或预注册 0B Reset 下精确归因屏幕。
+/// 先用同屏关键帧解除截断后的周期性 IDR 催促，使下一次事件只可能来自零字节流。
 #[tokio::test]
 async fn receiver_drops_late_draining_gop_frames_and_salvages_partial_header_display_id()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -328,12 +306,18 @@ async fn receiver_drops_late_draining_gop_frames_and_salvages_partial_header_dis
         })
     ));
 
-    host.send_video_frame(&make_header(1, 0, true, 16), &[0xAA; 16])
+    host.send_video_frame(&make_header(43, 3, true, 16), &[0xAA; 16])
         .await?;
-    let _ = tokio::time::timeout(Duration::from_secs(2), viewer.recv_video_event()).await??;
+    let restored = tokio::time::timeout(Duration::from_secs(2), viewer.recv_video_frame())
+        .await??
+        .ok_or("expected display 3 recovery frame")?;
+    assert_eq!(
+        (restored.header.display_id, restored.header.frame_seq),
+        (3, 43)
+    );
     viewer.register_expected_video_display(5);
     let mut zero_uni = host.connection().open_uni().await?;
-    let _ = zero_uni.reset(VarInt::from_u32(VIDEO_RESET_ERROR_CODE));
+    zero_uni.reset(VarInt::from_u32(VIDEO_RESET_ERROR_CODE))?;
     let ev_zero = tokio::time::timeout(Duration::from_secs(2), viewer.recv_video_event()).await??;
     assert!(matches!(
         ev_zero,
