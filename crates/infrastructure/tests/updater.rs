@@ -910,3 +910,27 @@ async fn fetch_download_and_cleanup_verifies_sha256_progress_cancellation_and_st
     server.abort();
     assert!(!cancel.load(Ordering::Acquire));
 }
+
+/// 回归锁死 Inno Setup 脚本 `resources/windows/nndesk.iss` 中 `GetDateTimeString` 参数类型：
+/// Inno Setup 的 `DateSeparator` 与 `TimeSeparator` 为 `Char` 而非 `String`，
+/// 传空串 `''` 在覆盖升级 `nndesk-host.exe` 被锁时会于 `Preparing to Install` 阶段触发 `Runtime error: Type Mismatch.`。
+#[test]
+fn inno_setup_script_passes_char_nul_to_get_date_time_string() {
+    let iss_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/windows/nndesk.iss");
+    let script = fs::read_to_string(&iss_path).expect("read resources/windows/nndesk.iss");
+
+    assert!(
+        script.contains("GetDateTimeString('yyyymmddhhnnss', #0, #0)"),
+        "nndesk.iss 必须使用 NUL 字符 #0 作为 GetDateTimeString 的无分隔符 Char 参数"
+    );
+    for (idx, line) in script.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or(line);
+        if code.contains("GetDateTimeString(") {
+            assert!(
+                !code.contains(", ''"),
+                "resources/windows/nndesk.iss 第 {} 行向 GetDateTimeString 的 Char 参数传入了空串 '': {line}",
+                idx + 1
+            );
+        }
+    }
+}

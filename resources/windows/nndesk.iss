@@ -380,7 +380,9 @@ begin
 
   StaleDir := ExpandConstant('{app}\.stale');
   ForceDirectories(StaleDir);
-  Stamp := GetDateTimeString('yyyymmddhhnnss', '', '');
+  // Inno Setup 的 GetDateTimeString 后两个分隔符参数类型为 Char（非 String），
+  // 传空串 '' 会在运行期触发 `Runtime error: Type Mismatch.`；无分隔符必须传 NUL 字符 #0。
+  Stamp := GetDateTimeString('yyyymmddhhnnss', #0, #0);
   for Attempt := 0 to 15 do
   begin
     StalePath := StaleDir + '\nndesk-host-' + Stamp + '-' + IntToStr(Attempt) + '.exe.old';
