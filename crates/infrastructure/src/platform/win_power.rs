@@ -28,7 +28,10 @@ pub use crate::platform::{
         evaluate_windows_permissions,
     },
     win_power_backend::{
-        SystemControlBackend, WindowsSystemControlBackend, windows_host_capabilities,
+        SOFTWARE_SAS_ALLOW_ALL, SOFTWARE_SAS_ALLOW_EASE_OF_ACCESS, SOFTWARE_SAS_ALLOW_SERVICES,
+        SOFTWARE_SAS_GENERATION_VALUE, SystemControlBackend, WINDOWS_POLICIES_SYSTEM_SUBKEY,
+        WindowsSystemControlBackend, plan_software_sas_generation_update,
+        windows_host_capabilities,
     },
 };
 use crate::{
