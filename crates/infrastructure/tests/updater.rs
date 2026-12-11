@@ -911,6 +911,93 @@ async fn fetch_download_and_cleanup_verifies_sha256_progress_cancellation_and_st
     assert!(!cancel.load(Ordering::Acquire));
 }
 
+/// 在非 macOS 主机也锁定重试上限、诊断与退出码，避免 runner 的瞬态占用被静默吞掉。
+#[test]
+fn macos_dmg_commands_retry_with_bounded_backoff_and_preserve_diagnostics() {
+    for (script, function, command) in [
+        (
+            include_str!("../../../scripts/package-macos-dmg.sh"),
+            "create_dmg",
+            "hdiutil create",
+        ),
+        (
+            include_str!("../../../scripts/smoke-macos-dmg.sh"),
+            "attach_dmg",
+            "hdiutil attach",
+        ),
+    ] {
+        let script = script.replace("\r\n", "\n");
+        let (before, after) = script
+            .split_once(&format!("{function}() {{\n"))
+            .expect("独立的 hdiutil 重试函数");
+        let (body, rest) = after.split_once("\n}\n").expect("重试函数结束");
+        let code = body.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+        assert!(!before.contains(command), "hdiutil 必须通过重试函数调用");
+        assert!(!rest.contains(command), "不能绕过有界重试");
+        assert!(rest.lines().any(|line| line.trim() == function));
+        assert!(body.contains("for attempt in 1 2 3 4 5; do"));
+        assert!(code.contains("if [[ $attempt -lt 5 ]]; then\nsleep $((attempt * 2))\nfi"));
+        assert!(body.contains(&format!("if output=\"$({command} ")));
+        assert!(body.contains("2>&1)\"; then\n            return 0"));
+        assert!(body.contains("status=$?"));
+        assert!(body.contains("\"$output\" >&2"), "失败时必须输出完整诊断");
+        assert!(body.trim_end().ends_with("return \"$status\""));
+        for line in script.lines().filter(|line| line.contains(command)) {
+            assert!(!line.contains("-quiet"), "不能隐藏 hdiutil 错误: {line}");
+        }
+    }
+}
+
+/// 锁定残片清理位于每次创建之前，并让失败退出也触发 stage 清理，防止污染下一次打包。
+#[test]
+fn macos_dmg_packaging_cleans_partial_images_and_stage_on_exit() {
+    let script = include_str!("../../../scripts/package-macos-dmg.sh").replace("\r\n", "\n");
+    let body = script
+        .split_once("create_dmg() {\n")
+        .expect("创建重试函数")
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
+    let retry = body.find("for attempt in 1 2 3 4 5; do").unwrap();
+    let cleanup = body.find("rm -f \"$DMG_OUTPUT\"").expect("清理残片");
+    let create = body.find("hdiutil create").unwrap();
+    assert!(retry < cleanup && cleanup < create);
+    let trap = script
+        .find("trap 'rm -rf \"$STAGE\"' EXIT")
+        .expect("退出时清理 stage");
+    assert!(trap < script.find("mkdir -p \"$APP_DIR").unwrap());
+}
+
+/// 半挂载与正常卸载失败均需强制卸载，避免 diskimages-helper 占用延续到重试或作业结束。
+#[test]
+fn macos_dmg_smoke_forces_detach_after_attach_failure_and_during_cleanup() {
+    let script = include_str!("../../../scripts/smoke-macos-dmg.sh").replace("\r\n", "\n");
+    let attach = script
+        .split_once("attach_dmg() {\n")
+        .expect("挂载重试函数")
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
+    let detach = attach
+        .find("hdiutil detach \"$MOUNT\" -force >/dev/null 2>&1 || true")
+        .expect("清理半挂载");
+    assert!(attach.find("status=$?").unwrap() < detach);
+    assert!(detach < attach.find("sleep $((attempt * 2))").unwrap());
+    let cleanup = script
+        .split_once("cleanup() {\n")
+        .expect("退出清理函数")
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
+    assert!(cleanup.contains(
+        "hdiutil detach \"$MOUNT\" >/dev/null 2>&1 ||\n        hdiutil detach \"$MOUNT\" -force >/dev/null 2>&1 || true"
+    ));
+    assert!(script.contains("trap cleanup EXIT"));
+}
+
 /// 回归锁死 Inno Setup 脚本 `resources/windows/nndesk.iss` 中 `GetDateTimeString` 参数类型：
 /// Inno Setup 的 `DateSeparator` 与 `TimeSeparator` 为 `Char` 而非 `String`，
 /// 传空串 `''` 在覆盖升级 `nndesk-host.exe` 被锁时会于 `Preparing to Install` 阶段触发 `Runtime error: Type Mismatch.`。

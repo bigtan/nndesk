@@ -26,14 +26,35 @@ TEMP_ROOT="$(mktemp -d)"
 MOUNT="$TEMP_ROOT/mount"
 EXTRACT="$TEMP_ROOT/extract"
 
+# 正常卸载仍被 helper 占用时强制卸载；退出清理允许挂载点尚未建立，避免覆盖原始失败原因。
 cleanup() {
-    hdiutil detach "$MOUNT" -quiet >/dev/null 2>&1 || true
+    hdiutil detach "$MOUNT" >/dev/null 2>&1 ||
+        hdiutil detach "$MOUNT" -force >/dev/null 2>&1 || true
     rm -rf "$TEMP_ROOT"
 }
 trap cleanup EXIT
 
+# attach 与 create 共享 runner 的瞬态占用风险；失败先清理半挂载，再以五次上限退避。
+# 仅隐藏成功输出，逐次保留完整失败诊断与最终退出码，保持 macOS 自带 Bash 3.2 兼容。
+attach_dmg() {
+    local attempt output status=1
+    for attempt in 1 2 3 4 5; do
+        if output="$(hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" "$DMG" 2>&1)"; then
+            return 0
+        else
+            status=$?
+        fi
+        printf 'hdiutil attach failed (%s/5, exit %s):\n%s\n' "$attempt" "$status" "$output" >&2
+        hdiutil detach "$MOUNT" -force >/dev/null 2>&1 || true
+        if [[ $attempt -lt 5 ]]; then
+            sleep $((attempt * 2))
+        fi
+    done
+    return "$status"
+}
+
 mkdir -p "$MOUNT" "$EXTRACT"
-hdiutil attach -quiet -nobrowse -readonly -mountpoint "$MOUNT" "$DMG"
+attach_dmg
 
 APP="$MOUNT/nnDesk.app"
 for required in \

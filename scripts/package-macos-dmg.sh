@@ -52,8 +52,29 @@ APPLE_VERSION="${VERSION%%-*}"
 DMG_OUTPUT="$OUT_DIR/nnDesk-v${VERSION}-macos-aarch64.dmg"
 ARCHIVE_OUTPUT="$OUT_DIR/nnDesk-v${VERSION}-macos-aarch64.app.tar.gz"
 
+trap 'rm -rf "$STAGE"' EXIT
 rm -rf "$STAGE"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$ICONSET_DIR" "$VOLUME_DIR"
+
+# runner 的 diskimages-helper/Spotlight 可能短暂占用镜像；每轮先删残片，最多五次并有界退避。
+# 捕获完整输出以保持成功日志简洁，失败逐次输出诊断并保留最终退出码；仅使用 Bash 3.2 语法。
+create_dmg() {
+    local attempt output status=1
+    for attempt in 1 2 3 4 5; do
+        rm -f "$DMG_OUTPUT"
+        if output="$(hdiutil create -fs HFS+ -volname "nnDesk" -srcfolder "$VOLUME_DIR" -format UDZO "$DMG_OUTPUT" 2>&1)"; then
+            return 0
+        else
+            status=$?
+        fi
+        printf 'hdiutil create failed (%s/5, exit %s):\n%s\n' "$attempt" "$status" "$output" >&2
+        if [[ $attempt -lt 5 ]]; then
+            sleep $((attempt * 2))
+        fi
+    done
+    rm -f "$DMG_OUTPUT"
+    return "$status"
+}
 
 # 由源 PNG 合成标准 macOS 多分辨率 .icns 应用图标，避免手动维护二进制 .icns 失同步。
 for size in 16 32 128 256; do
@@ -85,17 +106,16 @@ if find "$APP_DIR" -type l -print -quit | grep -q .; then
     exit 1
 fi
 
-rm -f "$ARCHIVE_OUTPUT" "$DMG_OUTPUT"
+rm -f "$ARCHIVE_OUTPUT"
 COPYFILE_DISABLE=1 tar -czf "$ARCHIVE_OUTPUT" -C "$APP_ROOT" nnDesk.app
 
 cp -R "$APP_DIR" "$VOLUME_DIR/nnDesk.app"
 ln -s /Applications "$VOLUME_DIR/Applications"
-hdiutil create -quiet -fs HFS+ -volname "nnDesk" -srcfolder "$VOLUME_DIR" -format UDZO "$DMG_OUTPUT"
+create_dmg
 
 [[ -f "$DMG_OUTPUT" && -f "$ARCHIVE_OUTPUT" ]] || {
     echo "macOS release artifacts were not created" >&2
     exit 1
 }
 
-rm -rf "$STAGE"
 echo "macOS DMG and updater archive created: $DMG_OUTPUT, $ARCHIVE_OUTPUT"
