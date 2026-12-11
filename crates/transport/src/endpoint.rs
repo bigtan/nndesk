@@ -27,10 +27,11 @@ use crate::{
         build_peer_address_from_endpoint, peer_address_to_endpoint_addr,
         resolve_effective_dial_target,
     },
-    endpoint_builder::{POLICY_SWAP_CLOSE_BUDGET, bind_raw_endpoint},
+    endpoint_builder::{POLICY_SWAP_CLOSE_BUDGET, bind_raw_endpoint, should_probe_domestic_stun},
+    external_addr_maintainer::ExternalAddrMaintainer,
     force_relay::{build_force_relay_connect_options, build_force_relay_endpoint_addr},
     multiplexer::IrohPeerTransport,
-    stun::StunNatTopology,
+    stun::{StunNatTopology, StunTopologyProbe},
 };
 pub use crate::{
     endpoint_builder::{
@@ -48,7 +49,7 @@ pub(crate) struct ActiveEndpointState {
     pub(crate) endpoint: Endpoint,
     pub(crate) relay_policy: RelayPolicy,
     pub(crate) relay_hint: CustomRelayHint,
-    pub(crate) stun_topology: StunNatTopology,
+    pub(crate) stun: ExternalAddrMaintainer,
 }
 
 type EndpointSwapHook = std::sync::Arc<dyn Fn(Endpoint) + Send + Sync>;
@@ -74,7 +75,7 @@ impl IrohTransportEndpoint {
             None => SecretKey::generate(),
         };
         let local_id = EndpointIdentity::parse(secret_key.public().to_string())?;
-        let (endpoint, stun_topology) = bind_raw_endpoint(
+        let (endpoint, probe) = bind_raw_endpoint(
             &secret_key,
             &config,
             &validated_mode,
@@ -86,11 +87,17 @@ impl IrohTransportEndpoint {
             endpoint_id = %local_id.short_label(),
             relay_policy = ?config.relay_policy,
             mdns = config.enable_mdns,
-            stun_topology = stun_topology.as_code(),
+            stun_topology = probe.topology.as_code(),
             "NNDesk Iroh 传输端点已启动"
         );
 
         let initial_force_relay = config.force_relay;
+        let stun = ExternalAddrMaintainer::new(
+            &endpoint,
+            probe,
+            &config.custom_relay_hint.stun_addrs,
+            should_probe_domestic_stun(&validated_mode, &config),
+        );
         Ok(Self {
             secret_key,
             local_id,
@@ -99,7 +106,7 @@ impl IrohTransportEndpoint {
                 endpoint,
                 relay_policy: config.relay_policy,
                 relay_hint: config.custom_relay_hint,
-                stun_topology,
+                stun,
             }),
             endpoint_swap_hook: std::sync::Mutex::new(None),
             policy_swap_lock: AsyncMutex::new(()),
@@ -139,12 +146,28 @@ impl IrohTransportEndpoint {
             .clone()
     }
 
-    /// 返回最近一次端点启动/热切换时四服异源 STUN 探测缓存的 NAT 拓扑（零额外网络开销）。
+    /// 兼容既有诊断调用方，同时反映最近一次周期采样。
     pub fn cached_nat_topology(&self) -> StunNatTopology {
+        self.cached_stun_probe().topology
+    }
+
+    /// 提供当前代端点的完整快照，供升级协商复用同一轮拓扑与步长。
+    pub fn cached_stun_probe(&self) -> StunTopologyProbe {
         self.state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stun_topology
+            .stun
+            .snapshot()
+    }
+
+    /// 为后续升级探测保留双端口提示，避免复制证书数据。
+    pub fn custom_stun_addrs(&self) -> Vec<std::net::SocketAddr> {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .relay_hint
+            .stun_addrs
+            .clone()
     }
 
     /// 切换单 `Endpoint` 默认出站拨号是否强制走中继（不重建第二 `Endpoint`，严防在 `iroh-relay` 自踢）。
@@ -190,7 +213,7 @@ impl IrohTransportEndpoint {
         let mut next_config = self.config.clone();
         next_config.relay_policy = policy.clone();
         next_config.custom_relay_hint = effective_hint.clone();
-        let (new_endpoint, new_topology) = bind_raw_endpoint(
+        let (new_endpoint, new_probe) = bind_raw_endpoint(
             &self.secret_key,
             &next_config,
             &validated_mode,
@@ -210,8 +233,13 @@ impl IrohTransportEndpoint {
                 return Err(AppError::Cancelled("切换中继策略期间端点已关闭".to_owned()));
             }
             guard.relay_policy = policy.clone();
+            guard.stun = ExternalAddrMaintainer::new(
+                &new_endpoint,
+                new_probe,
+                &effective_hint.stun_addrs,
+                should_probe_domestic_stun(&validated_mode, &next_config),
+            );
             guard.relay_hint = effective_hint;
-            guard.stun_topology = new_topology;
             std::mem::replace(&mut guard.endpoint, new_endpoint)
         };
 

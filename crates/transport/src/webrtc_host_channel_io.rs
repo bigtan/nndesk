@@ -25,14 +25,12 @@ use crate::{
     webrtc_reliable_queue::{LosslessMpscOutbox, ReliableChannelTxQueue, ReliableWriteAck},
 };
 
-/// 触发单调不可逆的无感软回退或 ICE 断链热降级：向既有 `iroh-relay` Plane 0 无损投递 `FallbackRelay` 信令并通知宿主切回中继。
-pub(crate) fn emit_soft_fallback(
-    shared: &LoopSharedState,
+/// 在已经更新本地路由状态后向两端发布同一原因，保持浏览器与视频泵一致。
+pub(crate) fn emit_fallback(
     signal_outbox: &mut LosslessMpscOutbox<ControlMessage>,
     inbound_outbox: &mut LosslessMpscOutbox<WebRtcInboundEvent>,
     reason: &str,
 ) {
-    shared.soft_fallback.store(true, Ordering::Release);
     let _ = signal_outbox.push_lossless(ControlMessage::WebRtcSignal {
         kind: WebRtcSignalKind::FallbackRelay,
         payload: reason.to_owned(),
@@ -253,7 +251,16 @@ pub(crate) fn handle_reliable_cmd(
             false
         }
         ReliableBridgeCmd::FallbackRelay(reason) => {
-            emit_soft_fallback(shared, signal_outbox, inbound_outbox, &reason);
+            if reason == "soft_timeout" {
+                if !(shared.ctrl_ready.load(Ordering::Acquire)
+                    && shared.media_ready.load(Ordering::Acquire))
+                {
+                    shared.soft_delayed.store(true, Ordering::Release);
+                }
+                return true;
+            }
+            shared.hard_terminated.store(true, Ordering::Release);
+            emit_fallback(signal_outbox, inbound_outbox, &reason);
             rtc.disconnect();
             false
         }

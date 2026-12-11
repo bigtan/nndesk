@@ -78,6 +78,7 @@ pub struct StunTopologyProbe {
     pub external_addr: Option<SocketAddr>,
     pub confirmed_cone: bool,
     pub port_preserved: bool,
+    pub port_stride: Option<i32>,
     pub observations: Vec<StunServerObservation>,
 }
 
@@ -88,14 +89,31 @@ impl StunTopologyProbe {
             return None;
         }
         let addr = self.external_addr?;
-        if self.confirmed_cone || self.port_preserved {
-            Some(StunNatProbeResult {
-                local_port: self.local_port,
-                external_addr: addr,
-                confirmed_cone: self.confirmed_cone,
-            })
-        } else {
-            None
+        Some(StunNatProbeResult {
+            local_port: self.local_port,
+            external_addr: addr,
+            confirmed_cone: self.confirmed_cone,
+        })
+    }
+
+    /// 仅在同一出口呈稳定小步长时向前预测两次分配，越界端口不能回绕成为候选。
+    pub fn predicted_external_addrs(&self) -> Vec<SocketAddr> {
+        let Some(last) = self.external_addr else {
+            return Vec::new();
+        };
+        match (self.topology, self.port_stride) {
+            (StunNatTopology::Cone, _) => vec![last],
+            (StunNatTopology::Symmetric, Some(delta))
+                if (1..=8).contains(&delta.unsigned_abs()) =>
+            {
+                (0..=2)
+                    .filter_map(|step| {
+                        let port = u16::try_from(i32::from(last.port()) + step * delta).ok()?;
+                        (port != 0).then(|| SocketAddr::new(last.ip(), port))
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
         }
     }
 }
@@ -226,14 +244,18 @@ pub fn classify_stun_topology(
         }
     }
 
+    classify_distinct_stun_observations(local_port, deduped)
+}
+
+/// 接收按发包顺序排列且已验证来源的样本，使自建双端口可参与对比，同时避免回包乱序影响步长。
+pub(crate) fn classify_distinct_stun_observations(
+    local_port: u16,
+    deduped: Vec<StunServerObservation>,
+) -> StunTopologyProbe {
     if deduped.is_empty() {
         return StunTopologyProbe {
             local_port,
-            topology: StunNatTopology::Unknown,
-            external_addr: None,
-            confirmed_cone: false,
-            port_preserved: false,
-            observations: Vec::new(),
+            ..Default::default()
         };
     }
 
@@ -247,37 +269,38 @@ pub fn classify_stun_topology(
         *counts_by_addr.entry(obs.mapped_addr).or_insert(0) += 1;
     }
 
-    if ports_by_ext_ip.values().any(|ports| ports.len() >= 2) {
-        return StunTopologyProbe {
-            local_port,
-            topology: StunNatTopology::Symmetric,
-            external_addr: Some(deduped[0].mapped_addr),
-            confirmed_cone: false,
-            port_preserved: false,
-            observations: deduped,
-        };
-    }
-
-    let best_confirmed = counts_by_addr
-        .into_iter()
-        .filter(|(_, count)| *count >= 2)
-        .max_by_key(|(_, count)| *count);
-    if let Some((confirmed_addr, _)) = best_confirmed {
+    let best_confirmed = deduped
+        .iter()
+        .map(|obs| obs.mapped_addr)
+        .rev()
+        .filter(|addr| counts_by_addr[addr] >= 2 && ports_by_ext_ip[&addr.ip()].len() == 1)
+        .max_by_key(|addr| counts_by_addr[addr]);
+    if let Some(confirmed_addr) = best_confirmed {
         return StunTopologyProbe {
             local_port,
             topology: StunNatTopology::Cone,
             external_addr: Some(confirmed_addr),
             confirmed_cone: true,
+            port_stride: None,
             port_preserved: confirmed_addr.port() == local_port,
             observations: deduped,
         };
     }
 
     if deduped.len() >= 2 {
+        let mut deltas = deduped.windows(2).map(|pair| {
+            i32::from(pair[1].mapped_addr.port()) - i32::from(pair[0].mapped_addr.port())
+        });
+        let port_stride = deltas.next().filter(|delta| {
+            ports_by_ext_ip.len() == 1
+                && (1..=8).contains(&delta.abs())
+                && deltas.all(|other| other == *delta)
+        });
         return StunTopologyProbe {
             local_port,
             topology: StunNatTopology::Symmetric,
-            external_addr: Some(deduped[0].mapped_addr),
+            external_addr: deduped.last().map(|obs| obs.mapped_addr),
+            port_stride,
             confirmed_cone: false,
             port_preserved: false,
             observations: deduped,
@@ -289,6 +312,7 @@ pub fn classify_stun_topology(
         local_port,
         topology: StunNatTopology::Cone,
         external_addr: Some(single),
+        port_stride: None,
         confirmed_cone: false,
         port_preserved: single.port() == local_port,
         observations: deduped,
@@ -318,10 +342,7 @@ pub fn classify_stun_topology_with_reachability(
     StunTopologyProbe {
         local_port,
         topology,
-        external_addr: None,
-        confirmed_cone: false,
-        port_preserved: false,
-        observations: Vec::new(),
+        ..Default::default()
     }
 }
 

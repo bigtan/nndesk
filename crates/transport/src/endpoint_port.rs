@@ -65,18 +65,21 @@ impl TransportEndpoint for IrohTransportEndpoint {
         Ok(Box::new(transport))
     }
 
+    /// 在关闭活跃端点前取消对应映射探测，避免后台任务继续持有网络资源。
     async fn shutdown(&self, deadline: Instant) -> Result<(), AppError> {
         let budget = ShutdownDeadline::at(deadline);
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
 
-        let endpoint = self
-            .state
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .endpoint
-            .clone();
+        let endpoint = {
+            let active = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.stun.cancel.cancel();
+            active.endpoint.clone()
+        };
 
         let remaining = budget.remaining();
         if remaining.is_zero() {

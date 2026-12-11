@@ -30,7 +30,7 @@ use crate::{
     endpoint::EndpointConfig,
     net_env::probe_relay_disables_qad,
     proxy::{normalize_http_proxy_url, resolve_system_http_proxy},
-    stun::{StunNatProbeResult, StunNatTopology, probe_stun_holding_socket},
+    stun::{StunTopologyProbe, probe_stun_holding_socket_with_custom},
 };
 
 const RELAY_QAD_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
@@ -65,7 +65,7 @@ pub(crate) async fn bind_raw_endpoint(
     config: &EndpointConfig,
     mode: &ValidatedRelayMode,
     hint: &CustomRelayHint,
-) -> Result<(Endpoint, StunNatTopology), AppError> {
+) -> Result<(Endpoint, StunTopologyProbe), AppError> {
     let probe_stun = should_probe_domestic_stun(mode, config);
     let qad_probe_urls: Option<&[RelayUrl]> = match mode {
         ValidatedRelayMode::Custom(urls)
@@ -79,7 +79,7 @@ pub(crate) async fn bind_raw_endpoint(
     let (held_stun, no_qad_flags) = tokio::join!(
         async {
             if probe_stun {
-                probe_stun_holding_socket().await
+                probe_stun_holding_socket_with_custom(&hint.stun_addrs).await
             } else {
                 None
             }
@@ -88,26 +88,27 @@ pub(crate) async fn bind_raw_endpoint(
     );
 
     let (stun_socket, stun_report) = match held_stun {
-        Some((sock, report)) => (Some(sock), Some(report)),
-        None => (None, None),
+        Some((sock, report)) => (Some(sock), report),
+        None => (None, StunTopologyProbe::default()),
     };
-    let stun_topology = stun_report
-        .as_ref()
-        .map(|r| r.topology)
-        .unwrap_or(StunNatTopology::Unknown);
-    let cone_probe = stun_report.as_ref().and_then(|r| r.to_cone_probe_result());
-
-    let endpoint = if let Some(probe) = cone_probe {
+    let candidates = stun_report.predicted_external_addrs();
+    let endpoint = if !candidates.is_empty() {
         // 先在持有 `stun_socket` 期间完成全部 Builder 构造（含代理与证书加载），
         // 仅在 `builder.bind()` 前一瞬释放套接字，最大化消灭端口抢占窗口。
-        let builder =
-            build_endpoint_builder(secret_key, config, mode, hint, &no_qad_flags, Some(probe))?;
+        let builder = build_endpoint_builder(
+            secret_key,
+            config,
+            mode,
+            hint,
+            &no_qad_flags,
+            Some((stun_report.local_port, &candidates)),
+        )?;
         drop(stun_socket);
         match builder.bind().await {
             Ok(ep) => ep,
             Err(err) => {
                 warn!(
-                    local_port = probe.local_port,
+                    local_port = stun_report.local_port,
                     error = %err,
                     "复用 STUN 探测 UDP 端口绑定失败，已自动回退随机端口继续启动"
                 );
@@ -118,14 +119,12 @@ pub(crate) async fn bind_raw_endpoint(
                         .map_err(|bind_err| {
                             AppError::Transport(format!("绑定本地 Iroh 端点失败：{bind_err}"))
                         })?;
-                if stun_report.as_ref().is_some_and(|r| r.port_preserved)
+                if stun_report.port_preserved
+                    && let Some(mapped) = stun_report.external_addr
                     && let Some(bound_v4) = ep.bound_sockets().into_iter().find(|s| s.is_ipv4())
                 {
-                    ep.add_external_addr(SocketAddr::new(
-                        probe.external_addr.ip(),
-                        bound_v4.port(),
-                    ))
-                    .await;
+                    ep.add_external_addr(SocketAddr::new(mapped.ip(), bound_v4.port()))
+                        .await;
                 }
                 ep
             }
@@ -161,7 +160,7 @@ pub(crate) async fn bind_raw_endpoint(
         );
     }
 
-    Ok((endpoint, stun_topology))
+    Ok((endpoint, stun_report))
 }
 
 /// 并发嗅探自定义中继列表是否位于无 UDP 7842 QAD 的 Cloudflare 反代之后。
@@ -194,7 +193,7 @@ fn build_endpoint_builder(
     mode: &ValidatedRelayMode,
     hint: &CustomRelayHint,
     no_qad_flags: &[bool],
-    stun_probe: Option<StunNatProbeResult>,
+    stun_probe: Option<(u16, &[SocketAddr])>,
 ) -> Result<iroh::endpoint::Builder, AppError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut builder = match mode {
@@ -259,17 +258,19 @@ fn build_endpoint_builder(
             .clear_ip_transports()
             .bind_addr((Ipv4Addr::LOCALHOST, 0))
             .map_err(|err| AppError::Transport(format!("配置环回监听地址失败：{err}")))?;
-    } else if let Some(probe) = stun_probe {
+    } else if let Some((local_port, candidates)) = stun_probe {
         builder = builder
             .clear_ip_transports()
-            .bind_addr((Ipv4Addr::UNSPECIFIED, probe.local_port))
+            .bind_addr((Ipv4Addr::UNSPECIFIED, local_port))
             .map_err(|err| AppError::Transport(format!("绑定 STUN 复用 IPv4 端口失败：{err}")))?
             .bind_addr_with_opts(
                 (Ipv6Addr::UNSPECIFIED, 0),
                 BindOpts::default().set_is_required(false),
             )
-            .map_err(|err| AppError::Transport(format!("配置可选 IPv6 监听地址失败：{err}")))?
-            .external_addr(probe.external_addr);
+            .map_err(|err| AppError::Transport(format!("配置可选 IPv6 监听地址失败：{err}")))?;
+        for &addr in candidates {
+            builder = builder.external_addr(addr);
+        }
     }
 
     if config.enable_mdns {

@@ -1,13 +1,12 @@
-//! RFC 5389 四服异源并发 STUN 公网映射与 NAT 拓扑（`Cone` / `Symmetric` / `UdpBlocked` / `Unknown`）异步探测引擎。
+//! RFC 5389 国内优先的 STUN 公网映射与 NAT 拓扑异步探测引擎。
 //!
 //! 设计原因与关键约束：
-//! - **四服异源交叉对比**：并发探测小米、腾讯、B 站与 Cloudflare 四组独立基础设施 STUN 节点，
-//!   严格按 `server_ip` 去重并过滤 `198.18.0.0/15` Fake-IP，防止 DNS 污染或代理同源 VIP 将对称型 NAT 误判为锥形 NAT；
+//! - 自建双端口与国内节点优先，只有首轮零有效观测时才尝试海外节点。
 //! - **严防离线/沙箱/Fake-IP 误报 `UdpBlocked`**：DNS 超时、解析结果全为 Fake-IP、`send_to` 无路由失败或回包全为非公网地址时
 //!   一律返回 `StunNatTopology::Unknown`；仅当确已向真实公网 IP 发出 STUN 包全超时、且并发 TCP 公网连通性探针证实外网可达时，
 //!   才判定为防火墙封禁 UDP 出站（`StunNatTopology::UdpBlocked`）；
 //! - **消除 `drop` 再 `bind` 端口抢占竞态**：核心引擎 `probe_stun_on_socket` 直接在调用方持有的存活 `UdpSocket`
-//!   上原位完成探测；端点启动路径通过 `probe_stun_holding_socket` 持续持有端口所有权至 `iroh::Endpoint::bind` 前一刻。
+//!   上原位完成探测；端点启动路径持续持有端口所有权至 `iroh::Endpoint::bind` 前一刻。
 //!
 //! @author kongweiguang
 
@@ -20,7 +19,11 @@ use tokio::net::{TcpStream, UdpSocket, lookup_host};
 use tracing::{debug, info};
 use uuid::Uuid;
 
-use crate::{net_env::is_unusable_direct_ip, stun_wire::is_valid_public_ipv4_mapping};
+use crate::{
+    net_env::is_unusable_direct_ip,
+    stun_wire::{classify_distinct_stun_observations, is_valid_public_ipv4_mapping},
+    udp_socket::{bind_resilient_udp_socket, is_transient_udp_recv_error},
+};
 
 pub use crate::stun_wire::{
     StunNatProbeResult, StunNatTopology, StunServerObservation, StunTopologyProbe,
@@ -28,13 +31,11 @@ pub use crate::stun_wire::{
     parse_stun_binding_response, select_cone_external_addr,
 };
 
-/// 默认四服异源 STUN 探测列表：覆盖国内三大独立大厂节点与全球 Anycast 节点，兼顾连通率与异源对比精度。
-pub const DEFAULT_DOMESTIC_STUN_SERVERS: [&str; 4] = [
-    "stun.miwifi.com:3478",
-    "stun.qq.com:3478",
-    "stun.chat.bilibili.com:3478",
-    "stun.cloudflare.com:3478",
-];
+/// 国内节点用于采集同一路由策略下的映射。
+pub const DEFAULT_DOMESTIC_STUN_SERVERS: [&str; 2] =
+    ["stun.miwifi.com:3478", "stun.chat.bilibili.com:3478"];
+/// 海外解析可能走代理出口，仅用于国内与自建节点均无有效观测时。
+pub const FALLBACK_OVERSEAS_STUN_SERVERS: [&str; 1] = ["stun.cloudflare.com:3478"];
 
 const DEFAULT_STUN_DNS_BUDGET: Duration = Duration::from_millis(320);
 const DEFAULT_STUN_PROBE_BUDGET: Duration = Duration::from_millis(620);
@@ -44,7 +45,7 @@ const DEFAULT_WAN_TCP_CHECK_BUDGET: Duration = Duration::from_millis(350);
 /// 直接在调用方已绑定且持续持有的 `UdpSocket` 上向异源 STUN 节点并发发起探测：
 /// 全程**零 `drop`、零重绑**，且自动结合公网 TCP 连通性区分离线 `Unknown` 与真实 `UdpBlocked`。
 pub async fn probe_stun_on_socket(socket: &UdpSocket, servers: &[&str]) -> StunTopologyProbe {
-    probe_stun_on_socket_with_tcp_targets(socket, servers, None).await
+    probe_stun_on_socket_with_extra(socket, servers, &[]).await
 }
 
 /// 在存活 `UdpSocket` 上执行异源 STUN 探测，并允许调用方/测试显式注入用于二次确认外网可达性的 TCP 探测端点。
@@ -53,8 +54,63 @@ pub async fn probe_stun_on_socket_with_tcp_targets(
     servers: &[&str],
     custom_tcp_targets: Option<&[SocketAddr]>,
 ) -> StunTopologyProbe {
+    probe_round(socket, servers, &[], custom_tcp_targets).await
+}
+
+/// 在指定套接字上优先发送自建端口探测，域名解析与这些事务并发执行。
+pub async fn probe_stun_on_socket_with_extra(
+    socket: &UdpSocket,
+    servers: &[&str],
+    extra_stun_addrs: &[SocketAddr],
+) -> StunTopologyProbe {
+    probe_round(socket, servers, extra_stun_addrs, None).await
+}
+
+/// 两阶段共用同一源端口，海外出口仅在整轮没有有效映射时参与。
+async fn probe_preferred_routes(
+    socket: &UdpSocket,
+    extra_stun_addrs: &[SocketAddr],
+) -> StunTopologyProbe {
+    let primary =
+        probe_stun_on_socket_with_extra(socket, &DEFAULT_DOMESTIC_STUN_SERVERS, extra_stun_addrs)
+            .await;
+    if !primary.observations.is_empty() {
+        return primary;
+    }
+    let fallback = probe_stun_on_socket(socket, &FALLBACK_OVERSEAS_STUN_SERVERS).await;
+    if fallback.topology == StunNatTopology::Unknown {
+        primary
+    } else {
+        fallback
+    }
+}
+
+/// 一次成功发送对应一条独立事务；保留发包顺序供 NAT 端口分配预测使用。
+async fn send_probe(
+    socket: &UdpSocket,
+    target: SocketAddr,
+    sent: &mut Vec<(SocketAddr, [u8; 12])>,
+) {
+    let mut tx_id = [0u8; 12];
+    tx_id.copy_from_slice(&Uuid::new_v4().as_bytes()[..12]);
+    if socket
+        .send_to(&build_stun_binding_request(tx_id), target)
+        .await
+        .is_ok()
+    {
+        sent.push((target, tx_id));
+    }
+}
+
+/// 自建端点按完整地址去重，域名仍按 IP 去重以免同一 DNS 出口伪造共识。
+async fn probe_round(
+    socket: &UdpSocket,
+    servers: &[&str],
+    extra_stun_addrs: &[SocketAddr],
+    custom_tcp_targets: Option<&[SocketAddr]>,
+) -> StunTopologyProbe {
     let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
-    if local_port == 0 || servers.is_empty() {
+    if local_port == 0 {
         return StunTopologyProbe::default();
     }
 
@@ -72,6 +128,15 @@ pub async fn probe_stun_on_socket_with_tcp_targets(
 
     let dns_deadline = tokio::time::Instant::now() + DEFAULT_STUN_DNS_BUDGET;
     let mut sent_targets: Vec<(SocketAddr, [u8; 12])> = Vec::with_capacity(servers.len());
+    for &target in extra_stun_addrs {
+        if target.is_ipv4()
+            && target.port() != 0
+            && !is_unusable_direct_ip(target.ip())
+            && !sent_targets.iter().any(|(addr, _)| *addr == target)
+        {
+            send_probe(socket, target, &mut sent_targets).await;
+        }
+    }
     while !dns_tasks.is_empty() {
         let remaining = dns_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -85,12 +150,7 @@ pub async fn probe_stun_on_socket_with_tcp_targets(
                 {
                     continue;
                 }
-                let mut tx_id = [0u8; 12];
-                tx_id.copy_from_slice(&Uuid::new_v4().as_bytes()[..12]);
-                let req = build_stun_binding_request(tx_id);
-                if socket.send_to(&req, target).await.is_ok() {
-                    sent_targets.push((target, tx_id));
-                }
+                send_probe(socket, target, &mut sent_targets).await;
             }
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => break,
@@ -108,7 +168,7 @@ pub async fn probe_stun_on_socket_with_tcp_targets(
         .filter(|ip| is_valid_public_ipv4_mapping(SocketAddr::new(*ip, 3478)))
         .collect();
 
-    let mut observations: Vec<StunServerObservation> = Vec::with_capacity(sent_targets.len());
+    let mut ordered = vec![None; sent_targets.len()];
     let mut seen_tx_ids: Vec<[u8; 12]> = Vec::with_capacity(sent_targets.len());
     let mut had_non_public_response = false;
     let overall_deadline = tokio::time::Instant::now() + DEFAULT_STUN_PROBE_BUDGET;
@@ -124,32 +184,27 @@ pub async fn probe_stun_on_socket_with_tcp_targets(
         if now >= active_deadline {
             break;
         }
-        let Ok(Ok((len, _from))) =
-            tokio::time::timeout(active_deadline - now, socket.recv_from(&mut buf)).await
-        else {
-            break;
-        };
+        let (len, source) =
+            match tokio::time::timeout_at(active_deadline, socket.recv_from(&mut buf)).await {
+                Ok(Ok(packet)) => packet,
+                Ok(Err(err)) if is_transient_udp_recv_error(&err) => continue,
+                _ => break,
+            };
         let packet = &buf[..len];
-        for &(server_addr, ref tx_id) in &sent_targets {
-            if seen_tx_ids.contains(tx_id) {
+        for (index, (server_addr, tx_id)) in sent_targets.iter().enumerate() {
+            if *server_addr != source || seen_tx_ids.contains(tx_id) {
                 continue;
             }
             if let Some(mapped) = parse_stun_binding_response(packet, tx_id) {
                 seen_tx_ids.push(*tx_id);
                 if is_valid_public_ipv4_mapping(mapped) {
-                    if !observations
-                        .iter()
-                        .any(|item| item.server_ip == server_addr.ip())
-                    {
-                        observations.push(StunServerObservation {
-                            server_ip: server_addr.ip(),
-                            mapped_addr: mapped,
-                        });
-                        if observations.len() >= 2 && settle_deadline.is_none() {
-                            settle_deadline = Some(
-                                tokio::time::Instant::now() + SECOND_OBSERVATION_SETTLE_BUDGET,
-                            );
-                        }
+                    ordered[index] = Some(StunServerObservation {
+                        server_ip: server_addr.ip(),
+                        mapped_addr: mapped,
+                    });
+                    if ordered.iter().flatten().count() >= 2 && settle_deadline.is_none() {
+                        settle_deadline =
+                            Some(tokio::time::Instant::now() + SECOND_OBSERVATION_SETTLE_BUDGET);
                     }
                 } else {
                     had_non_public_response = true;
@@ -157,13 +212,11 @@ pub async fn probe_stun_on_socket_with_tcp_targets(
                 break;
             }
         }
-        if observations.len() >= 3 {
-            break;
-        }
     }
 
+    let observations: Vec<_> = ordered.into_iter().flatten().collect();
     let report = if !observations.is_empty() {
-        classify_stun_topology(local_port, &observations)
+        classify_distinct_stun_observations(local_port, observations)
     } else if had_non_public_response || real_public_ips.is_empty() {
         unknown_probe(local_port)
     } else {
@@ -187,7 +240,7 @@ pub async fn probe_stun_on_socket_with_tcp_targets(
         topology = report.topology.as_code(),
         external_addr = ?report.external_addr,
         observation_count = report.observations.len(),
-        "四服异源 STUN 拓扑探测完成"
+        "STUN 拓扑探测完成"
     );
     report
 }
@@ -196,11 +249,7 @@ pub async fn probe_stun_on_socket_with_tcp_targets(
 fn unknown_probe(local_port: u16) -> StunTopologyProbe {
     StunTopologyProbe {
         local_port,
-        topology: StunNatTopology::Unknown,
-        external_addr: None,
-        confirmed_cone: false,
-        port_preserved: false,
-        observations: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -246,31 +295,38 @@ async fn confirm_wan_tcp_reachable(targets: &[SocketAddr], budget: Duration) -> 
 
 /// 使用独立临时 UDP 套接字向给定异源 STUN 列表探测本机 NAT 拓扑（不涉任何端口重绑）。
 pub async fn probe_stun_topology_with_servers(servers: &[&str]) -> StunTopologyProbe {
-    let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await else {
+    let Ok(socket) =
+        bind_resilient_udp_socket(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into()).await
+    else {
         return StunTopologyProbe::default();
     };
     probe_stun_on_socket(&socket, servers).await
 }
 
-/// 使用默认 4 台异源 STUN 服务器探测本机当前 UDP NAT 拓扑（`Cone` / `Symmetric` / `UdpBlocked` / `Unknown`）。
+/// 诊断与端点绑定共用国内优先策略，避免二者报告不同出口。
 pub async fn probe_stun_topology() -> StunTopologyProbe {
-    probe_stun_topology_with_servers(&DEFAULT_DOMESTIC_STUN_SERVERS).await
+    probe_stun_holding_socket_with_custom(&[])
+        .await
+        .map(|(_, probe)| probe)
+        .unwrap_or_default()
 }
 
-/// 绑定 IPv4 UDP 套接字执行四服 STUN 探测并**连同存活套接字一并返回**，
+/// 绑定 IPv4 UDP 套接字执行国内优先探测并连同存活套接字一并返回，
 /// 使调用方在完成全部端点配置前持续持有端口所有权，消除构造窗口内的端口抢占。
-pub(crate) async fn probe_stun_holding_socket() -> Option<(UdpSocket, StunTopologyProbe)> {
-    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+pub async fn probe_stun_holding_socket_with_custom(
+    extra_stun_addrs: &[SocketAddr],
+) -> Option<(UdpSocket, StunTopologyProbe)> {
+    let socket = bind_resilient_udp_socket(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())
         .await
         .ok()?;
-    let probe = probe_stun_on_socket(&socket, &DEFAULT_DOMESTIC_STUN_SERVERS).await;
+    let probe = probe_preferred_routes(&socket, extra_stun_addrs).await;
     if probe.local_port == 0 {
         return None;
     }
     Some((socket, probe))
 }
 
-/// 并发探测四服 STUN 节点并返回可安全注入 Iroh QNT 打洞列表的锥形 NAT 映射结果（兼容入口）。
+/// 复用国内优先策略，向旧调用方提供可在原端口使用的锥形映射。
 pub async fn probe_domestic_stun_mapping() -> Option<StunNatProbeResult> {
     let report = probe_stun_topology().await;
     let result = report.to_cone_probe_result();
@@ -279,7 +335,7 @@ pub async fn probe_domestic_stun_mapping() -> Option<StunNatProbeResult> {
             local_port = res.local_port,
             external_addr = %res.external_addr,
             confirmed_cone = res.confirmed_cone,
-            "四服异源 STUN 确认锥形 NAT 公网直连地址"
+            "STUN 获得锥形 NAT 公网直连候选"
         );
     }
     result

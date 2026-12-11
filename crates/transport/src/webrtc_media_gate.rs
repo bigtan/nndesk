@@ -29,11 +29,30 @@ const IDR_REMINDER_INTERVAL: Duration = Duration::from_millis(350);
 /// 发送侧按 `display_id` 独立维护的丢片/拥塞 P 帧锁死与节流催促状态表。
 #[derive(Default)]
 pub(crate) struct DisplayPframeLockTable {
+    pending_displays: std::collections::BTreeSet<u16>,
     locked_since: HashMap<u16, Instant>,
     last_idr_fire: HashMap<u16, Instant>,
 }
 
 impl DisplayPframeLockTable {
+    /// 记录协商期间由中继承载的屏幕，切换时必须为这些参考链补发关键帧。
+    pub(crate) fn record_relay_display(&mut self, display_id: u16) {
+        self.pending_displays.insert(display_id);
+    }
+
+    /// 切换前锁住增量帧，直至新路径写出关键帧；尚未收到视频时先请求主屏。
+    pub(crate) fn begin_upgrade(&mut self) -> Vec<u16> {
+        if self.pending_displays.is_empty() {
+            self.pending_displays.insert(0);
+        }
+        let displays = std::mem::take(&mut self.pending_displays);
+        let now = Instant::now();
+        for &display in &displays {
+            self.lock_and_should_request_idr(display, now);
+        }
+        displays.into_iter().collect()
+    }
+
     pub(crate) fn is_locked(&self, display_id: u16) -> bool {
         self.locked_since.contains_key(&display_id)
     }

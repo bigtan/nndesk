@@ -82,6 +82,8 @@ pub fn parse_relay_policy_urls(raw_entries: &[String]) -> Result<Vec<RelayUrl>, 
 /// 自定义中继附加连接提示：指定非默认 QUIC QAD UDP 端口及自建服下发的精确固定证书（DER）。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CustomRelayHint {
+    /// 自建 STUN 双端口直接寻址，避免云端地址发现依赖公共 DNS。
+    pub stun_addrs: Vec<std::net::SocketAddr>,
     /// 自定义 QUIC 地址发现（QAD）UDP 端口；`None` 时沿用默认端口 `7842`（`Some(0)` 显式关闭 QAD）。
     pub quic_port: Option<u16>,
     /// 额外信任的 X.509 证书 DER 字节列表（与内置 Mozilla 根证书合并，绝不跳过 TLS 校验）。

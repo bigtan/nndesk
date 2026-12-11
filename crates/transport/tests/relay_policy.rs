@@ -92,6 +92,7 @@ async fn apply_relay_policy_preserves_identity_and_rejects_invalid_atomically()
 
     // 应用带自定义 QAD 端口与额外证书提示的策略，验证提示生效、身份不变且切出 Custom 自动清空提示。
     let hinted = CustomRelayHint {
+        stun_addrs: Vec::new(),
         quic_port: Some(17_842),
         extra_root_certs_der: Vec::new(),
     };

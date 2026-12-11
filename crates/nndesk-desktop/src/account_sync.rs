@@ -4,8 +4,11 @@
 //!
 //! @author kongweiguang
 
+#[path = "account_sync_relay.rs"]
+mod relay;
 #[path = "account_sync_tasks.rs"]
 mod tasks;
+pub(crate) use relay::extract_startup_custom_relay_hint;
 #[path = "account_sync_trust.rs"]
 mod trust;
 
@@ -24,7 +27,7 @@ use nndesk_application::{
 };
 use nndesk_domain::{AccessPolicy, EndpointIdentity};
 use nndesk_infrastructure::{EncryptedSecretVault, SqliteDeviceRepository, TomlSettingsStore};
-use nndesk_transport::{CustomRelayHint, IrohTransportEndpoint};
+use nndesk_transport::IrohTransportEndpoint;
 use nndesk_ui::{AccountSessionSnapshot, ServerProbeResult};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -32,11 +35,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
-    server_client::{PatchDeviceRequest, ServerApiClient, parse_pem_certs_to_der},
+    server_client::{PatchDeviceRequest, ServerApiClient},
     service_host_client::ServiceHostClient,
     shared_peer::resolve_effective_device_name,
 };
-use tasks::urls_contain_relay;
 
 pub(crate) const ACCOUNT_SESSION_VAULT_KEY: &str = "nndesk/account/session/v1";
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -60,34 +62,6 @@ pub(crate) struct DiscoveredRelayInfo {
     pub(crate) relay_url: Option<String>,
     pub(crate) relay_quic_port: Option<u16>,
     pub(crate) relay_quic_cert_pem: Option<String>,
-}
-
-/// 在 `DesktopRuntime` 首次绑定 `IrohTransportEndpoint` 前，从 Vault 持久化会话 JSON 提取匹配当前 `RelayPolicy` 的自定义 QAD 端口与固定证书提示：
-/// - 保证冷启动首次绑定即信任自建中继证书并绑定正确 QAD 端口，避免初始 4s 预热失败及后续二次热换端点产生旧 UDP 端口抖动；
-/// - 仅在 `RelayPolicy::Custom` 包含会话通告的 `relay_url` 时挂载提示，不干扰其他自定义中继或 `DefaultN0` 模式。
-pub(crate) fn extract_startup_custom_relay_hint(
-    saved_session_json: Option<&str>,
-    policy: &nndesk_application::ports::transport::RelayPolicy,
-) -> CustomRelayHint {
-    let nndesk_application::ports::transport::RelayPolicy::Custom(urls) = policy else {
-        return CustomRelayHint::default();
-    };
-    let Some(raw) = saved_session_json else {
-        return CustomRelayHint::default();
-    };
-    let Ok(stored) = serde_json::from_str::<StoredAccountSession>(raw) else {
-        return CustomRelayHint::default();
-    };
-    let Some(advertised) = stored.relay_url.as_deref() else {
-        return CustomRelayHint::default();
-    };
-    if !urls_contain_relay(urls, advertised) {
-        return CustomRelayHint::default();
-    }
-    CustomRelayHint {
-        quic_port: stored.relay_quic_port,
-        extra_root_certs_der: parse_pem_certs_to_der(stored.relay_quic_cert_pem.as_deref()),
-    }
 }
 
 /// 账号同步运行时共享内存状态。
@@ -234,36 +208,6 @@ impl AccountSyncManager {
                 }
             }
             None => AccountSessionSnapshot::default(),
-        }
-    }
-
-    /// 根据自定义中继 URL 列表查询匹配的 QAD UDP 端口与固定证书 DER 提示。
-    pub fn custom_relay_hint_for(&self, urls: &[String]) -> CustomRelayHint {
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let candidate = if guard.discovered_relay.relay_url.is_some() {
-            (
-                guard.discovered_relay.relay_url.as_deref(),
-                guard.discovered_relay.relay_quic_port,
-                guard.discovered_relay.relay_quic_cert_pem.as_deref(),
-            )
-        } else if let Some(sess) = &guard.session {
-            (
-                sess.relay_url.as_deref(),
-                sess.relay_quic_port,
-                sess.relay_quic_cert_pem.as_deref(),
-            )
-        } else {
-            (None, None, None)
-        };
-        let Some(advertised) = candidate.0 else {
-            return CustomRelayHint::default();
-        };
-        if !urls_contain_relay(urls, advertised) {
-            return CustomRelayHint::default();
-        }
-        CustomRelayHint {
-            quic_port: candidate.1,
-            extra_root_certs_der: parse_pem_certs_to_der(candidate.2),
         }
     }
 

@@ -27,6 +27,7 @@ use crate::{
     stun::{
         DEFAULT_DOMESTIC_STUN_SERVERS, build_stun_binding_request, parse_stun_binding_response,
     },
+    udp_socket::{bind_resilient_udp_socket, is_transient_udp_recv_error},
 };
 
 /// 单条 WebRTC SCTP 关联允许缓存的最大待发字节数（4 MiB）。
@@ -102,7 +103,7 @@ pub async fn bind_host_ice_sockets(
     let mut primary_v4_idx: Option<usize> = None;
 
     for ip in local_routable_ipv4s() {
-        if let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(ip), 0)).await
+        if let Ok(sock) = bind_resilient_udp_socket(SocketAddr::new(IpAddr::V4(ip), 0)).await
             && let Ok(local_addr) = sock.local_addr()
             && let Ok(cand) = Candidate::host(local_addr, Protocol::Udp)
         {
@@ -120,7 +121,7 @@ pub async fn bind_host_ice_sockets(
     }
 
     for ip6 in local_global_ipv6s() {
-        if let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V6(ip6), 0)).await
+        if let Ok(sock) = bind_resilient_udp_socket(SocketAddr::new(IpAddr::V6(ip6), 0)).await
             && let Ok(local_addr) = sock.local_addr()
             && let Ok(cand) = Candidate::host(local_addr, Protocol::Udp)
         {
@@ -133,7 +134,8 @@ pub async fn bind_host_ice_sockets(
         }
     }
 
-    if let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await
+    if let Ok(sock) =
+        bind_resilient_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await
         && let Ok(local_addr) = sock.local_addr()
         && let Ok(cand) = Candidate::host(local_addr, Protocol::Udp)
     {
@@ -213,8 +215,10 @@ async fn probe_fast_srflx_on_socket(socket: &UdpSocket) -> Option<SocketAddr> {
     let mut buf = [0u8; 256];
     while tokio::time::Instant::now() < recv_deadline {
         let rem = recv_deadline.saturating_duration_since(tokio::time::Instant::now());
-        let Ok(Ok((len, _))) = tokio::time::timeout(rem, socket.recv_from(&mut buf)).await else {
-            break;
+        let len = match tokio::time::timeout(rem, socket.recv_from(&mut buf)).await {
+            Ok(Ok((len, _))) => len,
+            Ok(Err(err)) if is_transient_udp_recv_error(&err) => continue,
+            _ => break,
         };
         for tx_id in &tx_ids {
             if let Some(mapped) = parse_stun_binding_response(&buf[..len], tx_id)

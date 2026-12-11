@@ -7,8 +7,7 @@
 //!    立即回传 `Answer`；
 //! 3. **1.8 秒初始憋帧（`WEBRTC_INITIAL_VIDEO_HOLD`）**：收到 `Offer` 后的前 `1.8s` 内若 P2P 仍在连通中，
 //!    `should_hold_relay_video()` 返回 `true` 暂缓向中继灌入巨型首帧 IDR，一旦 `nndesk-media` 就绪即 0 中继流量直出；
-//! 4. **2.5 秒单调无脑裂软回退（`WEBRTC_SOFT_FALLBACK_TIMEOUT`）**：`2.5s` 内未打通核心通道时立即发出 `FallbackRelay`
-//!    并彻底终止本次 `Rtc` 升级会话，严防迟到 `ChannelOpen` 导致双端状态脑裂黑屏；
+//! 4. 软超时后恢复中继视频，继续 ICE 并允许双核心通道就绪后携带新 IDR 热升级。
 //! 5. **有序可靠 `ChannelBufferedAmountLow` 端到端异步背压 + 视频 PR-SCTP 15KiB 分片自愈**：
 //!    `nndesk-ctrl` / `nndesk-bulk` 通过 `send_control` / `send_bulk_frame` 提供真正 `.await` 流控背压（零静默丢块），
 //!    `nndesk-media` 走 `ordered = false, maxRetransmits = 0`，丢片即按 `display_id` 锁死 P 帧直至新 IDR 自愈。
@@ -57,7 +56,7 @@ pub use crate::{
 
 /// 收到浏览器 WebRTC `Offer` 后的初始视频憋帧窗口（1.8 秒）。
 pub const WEBRTC_INITIAL_VIDEO_HOLD: Duration = Duration::from_millis(1_800);
-/// WebRTC P2P 升级软回退阈值（2.5 秒）：超时未就绪立即发出 `FallbackRelay` 并终止本次升级保持 `iroh-relay`。
+/// 软回退只恢复中继视频，后台协商仍受独立硬截止时间约束。
 pub const WEBRTC_SOFT_FALLBACK_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// `nndesk-media` 部分可靠通道开始主动丢弃增量 P 帧的 SCTP 缓冲水位（1 MiB，允许 2K/4K 完整 IDR 通过）。
 pub const WEBRTC_MEDIA_BACKPRESSURE_BYTES: usize = 1024 * 1024;
@@ -115,11 +114,11 @@ pub struct WebRtcHostBridge {
     started_at: Instant,
     initial_hold_duration: Duration,
     srflx_candidate: Option<SocketAddr>,
-    alive: Arc<AtomicBool>,
+    hard_terminated: Arc<AtomicBool>,
     ctrl_ready: Arc<AtomicBool>,
     media_ready: Arc<AtomicBool>,
     bulk_ready: Arc<AtomicBool>,
-    soft_fallback: Arc<AtomicBool>,
+    soft_delayed: Arc<AtomicBool>,
     rtt_ms: Arc<AtomicU32>,
     next_even_bulk_stream_id: Arc<AtomicU32>,
     pframe_locks: Arc<StdMutex<DisplayPframeLockTable>>,
@@ -162,21 +161,21 @@ impl WebRtcHostBridge {
 
         let (reliable_cmd_tx, reliable_cmd_rx) = mpsc::channel(RELIABLE_COMMAND_CHANNEL_CAPACITY);
         let (media_cmd_tx, media_cmd_rx) = mpsc::channel(config.command_queue_capacity.max(32));
-        let alive = Arc::new(AtomicBool::new(true));
+        let hard_terminated = Arc::new(AtomicBool::new(false));
         let ctrl_ready = Arc::new(AtomicBool::new(false));
         let media_ready = Arc::new(AtomicBool::new(false));
         let bulk_ready = Arc::new(AtomicBool::new(false));
-        let soft_fallback = Arc::new(AtomicBool::new(false));
+        let soft_delayed = Arc::new(AtomicBool::new(false));
         let rtt_ms = Arc::new(AtomicU32::new(0));
         let pframe_locks = Arc::new(StdMutex::new(DisplayPframeLockTable::default()));
         let ice_stats = Arc::new(StdMutex::new(SharedIceStats::default()));
 
         let loop_shared = LoopSharedState {
-            alive: Arc::clone(&alive),
+            hard_terminated: Arc::clone(&hard_terminated),
             ctrl_ready: Arc::clone(&ctrl_ready),
             media_ready: Arc::clone(&media_ready),
             bulk_ready: Arc::clone(&bulk_ready),
-            soft_fallback: Arc::clone(&soft_fallback),
+            soft_delayed: Arc::clone(&soft_delayed),
             rtt_ms: Arc::clone(&rtt_ms),
             pframe_locks: Arc::clone(&pframe_locks),
             ice_stats: Arc::clone(&ice_stats),
@@ -200,11 +199,11 @@ impl WebRtcHostBridge {
                 started_at,
                 initial_hold_duration: config.initial_hold_duration,
                 srflx_candidate,
-                alive,
+                hard_terminated,
                 ctrl_ready,
                 media_ready,
                 bulk_ready,
-                soft_fallback,
+                soft_delayed,
                 rtt_ms,
                 next_even_bulk_stream_id: Arc::new(AtomicU32::new(2)),
                 pframe_locks,
@@ -224,7 +223,6 @@ impl WebRtcHostBridge {
                     .try_send(ReliableBridgeCmd::RemoteIceCandidate(payload.to_owned()));
             }
             WebRtcSignalKind::FallbackRelay => {
-                self.soft_fallback.store(true, Ordering::Release);
                 let _ = self
                     .reliable_cmd_tx
                     .try_send(ReliableBridgeCmd::FallbackRelay(payload.to_owned()));
@@ -246,14 +244,14 @@ impl WebRtcHostBridge {
         self.should_hold_relay_video_at(Instant::now())
     }
 
-    /// 返回是否已触发 2.5s 软回退或运行期 ICE 断开回退。
+    /// 软超时仅在双通道就绪前有效，终止状态由独立标志承载。
     pub fn is_soft_fallback_active(&self) -> bool {
-        self.soft_fallback.load(Ordering::Acquire)
+        self.soft_delayed.load(Ordering::Acquire)
     }
 
     /// 返回底层 `str0m` 会话循环是否仍在运行。
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        !self.hard_terminated.load(Ordering::Acquire)
     }
 
     /// 返回 `nndesk-ctrl` DataChannel 是否已就绪可收发控制帧。
@@ -428,7 +426,11 @@ impl WebRtcHostBridge {
         payload: &[u8],
     ) -> Result<bool, AppError> {
         if !self.is_media_ready() {
-            return Ok(false);
+            let mut locks = self.pframe_locks.lock().unwrap_or_else(|p| p.into_inner());
+            if !self.is_media_ready() {
+                locks.record_relay_display(header.display_id);
+                return Ok(false);
+            }
         }
         header.validate()?;
         let display_id = header.display_id;
@@ -478,7 +480,7 @@ impl WebRtcHostBridge {
 
     /// 主动关闭 WebRTC P2P 桥并释放全部本地 ICE UDP 套接字与挂起背压任务。
     pub fn shutdown(&self) {
-        self.alive.store(false, Ordering::Release);
+        self.hard_terminated.store(true, Ordering::Release);
         self.ctrl_ready.store(false, Ordering::Release);
         self.media_ready.store(false, Ordering::Release);
         self.bulk_ready.store(false, Ordering::Release);

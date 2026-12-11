@@ -15,10 +15,10 @@ use std::{
 
 use nndesk_domain::TransferId;
 use nndesk_protocol::{
-    BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, FileTransferFrame, FrameFlags,
-    RemoteTerminalFrame, VideoFrameHeader, WEBRTC_MAX_CHUNK_PAYLOAD, WebRtcChannelKind,
-    WebRtcReassembler, WebRtcSignalKind, WireVideoCodec, decode_control_frame,
-    decode_webrtc_bulk_mux, encode_control_frame, encode_webrtc_bulk_mux, split_webrtc_message,
+    BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, FileTransferFrame,
+    RemoteTerminalFrame, WEBRTC_MAX_CHUNK_PAYLOAD, WebRtcChannelKind, WebRtcReassembler,
+    WebRtcSignalKind, decode_control_frame, decode_webrtc_bulk_mux, encode_control_frame,
+    encode_webrtc_bulk_mux, split_webrtc_message,
 };
 use nndesk_transport::{
     VideoChunkFeedOutcome, WEBRTC_INITIAL_VIDEO_HOLD, WebRtcHostBridge, WebRtcHostBridgeConfig,
@@ -34,21 +34,9 @@ use str0m::{
 use tokio::{net::UdpSocket, sync::mpsc};
 use uuid::Uuid;
 
-fn make_video_header(display_id: u16, seq: u64, key: bool, len: usize) -> VideoFrameHeader {
-    let flags = if key {
-        FrameFlags::empty().with(FrameFlags::KEY_FRAME)
-    } else {
-        FrameFlags::empty()
-    };
-    VideoFrameHeader::new(
-        seq,
-        seq * 16_666,
-        display_id,
-        WireVideoCodec::H264,
-        flags,
-        u32::try_from(len).expect("u32"),
-    )
-}
+#[path = "support/webrtc_fixtures.rs"]
+mod fixtures;
+use fixtures::{expect_fallback, make_video_header};
 
 /// 验证 `nndesk-media` PR-SCTP 配置为 `ordered = false, maxRetransmits = 0`，
 /// 且 `WebRtcVideoRxGate` 在某块屏幕丢失分片时仅锁死该 `display_id` 的后续 P 帧并请求按屏 IDR，
@@ -134,7 +122,7 @@ fn pr_sctp_channel_config_and_per_display_dropped_chunk_pframe_lock_self_heal() 
     assert!(!gate.is_display_locked(1));
 }
 
-/// 验证 `1.8s` 初始憋帧窗口与 `2.5s`（测试配置缩短为 `180ms`）无感软回退至 `iroh-relay`。
+/// 缩短双截止时间验证独立生命周期，硬超时后通过信令通道关闭确认任务退出。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webrtc_host_bridge_enforces_1800ms_initial_hold_and_emits_soft_fallback() {
     let mut offerer = Rtc::builder().build(Instant::now());
@@ -176,17 +164,7 @@ async fn webrtc_host_bridge_enforces_1800ms_initial_hold_and_emits_soft_fallback
     assert!(bridge.should_hold_relay_video_at(base + Duration::from_millis(500)));
     assert!(!bridge.should_hold_relay_video_at(base + Duration::from_millis(1_850)));
 
-    let fallback_sig = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
-        .await
-        .expect("soft fallback timeout")
-        .expect("fallback signal");
-    assert!(matches!(
-        fallback_sig,
-        ControlMessage::WebRtcSignal {
-            kind: WebRtcSignalKind::FallbackRelay,
-            ..
-        }
-    ));
+    expect_fallback(&mut sig_rx, "soft_timeout").await;
     let inbound_evt = tokio::time::timeout(Duration::from_secs(2), in_rx.recv())
         .await
         .expect("inbound fallback timeout")
@@ -197,17 +175,15 @@ async fn webrtc_host_bridge_enforces_1800ms_initial_hold_and_emits_soft_fallback
     ));
     assert!(bridge.is_soft_fallback_active());
     assert!(!bridge.should_hold_relay_video());
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(bridge.is_alive());
+    expect_fallback(&mut sig_rx, "hard_timeout").await;
+    assert!(!bridge.is_alive());
     assert!(
-        !bridge.is_alive(),
-        "2.5s soft fallback must monotonically terminate Rtc loop to prevent late ChannelOpen split-brain"
+        tokio::time::timeout(Duration::from_secs(1), sig_rx.recv())
+            .await
+            .unwrap()
+            .is_none()
     );
-    bridge.handle_signal(
-        WebRtcSignalKind::IceCandidate,
-        "candidate:1 1 UDP 2130706431 127.0.0.1 9999 typ host",
-    );
-    assert!(bridge.is_soft_fallback_active() && !bridge.is_p2p_upgraded());
-    bridge.shutdown();
 }
 
 /// 完整双端 `str0m` Offerer <-> `WebRtcHostBridge` UDP 环回端到端验证：
@@ -227,18 +203,35 @@ async fn webrtc_host_bridge_end_to_end_ctrl_pr_sctp_chunked_video_and_bulk_round
 
     let (sig_tx, mut sig_rx) = mpsc::channel(32);
     let (in_tx, mut in_rx) = mpsc::channel(32);
+    let (idr, mut idrs) = mpsc::unbounded_channel();
     let (bridge, answer_sdp) = WebRtcHostBridge::accept_offer(
         &offer.to_sdp_string(),
         sig_tx,
         in_tx,
-        Arc::new(|_| {}),
+        Arc::new(move |display| idr.send(display).unwrap()),
         WebRtcHostBridgeConfig {
             enable_stun: false,
+            soft_fallback_timeout: Duration::from_millis(100),
             ..WebRtcHostBridgeConfig::default()
         },
     )
     .await
     .expect("accept offer");
+
+    let _answer = sig_rx.recv().await.expect("answer");
+    expect_fallback(&mut sig_rx, "soft_timeout").await;
+    assert!(matches!(
+        in_rx.recv().await,
+        Some(WebRtcInboundEvent::FallbackToRelay { .. })
+    ));
+    assert!(bridge.is_alive() && !bridge.should_hold_relay_video());
+    for display in [0, 1] {
+        assert!(
+            !bridge
+                .try_send_video_frame(&make_video_header(display, 1, false, 1), &[1])
+                .unwrap()
+        );
+    }
 
     browser_rtc
         .sdp_api()
@@ -363,7 +356,6 @@ async fn webrtc_host_bridge_end_to_end_ctrl_pr_sctp_chunked_video_and_bulk_round
         }
     });
 
-    let _answer = sig_rx.recv().await.expect("answer");
     let ready = tokio::time::timeout(Duration::from_secs(5), sig_rx.recv())
         .await
         .expect("upgrade timeout")
@@ -376,6 +368,15 @@ async fn webrtc_host_bridge_end_to_end_ctrl_pr_sctp_chunked_video_and_bulk_round
         }
     ));
     assert!(bridge.is_p2p_upgraded());
+    assert!(!bridge.is_soft_fallback_active());
+    for display in [0, 1] {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), idrs.recv())
+                .await
+                .unwrap(),
+            Some(display)
+        );
+    }
     assert!(!bridge.should_hold_relay_video());
 
     let mut got_ctrl = false;
@@ -429,6 +430,7 @@ async fn webrtc_host_bridge_end_to_end_ctrl_pr_sctp_chunked_video_and_bulk_round
     // 连续通过 send_bulk_frame().await 推送 96 × 64 KiB = 6.144 MiB（超过 4 MiB SCTP 缓冲上限），
     // 验证 ChannelBufferedAmountLow 端到端异步背压无损传输零丢块、零乱序！
     let total_bulk_chunks: usize = 96;
+    let mut observed_tx = false;
     for idx in 0..total_bulk_chunks {
         let offset = (idx * 64 * 1024) as u64;
         let fill = (idx & 0xff) as u8;
@@ -446,13 +448,15 @@ async fn webrtc_host_bridge_end_to_end_ctrl_pr_sctp_chunked_video_and_bulk_round
                 .await
                 .expect("send backpressured 64KiB bulk chunk")
         );
+        observed_tx |= bridge.stats_with_jitter().unwrap().0.tx_bitrate_kbps > 0;
     }
 
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         let v_ok = !browser_rx_frames.lock().expect("lock").is_empty();
         let b_ok = browser_rx_bulk.lock().expect("lock").len() == total_bulk_chunks;
-        if v_ok && b_ok && bridge.rtt_ms() >= 1 {
+        observed_tx |= bridge.stats_with_jitter().unwrap().0.tx_bitrate_kbps > 0;
+        if v_ok && b_ok && observed_tx && bridge.rtt_ms() >= 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -480,7 +484,7 @@ async fn webrtc_host_bridge_end_to_end_ctrl_pr_sctp_chunked_video_and_bulk_round
     assert!(bridge.rtt_ms() >= 1);
     let (live_stats, _jitter) = bridge.stats_with_jitter().expect("live stats");
     assert_eq!(live_stats.rtt_ms, bridge.rtt_ms());
-    assert!(live_stats.tx_bitrate_kbps > 0);
+    assert!(observed_tx);
     assert!(live_stats.remote_addr.is_some());
 
     bridge.shutdown();
