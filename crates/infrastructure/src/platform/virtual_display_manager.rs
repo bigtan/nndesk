@@ -430,7 +430,11 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
             let found = g
                 .active_handles
                 .iter()
-                .find(|x| *x == handle || x.display_id == handle.display_id)
+                .find(|x| {
+                    *x == handle
+                        || (!handle.token.is_empty() && x.token == handle.token)
+                        || x.display_id == handle.display_id
+                })
                 .cloned();
             let last = g.active_handles.len() == 1 && found.is_some();
             (
@@ -450,6 +454,49 @@ impl VirtualDisplayPort for SystemVirtualDisplayPort {
         self.lock_state()?.remove_slot_records(&target, slot);
         self.sync_persisted()?;
         Ok(())
+    }
+
+    /// 兜底拔除尚未登记在当前会话槽位表中的孤儿/预存在虚拟显示器（按设备名或持久化句柄精确卸载）。
+    fn detach_untracked_virtual_display(
+        &self,
+        display_id: u16,
+        device_name: &str,
+    ) -> Result<(), AppError> {
+        self.merge_persisted()?;
+        let trimmed_dev = device_name.trim();
+        let matched = {
+            let g = self.lock_state()?;
+            (!trimmed_dev.is_empty())
+                .then(|| {
+                    g.active_handles
+                        .iter()
+                        .find(|x| {
+                            device_name_from_token(&x.token)
+                                .is_some_and(|dev| dev.eq_ignore_ascii_case(trimmed_dev))
+                        })
+                        .cloned()
+                })
+                .flatten()
+                .or_else(|| {
+                    g.active_handles
+                        .iter()
+                        .find(|x| x.display_id == display_id)
+                        .cloned()
+                })
+        };
+        if let Some(found) = matched {
+            return self.restore_physical_topology(&found);
+        }
+        if trimmed_dev.is_empty() {
+            return Err(AppError::NotFound(format!(
+                "未找到已激活的虚拟显示器 #{display_id}"
+            )));
+        }
+        let fallback_handle =
+            VirtualDisplayHandle::new(display_id, format!("device={trimmed_dev}"));
+        self.backend
+            .destroy_virtual_display(&fallback_handle)
+            .map_err(AppError::from)
     }
 
     /// 全量卸载所有活跃虚拟显示器并三级保底恢复物理显示拓扑基线。

@@ -55,6 +55,7 @@ impl InputInjector for NoopInjector {
 struct MultiSlotVirtualDisplaySpy {
     next_id: AtomicU16,
     active: Mutex<Vec<VirtualDisplayHandle>>,
+    untracked_detached: Mutex<Vec<(u16, String)>>,
 }
 
 impl Default for MultiSlotVirtualDisplaySpy {
@@ -62,6 +63,7 @@ impl Default for MultiSlotVirtualDisplaySpy {
         Self {
             next_id: AtomicU16::new(100),
             active: Mutex::new(Vec::new()),
+            untracked_detached: Mutex::new(Vec::new()),
         }
     }
 }
@@ -76,10 +78,22 @@ impl VirtualDisplayPort for MultiSlotVirtualDisplaySpy {
             id,
             spec.slot,
             spec.mode,
-            format!("vdd-slot-{}-id-{id}", spec.slot),
+            format!("slot={};device=\\\\.\\DISPLAY{}", spec.slot, id),
         );
         self.active.lock().expect("lock").push(handle.clone());
         Ok(handle)
+    }
+
+    fn detach_untracked_virtual_display(
+        &self,
+        display_id: u16,
+        device_name: &str,
+    ) -> Result<(), AppError> {
+        self.untracked_detached
+            .lock()
+            .expect("lock")
+            .push((display_id, device_name.to_owned()));
+        Ok(())
     }
 
     fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
@@ -401,4 +415,244 @@ fn stream_negotiation_unlocks_144hz_for_virtual_display_and_arbitrates_444_hdr_e
             .iter()
             .any(|r| r.contains("真彩"))
     );
+}
+
+fn virtual_display_desc(id: u16, device_name: &str) -> DisplayDescriptor {
+    DisplayDescriptor {
+        id,
+        name: device_name.to_owned(),
+        model_name: Some("Virtual Display".to_owned()),
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        x: 1024 + i32::from(id) * 1920,
+        y: 0,
+        is_primary: false,
+        is_virtual: true,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    }
+}
+
+async fn connect_test_session(
+    host: &Arc<HostSessionOrchestrator>,
+    host_tag: &str,
+    viewer_tag: &str,
+    pin_code: &str,
+) -> nndesk_application::HostSessionRecord {
+    let viewer_id = endpoint(viewer_tag);
+    let host_id = endpoint(host_tag);
+    let (viewer_ep, host_ep) = MemoryEndpoint::pair(viewer_id, host_id.clone());
+
+    let host_clone = Arc::clone(host);
+    let now = Utc::now();
+    let accept_task = tokio::spawn(async move {
+        let incoming = host_ep.accept().await.expect("accept");
+        host_clone
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+            )
+            .await
+            .expect("host handshake")
+    });
+
+    let viewer = ViewerSessionOrchestrator::new(
+        viewer_ep,
+        host_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer");
+
+    viewer
+        .connect(
+            ViewerConnectRequest {
+                target: PeerAddress::from_endpoint(host_id),
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin_code.as_bytes().to_vec(),
+                capabilities: CodecCapabilities::baseline(),
+                client_name: viewer_tag.to_owned(),
+                client_os: DeviceOs::MacOs,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(3)),
+        )
+        .await
+        .expect("viewer connected");
+
+    accept_task.await.expect("record")
+}
+
+/// 回归锁死 Windows Server 虚拟屏编号漂移根因：
+/// 1. 驱动返回的初始 `handle.display_id` 与 DXGI 真实 `display_id` 不一致时，经 `rebind_virtual_display_id` 对齐后可精确拔除；
+/// 2. 拔除第 1 块虚拟屏导致第 2 块虚拟屏 DXGI 编号从 2 顺移至 1 时，`update_displays` 按设备名自动校正句柄编号，后续拔除不报 NotFound。
+#[tokio::test]
+async fn rebind_and_reconcile_virtual_display_ids_allow_clean_detach() {
+    let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
+    let mut host_caps = CodecCapabilities::baseline();
+    host_caps.supports_virtual_display = true;
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: "win-server-host".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: host_caps,
+                displays: vec![physical_display(0, true)],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(spy_vdd.clone()),
+        )
+        .expect("create host"),
+    );
+
+    let pin = host
+        .rotate_temporary_pin([9, 8, 7, 6, 5, 4, 3, 2], Utc::now(), 600, false)
+        .expect("pin");
+    let record = connect_test_session(&host, "host_win_srv", "viewer_win_srv", pin.code()).await;
+
+    let mut injector = NoopInjector;
+    // 挂载第 1 块虚拟屏：驱动分配临时 ID=100，但 Windows DXGI 真实编号为 1
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("attach vdd #1");
+    let first_handle_id = host
+        .active_display_id(record.session_id)
+        .expect("active id");
+    assert_eq!(first_handle_id, 100);
+    assert!(host.rebind_virtual_display_id(record.session_id, first_handle_id, 1));
+    assert_eq!(host.active_display_id(record.session_id), Some(1));
+
+    // 挂载第 2 块虚拟屏：驱动分配临时 ID=101，通过 update_displays 按设备名对齐至 DXGI ID=2
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 1,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("attach vdd #2");
+    host.update_displays(vec![
+        physical_display(0, true),
+        virtual_display_desc(1, "\\\\.\\DISPLAY100"),
+        virtual_display_desc(2, "\\\\.\\DISPLAY101"),
+    ]);
+
+    // 关闭虚拟屏 #1（DXGI ID=1）：必须精确命中，绝不报「未找到已激活的虚拟显示器 #1」
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::DetachVirtualDisplay { display_id: 1 },
+        &mut injector,
+    )
+    .expect("detach rebound vdd #1");
+    assert_eq!(host.session_virtual_displays(record.session_id).len(), 1);
+
+    // DXGI 刷新拓扑：剩余的 DISPLAY101 从 ID=2 顺移为 ID=1
+    host.update_displays(vec![
+        physical_display(0, true),
+        virtual_display_desc(1, "\\\\.\\DISPLAY101"),
+    ]);
+
+    // 再次关闭虚拟屏 #1（原 DISPLAY101）：经设备名自动校正后必须成功卸载
+    host.handle_control_message(
+        record.session_id,
+        &ControlMessage::DetachVirtualDisplay { display_id: 1 },
+        &mut injector,
+    )
+    .expect("detach shifted vdd #2 at id 1");
+    assert!(host.session_virtual_displays(record.session_id).is_empty());
+    assert!(spy_vdd.active.lock().expect("lock").is_empty());
+}
+
+/// 回归锁死预存在/孤儿虚拟屏兜底卸载与跨会话隔离：
+/// - 若宿主机拓扑中已有未登记在当前会话的虚拟屏且无其他活跃会话占用，关闭时兜底按设备名卸载；
+/// - 若该虚拟屏归属另一活跃会话，则必须返回 `AppError::Conflict` 拒绝越权关闭。
+#[tokio::test]
+async fn detach_untracked_preexisting_virtual_display_respects_session_isolation() {
+    let spy_vdd = Arc::new(MultiSlotVirtualDisplaySpy::default());
+    let mut host_caps = CodecCapabilities::baseline();
+    host_caps.supports_virtual_display = true;
+    let host = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: "win-server-orphan".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: host_caps,
+                displays: vec![
+                    physical_display(0, true),
+                    virtual_display_desc(1, "\\\\.\\DISPLAY2"),
+                ],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(spy_vdd.clone()),
+        )
+        .expect("create host"),
+    );
+
+    let pin = host
+        .rotate_temporary_pin([2, 3, 4, 5, 6, 7, 8, 9], Utc::now(), 600, false)
+        .expect("pin");
+    let session_a = connect_test_session(&host, "host_orphan_a", "viewer_a", pin.code()).await;
+    let session_b = connect_test_session(&host, "host_orphan_b", "viewer_b", pin.code()).await;
+
+    let mut injector = NoopInjector;
+    // 会话 B 挂载了一块专属虚拟屏并重绑定到 ID=2
+    host.handle_control_message(
+        session_b.session_id,
+        &ControlMessage::AttachVirtualDisplay {
+            slot: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            mode: VirtualDisplayMode::Extend,
+        },
+        &mut injector,
+    )
+    .expect("session B attach");
+    let b_id = host.active_display_id(session_b.session_id).expect("b id");
+    assert!(host.rebind_virtual_display_id(session_b.session_id, b_id, 2));
+
+    // 会话 A 试图关闭会话 B 持有的虚拟屏 #2 -> 必须被跨会话隔离拒绝
+    let conflict = host
+        .handle_control_message(
+            session_a.session_id,
+            &ControlMessage::DetachVirtualDisplay { display_id: 2 },
+            &mut injector,
+        )
+        .expect_err("must reject detaching another session's virtual display");
+    assert!(matches!(conflict, AppError::Conflict(_)));
+
+    // 会话 A 关闭无人认领的预存在虚拟屏 #1（\\\\.\\DISPLAY2）-> 兜底卸载成功并从拓扑移除
+    host.handle_control_message(
+        session_a.session_id,
+        &ControlMessage::DetachVirtualDisplay { display_id: 1 },
+        &mut injector,
+    )
+    .expect("detach untracked preexisting virtual display");
+    assert_eq!(
+        spy_vdd.untracked_detached.lock().expect("lock").as_slice(),
+        &[(1, "\\\\.\\DISPLAY2".to_owned())]
+    );
+    assert!(!host.displays().iter().any(|d| d.id == 1 && d.is_virtual));
 }

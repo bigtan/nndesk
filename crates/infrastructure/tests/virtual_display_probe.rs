@@ -789,3 +789,29 @@ fn virtual_display_capability_never_false_positives_on_stale_xml_without_online_
     ));
     Ok(())
 }
+
+/// 回归锁死 `SystemVirtualDisplayPort` 对重绑定 `display_id` 句柄的令牌匹配及未登记预存在虚拟屏兜底卸载。
+#[test]
+fn system_virtual_display_port_matches_rebound_handle_by_token_and_detaches_untracked_device()
+-> TestResult {
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port = SystemVirtualDisplayPort::with_backend(backend.clone());
+
+    let handle = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+    let mut rebound = handle.clone();
+    rebound.display_id = handle.display_id.saturating_add(7);
+
+    // 即使上层将 handle.display_id 重绑定为 DXGI 真实编号，仍须通过稳定 token 命中并卸载原句柄
+    port.restore_physical_topology(&rebound)?;
+    assert!(port.active_handles()?.is_empty());
+
+    // 未在 active_handles 中登记的预存在虚拟屏（如 Windows Server 预挂适配器）可通过设备名兜底卸载
+    port.detach_untracked_virtual_display(1, "\\\\.\\DISPLAY2")?;
+    let destroyed = backend
+        .destroyed
+        .lock()
+        .map_err(|_| "mock lock poisoned")?
+        .clone();
+    assert_eq!(destroyed, vec![handle.display_id, 1]);
+    Ok(())
+}
