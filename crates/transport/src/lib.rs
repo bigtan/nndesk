@@ -102,12 +102,13 @@ pub use force_relay::{
 pub use multiplexer::IrohPeerTransport;
 pub use net_env::{
     COMMON_LOCAL_PROXY_PORTS, InterfaceAddrSample, LOCAL_PROXY_PROBE_TIMEOUT, LocalNetEnvProbe,
-    collect_os_interface_samples, detect_local_network_env, detect_local_proxy_listener,
-    direct_addr_priority, inspect_interface_samples, is_cloudflare_no_qad_relay,
-    is_native_global_ipv6, is_tun_adapter_name, is_tun_fake_ipv4, is_tun_virtual_ip,
-    is_tun_virtual_ipv6, is_unusable_direct_ip, is_virtual_adapter_name, local_global_ipv6s,
-    local_private_ipv4s, probe_proxy_ports_with_timeout, probe_relay_disables_qad,
-    rank_private_ipv4_from_samples, sanitize_direct_socket_addrs, shares_ipv4_lan_subnet,
+    collect_os_interface_samples, detect_local_interface_env, detect_local_network_env,
+    detect_local_proxy_listener, direct_addr_priority, inspect_interface_samples,
+    is_cloudflare_no_qad_relay, is_native_global_ipv6, is_tun_adapter_name, is_tun_fake_ipv4,
+    is_tun_virtual_ip, is_tun_virtual_ipv6, is_unusable_direct_ip, is_virtual_adapter_name,
+    local_global_ipv6s, local_private_ipv4s, probe_proxy_ports_with_timeout,
+    probe_relay_disables_qad, rank_global_ipv6_from_samples, rank_private_ipv4_from_samples,
+    sanitize_direct_socket_addrs, shares_ipv4_lan_subnet,
 };
 pub use nndesk_application::ports::transport::{
     BulkStream, DEFAULT_VIDEO_BACKPRESSURE_LAG_THRESHOLD, DiscoveredLanPeer, IncomingVideoFrame,

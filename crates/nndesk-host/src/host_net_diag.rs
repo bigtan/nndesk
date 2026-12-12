@@ -1,7 +1,7 @@
 //! 无头被控端扩展能力（`PeerCapabilitiesExt`）、进程级零阻塞网络环境缓存与 `DiagProbeRequest` 微秒级回执助手。
 //!
 //! 根因设计约束（#86 P0-1 / P0-4 / P0-6）：
-//! - `read_local_net_env_fast` 仅执行零网络开销静态网卡预检（IPv6/TUN），绝不隐式触发公网 STUN；
+//! - `read_local_net_env_fast` 仅读取本机网卡与内核路由（IPv6/TUN），绝不隐式触发公网 STUN；
 //! - `reply_diag_probe_request` 收到真实探测请求时后台单飞预热 STUN 拓扑，并优先沿活跃 `WebRtcSessionSlot` 回传；
 //! - `collect_offered_clipboard_files` 自动经 `HostFileAccessGuard` 过滤敏感黑名单目录并登记会话显式分享白名单。
 //!
@@ -21,8 +21,8 @@ use nndesk_domain::{NatTopologyKind, PeerNetEnvSnapshot};
 use nndesk_infrastructure::HostFileAccessGuard;
 use nndesk_protocol::ControlMessage;
 use nndesk_transport::{
-    IrohPeerTransport, build_diag_probe_response, collect_os_interface_samples,
-    detect_local_network_env, inspect_interface_samples, probe_stun_topology,
+    IrohPeerTransport, build_diag_probe_response, detect_local_interface_env,
+    detect_local_network_env, probe_stun_topology,
 };
 
 use crate::host_ext_handlers::WebRtcSessionSlot;
@@ -42,10 +42,10 @@ struct CachedEnvSlot {
 static LOCAL_NET_ENV_CACHE: OnceLock<RwLock<CachedEnvSlot>> = OnceLock::new();
 static LOCAL_NET_ENV_REFRESHING: AtomicBool = AtomicBool::new(false);
 
+/// 初始化使用与刷新相同的零发包采样，确保首次对端回包也包含内核路由信息。
 fn env_cache() -> &'static RwLock<CachedEnvSlot> {
     LOCAL_NET_ENV_CACHE.get_or_init(|| {
-        let samples = collect_os_interface_samples();
-        let fast = inspect_interface_samples(&samples);
+        let fast = detect_local_interface_env();
         RwLock::new(CachedEnvSlot {
             snapshot: PeerNetEnvSnapshot {
                 nat_kind: NatTopologyKind::Unknown,
@@ -94,15 +94,14 @@ pub fn build_host_peer_capabilities_ext(hw_encode: bool, capture_backend: &str) 
     }
 }
 
-/// 0ms 零网络开销读取本机网络环境缓存快照（仅刷新本机静态网卡表，不隐式触发公网 STUN）。
+/// 缓存到期按完整诊断的接口与路由规则重采，避免对端收到缺少路由回退的 IPv6 结论。
 pub fn read_local_net_env_fast() -> PeerNetEnvSnapshot {
     let nic_stale = {
         let guard = env_cache().read().unwrap_or_else(|p| p.into_inner());
         guard.nic_checked_at.elapsed() >= STATIC_NIC_REFRESH_TTL
     };
     if nic_stale {
-        let samples = collect_os_interface_samples();
-        let fast = inspect_interface_samples(&samples);
+        let fast = detect_local_interface_env();
         let mut guard = env_cache().write().unwrap_or_else(|p| p.into_inner());
         guard.snapshot.has_global_ipv6 = fast.has_global_ipv6;
         guard.snapshot.tun_interface = fast.tun_interface;
@@ -115,7 +114,7 @@ pub fn read_local_net_env_fast() -> PeerNetEnvSnapshot {
         .clone()
 }
 
-/// 在后台异步单飞刷新本机网络环境缓存（代理端口探测 + 异源 STUN NAT 拓扑分类）。
+/// 后台单飞刷新代理与 STUN，网卡任务异常时采用快缓存同源的接口快照。
 pub fn warm_local_net_env_async(runtime: &tokio::runtime::Handle) {
     let stale = {
         let guard = env_cache().read().unwrap_or_else(|p| p.into_inner());
@@ -130,10 +129,7 @@ pub fn warm_local_net_env_async(runtime: &tokio::runtime::Handle) {
         let local_fut = tokio::task::spawn_blocking(detect_local_network_env);
         let stun_fut = probe_stun_topology();
         let (local_res, stun) = tokio::join!(local_fut, stun_fut);
-        let local = local_res.unwrap_or_else(|_| {
-            let samples = collect_os_interface_samples();
-            inspect_interface_samples(&samples)
-        });
+        let local = local_res.unwrap_or_else(|_| detect_local_interface_env());
         let fresh = PeerNetEnvSnapshot {
             nat_kind: stun.topology.into_domain(),
             has_global_ipv6: local.has_global_ipv6,

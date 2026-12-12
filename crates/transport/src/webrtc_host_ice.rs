@@ -92,7 +92,7 @@ pub fn add_standard_offer_channels(
 
 /// 绑定被控端 ICE UDP 候选套接字并注入 `str0m::Rtc`：
 /// 1. 优先按物理网卡在前、虚拟网卡在后的顺序绑定本机私网 IPv4（同局域网 `<2ms` P2P）；
-/// 2. 绑定全部物理网卡原生全球单播公网 IPv6（三大运营商跨 CGNAT 直连）；
+/// 2. 优先绑定物理网卡的原生公网 IPv6，并保留宿主网桥地址以支持 Hyper-V 等桥接环境。
 /// 3. 绑定 `127.0.0.1:0` 环回套接字（同机浏览器联调）；
 /// 4. 在主物理 IPv4 存活套接字上**原位零重绑**执行快速 STUN 探测并注入 `srflx` 候选。
 pub async fn bind_host_ice_sockets(

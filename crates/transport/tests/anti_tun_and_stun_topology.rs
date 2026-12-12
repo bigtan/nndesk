@@ -17,12 +17,156 @@ use nndesk_transport::{
     build_custom_relay_config, build_share_ticket, classify_ip_path_kind, classify_stun_topology,
     classify_stun_topology_with_reachability, has_lan_direct_addr, inspect_interface_samples,
     is_cloudflare_no_qad_relay, is_native_global_ipv6, is_tun_fake_ipv4, is_tun_virtual_ip,
-    is_tun_virtual_ipv6, is_unusable_direct_ip, parse_share_ticket, parse_stun_binding_response,
-    peer_address_to_endpoint_addr, probe_proxy_ports_with_timeout, probe_stun_on_socket,
+    is_tun_virtual_ipv6, is_unusable_direct_ip, net_env::inspect_interface_samples_with_route,
+    parse_share_ticket, parse_stun_binding_response, peer_address_to_endpoint_addr,
+    probe_proxy_ports_with_timeout, probe_stun_on_socket, rank_global_ipv6_from_samples,
     rank_private_ipv4_from_samples, sanitize_direct_socket_addrs, select_local_display_ip,
     select_local_display_ip_for_remote, smooth_rtt_jitter_ms,
 };
 use tokio::net::UdpSocket;
+
+/// 固定接口归属，避免默认路由或本机 VPN 影响回归结果。
+fn sample(name: &str, ip: impl Into<IpAddr>) -> InterfaceAddrSample {
+    InterfaceAddrSample {
+        name: name.to_owned(),
+        ip: ip.into(),
+        is_loopback: false,
+    }
+}
+
+/// 交换机和网桥的自定义标签可以包含 VPN 名称，宿主地址归属应由接口本身决定。
+#[test]
+fn host_bridge_can_own_the_only_global_ipv6() {
+    let global: Ipv6Addr = "240e:390:abcd::1".parse().expect("global IPv6");
+    for name in [
+        "vEthernet (External-IPv6)",
+        "vEthernet (WireGuard Lab)",
+        "bridge0",
+        "br0",
+        "br-lan",
+        "br-mihomo",
+    ] {
+        let samples = [sample(name, global)];
+        let probe = inspect_interface_samples(&samples);
+        assert!(probe.has_global_ipv6, "{name}");
+        assert!(!probe.tun_detected, "{name}");
+        assert_eq!(
+            inspect_interface_samples_with_route(&samples, || panic!(
+                "unexpected route lookup for {name}"
+            )),
+            probe
+        );
+        assert_eq!(
+            rank_global_ipv6_from_samples(None, &samples),
+            [global],
+            "{name}"
+        );
+    }
+}
+
+/// 默认路由只能在同一层级内优先，重复枚举也不能使网桥地址挤占物理地址。
+#[test]
+fn route_prefers_an_ipv6_within_its_interface_tier() {
+    let physical: Ipv6Addr = "240e::1".parse().expect("physical");
+    let first: Ipv6Addr = "240e::2".parse().expect("bridge");
+    let routed: Ipv6Addr = "240e::3".parse().expect("route");
+    for bridge in ["vEthernet (External-IPv6)", "br0"] {
+        let samples = [
+            sample(bridge, first),
+            sample(bridge, routed),
+            sample("WLAN", physical),
+            sample(bridge, first),
+        ];
+        assert_eq!(
+            rank_global_ipv6_from_samples(Some(routed), &samples),
+            [physical, routed, first]
+        );
+        assert_eq!(
+            rank_global_ipv6_from_samples(Some(routed), &samples[..2]),
+            [routed, first]
+        );
+    }
+}
+
+/// 仅有 IPv6 的隧道也应显示接口名，路由与网桥别名都不能把它重新变成直连候选。
+#[test]
+fn tunnel_ipv6_cannot_reenter_through_alias_or_route() {
+    for name in [
+        "utun4",
+        "wg0",
+        "Mihomo",
+        "aTrustVNIC",
+        "CloudflareWARP",
+        "cloudflarewarp",
+        "Cloudflare WARP",
+        "warp",
+    ] {
+        for address in ["2606:4700::1", "fd42::1", "fdfe:dcba:9876::1"] {
+            let route: Ipv6Addr = address.parse().expect("route");
+            let samples = [sample(name, route), sample("bridge0", route)];
+            for interfaces in [&samples[..1], &samples[..]] {
+                let probe = inspect_interface_samples(interfaces);
+                assert!(!probe.has_global_ipv6, "{name} {route}");
+                assert!(probe.tun_detected, "{name} {route}");
+                assert_eq!(probe.tun_interface, Some(format!("{name} ({route})")));
+                assert_eq!(
+                    inspect_interface_samples_with_route(interfaces, || Some(route)),
+                    probe
+                );
+                assert!(rank_global_ipv6_from_samples(Some(route), interfaces).is_empty());
+            }
+        }
+    }
+}
+
+/// WARP 只按完整名称匹配，包含相同单词的用户网桥仍可承载宿主公网地址。
+#[test]
+fn warp_names_are_not_substring_matches() {
+    let global: Ipv6Addr = "2606:4700::1".parse().expect("global");
+    assert!(nndesk_transport::is_tun_adapter_name("CloudflareWARP"));
+    for name in [
+        "WarpSpeed Ethernet",
+        "vEthernet (Warp)",
+        "br-cloudflarewarp",
+    ] {
+        let samples = [sample(name, global)];
+        let probe = inspect_interface_samples(&samples);
+        assert!(probe.has_global_ipv6 && !probe.tun_detected, "{name}");
+        assert_eq!(
+            rank_global_ipv6_from_samples(Some(global), &samples),
+            [global]
+        );
+    }
+}
+
+/// 快缓存每次重采都须补全 IPv4 单栈或 Android 空样本，同时能反映路由消失和切换到 TUN。
+#[test]
+fn route_fills_missing_ipv6_with_or_without_interface_samples() {
+    let samples = [sample("en0", Ipv4Addr::new(192, 168, 1, 10))];
+    let global: Ipv6Addr = "240e::1".parse().expect("global");
+    let tunnel: Ipv6Addr = "fdfe:dcba:9876::1".parse().expect("tunnel");
+    for interfaces in [&samples[..], &[]] {
+        let baseline = inspect_interface_samples(interfaces);
+        assert!(!baseline.has_global_ipv6);
+        let probe = inspect_interface_samples_with_route(interfaces, || Some(global));
+        assert!(probe.has_global_ipv6 && !probe.tun_detected);
+        assert_eq!(
+            inspect_interface_samples_with_route(interfaces, || Some(global)),
+            probe
+        );
+        assert_eq!(
+            inspect_interface_samples_with_route(interfaces, || None),
+            baseline
+        );
+        assert_eq!(
+            rank_global_ipv6_from_samples(Some(global), interfaces),
+            [global]
+        );
+        let probe = inspect_interface_samples_with_route(interfaces, || Some(tunnel));
+        assert!(probe.tun_detected && !probe.has_global_ipv6);
+        assert!(rank_global_ipv6_from_samples(Some(tunnel), interfaces).is_empty());
+    }
+}
 
 /// 验证 `198.18.0.0/15`（Fake-IP）与 `fdfe:dcba:9876::/48`（TUN IPv6）在路径分类、票据清洗与端点拨号转换中被全链路拦截，
 /// 彻底根治 `stats.rs` 将 `198.18.0.1` 误判为公网 `DirectWan` 的缺陷。

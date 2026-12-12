@@ -1,7 +1,7 @@
 //! 链路诊断 8 分支优先级白话归因决策树与时延/抖动/带宽质量判定纯函数。
 //!
 //! 归因顺序参考 OpenUU `LinkDiagnosisEvaluator.DiagnoseHolePunchFailure`，并补齐对端 TUN 与单端对称 NAT：
-//! 同局域网 mDNS 可见却走中继 → 本机 TUN → 对端 TUN → 双端 IPv6 被光猫 SPI 拦截 → UDP 封禁 →
+//! 同局域网 mDNS 可见却走中继 → 本机 TUN → 对端 TUN → 双端 IPv6 直连待排查 → UDP 封禁 →
 //! 双端对称 NAT4 → 单端对称 NAT4 → 缺公网 IPv6 + 运营商 CGNAT。
 //!
 //! @author kongweiguang
@@ -30,7 +30,7 @@ pub enum LinkRootCause {
     LocalTunHijack,
     /// ③ 对端 TUN 虚拟网卡劫持了 UDP 打洞流量。
     RemoteTunHijack,
-    /// ④ 双端都有公网 IPv6，但入站被光猫/路由器 SPI 防火墙拦截。
+    /// ④ 双端有公网 IPv6 但尚未直连。保留既有序列化名称，防火墙仅是待核实的原因之一。
     Ipv6FirewallBlocked,
     /// ⑤ 至少一端网络封禁 UDP（企业网/校园网）。
     UdpBlocked,
@@ -121,7 +121,7 @@ pub fn diagnose_link(report: &LinkDiagReport) -> LinkDiagnosis {
     }
 }
 
-/// 对已走中继（或路径未知）的链路按优先级判定根因，返回 `(根因, 标题, 白话解释)`。
+/// 对中继或未知路径给出排查方向。公网地址仅能证明接口配置，入站拦截需要独立证据。
 fn classify_relay_cause(report: &LinkDiagReport, v6_note: &str) -> (LinkRootCause, String, String) {
     let local = &report.local_env;
     let remote = &report.remote_env;
@@ -158,8 +158,8 @@ fn classify_relay_cause(report: &LinkDiagReport, v6_note: &str) -> (LinkRootCaus
     if both_v6 {
         return (
             LinkRootCause::Ipv6FirewallBlocked,
-            "双方都有公网 IPv6，但被防火墙拦截".to_owned(),
-            "两端都拿到了公网 IPv6，理论上可以直连，但入站连接被光猫或路由器的 IPv6 SPI 防火墙拦截。请登录光猫/路由器管理页，关闭 IPv6 防火墙或放行 UDP 入站（可使用下方 AI 提示词让 AI 一步步指导）。".to_owned(),
+            "双方都有公网 IPv6，尚未确认直连".to_owned(),
+            "请先检查两端的 IPv6 连通性。若防火墙日志显示 NNDesk 的 UDP 流量被拦截，再为对应流量添加放行规则。".to_owned(),
         );
     }
     if local.nat_kind == NatTopologyKind::UdpBlocked

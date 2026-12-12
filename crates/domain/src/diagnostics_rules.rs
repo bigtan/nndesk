@@ -145,7 +145,7 @@ pub fn build_ai_troubleshoot_prompt(
     }
 }
 
-/// 根据根因给出 AI 首要排查方向的一句话指令。
+/// 让 AI 按面板所用证据指导排查，涉及修改防火墙时先核实实际拦截记录。
 fn prompt_focus(cause: LinkRootCause) -> &'static str {
     match cause {
         LinkRootCause::SameLanMissed => {
@@ -155,7 +155,7 @@ fn prompt_focus(cause: LinkRootCause) -> &'static str {
             "重点为 NNDesk 进程与服务器域名在代理 TUN 模式下添加 DIRECT 规则，并加入 fake-ip-filter。"
         }
         LinkRootCause::Ipv6FirewallBlocked => {
-            "重点指导关闭光猫/路由器 IPv6 SPI 防火墙或放行 IPv6 UDP 入站。"
+            "先验证两端的 IPv6 连通性，再检查防火墙日志。若确认拦截，只放行 NNDesk 所需的 UDP 流量。"
         }
         LinkRootCause::UdpBlocked => {
             "重点确认当前网络是否封禁 UDP，并给出切换网络或申请放行 UDP 的建议。"

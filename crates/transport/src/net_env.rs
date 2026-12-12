@@ -22,9 +22,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub use crate::net_env_probe::{
-    collect_os_interface_samples, detect_local_network_env, detect_local_proxy_listener,
-    is_cloudflare_no_qad_relay, local_global_ipv6s, local_private_ipv4s, local_routable_ipv4s,
-    probe_proxy_ports_with_timeout, probe_relay_disables_qad, shares_ipv4_lan_subnet,
+    collect_os_interface_samples, detect_local_interface_env, detect_local_network_env,
+    detect_local_proxy_listener, is_cloudflare_no_qad_relay, local_global_ipv6s,
+    local_private_ipv4s, local_routable_ipv4s, probe_proxy_ports_with_timeout,
+    probe_relay_disables_qad, shares_ipv4_lan_subnet,
 };
 
 /// 本地常见代理软件监听端口与名称映射（用于 8ms 快速嗅探）。
@@ -52,7 +53,7 @@ pub struct InterfaceAddrSample {
 /// 本机网络环境嗅探快照（供无感链路诊断、WebRTC 宿主建桥与设置页排障共享）。
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LocalNetEnvProbe {
-    /// 物理网卡是否拥有原生公网可路由 IPv6（`2000::/3`，排除 6to4/Teredo/文档段与 TUN 接口）。
+    /// 宿主是否拥有原生公网 IPv6（含承载宿主地址的网桥，排除 TUN）。
     pub has_global_ipv6: bool,
     /// 是否检测到处于活跃接管状态的 TUN / VPN 虚拟网卡（豁免 macOS 仅含 `fe80::` 的系统 `utun0..3`）。
     pub tun_detected: bool,
@@ -215,14 +216,18 @@ pub fn sanitize_direct_socket_addrs_excluding(
     )
 }
 
-/// 匹配企业 VPN 的驱动名，因为仅看地址段无法识别其路由归属。
+/// 按接口名识别 VPN。宿主网桥的自定义标签可包含 VPN 品牌，WARP 也只匹配完整名称。
 pub fn is_tun_adapter_name(raw_name: &str) -> bool {
     let name = raw_name.trim().to_ascii_lowercase();
+    if (name.starts_with("vethernet (") && name.ends_with(')')) || name.starts_with("br-") {
+        return false;
+    }
     name.starts_with("utun")
         || name.starts_with("tun")
         || name.starts_with("tap")
         || name.starts_with("wintun")
         || name.starts_with("wg")
+        || matches!(name.as_str(), "warp" | "cloudflarewarp" | "cloudflare warp")
         || name.contains("clash")
         || name.contains("mihomo")
         || name.contains("sing-box")
@@ -248,7 +253,7 @@ pub fn is_tun_adapter_name(raw_name: &str) -> bool {
         .any(|marker| name.contains(marker))
 }
 
-/// 判断网卡名称是否属于任何虚拟网卡、容器网桥或 WSL / 虚拟机适配器（物理网卡枚举时应后置）。
+/// 网桥（含 Linux 的 br0 等数字编号接口）应排在物理网卡之后，但仍可承载宿主地址。
 pub fn is_virtual_adapter_name(raw_name: &str) -> bool {
     if is_tun_adapter_name(raw_name) {
         return true;
@@ -258,6 +263,9 @@ pub fn is_virtual_adapter_name(raw_name: &str) -> bool {
         || name.starts_with("veth")
         || name.starts_with("virbr")
         || name.starts_with("br-")
+        || name.strip_prefix("br").is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        })
         || name.starts_with("bridge")
         || name.starts_with("vmnet")
         || name.starts_with("vboxnet")
@@ -269,13 +277,13 @@ pub fn is_virtual_adapter_name(raw_name: &str) -> bool {
         || name.contains("docker")
 }
 
-/// 从网卡采样集合纯确定性判定原生公网 IPv6 与活跃 TUN 虚拟网卡状态。
+/// 宿主地址可位于物理网卡或外部网桥上，只有隧道与环回地址不能作为公网 IPv6 的证据。
 ///
 /// 关键约束：macOS 系统级 `utun0..3` 仅挂载 `fe80::` 链路本地 IPv6，本函数严格跳过 `fe80::` 绝不误报；
-/// 一旦 `utun`/`wintun`/`clash`/`mihomo` 挂载了非环回非链路本地 IPv4，或任意网卡出现 `198.18.0.0/15` /
-/// `fdfe:dcba:9876::/48`，立即精确识别为活跃 TUN。
+/// 隧道上的非链路本地 IPv6 单播地址也可证明隧道已启用，即使没有配置 IPv4。
 pub fn inspect_interface_samples(samples: &[InterfaceAddrSample]) -> LocalNetEnvProbe {
     let mut probe = LocalNetEnvProbe::default();
+    let excluded = excluded_ipv6_sources(samples);
     let mut picked_fake_ip = false;
 
     for sample in samples {
@@ -284,7 +292,6 @@ pub fn inspect_interface_samples(samples: &[InterfaceAddrSample]) -> LocalNetEnv
         }
         let name_raw = sample.name.trim();
         let is_tun_name = is_tun_adapter_name(name_raw);
-        let is_virtual_name = is_virtual_adapter_name(name_raw);
 
         match sample.ip {
             IpAddr::V4(v4) => {
@@ -314,16 +321,86 @@ pub fn inspect_interface_samples(samples: &[InterfaceAddrSample]) -> LocalNetEnv
                 if v6.is_loopback() || v6.is_unspecified() || v6.is_unicast_link_local() {
                     continue;
                 }
-                if is_tun_virtual_ipv6(v6) {
+                if is_tun_virtual_ipv6(v6) || (is_tun_name && !v6.is_multicast()) {
                     probe.tun_detected = true;
                     if probe.tun_interface.is_none() {
                         probe.tun_interface = Some(format!("{name_raw} ({v6})"));
                     }
-                } else if !is_virtual_name && is_native_global_ipv6(v6) {
+                } else if eligible_global_ipv6(v6, &excluded) {
                     probe.has_global_ipv6 = true;
                 }
             }
         }
+    }
+    probe
+}
+
+/// 同一地址可能在多处出现；按地址排除隧道和环回接口可防止默认路由或别名绕过检查。
+fn excluded_ipv6_sources(samples: &[InterfaceAddrSample]) -> HashSet<IpAddr> {
+    let mut excluded = collect_tun_adapter_ips(samples);
+    excluded.extend(
+        samples
+            .iter()
+            .filter(|sample| sample.is_loopback)
+            .map(|sample| sample.ip),
+    );
+    excluded
+}
+
+/// 地址前缀不能证明网卡归属，枚举和路由探测必须同时检查这两个条件。
+fn eligible_global_ipv6(ip: Ipv6Addr, excluded: &HashSet<IpAddr>) -> bool {
+    is_native_global_ipv6(ip) && !excluded.contains(&IpAddr::V6(ip))
+}
+
+/// 物理网卡优先，同层优先使用内核选中的源地址；未枚举到的路由地址只作兜底。
+pub fn rank_global_ipv6_from_samples(
+    route_probed: Option<Ipv6Addr>,
+    samples: &[InterfaceAddrSample],
+) -> Vec<Ipv6Addr> {
+    let excluded = excluded_ipv6_sources(samples);
+    let mut candidates = Vec::new();
+    for sample in samples {
+        if let IpAddr::V6(ip) = sample.ip
+            && eligible_global_ipv6(ip, &excluded)
+        {
+            candidates.push((is_virtual_adapter_name(&sample.name), ip));
+        }
+    }
+    candidates.sort_by_key(|&(is_virtual, ip)| (is_virtual, Some(ip) != route_probed));
+    let mut ordered = Vec::new();
+    for (_, ip) in candidates {
+        if !ordered.contains(&ip) {
+            ordered.push(ip);
+        }
+    }
+    if let Some(ip) = route_probed
+        && eligible_global_ipv6(ip, &excluded)
+        && !ordered.contains(&ip)
+    {
+        ordered.push(ip);
+    }
+    ordered
+}
+
+/// 快缓存和完整诊断共享此判定；仅在枚举缺少公网 IPv6 时向内核查询一次源地址。
+pub fn inspect_interface_samples_with_route(
+    samples: &[InterfaceAddrSample],
+    probe_route: impl FnOnce() -> Option<Ipv6Addr>,
+) -> LocalNetEnvProbe {
+    let mut probe = inspect_interface_samples(samples);
+    if probe.has_global_ipv6 {
+        return probe;
+    }
+    let Some(route) = probe_route() else {
+        return probe;
+    };
+    if is_tun_virtual_ipv6(route) {
+        probe.tun_detected = true;
+        probe
+            .tun_interface
+            .get_or_insert_with(|| format!("route-tun ({route})"));
+    } else if eligible_global_ipv6(route, &excluded_ipv6_sources(samples)) {
+        probe.has_global_ipv6 = true;
     }
     probe
 }

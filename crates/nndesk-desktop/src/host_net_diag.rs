@@ -1,7 +1,7 @@
 //! 桌面端被控能力扩展（`PeerCapabilitiesExt`）、进程级零阻塞网络环境缓存与 `DiagProbeRequest` 微秒级回执助手。
 //!
 //! 根因设计约束（#86 P0-1 / P0-4 / P0-6）：
-//! - **UI 渲染期零网络请求**：`read_local_net_env_fast` 与 `read_local_net_probe_fast` 仅读取/刷新本机静态网卡表
+//! - **UI 渲染期零网络请求**：`read_local_net_env_fast` 与 `read_local_net_probe_fast` 仅读取/刷新本机网卡与内核路由信息
 //!   （IPv6 + TUN 虚拟网卡识别），**绝不在 GPUI `render()` 中隐式触发公网 STUN 探测**，避免冷启动离线/沙箱/DNS 受限时刷出虚假告警；
 //! - **实测态显式区分**：`CachedEnvSlot` 独立记录 `stun_probed`、探测耗时、公网反射地址与检测时间戳；仅当用户点击
 //!   「无感诊断」或被控端收到对端真实 `DiagProbeRequest` 时才执行异步公网 STUN 探测；
@@ -25,8 +25,8 @@ use nndesk_infrastructure::HostFileAccessGuard;
 use nndesk_media::CaptureBackendKind;
 use nndesk_protocol::ControlMessage;
 use nndesk_transport::{
-    IrohPeerTransport, build_diag_probe_response, collect_os_interface_samples,
-    detect_local_network_env, inspect_interface_samples, probe_stun_topology,
+    IrohPeerTransport, build_diag_probe_response, detect_local_interface_env,
+    detect_local_network_env, probe_stun_topology,
 };
 use nndesk_ui::LocalNetProbeSnapshot;
 
@@ -50,10 +50,10 @@ struct CachedEnvSlot {
 static LOCAL_NET_ENV_CACHE: OnceLock<RwLock<CachedEnvSlot>> = OnceLock::new();
 static LOCAL_NET_ENV_REFRESHING: AtomicBool = AtomicBool::new(false);
 
+/// 初始化使用与刷新相同的零发包采样，确保首次展示也包含内核路由信息。
 fn env_cache() -> &'static RwLock<CachedEnvSlot> {
     LOCAL_NET_ENV_CACHE.get_or_init(|| {
-        let samples = collect_os_interface_samples();
-        let fast = inspect_interface_samples(&samples);
+        let fast = detect_local_interface_env();
         RwLock::new(CachedEnvSlot {
             snapshot: PeerNetEnvSnapshot {
                 nat_kind: NatTopologyKind::Unknown,
@@ -110,15 +110,14 @@ pub fn build_host_peer_capabilities_ext(hw_encode: bool, capture_backend: &str) 
     }
 }
 
-/// 零网络开销读取本机网络环境与探测元数据快照（仅按需刷新本机静态网卡 IPv6/TUN，绝不隐式发起公网 STUN）。
+/// 缓存到期按完整诊断的接口与路由规则重采，避免刷新把有效 IPv6 覆盖为无。
 pub fn read_local_net_probe_fast() -> LocalNetProbeSnapshot {
     let nic_stale = {
         let guard = env_cache().read().unwrap_or_else(|p| p.into_inner());
         guard.nic_checked_at.elapsed() >= STATIC_NIC_REFRESH_TTL
     };
     if nic_stale {
-        let samples = collect_os_interface_samples();
-        let fast = inspect_interface_samples(&samples);
+        let fast = detect_local_interface_env();
         let mut guard = env_cache().write().unwrap_or_else(|p| p.into_inner());
         guard.snapshot.has_global_ipv6 = fast.has_global_ipv6;
         guard.snapshot.tun_interface = fast.tun_interface;
@@ -156,17 +155,14 @@ pub fn warm_local_net_env_async(runtime: &tokio::runtime::Handle) {
     });
 }
 
-/// 执行一次完整的本机网络环境探测（网卡 IPv6/TUN + 本地代理端口 + 公网异源 STUN）并更新进程级缓存。
+/// 完整诊断汇总代理与 STUN，后台网卡任务异常时采用快缓存同源的接口快照。
 pub async fn refresh_local_net_probe_full() -> LocalNetProbeSnapshot {
     let started = Instant::now();
     let local_fut = tokio::task::spawn_blocking(detect_local_network_env);
     let stun_fut = probe_stun_topology();
     let (local_res, stun) = tokio::join!(local_fut, stun_fut);
     let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-    let local = local_res.unwrap_or_else(|_| {
-        let samples = collect_os_interface_samples();
-        inspect_interface_samples(&samples)
-    });
+    let local = local_res.unwrap_or_else(|_| detect_local_interface_env());
     let reflexive_addr = stun
         .external_addr
         .or_else(|| stun.observations.first().map(|obs| obs.mapped_addr))

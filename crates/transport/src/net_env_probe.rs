@@ -12,8 +12,8 @@ use iroh::RelayUrl;
 use crate::{
     net_env::{
         COMMON_LOCAL_PROXY_PORTS, InterfaceAddrSample, LOCAL_PROXY_PROBE_TIMEOUT, LocalNetEnvProbe,
-        inspect_interface_samples, is_native_global_ipv6, is_tun_fake_ipv4, is_tun_virtual_ipv6,
-        is_unusable_direct_ip, is_virtual_adapter_name, rank_private_ipv4_from_samples,
+        inspect_interface_samples_with_route, is_tun_fake_ipv4, is_unusable_direct_ip,
+        is_virtual_adapter_name, rank_global_ipv6_from_samples, rank_private_ipv4_from_samples,
     },
     proxy::resolve_system_http_proxy,
 };
@@ -124,27 +124,9 @@ pub fn local_private_ipv4s() -> Vec<Ipv4Addr> {
     rank_private_ipv4_from_samples(&route_probed, &samples)
 }
 
-/// 返回本机物理网卡挂载的原生全球单播公网 IPv6 地址列表（剔除 TUN 虚拟网卡、链路本地与过渡地址）。
+/// ICE 可绑定宿主网桥上的公网 IPv6，默认路由只影响优先级，仍须经过接口归属过滤。
 pub fn local_global_ipv6s() -> Vec<Ipv6Addr> {
-    let mut out = Vec::new();
-    for sample in collect_os_interface_samples() {
-        if sample.is_loopback || is_virtual_adapter_name(&sample.name) {
-            continue;
-        }
-        if let IpAddr::V6(v6) = sample.ip
-            && is_native_global_ipv6(v6)
-            && !out.contains(&v6)
-        {
-            out.push(v6);
-        }
-    }
-    if out.is_empty()
-        && let Some(v6) = probe_route_ipv6()
-        && is_native_global_ipv6(v6)
-    {
-        out.push(v6);
-    }
-    out
+    rank_global_ipv6_from_samples(probe_route_ipv6(), &collect_os_interface_samples())
 }
 
 /// 判断两个私网 IPv4 地址是否位于同一 `/24` 局域网广播域（用于判定同局域网 mDNS 被 AP 隔离或 TUN 劫持）。
@@ -199,10 +181,10 @@ pub fn detect_local_proxy_listener() -> Option<String> {
     )
 }
 
-/// 综合嗅探本机原生 IPv6、活跃 TUN 虚拟网卡与本地代理状态（桌面端结合 `if-addrs`，Android 自动回退路由探测）。
-pub fn detect_local_network_env() -> LocalNetEnvProbe {
+/// 只枚举接口和查询内核路由，供 UI 刷新和对端快照零发包采样；空枚举时也检查 IPv4 隧道路由。
+pub fn detect_local_interface_env() -> LocalNetEnvProbe {
     let samples = collect_os_interface_samples();
-    let mut probe = inspect_interface_samples(&samples);
+    let mut probe = inspect_interface_samples_with_route(&samples, probe_route_ipv6);
 
     if samples.is_empty() {
         for v4 in probe_route_ipv4s() {
@@ -211,18 +193,13 @@ pub fn detect_local_network_env() -> LocalNetEnvProbe {
                 probe.tun_interface = Some(format!("route-tun ({v4})"));
             }
         }
-        if let Some(v6) = probe_route_ipv6() {
-            if is_tun_virtual_ipv6(v6) {
-                probe.tun_detected = true;
-                if probe.tun_interface.is_none() {
-                    probe.tun_interface = Some(format!("route-tun ({v6})"));
-                }
-            } else if is_native_global_ipv6(v6) {
-                probe.has_global_ipv6 = true;
-            }
-        }
     }
+    probe
+}
 
+/// 在快缓存同源的接口快照上补充代理状态，将 TCP 监听探测限制在完整诊断路径。
+pub fn detect_local_network_env() -> LocalNetEnvProbe {
+    let mut probe = detect_local_interface_env();
     if let Some(proxy) = detect_local_proxy_listener() {
         probe.proxy_detected = true;
         probe.proxy_detail = Some(proxy);

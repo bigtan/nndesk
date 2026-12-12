@@ -64,7 +64,7 @@ fn rtt_stats_computes_first_difference_jitter_and_throughput_guards_zero_elapsed
     assert!((mbps - 40.0).abs() < 0.01);
 }
 
-/// 同时约束诊断优先级与对称 NAT 的建议，避免把自动探测误报为必然失败。
+/// 约束诊断优先级和排障建议，公网地址只能证明接口配置，防火墙拦截需要额外证据。
 #[test]
 fn decision_tree_evaluates_all_eight_priority_branches_in_strict_order() {
     // 0. 直连健康态（且若本机存在 TUN 仍附带温和提示但不误判为中继故障）
@@ -103,13 +103,19 @@ fn decision_tree_evaluates_all_eight_priority_branches_in_strict_order() {
     assert_eq!(d3.cause, LinkRootCause::RemoteTunHijack);
     assert!(d3.detail.contains("utun8"));
 
-    // ④ 双端公网 IPv6 被光猫/路由器 SPI 防火墙拦截
+    // ④ 双端已有公网 IPv6，尚需验证端到端可达性
     let mut b4 = base_relay_report();
     b4.local_env.has_global_ipv6 = true;
     b4.remote_env.has_global_ipv6 = true;
     b4.local_env.nat_kind = NatTopologyKind::Symmetric;
     let d4 = diagnose_link(&b4);
     assert_eq!(d4.cause, LinkRootCause::Ipv6FirewallBlocked);
+    assert!(!d4.headline.contains("被防火墙拦截"));
+    for role in [AiPromptRole::Chat, AiPromptRole::Agent] {
+        let prompt = build_ai_troubleshoot_prompt(role, &b4, &d4, &[], "Windows");
+        assert!(!prompt.contains("关闭 IPv6 防火墙"));
+        assert!(!prompt.contains("关闭光猫/路由器 IPv6 SPI 防火墙"));
+    }
 
     // ⑤ 企业网/校园网封禁 UDP
     let mut b5 = base_relay_report();
