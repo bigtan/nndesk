@@ -51,7 +51,11 @@ pub(crate) fn remove_display_locked(
         let mut rt = port.lock_runtime()?;
         rt.ledger.managed_displays.retain(|d| d.uid != entry.uid);
         rt.in_process_uids.retain(|u| u != &entry.uid);
-        rt.ledger.pending_idd_slots.retain(|s| s.slot != entry.slot);
+        rt.ledger.pending_idd_slots.retain(|s| {
+            s.slot != entry.slot
+                && (entry.device_name.trim().is_empty()
+                    || !same_device_identity(&s.device_name, &entry.device_name))
+        });
         if entry.headless_primary {
             rt.headless_session_refs = 0;
         }

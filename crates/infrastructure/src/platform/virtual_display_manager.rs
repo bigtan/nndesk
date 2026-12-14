@@ -134,6 +134,18 @@ impl SystemVirtualDisplayPort {
         Self::with_backend_and_state_file(backend, ledger_path)
     }
 
+    /// 注入模拟操作系统真值枚举行为的自定义后端并绑定持久化文件（用于回归验证僵尸槽位清理）。
+    #[doc(hidden)]
+    pub fn with_os_backend_and_state_file(
+        backend: Arc<dyn VirtualDisplayDriverBackend>,
+        state_path: PathBuf,
+    ) -> Self {
+        Self {
+            uses_os_backend: true,
+            ..Self::with_backend_and_state_file(backend, state_path)
+        }
+    }
+
     /// 获取底层驱动后端引用供内部模块协同编排。
     pub(crate) fn backend(&self) -> &dyn VirtualDisplayDriverBackend {
         self.backend.as_ref()

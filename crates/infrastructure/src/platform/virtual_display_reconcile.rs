@@ -206,6 +206,26 @@ pub(crate) fn observe_and_sync_locked(
         if rt.ledger.managed_displays.len() != before_len {
             dirty = true;
         }
+        if uses_os {
+            let ledger = &mut rt.ledger;
+            let before_idd_len = ledger.pending_idd_slots.len();
+            let managed_displays = &ledger.managed_displays;
+            ledger.pending_idd_slots.retain(|entry| {
+                let dev = entry.device_name.trim();
+                if dev.is_empty() {
+                    managed_displays.iter().any(|d| {
+                        d.lifetime != VirtualDisplayLifetime::External && d.slot == entry.slot
+                    })
+                } else {
+                    active_virtuals
+                        .iter()
+                        .any(|a| same_device_identity(&a.device_name, dev))
+                }
+            });
+            if ledger.pending_idd_slots.len() != before_idd_len {
+                dirty = true;
+            }
+        }
 
         let cfg = rt.ledger.resident_config;
         let mut resident_count = rt
@@ -283,6 +303,11 @@ pub(crate) fn observe_and_sync_locked(
             rt.clear_baseline_if_drained();
         }
     }
+    let live_names: Vec<String> = active_virtuals
+        .iter()
+        .map(|a| a.device_name.clone())
+        .collect();
+    port.backend().sync_live_virtual_devices(&live_names);
     if dirty {
         persist_runtime_ledger(port)?;
     }
@@ -565,7 +590,11 @@ pub(crate) fn attach_slot_locked(
             });
         }
         if let Some(plugged) = maybe_idd.clone() {
-            rt.ledger.pending_idd_slots.retain(|s| s.slot != slot);
+            rt.ledger.pending_idd_slots.retain(|s| {
+                s.slot != slot
+                    && (plugged.device_name.trim().is_empty()
+                        || !same_device_identity(&s.device_name, &plugged.device_name))
+            });
             rt.ledger.pending_idd_slots.push(plugged);
         }
         rt.ledger.managed_displays.push(ManagedVirtualDisplay {

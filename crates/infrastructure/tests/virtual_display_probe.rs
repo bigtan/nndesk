@@ -1429,3 +1429,53 @@ fn mtt_vdd_hardware_id_and_min_protocol_adapter_arrival_gate() {
         None,
     ));
 }
+
+/// 回归锁死：实机 Ledger v2 中残留已离线的僵尸 `pending_idd_slots`（如旧驱动/重启/改名遗留的槽位 0..2）时，
+/// 在 `observe_and_sync` / `create_display` 阶段必须按 OS 真值清理离线僵尸槽位，
+/// 彻底杜绝分配出 `slot = 3` 触发 `virtual_display.slot` 超限拒绝。
+#[test]
+fn os_reconcile_prunes_stale_zombie_pending_idd_slots_before_allocating_new_display() -> TestResult
+{
+    let dir = std::env::temp_dir().join(format!(
+        "nndesk-vdd-prune-zombie-idd-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let ledger_path = virtual_display_ledger_path(&dir);
+    let seeded = serde_json::json!({
+        "schema_version": 2,
+        "resident_config": { "enabled": false, "count": 1, "width": 1920, "height": 1080, "refresh_hz": 60 },
+        "managed_displays": [],
+        "pending_idd_slots": [
+            { "slot": 0, "protocol": "MttVdd", "driver_index": 0, "device_name": "\\\\.\\DISPLAY3", "mode": "Extended" },
+            { "slot": 1, "protocol": "MttVdd", "driver_index": 1, "device_name": "\\\\.\\DISPLAY4", "mode": "Extended" },
+            { "slot": 2, "protocol": "MttVdd", "driver_index": 2, "device_name": "\\\\.\\DISPLAY5", "mode": "Extended" }
+        ]
+    });
+    std::fs::write(&ledger_path, serde_json::to_vec(&seeded)?)?;
+
+    // 系统当前无任何在线虚拟屏（DISPLAY3..5 均已离线），3 个僵尸槽位全部被清理并分配空闲 slot 0。
+    let backend = Arc::new(MockTopologyDriverBackend::default());
+    let port =
+        SystemVirtualDisplayPort::with_os_backend_and_state_file(backend, ledger_path.clone());
+    let created = port.create_display(
+        VirtualDisplaySpec::extend(0, 1920, 1080, 60),
+        VirtualDisplayLifetime::SessionEphemeral,
+    )?;
+    assert_eq!(
+        created.slot, 0,
+        "清理 3 个离线僵尸 pending_idd_slots 后必须回收并分配空闲槽位 0，而非误触 slot = 3 超限"
+    );
+
+    let disk_after: serde_json::Value = serde_json::from_slice(&std::fs::read(&ledger_path)?)?;
+    let persisted_idds = disk_after
+        .get("pending_idd_slots")
+        .and_then(|v| v.as_array());
+    assert!(
+        persisted_idds.is_none_or(|arr| arr.is_empty()),
+        "离线僵尸 pending_idd_slots 必须已在持久化账本中清理：{persisted_idds:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

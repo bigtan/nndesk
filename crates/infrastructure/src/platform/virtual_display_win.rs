@@ -578,6 +578,51 @@ pub(crate) fn wait_for_plugged_virtual_adapter(
     })
 }
 
+/// 在 MttVDD 从多屏减至剩余 `min_count` 块并执行 PnP 重启后，有界等待 Windows 重新枚举出全部存活虚拟屏。
+#[cfg(windows)]
+pub(crate) fn wait_for_mtt_adapter_count(min_count: usize, timeout: Duration) {
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::Threading::{CreateEventW, WaitForSingleObject},
+    };
+
+    if min_count == 0 {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    // SAFETY: 创建未命名手动重置内核事件用于有界轮询 PnP 重启后的剩余虚拟屏数量。
+    let wait_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok() };
+    loop {
+        if let Ok(adapters) = enumerate_host_display_adapters()
+            && has_reached_min_protocol_adapters(
+                &adapters,
+                is_windows_virtual_adapter_usable,
+                Some("mtt_vdd"),
+                Some(min_count),
+            )
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Some(ev) = wait_event {
+            // SAFETY: 内核事件永不触发，最多等待 40ms 让出时间片。
+            let _ = unsafe { WaitForSingleObject(ev, 40) };
+        }
+    }
+    if let Some(ev) = wait_event
+        && !ev.is_invalid()
+    {
+        // SAFETY: 配对关闭临时内核等待事件句柄。
+        let _ = unsafe { CloseHandle(HANDLE(ev.0)) };
+    }
+}
+
+/// 非 Windows 平台无需等待 MttVDD PnP 重启枚举。
+#[cfg(not(windows))]
+pub(crate) fn wait_for_mtt_adapter_count(_min_count: usize, _timeout: Duration) {}
+
 /// 读取单个显示设备的当前运行模式（位置、分辨率、刷新率与色深）。
 #[cfg(windows)]
 pub(crate) fn read_current_display_mode(

@@ -1595,3 +1595,51 @@ fn protective_sole_display_ccd_rejection_blocks_driver_writes_for_tracked_and_un
     );
     Ok(())
 }
+
+/// 回归锁死：`IddDriverController::prune_stale_slots` 在虚拟屏失踪或绑定名漂移时同步清理失效内存槽位，
+/// 确保复用该槽位重新插屏时真正下发驱动控制指令而非被旧内存槽位静默短路。
+#[test]
+fn idd_controller_prune_stale_slots_allows_clean_replug_on_freed_slot() -> TestResult {
+    let transport = Arc::new(MockIddTransport::default());
+    *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
+    let ctrl = IddDriverController::with_transport(transport.clone());
+
+    ctrl.plug_in_slot(
+        0,
+        1920,
+        1080,
+        60,
+        VirtualDisplayMountMode::Extended,
+        MttObservedState::default(),
+    )
+    .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY2"));
+    assert_eq!(ctrl.active_slots_and_heartbeat().0.len(), 1);
+    let events_after_first = transport.events().len();
+
+    // 当仅传入存活设备 \\.\DISPLAY3 时，已失踪的 \\.\DISPLAY2 (slot 0) 必须被裁剪。
+    ctrl.prune_stale_slots(&[r"\\.\DISPLAY3".to_owned()]);
+    assert!(
+        ctrl.active_slots_and_heartbeat().0.is_empty(),
+        "离线设备的旧 active_slot 必须被及时裁剪"
+    );
+
+    // 复用 slot 0 重新插屏时，必须真正再次下发 MttSetCount 而不是命中陈旧 slot 提前返回。
+    ctrl.plug_in_slot(
+        0,
+        1920,
+        1080,
+        60,
+        VirtualDisplayMountMode::Extended,
+        MttObservedState {
+            active_count: 1,
+            active_modes: &[(1920, 1080, 60)],
+        },
+    )
+    .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    assert!(
+        transport.events().len() > events_after_first,
+        "清理陈旧槽位后重新在 slot 0 插屏必须真实触发驱动命令"
+    );
+    Ok(())
+}

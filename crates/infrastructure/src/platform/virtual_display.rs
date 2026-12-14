@@ -28,7 +28,8 @@ use crate::{
         virtual_display_ccd::*,
         virtual_display_win::{
             capture_host_topology_snapshot, enumerate_host_display_adapters,
-            is_windows_virtual_adapter_usable, wait_for_plugged_virtual_adapter,
+            is_windows_virtual_adapter_usable, wait_for_mtt_adapter_count,
+            wait_for_plugged_virtual_adapter,
         },
         win_idd_driver::*,
     },
@@ -238,6 +239,9 @@ pub trait VirtualDisplayDriverBackend: Send + Sync {
 
     /// 设置用户首选虚拟显示器驱动标识（`None` 或 `"auto"` 表示自动选择，默认无操作）。
     fn set_preferred_driver(&self, _preferred: Option<String>) {}
+
+    /// 根据操作系统实时在线虚拟显示设备名同步清理底层陈旧槽位状态（默认无操作）。
+    fn sync_live_virtual_devices(&self, _live_devices: &[String]) {}
 }
 
 /// 组装携带槽位号、显示模式与设备令牌的 `VirtualDisplayHandle`。
@@ -611,7 +615,11 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
             observed_mtt_count,
             &remaining_mtt_modes,
             detach_windows_virtual_adapter,
-        )
+        )?;
+        if observed_mtt_count > 1 {
+            wait_for_mtt_adapter_count(usize::from(observed_mtt_count - 1), IDD_ARRIVAL_TIMEOUT);
+        }
+        Ok(())
     }
     /// 批量拔除跨进程持久化的遗留 IddCx 虚拟屏槽位。
     fn unplug_persisted_idd_slots(&self, slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
@@ -622,6 +630,10 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
     /// 更新 IddCx 控制器首选虚拟屏驱动选择器。
     fn set_preferred_driver(&self, preferred: Option<String>) {
         self.idd_controller.set_preferred_driver(preferred);
+    }
+    /// 将当前实时在线的虚拟显示器设备名同步给 IddCx 控制器以清理陈旧槽位记录。
+    fn sync_live_virtual_devices(&self, live_devices: &[String]) {
+        self.idd_controller.prune_stale_slots(live_devices);
     }
 }
 

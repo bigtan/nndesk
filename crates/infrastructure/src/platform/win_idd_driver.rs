@@ -355,7 +355,9 @@ impl IddDriverController {
             }
         }
         let online = crate::platform::virtual_display_win::probe_online_idd_interfaces();
-        if online.mtt_vdd_pipe_online && !online.mtt_vdd_pipe_access_denied {
+        if (online.mtt_vdd_pipe_online || online.mtt_vdd_pnp_installed)
+            && !online.mtt_vdd_pipe_access_denied
+        {
             VirtualDisplayControlModel::CountBasedPool
         } else if online.parsec_vdd_online && !online.amyuni_vdd_online {
             VirtualDisplayControlModel::IndexedPerMonitor
@@ -621,6 +623,39 @@ impl IddDriverController {
         false
     }
 
+    /// 按当前操作系统真实在线的虚拟显示设备名列表同步并清理已失踪的陈旧驱动槽位，
+    /// 防止已消失虚拟屏继续占用内存 `active_slots` 导致后续复用该槽位时被静默跳过。
+    pub fn prune_stale_slots(&self, live_virtual_devices: &[String]) {
+        let heartbeat = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            let before = guard.active_slots.len();
+            guard.active_slots.retain(|entry| {
+                !entry.device_name.trim().is_empty()
+                    && live_virtual_devices
+                        .iter()
+                        .any(|live| live.eq_ignore_ascii_case(&entry.device_name))
+            });
+            if guard.active_slots.len() == before {
+                return;
+            }
+            let has_parsec = guard
+                .active_slots
+                .iter()
+                .any(|s| s.protocol == IddDriverProtocol::ParsecVdd);
+            if !has_parsec {
+                guard.parsec_keepalive.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mut hb) = heartbeat {
+            hb.stop();
+            self.transport.parsec_close_handle();
+        }
+    }
+
     /// 返回当前活跃的驱动槽位列表与 Parsec 心跳运行状态。
     pub fn active_slots_and_heartbeat(&self) -> (Vec<PluggedIddSlot>, bool) {
         self.state
@@ -654,7 +689,7 @@ impl IddDriverController {
             return Ok(());
         }
         let gpu = self.transport.probe_encode_gpu();
-        let guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+        let mut guard = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
             reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
         })?;
         let tracked_mtt = u8::try_from(
@@ -671,7 +706,13 @@ impl IddDriverController {
         }
         self.transport
             .mtt_set_display_count(target_count, gpu.as_ref(), None, remaining_mtt_modes)
-            .map_err(MttVddOpError::into_infra_error)
+            .map_err(MttVddOpError::into_infra_error)?;
+        if target_count == 0 {
+            guard
+                .active_slots
+                .retain(|entry| entry.protocol != IddDriverProtocol::MttVdd);
+        }
+        Ok(())
     }
 
     fn unplug_driver_entry(
