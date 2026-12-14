@@ -6,7 +6,8 @@
 use crate::{
     session::{
         DEFERRED_PRIORITY_TOPBAR_POPOVER, RemoteSessionView, TopbarPopover,
-        capabilities::SessionFeature, topbar_popovers::render_display_picker_popover,
+        capabilities::{BannerTone, SessionFeature},
+        topbar_popovers::render_display_picker_popover,
     },
     theme::ThemeTokens,
 };
@@ -18,20 +19,20 @@ use gpui_kit::{
     prelude::*,
     px,
 };
+use nndesk_domain::{VirtualDisplayControlModel, VirtualDisplayLifetime};
 
 #[path = "display_labels.rs"]
 mod labels;
 #[path = "topbar_tab_menu.rs"]
 mod tab_menu;
+pub(in crate::session) use labels::is_exclusive_in_topology;
 pub use labels::{
-    ResolvedDisplayLabel, display_tab_label, effective_display_tabs,
-    find_next_available_virtual_slot, format_display_tab_title, is_exclusive_virtual_display,
-    reconcile_virtual_display_slots, resolve_display_labels,
+    ResolvedDisplayLabel, VirtualCloseButtonState, VirtualDisplayLifetimeSummary,
+    display_tab_label, effective_display_tabs, format_display_tab_title,
+    is_exclusive_virtual_display, resolve_display_labels, resolve_virtual_close_button_state,
+    summarize_virtual_display_lifetimes, virtual_lifetime_badge, virtual_lifetime_label,
 };
-pub(super) use labels::{
-    is_exclusive_in_topology, reconcile_session_slots, reconcile_snapshot_slots,
-};
-use tab_menu::render_tab_context_menu;
+use tab_menu::{TabContextMenuSpec, render_tab_context_menu};
 
 /// 渲染顶栏左侧贴底显示器页签栏及右侧紧跟的 `[+]` 一键新建扩展虚拟屏按钮。
 ///
@@ -46,6 +47,7 @@ pub fn render_display_tabs_cluster(
 ) -> AnyElement {
     let displays = effective_display_tabs(&view.snapshot.displays);
     let resolved_labels = resolve_display_labels(&displays);
+    let control_model = view.virtual_display_control_model();
     let active_display_id = view.snapshot.active_display_id.unwrap_or(0);
     let is_secondary_win = view.bridge.is_secondary_display_window();
     let detached_ids = view.bridge.detached_display_ids();
@@ -76,10 +78,20 @@ pub fn render_display_tabs_cluster(
         } else {
             display.scale_percent
         };
-        let tip = SharedString::from(format!(
-            "{}（{}×{} @ {}Hz · 缩放 {}%）",
-            label, display.width, display.height, display.refresh_hz, scale_pct
-        ));
+        let tip = if let Some(lt_label) = (!is_super_screen)
+            .then(|| virtual_lifetime_label(display.virtual_lifetime))
+            .flatten()
+        {
+            SharedString::from(format!(
+                "{} · {}（{}×{} @ {}Hz · 缩放 {}%）",
+                label, lt_label, display.width, display.height, display.refresh_hz, scale_pct
+            ))
+        } else {
+            SharedString::from(format!(
+                "{}（{}×{} @ {}Hz · 缩放 {}%）",
+                label, display.width, display.height, display.refresh_hz, scale_pct
+            ))
+        };
         let stable_id = SharedString::from(format!("session-display-tab-{display_id}"));
         let tab_icon = if is_super_screen {
             IconName::Sparkles
@@ -89,6 +101,17 @@ pub fn render_display_tabs_cluster(
             IconName::Monitor
         };
         let is_virtual = display.is_virtual;
+        let close_state =
+            resolve_virtual_close_button_state(display, is_super_screen, control_model);
+        let tab_badge = (!is_super_screen)
+            .then(|| match display.virtual_lifetime {
+                Some(VirtualDisplayLifetime::Resident | VirtualDisplayLifetime::External) => {
+                    virtual_lifetime_badge(display.virtual_lifetime)
+                }
+                _ => None,
+            })
+            .flatten();
+        let is_resident = display.virtual_lifetime == Some(VirtualDisplayLifetime::Resident);
         let show_inline_actions = !is_secondary_win && (!compact_bar || is_active);
         let tab_min_w = if show_inline_actions && multi_display && is_virtual {
             82.0
@@ -160,6 +183,28 @@ pub fn render_display_tabs_cluster(
                             }),
                         ))
                         .child(div().min_w_0().truncate().child(label))
+                        .when_some(tab_badge, |tab, badge| {
+                            tab.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.5))
+                                    .bg(if is_resident {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.surface
+                                    })
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_resident {
+                                        theme.accent
+                                    } else {
+                                        theme.muted
+                                    })
+                                    .child(badge),
+                            )
+                        })
                         .when(multi_display && show_inline_actions, |tab| {
                             let split_tip = if is_detached {
                                 "合并回主窗口"
@@ -208,7 +253,9 @@ pub fn render_display_tabs_cluster(
                                     ),
                             )
                         })
-                        .when(is_virtual && show_inline_actions, |tab| {
+                        .when(close_state.visible && show_inline_actions, |tab| {
+                            let close_tip = close_state.tooltip;
+                            let close_enabled = close_state.enabled;
                             tab.child(
                                 div()
                                     .id(close_btn_id)
@@ -220,26 +267,32 @@ pub fn render_display_tabs_cluster(
                                     .items_center()
                                     .justify_center()
                                     .text_color(theme.muted)
-                                    .hover(move |s| s.bg(theme.hover).text_color(theme.danger))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(if is_super_screen {
-                                            "退出独占虚拟屏"
-                                        } else {
-                                            "销毁此虚拟屏"
+                                    .when(!close_enabled, |btn| {
+                                        btn.opacity(0.42).cursor_not_allowed()
+                                    })
+                                    .when(close_enabled, |btn| {
+                                        btn.hover(move |s| {
+                                            s.bg(theme.hover).text_color(theme.danger)
                                         })
-                                        .build(window, cx)
+                                    })
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(close_tip).build(window, cx)
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.dismiss_menus_restoring_capture(window, cx);
-                                        if is_super_screen {
-                                            view.restore_physical_displays(window, cx);
-                                        } else {
-                                            view.detach_single_virtual_display(
-                                                display_id, window, cx,
+                                        if !close_enabled {
+                                            view.show_banner_with_tone(
+                                                BannerTone::Info,
+                                                close_tip,
+                                                cx,
                                             );
+                                        } else if is_super_screen {
+                                            view.restore_physical_displays(false, window, cx);
+                                        } else {
+                                            view.remove_virtual_display(display_id, window, cx);
                                         }
                                         cx.stop_propagation();
                                     }))
@@ -255,11 +308,14 @@ pub fn render_display_tabs_cluster(
                                     .anchor(Anchor::TopLeft)
                                     .snap_to_window_with_margin(px(8.0))
                                     .child(render_tab_context_menu(
-                                        display_id,
-                                        multi_display,
-                                        is_detached,
-                                        is_virtual,
-                                        is_super_screen,
+                                        TabContextMenuSpec {
+                                            display_id,
+                                            multi_display,
+                                            is_detached,
+                                            close_state,
+                                            is_super_screen,
+                                            is_resident,
+                                        },
                                         theme,
                                         cx,
                                     )),
@@ -337,9 +393,15 @@ pub fn render_display_tabs_cluster(
                         .text_color(theme.muted)
                         .hover(move |style| style.bg(theme.hover).text_color(theme.foreground))
                         .when(!picker_open, |btn| {
-                            btn.tooltip(|window, cx| {
-                                Tooltip::new("一键新建扩展虚拟屏（右键选择规格）").build(window, cx)
-                            })
+                            let add_tip = match control_model {
+                                VirtualDisplayControlModel::CountBasedPool => {
+                                    "一键新建虚拟屏（计数池模式 · 右键选择规格）"
+                                }
+                                VirtualDisplayControlModel::IndexedPerMonitor => {
+                                    "一键新建扩展虚拟屏（右键选择规格）"
+                                }
+                            };
+                            btn.tooltip(move |window, cx| Tooltip::new(add_tip).build(window, cx))
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(

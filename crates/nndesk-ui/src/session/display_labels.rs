@@ -1,23 +1,143 @@
 //! 远程会话显示器页签与控制中心标题纯函数格式化：消费 EDID `model_name`、Win32 设备名清洗、
-//! 独占虚拟屏与多槽位扩展虚拟屏统一序号命名。
+//! 虚拟屏生命周期归属（常驻 / 临时 / 外部 / 独占）与宿主可移除权限投影。
 //!
 //! @author kongweiguang
 
-use std::collections::HashMap;
-
 use nndesk_application::DisplayDescriptor;
+use nndesk_domain::{VirtualDisplayControlModel, VirtualDisplayLifetime};
 
-use crate::session::ack_tracker::SystemControlAckTracker;
-
-/// 单块显示器的统一命名解析结果（顶栏页签、显示器选择器与控制中心屏幕列表共享同一真值）。
+/// 单块显示器的统一命名与生命周期解析结果（顶栏页签、显示器选择器与控制中心屏幕列表共享同一真值）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedDisplayLabel {
     pub display_id: u16,
     pub title: String,
     pub is_virtual: bool,
     pub is_exclusive_virtual: bool,
+    pub virtual_lifetime: Option<VirtualDisplayLifetime>,
+    pub removable: bool,
     pub physical_ordinal: Option<usize>,
     pub virtual_ordinal: Option<usize>,
+}
+
+/// 虚拟屏页签及屏幕列表关闭按钮（`×`）的可用性与诚实提示文案决策。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VirtualCloseButtonState {
+    pub visible: bool,
+    pub enabled: bool,
+    pub tooltip: &'static str,
+}
+
+/// 宿主机当前拓扑中虚拟显示器生命周期分布摘要，驱动控制中心与顶栏菜单的恢复/清理动作可见性。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VirtualDisplayLifetimeSummary {
+    pub has_any_virtual: bool,
+    pub has_ephemeral: bool,
+    pub has_resident: bool,
+    pub has_external: bool,
+    pub has_removable: bool,
+}
+
+/// 统计当前显示器拓扑中各类生命周期虚拟屏的分布，供 UI 诚实决定恢复/清空按钮展示。
+pub fn summarize_virtual_display_lifetimes(
+    displays: &[DisplayDescriptor],
+) -> VirtualDisplayLifetimeSummary {
+    let mut summary = VirtualDisplayLifetimeSummary::default();
+    for disp in displays {
+        if !disp.is_virtual {
+            continue;
+        }
+        summary.has_any_virtual = true;
+        if disp.removable && disp.virtual_lifetime != Some(VirtualDisplayLifetime::External) {
+            summary.has_removable = true;
+        }
+        match disp.virtual_lifetime {
+            Some(VirtualDisplayLifetime::Resident) => summary.has_resident = true,
+            Some(VirtualDisplayLifetime::External) => summary.has_external = true,
+            Some(VirtualDisplayLifetime::SessionEphemeral)
+            | Some(VirtualDisplayLifetime::PrivacyOverlay)
+            | None => summary.has_ephemeral = true,
+        }
+    }
+    summary
+}
+
+/// 返回虚拟显示器生命周期对应的紧凑徽章文案（非虚拟屏或未标注时返回 `None`）。
+pub const fn virtual_lifetime_badge(
+    lifetime: Option<VirtualDisplayLifetime>,
+) -> Option<&'static str> {
+    match lifetime {
+        Some(VirtualDisplayLifetime::Resident) => Some("常驻"),
+        Some(VirtualDisplayLifetime::SessionEphemeral) => Some("临时"),
+        Some(VirtualDisplayLifetime::External) => Some("外部"),
+        Some(VirtualDisplayLifetime::PrivacyOverlay) => Some("独占"),
+        None => None,
+    }
+}
+
+/// 返回虚拟显示器生命周期对应的完整中文标签，供 Tooltip 与控制中心屏幕清单展示。
+pub const fn virtual_lifetime_label(
+    lifetime: Option<VirtualDisplayLifetime>,
+) -> Option<&'static str> {
+    match lifetime {
+        Some(VirtualDisplayLifetime::Resident) => Some("常驻虚拟屏"),
+        Some(VirtualDisplayLifetime::SessionEphemeral) => Some("临时虚拟屏"),
+        Some(VirtualDisplayLifetime::External) => Some("外部虚拟屏"),
+        Some(VirtualDisplayLifetime::PrivacyOverlay) => Some("独占虚拟屏"),
+        None => None,
+    }
+}
+
+/// 根据宿主机权威下发的 `virtual_lifetime`、`removable` 与驱动控制模型解析虚拟屏关闭按钮状态。
+pub fn resolve_virtual_close_button_state(
+    display: &DisplayDescriptor,
+    is_exclusive: bool,
+    control_model: VirtualDisplayControlModel,
+) -> VirtualCloseButtonState {
+    if !display.is_virtual {
+        return VirtualCloseButtonState {
+            visible: false,
+            enabled: false,
+            tooltip: "",
+        };
+    }
+    if is_exclusive {
+        return VirtualCloseButtonState {
+            visible: true,
+            enabled: true,
+            tooltip: "退出独占虚拟屏",
+        };
+    }
+    if display.virtual_lifetime == Some(VirtualDisplayLifetime::External) {
+        return VirtualCloseButtonState {
+            visible: true,
+            enabled: false,
+            tooltip: "外部虚拟屏由其他软件或系统管理，无法在此移除",
+        };
+    }
+    if !display.removable {
+        return VirtualCloseButtonState {
+            visible: true,
+            enabled: false,
+            tooltip: "宿主当前限制移除此虚拟屏（可能为唯一可用显示输出）",
+        };
+    }
+    let tooltip = match (display.virtual_lifetime, control_model) {
+        (Some(VirtualDisplayLifetime::Resident), VirtualDisplayControlModel::CountBasedPool) => {
+            "移除此常驻虚拟屏（计数池模式可能刷新虚拟屏拓扑）"
+        }
+        (Some(VirtualDisplayLifetime::Resident), VirtualDisplayControlModel::IndexedPerMonitor) => {
+            "移除此常驻虚拟屏"
+        }
+        (_, VirtualDisplayControlModel::CountBasedPool) => {
+            "销毁此虚拟屏（计数池模式可能刷新虚拟屏拓扑）"
+        }
+        (_, VirtualDisplayControlModel::IndexedPerMonitor) => "销毁此虚拟屏",
+    };
+    VirtualCloseButtonState {
+        visible: true,
+        enabled: true,
+        tooltip,
+    }
 }
 
 /// 拓扑未下发前提供基础主屏占位标签；拓扑到达后按真实显示器清单渲染。
@@ -36,14 +156,27 @@ pub fn is_exclusive_virtual_display(display: &DisplayDescriptor, physical_count:
             || display.name.contains("超级屏"))
 }
 
-/// 有完整拓扑时，无头多屏不能共用单屏的独占推断，否则关闭副屏会还原整套显示器。
+/// 优先依据宿主机权威标注的 `virtual_lifetime` 判断是否为独占虚拟屏；旧宿主未标注时再回退拓扑启发式。
 pub(in crate::session) fn is_exclusive_in_topology(
     display: &DisplayDescriptor,
     displays: &[DisplayDescriptor],
 ) -> bool {
-    let physical_count = displays.iter().filter(|item| !item.is_virtual).count();
-    (physical_count > 0 || displays.len() == 1)
-        && is_exclusive_virtual_display(display, physical_count)
+    if !display.is_virtual {
+        return false;
+    }
+    match display.virtual_lifetime {
+        Some(VirtualDisplayLifetime::PrivacyOverlay) => true,
+        Some(
+            VirtualDisplayLifetime::Resident
+            | VirtualDisplayLifetime::SessionEphemeral
+            | VirtualDisplayLifetime::External,
+        ) => false,
+        None => {
+            let physical_count = displays.iter().filter(|item| !item.is_virtual).count();
+            (physical_count > 0 || displays.len() == 1)
+                && is_exclusive_virtual_display(display, physical_count)
+        }
+    }
 }
 
 /// 顶栏和控制中心共享同一拓扑判定，避免同一屏幕在不同入口显示不同名称或执行不同关闭动作。
@@ -70,6 +203,8 @@ pub fn resolve_display_labels(displays: &[DisplayDescriptor]) -> Vec<ResolvedDis
                 title,
                 is_virtual: display.is_virtual,
                 is_exclusive_virtual: is_exclusive,
+                virtual_lifetime: display.virtual_lifetime,
+                removable: display.removable,
                 physical_ordinal: phys_ord,
                 virtual_ordinal: virt_ord,
             }
@@ -230,167 +365,4 @@ fn extract_clean_model_suffix(raw: &str) -> Option<&str> {
     } else {
         Some(trimmed)
     }
-}
-
-/// 从扩展虚拟屏友好名中解析 0-based 槽位编号（如 `虚拟屏 2` / `Virtual 2` → `Some(1)`）。
-fn parse_virtual_slot_from_name(name: &str) -> Option<u8> {
-    let trimmed = name.trim();
-    let suffix = trimmed
-        .strip_prefix("虚拟屏")
-        .or_else(|| {
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.starts_with("virtual") {
-                Some(&trimmed["virtual".len()..])
-            } else {
-                None
-            }
-        })?
-        .trim_start_matches(|c: char| !c.is_ascii_digit());
-    let digits: String = suffix.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let one_based = digits.parse::<usize>().ok()?;
-    one_based.checked_sub(1).and_then(|s| u8::try_from(s).ok())
-}
-
-/// 从 `0..max_virtual_displays` 中查找最小未使用扩展虚拟屏槽位，
-/// 彻底根治销毁槽位 0 后再新建虚拟屏撞上既有槽位 1 的碰撞 Bug。
-pub fn find_next_available_virtual_slot(
-    displays: &[DisplayDescriptor],
-    tracked_slots: &[u8],
-    max_virtual_displays: usize,
-) -> Option<u8> {
-    let active_virtual_count = displays.iter().filter(|d| d.is_virtual).count();
-    if active_virtual_count >= max_virtual_displays {
-        return None;
-    }
-    let mut used = vec![false; max_virtual_displays];
-    for &slot in tracked_slots {
-        if let Some(occupied) = used.get_mut(usize::from(slot)) {
-            *occupied = true;
-        }
-    }
-    for disp in displays.iter().filter(|d| d.is_virtual) {
-        if let Some(slot) = parse_virtual_slot_from_name(&disp.name)
-            && let Some(occupied) = used.get_mut(usize::from(slot))
-        {
-            *occupied = true;
-        }
-    }
-    used.iter()
-        .position(|&occupied| !occupied)
-        .and_then(|idx| u8::try_from(idx).ok())
-}
-
-/// 保留只持有槽位号的旧调用方契约。缺少创建前快照时只接受唯一未登记屏，避免按枚举顺序猜测。
-pub fn reconcile_virtual_display_slots(
-    displays: &[DisplayDescriptor],
-    virtual_display_slots: &mut HashMap<u16, u8>,
-    pending_attach_virtual_slot: &mut Option<u8>,
-) {
-    virtual_display_slots.retain(|id, _| {
-        displays
-            .iter()
-            .any(|display| display.is_virtual && display.id == *id)
-    });
-    let Some(slot) = *pending_attach_virtual_slot else {
-        return;
-    };
-    let mut candidates = displays
-        .iter()
-        .filter(|display| display.is_virtual && !virtual_display_slots.contains_key(&display.id));
-    if let (Some(display), None) = (candidates.next(), candidates.next()) {
-        virtual_display_slots.insert(display.id, slot);
-        *pending_attach_virtual_slot = None;
-    }
-}
-
-/// 还原期间冻结映射，挂载期间使用连续的设备身份记录抵御短暂缺屏，普通热插拔按前后快照回收槽位。
-pub(in crate::session) fn reconcile_snapshot_slots(
-    previous: &[DisplayDescriptor],
-    displays: &[DisplayDescriptor],
-    slots: &mut HashMap<u16, u8>,
-    tracker: &mut SystemControlAckTracker,
-) -> bool {
-    if tracker.pending_restore_displays.is_some() || previous == displays {
-        return false;
-    }
-    if tracker.pending_attach.is_some() {
-        return reconcile_session_slots(displays, slots, tracker);
-    }
-    if !slots.is_empty() {
-        let mut remapped = HashMap::new();
-        for display in displays.iter().filter(|display| display.is_virtual) {
-            let name = display.name.trim();
-            if let Some(old_id) = existing_display_id(previous, display.id, name)
-                && let Some(slot) = slots.get(&old_id)
-                && existing_display_id(displays, old_id, name) == Some(display.id)
-            {
-                remapped.insert(display.id, *slot);
-            }
-        }
-        *slots = remapped;
-    }
-    false
-}
-
-/// 先核对创建前的全部设备，缺屏或身份冲突时保留上次完整映射。旧槽位随设备换号，
-/// 无需等待新建回执，只有新增槽位须同时满足回执成功、候选唯一两个条件。
-pub(in crate::session) fn reconcile_session_slots(
-    displays: &[DisplayDescriptor],
-    slots: &mut HashMap<u16, u8>,
-    tracker: &mut SystemControlAckTracker,
-) -> bool {
-    let Some(attach) = &mut tracker.pending_attach else {
-        return false;
-    };
-    let mut candidates = Vec::new();
-    for display in displays.iter().filter(|display| display.is_virtual) {
-        if candidates.contains(&display.id) {
-            return false;
-        }
-        candidates.push(display.id);
-    }
-    let mut matched = Vec::with_capacity(attach.existing.len());
-    for (id, name) in &attach.existing {
-        let Some(previous) = existing_display_id(displays, *id, name) else {
-            return false;
-        };
-        let Some(index) = candidates
-            .iter()
-            .position(|candidate| *candidate == previous)
-        else {
-            return false;
-        };
-        matched.push(candidates.swap_remove(index));
-    }
-    let mut remapped = HashMap::new();
-    for ((id, _), current_id) in attach.existing.iter_mut().zip(matched) {
-        if let Some(slot) = slots.get(id) {
-            remapped.insert(current_id, *slot);
-        }
-        *id = current_id;
-    }
-    *slots = remapped;
-    if !attach.accepted {
-        return false;
-    }
-    let [new_id] = candidates.as_slice() else {
-        return false;
-    };
-    slots.insert(*new_id, attach.slot);
-    tracker.clear_virtual_display();
-    true
-}
-
-/// DXGI 编号可能被新屏复用，优先认设备名。无名屏仅在名称仍为空且编号一致时降级匹配。
-fn existing_display_id(displays: &[DisplayDescriptor], id: u16, name: &str) -> Option<u16> {
-    let mut matches = displays
-        .iter()
-        .filter(|display| display.is_virtual && display.name.trim().eq_ignore_ascii_case(name));
-    if !name.is_empty() {
-        let mut named = matches.clone();
-        if let (Some(display), None) = (named.next(), named.next()) {
-            return Some(display.id);
-        }
-    }
-    matches.any(|display| display.id == id).then_some(id)
 }

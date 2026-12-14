@@ -15,13 +15,14 @@ use nndesk_application::{
 use nndesk_domain::{DeviceOs, EndpointIdentity};
 use nndesk_ui::{
     BannerTone, DriverChoiceOption, DriverReadiness, InMemoryUiBridge, PeripheralDriverSnapshot,
-    SessionFeature, SystemControlAck, SystemControlAckTracker, UiAppBridge,
+    ResidentDisplayConfig, SessionFeature, SystemControlAck, SystemControlAckTracker, UiAppBridge,
     VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
     console::settings_drivers::{
         AudioDriverAction, DRIVER_AUTO_VALUE, DisplayDriverAction, DriverActionTarget,
-        DriverBusyState, build_audio_driver_select_items, build_display_driver_select_items,
+        DriverBusyState, RESIDENT_DISPLAY_COUNT_OPTIONS, RESIDENT_DISPLAY_RESOLUTION_PRESETS,
+        build_audio_driver_select_items, build_display_driver_select_items,
         format_virtual_audio_status, format_virtual_display_status, resolve_audio_driver_action,
-        resolve_display_driver_action,
+        resolve_display_driver_action, should_show_purge_virtual_displays_action,
     },
     evaluate_feature_capability,
     session::topbar::{TopbarMicClickAction, resolve_topbar_mic_button_state},
@@ -655,9 +656,9 @@ fn drivers_tab_select_items_handle_auto_multi_restricted_and_stale_prefs() {
     assert_eq!(missing_items[3].label, "原选虚拟声卡（已离线 · 已回退）");
 }
 
-/// 回归锁死 UI 层「断开远控后保留虚拟显示器」默认关闭并通过桥接往返保存。
+/// 回归锁死 UI 层「断开远控后保留虚拟显示器」与「常驻虚拟显示器」默认配置、参数校验与一键清空闭环。
 #[test]
-fn ui_preferences_keep_virtual_displays_on_disconnect_defaults_false_and_roundtrips() {
+fn ui_preferences_resident_virtual_display_and_purge_closed_loop() {
     use nndesk_ui::UiExtraPreferences;
 
     let endpoint = nndesk_domain::EndpointIdentity::parse("b".repeat(64)).expect("endpoint");
@@ -665,15 +666,64 @@ fn ui_preferences_keep_virtual_displays_on_disconnect_defaults_false_and_roundtr
     let initial = bridge.ui_preferences();
     assert!(
         !initial.keep_virtual_displays_on_disconnect,
-        "常驻虚拟屏开关必须默认关闭"
+        "断开保留常驻开关必须默认关闭"
     );
+    assert_eq!(
+        initial.resident_virtual_display,
+        ResidentDisplayConfig::default()
+    );
+    assert!(!initial.resident_virtual_display.enabled);
+    assert_eq!(initial.resident_virtual_display.count, 1);
+    assert_eq!(initial.resident_virtual_display.width, 1920);
+    assert_eq!(initial.resident_virtual_display.height, 1080);
+    assert_eq!(initial.resident_virtual_display.refresh_hz, 60);
 
+    // 校验预设选项常量与清理按钮可见性规则
+    assert_eq!(RESIDENT_DISPLAY_COUNT_OPTIONS, [1, 2, 3]);
+    assert_eq!(RESIDENT_DISPLAY_RESOLUTION_PRESETS.len(), 3);
+    assert!(!should_show_purge_virtual_displays_action(
+        DriverReadiness::NeedsInstall,
+        false,
+        false
+    ));
+    assert!(should_show_purge_virtual_displays_action(
+        DriverReadiness::NeedsInstall,
+        true,
+        false
+    ));
+    assert!(should_show_purge_virtual_displays_action(
+        DriverReadiness::Ready,
+        false,
+        false
+    ));
+
+    // 保存常驻配置（超出区间的值在持久化时自动归一化）
     let updated = UiExtraPreferences {
         keep_virtual_displays_on_disconnect: true,
+        resident_virtual_display: ResidentDisplayConfig {
+            enabled: true,
+            count: 9,
+            width: 3840,
+            height: 2160,
+            refresh_hz: 60,
+        },
         ..initial
     };
     bridge
         .save_ui_preferences(updated)
-        .expect("save keep_virtual_displays_on_disconnect = true");
-    assert!(bridge.ui_preferences().keep_virtual_displays_on_disconnect);
+        .expect("save resident virtual display config");
+    let saved = bridge.ui_preferences();
+    assert!(saved.keep_virtual_displays_on_disconnect);
+    assert!(saved.resident_virtual_display.enabled);
+    assert_eq!(saved.resident_virtual_display.count, 3);
+    assert_eq!(saved.resident_virtual_display.width, 3840);
+    assert_eq!(saved.resident_virtual_display.height, 2160);
+    assert_eq!(saved.resident_virtual_display.refresh_hz, 60);
+
+    // 立即清空全部虚拟屏动作通过 UiAppBridge 闭环执行
+    assert_eq!(bridge.purged_virtual_displays_count(), 0);
+    bridge
+        .purge_all_virtual_displays()
+        .expect("purge_all_virtual_displays succeeds");
+    assert_eq!(bridge.purged_virtual_displays_count(), 1);
 }

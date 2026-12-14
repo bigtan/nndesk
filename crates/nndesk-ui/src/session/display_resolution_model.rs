@@ -16,9 +16,11 @@ use std::{
 use gpui_kit::Context;
 use nndesk_application::{DisplayDescriptor, DisplayModeDescriptor};
 
+pub use crate::session::topbar::summarize_virtual_display_lifetimes;
 use crate::session::{
-    RemoteSessionView, capabilities::SYSTEM_CONTROL_ACK_TIMEOUT, topbar::resolve_display_labels,
-    topbar_tabs::is_exclusive_in_topology,
+    RemoteSessionView,
+    capabilities::SYSTEM_CONTROL_ACK_TIMEOUT,
+    topbar::{is_exclusive_in_topology, resolve_display_labels, virtual_lifetime_label},
 };
 
 /// 「其他分辨率 ›」三级飞出面板紧凑宽度（适配纯净 `{W} × {H}` + 右侧勾选符 `✓`）。
@@ -361,7 +363,7 @@ pub struct VirtualDisplayFooterActions {
     pub show_close_extend_virtual: bool,
 }
 
-/// 按与顶栏页签 1:1 统一的物理屏序号规则生成屏幕切换列表项 `(display_id, label)`。
+/// 按与顶栏页签 1:1 统一的物理屏序号与生命周期标注生成屏幕切换列表项 `(display_id, label)`。
 ///
 /// 设计原因：直接复用 `resolve_display_labels` 单一真值，彻底根治物理屏前存在虚拟屏时
 /// 顶栏页签与控制中心屏幕列表对同一块物理屏计算出的序号错位问题。
@@ -370,9 +372,19 @@ pub fn build_display_switcher_labels(displays: &[DisplayDescriptor]) -> Vec<(u16
         .into_iter()
         .zip(displays.iter())
         .map(|(resolved, disp)| {
+            let lifetime_suffix = if resolved.is_exclusive_virtual {
+                String::new()
+            } else if let Some(tag) = virtual_lifetime_label(disp.virtual_lifetime) {
+                format!(" · {tag}")
+            } else {
+                String::new()
+            };
             (
                 resolved.display_id,
-                format!("{}（{} × {}）", resolved.title, disp.width, disp.height),
+                format!(
+                    "{}{}（{} × {}）",
+                    resolved.title, lifetime_suffix, disp.width, disp.height
+                ),
             )
         })
         .collect()

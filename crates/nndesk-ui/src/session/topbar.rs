@@ -36,15 +36,17 @@ use crate::{
     },
 };
 
+pub(in crate::session) use crate::session::topbar_tabs::is_exclusive_in_topology;
 pub use crate::session::{
     topbar_popovers::{
         TopbarMicButtonState, TopbarMicClickAction, render_audio_toggle_button,
         render_display_picker_popover, render_mic_toggle_button, resolve_topbar_mic_button_state,
     },
     topbar_tabs::{
-        ResolvedDisplayLabel, display_tab_label, effective_display_tabs,
-        find_next_available_virtual_slot, format_display_tab_title, is_exclusive_virtual_display,
-        reconcile_virtual_display_slots, resolve_display_labels,
+        ResolvedDisplayLabel, VirtualCloseButtonState, VirtualDisplayLifetimeSummary,
+        display_tab_label, effective_display_tabs, format_display_tab_title,
+        is_exclusive_virtual_display, resolve_display_labels, resolve_virtual_close_button_state,
+        summarize_virtual_display_lifetimes, virtual_lifetime_badge, virtual_lifetime_label,
     },
 };
 

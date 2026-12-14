@@ -30,9 +30,11 @@ pub use bridge::{
     HostServiceStatusSnapshot, InMemoryUiBridge, IncomingControllerSession, InstalledAppDescriptor,
     LocalNetProbeSnapshot, LocalNodeStatus, MacKeyMapping, MacModifierTarget,
     OfferedRemoteFilesSummary, PeripheralDriverSnapshot, PortForwardRuleView, RemoteFsEntry,
-    RemoteFsEntryKind, ServerProbeResult, SessionCommandBridge, SessionLaunchRequest,
-    SystemControlAck, SystemControlKind, TransferProgressItem, UiAppBridge, UiExtraPreferences,
-    UpdatePhase, UpdateStatusSnapshot, VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
+    RemoteFsEntryKind, ResidentDisplayConfig, ServerProbeResult, SessionCommandBridge,
+    SessionLaunchRequest, SystemControlAck, SystemControlKind, TransferProgressItem, UiAppBridge,
+    UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot, VirtualAudioDriverSummary,
+    VirtualDisplayControlModel, VirtualDisplayDriverSummary, VirtualDisplayLifetime,
+    VirtualDisplayMode,
 };
 pub use console::{
     ConsoleNav, MainConsoleView,

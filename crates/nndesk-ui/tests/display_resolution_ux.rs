@@ -16,9 +16,11 @@ use std::{
 
 use nndesk_application::{
     DisplayDescriptor, DisplayModeDescriptor, IdrReason, ReliableInputEvent, RemotePowerAction,
-    SystemControlKind, ports::media::VirtualDisplaySpec,
+    SystemControlKind,
 };
-use nndesk_domain::StreamProfile;
+use nndesk_domain::{
+    StreamProfile, VirtualDisplayControlModel, VirtualDisplayLifetime, VirtualDisplayMode,
+};
 use nndesk_ui::{
     BannerTone, SessionCommandBridge, SystemControlAck, SystemControlAckTracker,
     session::{
@@ -26,9 +28,9 @@ use nndesk_ui::{
         OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX, UIPI_ELEVATION_ACTION_LABEL, UIPI_WARNING_BANNER_COPY,
         VIRTUAL_DISPLAY_PRESET_MODES, VirtualDisplayFooterActions, begin_resolution_transition,
         build_clean_resolution_candidates, build_display_switcher_labels,
-        capabilities::SYSTEM_CONTROL_ACK_TIMEOUT, commit_resolution_transition,
-        derive_effective_display_resolution_mode, format_clean_resolution_label,
-        is_passive_uipi_block_probe, resolve_baseline_resolution,
+        capabilities::{SYSTEM_CONTROL_ACK_TIMEOUT, VirtualDisplayOpKind},
+        commit_resolution_transition, derive_effective_display_resolution_mode,
+        format_clean_resolution_label, is_passive_uipi_block_probe, resolve_baseline_resolution,
         resolve_resolution_menu_selection, resolve_virtual_display_footer_actions,
         rollback_resolution_transition, rollback_resolution_transition_if_expired,
         sync_baseline_display_resolutions,
@@ -51,8 +53,9 @@ impl SessionCommandBridge for MinimalSessionBridgeStub {
         fn send_mouse_relative(&self, _dx: i16, _dy: i16) -> Result<(), String> = Ok(());
         fn release_all_modifiers(&self) -> Result<(), String> = Ok(());
         fn switch_display(&self, _id: u16) -> Result<(), String> = Ok(());
-        fn request_virtual_display(&self, _s: VirtualDisplaySpec) -> Result<(), String> = Ok(());
-        fn restore_physical_displays(&self) -> Result<(), String> = Ok(());
+        fn create_virtual_display(&self, _w: u32, _h: u32, _hz: u16, _m: VirtualDisplayMode, _p: bool) -> Result<(), String> = Ok(());
+        fn remove_virtual_display(&self, _id: u16, _n: Option<String>, _ar: bool) -> Result<(), String> = Ok(());
+        fn restore_physical_displays(&self, _ir: bool) -> Result<(), String> = Ok(());
         fn update_profile(&self, _p: StreamProfile) -> Result<(), String> = Ok(());
         fn request_idr(&self, _r: IdrReason) -> Result<(), String> = Ok(());
         fn set_privacy_screen(&self, _e: bool) -> Result<(), String> = Ok(());
@@ -545,46 +548,18 @@ fn multi_display_switcher_labels_and_super_screen_footer_actions_are_consistent(
 }
 
 /// 回归测试：
-/// 1. 销毁扩展虚拟屏槽位 0 后再新建，分配器必须返回最小未使用槽位 0 而非撞上既有槽位 1；
-/// 2. 当虚拟屏排列在物理屏之前时，顶栏页签与控制中心屏幕列表对同一块物理屏输出 100% 一致的物理序号；
-/// 3. 虚拟屏驱动能力探测异常但拓扑中仍有虚拟屏时，依然放行物理屏恢复兜底分支。
+/// 1. 当虚拟屏排列在物理屏之前时，顶栏页签与控制中心屏幕列表对同一块物理屏输出 100% 一致的物理序号；
+/// 2. 虚拟屏驱动能力探测异常但拓扑中仍有虚拟屏时，依然放行物理屏恢复兜底分支；
+/// 3. 宿主机下发的 `virtual_lifetime`、`removable` 与 `virtual_display_control_model` 诚实驱动标签与关闭权限。
 #[test]
-fn virtual_slot_anti_collision_unified_physical_ordinals_and_restore_fallback_work() {
+fn lifetime_projection_unified_physical_ordinals_and_restore_fallback_work() {
     use nndesk_ui::session::{
-        capture_policy::can_restore_physical_displays, find_next_available_virtual_slot,
-        resolve_display_labels,
+        capture_policy::can_restore_physical_displays,
+        display_resolution_model::summarize_virtual_display_lifetimes, resolve_display_labels,
+        resolve_virtual_close_button_state, virtual_lifetime_badge, virtual_lifetime_label,
     };
 
-    // 1. 槽位 0 已销毁、槽位 1 仍在拓扑中（无论名称为「虚拟屏 2」还是裸 Win32 名称）：新建必须复用槽位 0
-    let phys = make_display(0, r"\\.\DISPLAY1", 2560, 1440, true, false);
-    let virt_named_2 = make_display(101, "虚拟屏 2", 1920, 1080, false, true);
-    assert_eq!(
-        find_next_available_virtual_slot(&[phys.clone(), virt_named_2], &[], 3),
-        Some(0),
-        "仅剩「虚拟屏 2」（槽位 1）时，新分配必须返回最小空闲槽位 0 绝不撞槽位 1"
-    );
-
-    let virt_win32 = make_display(101, r"\\.\DISPLAY4", 1920, 1080, false, true);
-    assert_eq!(
-        find_next_available_virtual_slot(&[phys.clone(), virt_win32], &[1], 3),
-        Some(0),
-        "tracked_slots 标记槽位 1 已占用时，新分配必须返回最小空闲槽位 0"
-    );
-
-    // 槽位 0 与 2 已占用 -> 返回 1；全满 -> 返回 None
-    let v_a = make_display(100, "虚拟屏 1", 1920, 1080, false, true);
-    let v_c = make_display(102, "虚拟屏 3", 1920, 1080, false, true);
-    assert_eq!(
-        find_next_available_virtual_slot(&[phys.clone(), v_a.clone(), v_c.clone()], &[0, 2], 3),
-        Some(1)
-    );
-    let v_b = make_display(101, "虚拟屏 2", 1920, 1080, false, true);
-    assert_eq!(
-        find_next_available_virtual_slot(&[phys, v_a, v_b, v_c], &[0, 1, 2], 3),
-        None
-    );
-
-    // 2. 虚拟屏位于数组索引 0、物理屏位于索引 1 且带自定义非占位名：顶栏与控制中心共享物理序号 1，绝不错位成「显示屏 2」
+    // 1. 虚拟屏位于数组索引 0、物理屏位于索引 1 且带自定义非占位名：顶栏与控制中心共享物理序号 1，绝不错位成「显示屏 2」
     let leading_virt = make_display(10, "虚拟屏 1", 1920, 1080, false, true);
     let trailing_phys = make_display(20, "Dell U2723QE", 3840, 2160, true, false);
     let mixed = vec![leading_virt, trailing_phys];
@@ -595,10 +570,105 @@ fn virtual_slot_anti_collision_unified_physical_ordinals_and_restore_fallback_wo
     let switcher = build_display_switcher_labels(&mixed);
     assert_eq!(switcher[1].1, "显示屏 1 (Dell U2723QE)（3840 × 2160）");
 
-    // 3. 降级兜底恢复物理屏：能力探测异常(false)但仍有虚拟屏(true)时放行恢复
+    // 2. 降级兜底恢复物理屏：能力探测异常(false)但仍有虚拟屏(true)时放行恢复
     assert!(can_restore_physical_displays(false, true));
     assert!(can_restore_physical_displays(true, false));
     assert!(!can_restore_physical_displays(false, false));
+
+    // 3. 生命周期徽章与完整标签投影
+    assert_eq!(
+        virtual_lifetime_badge(Some(VirtualDisplayLifetime::Resident)),
+        Some("常驻")
+    );
+    assert_eq!(
+        virtual_lifetime_label(Some(VirtualDisplayLifetime::Resident)),
+        Some("常驻虚拟屏")
+    );
+    assert_eq!(
+        virtual_lifetime_label(Some(VirtualDisplayLifetime::SessionEphemeral)),
+        Some("临时虚拟屏")
+    );
+    assert_eq!(
+        virtual_lifetime_label(Some(VirtualDisplayLifetime::External)),
+        Some("外部虚拟屏")
+    );
+
+    // 4. `removable == false` 与 `External` 禁用关闭 `×` 并提供清晰说明
+    let resident_locked = DisplayDescriptor {
+        virtual_lifetime: Some(VirtualDisplayLifetime::Resident),
+        removable: false,
+        ..make_display(11, r"\\.\DISPLAY4", 1920, 1080, true, true)
+    };
+    let locked_btn = resolve_virtual_close_button_state(
+        &resident_locked,
+        false,
+        VirtualDisplayControlModel::IndexedPerMonitor,
+    );
+    assert!(locked_btn.visible);
+    assert!(!locked_btn.enabled);
+    assert!(locked_btn.tooltip.contains("限制移除"));
+
+    let external_vd = DisplayDescriptor {
+        virtual_lifetime: Some(VirtualDisplayLifetime::External),
+        removable: true, // 即便误标 removable，External 仍禁止在此销毁
+        ..make_display(12, r"\\.\DISPLAY5", 1920, 1080, false, true)
+    };
+    let ext_btn = resolve_virtual_close_button_state(
+        &external_vd,
+        false,
+        VirtualDisplayControlModel::IndexedPerMonitor,
+    );
+    assert!(ext_btn.visible);
+    assert!(!ext_btn.enabled);
+    assert!(ext_btn.tooltip.contains("外部虚拟屏"));
+
+    let pool_removable = DisplayDescriptor {
+        virtual_lifetime: Some(VirtualDisplayLifetime::Resident),
+        removable: true,
+        ..make_display(13, r"\\.\DISPLAY6", 2560, 1440, false, true)
+    };
+    let pool_btn = resolve_virtual_close_button_state(
+        &pool_removable,
+        false,
+        VirtualDisplayControlModel::CountBasedPool,
+    );
+    assert!(pool_btn.enabled);
+    assert!(pool_btn.tooltip.contains("计数池模式"));
+
+    // 5. 无头单块常驻虚拟屏绝不能被误判为「独占虚拟屏」
+    let headless_resident = vec![resident_locked.clone()];
+    let headless_labels = resolve_display_labels(&headless_resident);
+    assert!(!headless_labels[0].is_exclusive_virtual);
+    assert_eq!(headless_labels[0].title, "虚拟屏 1");
+
+    // 6. 生命周期分布摘要 & 切换列表文案
+    let summary =
+        summarize_virtual_display_lifetimes(&[resident_locked, external_vd, pool_removable]);
+    assert!(summary.has_any_virtual);
+    assert!(summary.has_resident);
+    assert!(summary.has_external);
+    assert!(summary.has_removable);
+    assert!(!summary.has_ephemeral);
+
+    let switcher_with_lifetimes = build_display_switcher_labels(&[
+        DisplayDescriptor {
+            virtual_lifetime: Some(VirtualDisplayLifetime::Resident),
+            removable: true,
+            ..make_display(2, "虚拟屏 1", 1920, 1080, false, true)
+        },
+        DisplayDescriptor {
+            virtual_lifetime: Some(VirtualDisplayLifetime::SessionEphemeral),
+            removable: true,
+            ..make_display(3, "虚拟屏 2", 2560, 1440, false, true)
+        },
+    ]);
+    assert_eq!(
+        switcher_with_lifetimes,
+        vec![
+            (2, "虚拟屏 1 · 常驻虚拟屏（1920 × 1080）".to_owned()),
+            (3, "虚拟屏 2 · 临时虚拟屏（2560 × 1440）".to_owned()),
+        ]
+    );
 }
 
 /// 旧接口仍按物理屏数判断，避免只有一块物理屏的调用方误将扩展屏显示为独占屏。
@@ -627,29 +697,17 @@ fn headless_virtual_tabs_are_distinct_and_allow_single_display_detach() {
     assert!(footer.show_close_extend_virtual);
 }
 
-/// 拔除被拒时仍须保留映射，直到拓扑确认屏幕消失才允许重新分配槽位。
+/// 拒绝、超时或未发送命令均保持互斥锁清洁释放，绝不在客户端猜槽位或伪造拓扑状态。
 #[test]
-fn virtual_display_slot_reconciliation_prevents_optimistic_loss() {
-    use nndesk_ui::session::{find_next_available_virtual_slot, reconcile_virtual_display_slots};
-
-    let phys = make_display(0, r"\\.\DISPLAY1", 2560, 1440, true, false);
-    let v0 = make_display(100, r"\\.\DISPLAY4", 1920, 1080, false, true);
-    let mut slots = HashMap::new();
-    let mut pending = Some(0);
-    reconcile_virtual_display_slots(&[phys.clone(), v0.clone()], &mut slots, &mut pending);
-    assert_eq!(pending, None);
-    assert_eq!(slots.get(&100), Some(&0));
+fn virtual_display_ack_failure_releases_pending_op_without_client_slot_guessing() {
     let mut tracker = SystemControlAckTracker::default();
-    tracker.begin_virtual_display_at(Instant::now());
-    tracker.apply_ack(&SystemControlAck {
+    let t0 = Instant::now();
+    assert!(tracker.begin_virtual_display_op_at(VirtualDisplayOpKind::Remove, t0));
+    let err = tracker.apply_ack(&SystemControlAck {
         action: SystemControlKind::DetachVirtualDisplay,
         accepted: false,
         detail: None,
     });
-    reconcile_virtual_display_slots(&[phys.clone(), v0], &mut slots, &mut pending);
-    assert_eq!(slots.get(&100), Some(&0));
-
-    reconcile_virtual_display_slots(std::slice::from_ref(&phys), &mut slots, &mut pending);
-    assert!(slots.is_empty());
-    assert_eq!(find_next_available_virtual_slot(&[phys], &[], 3), Some(0));
+    assert_eq!(err.tone, BannerTone::Error);
+    assert!(!tracker.has_any_pending());
 }

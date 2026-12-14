@@ -14,11 +14,13 @@ use gpui_kit::{
     px,
 };
 use nndesk_application::ports::media::VirtualDisplaySpec;
+use nndesk_domain::VirtualDisplayControlModel;
 
 use crate::{
     session::{
         RemoteSessionView, ResolutionPreset,
         capabilities::{BannerTone, SessionFeature},
+        display_resolution_model::summarize_virtual_display_lifetimes,
     },
     theme::{
         ThemeTokens,
@@ -247,7 +249,9 @@ pub fn render_display_picker_popover(
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let active_id = view.snapshot.active_display_id.unwrap_or(0);
-    let has_virtual = view.snapshot.displays.iter().any(|d| d.is_virtual);
+    let lifetimes = summarize_virtual_display_lifetimes(&view.snapshot.displays);
+    let has_virtual = lifetimes.has_any_virtual;
+    let control_model = view.virtual_display_control_model();
     let vd_cap = view.feature_capability(SessionFeature::VirtualDisplay);
     let local_spec = VirtualDisplaySpec {
         make_primary: false,
@@ -284,7 +288,11 @@ pub fn render_display_picker_popover(
         panel = panel.child(popup_divider(theme));
     }
 
-    panel = panel.child(submenu_group_title(theme, "虚拟显示器（最多 3 块扩展）"));
+    let section_title = match control_model {
+        VirtualDisplayControlModel::CountBasedPool => "虚拟显示器（计数池 · 最多 3 块）",
+        VirtualDisplayControlModel::IndexedPerMonitor => "虚拟显示器（最多 3 块扩展）",
+    };
+    panel = panel.child(submenu_group_title(theme, section_title));
     if vd_cap.enabled {
         panel = panel
             .child(
@@ -318,16 +326,32 @@ pub fn render_display_picker_popover(
                 submenu_option_row(
                     "topbar-add-vd-physical",
                     theme,
-                    "仅使用物理显示器",
-                    !has_virtual,
+                    "恢复物理屏（保留常驻）",
+                    !lifetimes.has_ephemeral,
                     false,
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.dismiss_menus_restoring_capture(window, cx);
-                    view.restore_physical_displays(window, cx);
+                    view.restore_physical_displays(false, window, cx);
                 })),
-            );
+            )
+            .when(has_virtual, |p| {
+                p.child(
+                    submenu_option_row(
+                        "topbar-purge-all-vd",
+                        theme,
+                        "清除全部虚拟屏（含常驻）",
+                        false,
+                        true,
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.dismiss_menus_restoring_capture(window, cx);
+                        view.restore_physical_displays(true, window, cx);
+                    })),
+                )
+            });
     } else {
         let badge = vd_cap.badge_or_default();
         let r1 = vd_cap.disabled_reason.unwrap_or_else(|| {
@@ -359,18 +383,34 @@ pub fn render_display_picker_popover(
                 submenu_option_row(
                     "topbar-add-vd-physical",
                     theme,
-                    "仅使用物理显示器",
-                    !has_virtual,
+                    "恢复物理屏（保留常驻）",
+                    !lifetimes.has_ephemeral,
                     false,
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.dismiss_menus_restoring_capture(window, cx);
                     if has_virtual {
-                        view.restore_physical_displays(window, cx);
+                        view.restore_physical_displays(false, window, cx);
                     }
                 })),
-            );
+            )
+            .when(has_virtual, |p| {
+                p.child(
+                    submenu_option_row(
+                        "topbar-purge-all-vd",
+                        theme,
+                        "清除全部虚拟屏（含常驻）",
+                        false,
+                        true,
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.dismiss_menus_restoring_capture(window, cx);
+                        view.restore_physical_displays(true, window, cx);
+                    })),
+                )
+            });
     }
 
     div()

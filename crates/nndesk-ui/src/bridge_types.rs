@@ -7,8 +7,8 @@
 
 use nndesk_application::{LinkDiagReport, PeerNetEnvSnapshot, RemoteFsEntry, SystemControlKind};
 use nndesk_domain::{
-    AccessMode, DeviceId, DeviceOs, EndpointIdentity, PortMappingRule, SessionId, StreamProfile,
-    TransferTask, TransportPathKind,
+    AccessMode, DeviceId, DeviceOs, EndpointIdentity, PortMappingRule, ResidentDisplayConfig,
+    SessionId, StreamProfile, TransferTask, TransportPathKind,
 };
 
 /// 发起远程桌面连接时的目标描述（支持已保存设备、mDNS 局域网节点或协助票据/EndpointId）。
@@ -152,8 +152,10 @@ pub struct UiExtraPreferences {
     pub preferred_virtual_audio_driver: Option<String>,
     /// 是否启用 GPU 硬件编解码加速（默认 `true`；关闭后全局统一使用 OpenH264 软件编解码）。
     pub hardware_codec_enabled: bool,
-    /// 断开远控后是否保留已创建的虚拟显示器（默认 `false`；开启后重连自动重新纳管，适合服务器常驻高分桌面）。
+    /// 断开远控后是否保留已创建的虚拟显示器（默认 `false`；开启后断开时将临时虚拟屏晋升为常驻，供重连自动复用）。
     pub keep_virtual_displays_on_disconnect: bool,
+    /// 宿主机常驻虚拟显示器配置（独立于远控会话持久维持，支持数量 1..=3 与分辨率预设）。
+    pub resident_virtual_display: ResidentDisplayConfig,
 }
 
 impl Default for UiExtraPreferences {
@@ -171,6 +173,7 @@ impl Default for UiExtraPreferences {
             preferred_virtual_audio_driver: None,
             hardware_codec_enabled: true,
             keep_virtual_displays_on_disconnect: false,
+            resident_virtual_display: ResidentDisplayConfig::default(),
         }
     }
 }

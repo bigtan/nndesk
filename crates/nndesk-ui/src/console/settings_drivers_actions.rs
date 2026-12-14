@@ -344,6 +344,49 @@ pub(crate) fn trigger_open_driver_url(
     }
 }
 
+/// 在后台线程立即清空宿主机全部受管虚拟显示器（含常驻与临时虚拟屏），完成后展示状态提示。
+pub(crate) fn trigger_purge_all_virtual_displays(
+    view: &mut MainConsoleView,
+    window: &mut Window,
+    cx: &mut Context<MainConsoleView>,
+) {
+    if view.peripheral_driver_busy.is_some() {
+        return;
+    }
+    view.peripheral_driver_busy = Some(DriverBusyState::new(
+        DriverActionTarget::PurgeVirtualDisplays,
+        "正在清空…",
+    ));
+    view.peripheral_drivers.last_error = None;
+    view.show_notice(NoticeKind::Info, "正在清空宿主机全部受管虚拟显示器…", cx);
+
+    let bridge = Arc::clone(&view.bridge);
+    cx.spawn_in(window, async move |this, cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { bridge.purge_all_virtual_displays() })
+            .await;
+        let _ = this.update_in(cx, |view, _window, cx| {
+            view.peripheral_driver_busy = None;
+            match result {
+                Ok(()) => {
+                    view.peripheral_drivers.last_error = None;
+                    view.show_notice(
+                        NoticeKind::Success,
+                        "已清空宿主机全部受管虚拟显示器（物理屏与外部虚拟屏不受影响）",
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    view.peripheral_drivers.last_error = Some(err.clone());
+                    view.show_notice(NoticeKind::Error, err, cx);
+                }
+            }
+        });
+    })
+    .detach();
+}
+
 /// 将下拉框确认值映射为持久化驱动偏好（`"auto"` 或空白折叠为 `None`）。
 fn normalize_confirmed_choice(raw: &str) -> Option<String> {
     let trimmed = raw.trim();

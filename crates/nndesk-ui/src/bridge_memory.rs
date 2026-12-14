@@ -600,6 +600,15 @@ impl UiAppBridge for InMemoryUiBridge {
         })
     }
 
+    fn purge_all_virtual_displays(&self) -> Result<(), String> {
+        self.with_mut(|guard| {
+            guard.purged_virtual_displays_count =
+                guard.purged_virtual_displays_count.saturating_add(1);
+            guard.peripheral_drivers.last_error = None;
+            Ok(())
+        })
+    }
+
     fn enable_steam_virtual_audio(&self) -> Result<String, String> {
         self.with_mut(|guard| {
             if !guard

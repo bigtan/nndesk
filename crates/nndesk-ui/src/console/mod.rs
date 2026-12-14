@@ -58,6 +58,7 @@ mod render;
 mod settings_about;
 pub mod settings_drivers;
 mod settings_drivers_actions;
+mod settings_drivers_resident;
 mod settings_drivers_view;
 pub mod settings_hw_codec;
 mod settings_tabs;

@@ -3,17 +3,12 @@
 //!
 //! @author kongweiguang
 
+#[path = "control_center_display_screens.rs"]
+mod screens_card;
 #[path = "control_center_display_window.rs"]
 mod window_cards;
 
-use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton, SharedString,
-    assets::IconName,
-    component::{Icon, tooltip::Tooltip},
-    div,
-    prelude::*,
-    px,
-};
+use gpui_kit::{AnyElement, Context, MouseButton, SharedString, div, prelude::*, px};
 
 use crate::{
     session::{
@@ -25,10 +20,10 @@ use crate::{
             format_clean_resolution_label, resolve_baseline_resolution,
             resolve_resolution_menu_selection,
         },
-        topbar::{effective_display_tabs, resolve_display_labels},
     },
     theme::ThemeTokens,
 };
+use screens_card::render_screens_card;
 use window_cards::{
     CustomResolutionGridSpec, render_custom_resolution_grid, render_scale_card,
     render_virtual_display_card, render_window_card,
@@ -100,229 +95,6 @@ pub(crate) fn render_display_tab(
         .child(render_scale_card(view, theme, cx))
         .child(render_virtual_display_card(view, theme, cx))
         .child(render_window_card(view, theme, cx))
-        .into_any_element()
-}
-
-/// 渲染「屏幕切换」分组卡片（与顶栏页签 100% 共享 `resolve_display_labels` 统一序号）。
-fn render_screens_card(
-    view: &RemoteSessionView,
-    theme: ThemeTokens,
-    cx: &mut Context<RemoteSessionView>,
-) -> AnyElement {
-    let displays = effective_display_tabs(&view.snapshot.displays);
-    let resolved = resolve_display_labels(&displays);
-    let active_id = view.snapshot.active_display_id.unwrap_or(0);
-    let multi = displays.len() > 1;
-    let is_secondary = view.bridge.is_secondary_display_window();
-    let detached_ids = view.bridge.detached_display_ids();
-
-    let mut card = apple_group_card(theme).child(apple_section_header(
-        theme,
-        "屏幕切换",
-        Some(SharedString::from(format!("{} 块屏幕", displays.len()))),
-    ));
-
-    for (info, disp) in resolved.into_iter().zip(displays.iter()) {
-        let display_id = info.display_id;
-        let is_active = display_id == active_id;
-        let is_detached = detached_ids.contains(&display_id);
-        let is_virtual = info.is_virtual;
-        let is_exclusive = info.is_exclusive_virtual;
-        let dim_meta = SharedString::from(format!("{}×{}", disp.width, disp.height));
-
-        let row = div()
-            .id(SharedString::from(format!("cc-disp-screen-{display_id}")))
-            .h(px(30.0))
-            .flex_shrink_0()
-            .w_full()
-            .px(px(8.0))
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .cursor_pointer()
-            .when(is_active, |r| r.bg(theme.selected))
-            .hover(move |s| if is_active { s } else { s.bg(theme.hover) })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.select_display(display_id, cx);
-                view.close_control_center_with_focus(window, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        Icon::new(if is_exclusive {
-                            IconName::Sparkles
-                        } else if is_virtual {
-                            IconName::MonitorPlay
-                        } else {
-                            IconName::Monitor
-                        })
-                        .size(px(13.0))
-                        .text_color(if is_active {
-                            theme.accent
-                        } else {
-                            theme.muted
-                        }),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(theme.foreground)
-                            .child(info.title),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family(ThemeTokens::mono_font_family())
-                            .text_size(px(10.5))
-                            .text_color(theme.subtle)
-                            .child(dim_meta),
-                    ),
-            )
-            .child(render_screen_row_actions(
-                ScreenRowActionSpec {
-                    display_id,
-                    is_active,
-                    show_split: multi && !is_secondary,
-                    is_detached,
-                    show_close_virtual: is_virtual && !is_secondary,
-                    is_exclusive,
-                },
-                theme,
-                cx,
-            ));
-        card = card.child(row);
-    }
-
-    card.into_any_element()
-}
-
-/// 屏幕列表单行右侧快捷动作所需的只读参数。
-struct ScreenRowActionSpec {
-    display_id: u16,
-    is_active: bool,
-    show_split: bool,
-    is_detached: bool,
-    show_close_virtual: bool,
-    is_exclusive: bool,
-}
-
-/// 渲染屏幕列表单行右侧的独立分窗、虚拟屏关闭与勾选指示符。
-fn render_screen_row_actions(
-    spec: ScreenRowActionSpec,
-    theme: ThemeTokens,
-    cx: &mut Context<RemoteSessionView>,
-) -> AnyElement {
-    let ScreenRowActionSpec {
-        display_id,
-        is_active,
-        show_split,
-        is_detached,
-        show_close_virtual,
-        is_exclusive,
-    } = spec;
-    div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .when(show_split, |actions| {
-            let split_tip = if is_detached {
-                "合并回主窗口"
-            } else {
-                "拆分为独立副屏窗口"
-            };
-            actions.child(
-                div()
-                    .id(SharedString::from(format!("cc-disp-split-{display_id}")))
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .rounded(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(if is_detached {
-                        theme.accent
-                    } else {
-                        theme.muted
-                    })
-                    .hover(move |s| s.bg(theme.hover).text_color(theme.foreground))
-                    .tooltip(move |w, cx| Tooltip::new(split_tip).build(w, cx))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if is_detached {
-                            view.merge_display_to_main_window(display_id, cx);
-                        } else {
-                            view.detach_display_to_window(display_id, cx);
-                        }
-                        view.close_control_center_with_focus(window, cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(
-                        Icon::new(if is_detached {
-                            IconName::Columns2
-                        } else {
-                            IconName::SquareArrowOutUpRight
-                        })
-                        .size(px(11.5)),
-                    ),
-            )
-        })
-        .when(show_close_virtual, |actions| {
-            actions.child(
-                div()
-                    .id(SharedString::from(format!("cc-disp-close-{display_id}")))
-                    .w(px(20.0))
-                    .h(px(20.0))
-                    .rounded(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme.muted)
-                    .hover(move |s| s.bg(theme.hover).text_color(theme.danger))
-                    .tooltip(move |w, cx| {
-                        Tooltip::new(if is_exclusive {
-                            "退出独占虚拟屏"
-                        } else {
-                            "关闭此扩展虚拟屏"
-                        })
-                        .build(w, cx)
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if is_exclusive {
-                            view.restore_physical_displays(window, cx);
-                        } else {
-                            view.detach_single_virtual_display(display_id, window, cx);
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .child(Icon::new(IconName::X).size(px(11.5))),
-            )
-        })
-        .when(is_active, |actions| {
-            actions.child(
-                div()
-                    .text_color(theme.accent)
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(12.0))
-                    .child("✓"),
-            )
-        })
         .into_any_element()
 }
 

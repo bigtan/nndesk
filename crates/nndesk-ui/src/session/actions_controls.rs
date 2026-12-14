@@ -51,7 +51,7 @@ impl RemoteSessionView {
         }
         let had_pending_mic = self.control_ack.pending_mic_passthrough.is_some();
         let had_pending_intercom = self.control_ack.pending_voice_intercom.is_some();
-        let had_pending_virtual = self.control_ack.pending_virtual_display.is_some();
+        let had_pending_virtual = self.control_ack.pending_virtual_display_op.is_some();
         let expired = self.control_ack.expire_stale_pending(Instant::now());
         if expired.is_empty() {
             return;
@@ -62,7 +62,7 @@ impl RemoteSessionView {
         if voice_timed_out {
             self.bridge.clear_pending_voice_requests();
         }
-        if had_pending_virtual && self.control_ack.pending_virtual_display.is_none() {
+        if had_pending_virtual && self.control_ack.pending_virtual_display_op.is_none() {
             self.pending_virtual_display_preset = None;
         }
         for outcome in expired {

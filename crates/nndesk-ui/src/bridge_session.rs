@@ -9,7 +9,7 @@ use nndesk_application::{
     DisplayModeDescriptor, IdrReason, LinkDiagReport, MacKeyMapping, PeerNetEnvSnapshot,
     ReliableInputEvent, RemotePowerAction, ports::media::VirtualDisplaySpec,
 };
-use nndesk_domain::{PrivacyScreenMode, StreamProfile};
+use nndesk_domain::{PrivacyScreenMode, StreamProfile, VirtualDisplayMode};
 use uuid::Uuid;
 
 use super::{OfferedRemoteFilesSummary, PortForwardRuleView, SystemControlAck};
@@ -53,32 +53,26 @@ pub trait SessionCommandBridge: Send + Sync {
     /// 切换当前活跃远端显示器。
     fn switch_display(&self, display_id: u16) -> Result<(), String>;
 
-    /// 请求远端创建或激活虚拟显示器（超级屏）。
-    fn request_virtual_display(&self, spec: VirtualDisplaySpec) -> Result<(), String>;
-
-    /// 按槽位（`0..3`）在远端新建一块扩展虚拟显示器（默认回退 `request_virtual_display` 保兼容）。
-    fn attach_virtual_display(
+    /// 请求宿主机创建并挂载虚拟显示器（支持扩展副屏或独占超级屏，可选持久化为常驻虚拟屏）。
+    fn create_virtual_display(
         &self,
-        slot: u8,
         width: u32,
         height: u32,
-        refresh_hz: u32,
-    ) -> Result<(), String> {
-        self.request_virtual_display(VirtualDisplaySpec::extend(
-            slot,
-            width,
-            height,
-            refresh_hz.clamp(30, 360) as u16,
-        ))
-    }
+        refresh_hz: u16,
+        mode: VirtualDisplayMode,
+        persistent: bool,
+    ) -> Result<(), String>;
 
-    /// 单独销毁远端指定 `display_id` 的虚拟显示器（默认回退 `restore_physical_displays` 保兼容）。
-    fn detach_virtual_display(&self, _display_id: u16) -> Result<(), String> {
-        self.restore_physical_displays()
-    }
+    /// 单独拔除并销毁远端指定虚拟显示器（`allow_resident = true` 时才允许移除常驻虚拟屏）。
+    fn remove_virtual_display(
+        &self,
+        display_id: u16,
+        device_name: Option<String>,
+        allow_resident: bool,
+    ) -> Result<(), String>;
 
-    /// 还原远端物理显示器拓扑并关闭全部虚拟屏。
-    fn restore_physical_displays(&self) -> Result<(), String>;
+    /// 还原远端物理显示器拓扑（`include_resident = true` 时一并清理常驻虚拟屏）。
+    fn restore_physical_displays(&self, include_resident: bool) -> Result<(), String>;
 
     /// 将指定 `display_id` 从主会话窗口拆分为共享同一底层连接的独立副屏窗口。
     fn detach_display_window(&self, _display_id: u16) -> Result<(), String> {

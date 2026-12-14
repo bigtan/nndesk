@@ -4,11 +4,10 @@
 
 use nndesk_application::{
     IdrReason, MacKeyMapping, ReliableInputEvent, RemotePowerAction, ViewerSessionSnapshot,
-    ports::media::VirtualDisplaySpec,
 };
 use nndesk_domain::{
     AccessMode, DeviceOs, EndpointIdentity, SessionGeneration, SessionId, SessionPhase,
-    StreamProfile, TelemetrySnapshot,
+    StreamProfile, TelemetrySnapshot, VirtualDisplayMode,
 };
 use nndesk_ui::{
     FullscreenHudState, InputBridge, LocalShortcutAction, SessionCommandBridge,
@@ -43,8 +42,9 @@ impl SessionCommandBridge for CaptureSyncBridgeStub {
         fn send_mouse_relative(&self, _dx: i16, _dy: i16) -> Result<(), String> = Ok(());
         fn release_all_modifiers(&self) -> Result<(), String> = Ok(());
         fn switch_display(&self, _id: u16) -> Result<(), String> = Ok(());
-        fn request_virtual_display(&self, _s: VirtualDisplaySpec) -> Result<(), String> = Ok(());
-        fn restore_physical_displays(&self) -> Result<(), String> = Ok(());
+        fn create_virtual_display(&self, _w: u32, _h: u32, _hz: u16, _m: VirtualDisplayMode, _p: bool) -> Result<(), String> = Ok(());
+        fn remove_virtual_display(&self, _id: u16, _name: Option<String>, _ar: bool) -> Result<(), String> = Ok(());
+        fn restore_physical_displays(&self, _ir: bool) -> Result<(), String> = Ok(());
         fn update_profile(&self, _p: StreamProfile) -> Result<(), String> = Ok(());
         fn request_idr(&self, _r: IdrReason) -> Result<(), String> = Ok(());
         fn set_privacy_screen(&self, _e: bool) -> Result<(), String> = Ok(());

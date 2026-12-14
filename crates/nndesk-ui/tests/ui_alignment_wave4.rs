@@ -11,7 +11,9 @@ use nndesk_application::{
     IdrReason, ReliableInputEvent, RemotePowerAction, ShareTicket,
     ports::{storage::AppSettings, transport::PeerAddress},
 };
-use nndesk_domain::{AccessMode, Device, DeviceOs, EndpointIdentity, SessionId, StreamProfile};
+use nndesk_domain::{
+    AccessMode, Device, DeviceOs, EndpointIdentity, SessionId, StreamProfile, VirtualDisplayMode,
+};
 use nndesk_ui::{
     ConsoleNav, InMemoryUiBridge, IncomingControllerSession, PortForwardRuleView,
     SessionCommandBridge, UiAppBridge,
@@ -50,13 +52,25 @@ impl SessionCommandBridge for StubSessionPortBridge {
     fn switch_display(&self, _display_id: u16) -> Result<(), String> {
         Ok(())
     }
-    fn request_virtual_display(
+    fn create_virtual_display(
         &self,
-        _spec: nndesk_application::ports::media::VirtualDisplaySpec,
+        _width: u32,
+        _height: u32,
+        _refresh_hz: u16,
+        _mode: VirtualDisplayMode,
+        _persistent: bool,
     ) -> Result<(), String> {
         Ok(())
     }
-    fn restore_physical_displays(&self) -> Result<(), String> {
+    fn remove_virtual_display(
+        &self,
+        _display_id: u16,
+        _device_name: Option<String>,
+        _allow_resident: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn restore_physical_displays(&self, _include_resident: bool) -> Result<(), String> {
         Ok(())
     }
     fn port_forward_rules(&self) -> Vec<PortForwardRuleView> {

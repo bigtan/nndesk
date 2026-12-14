@@ -12,24 +12,28 @@ use nndesk_domain::{
 };
 use nndesk_ui::{
     BannerTone, InputBridge, SessionFeature, SystemControlAck, SystemControlAckTracker,
-    evaluate_feature_capability,
+    VirtualDisplayControlModel, evaluate_feature_capability,
     session::{
         BitrateChoice,
-        capabilities::{SYSTEM_CONTROL_ACK_TIMEOUT, compute_adaptive_resolution_target},
+        capabilities::{
+            SYSTEM_CONTROL_ACK_TIMEOUT, VirtualDisplayOpKind, compute_adaptive_resolution_target,
+        },
     },
 };
 
-/// 独占屏也使用 VirtualDisplay 回执，但没有挂载槽位，不能进入等待新增屏的阶段。
+/// 独占虚拟屏收到 VirtualDisplay 成功回执后立即完成清理，不再进入冗余拓扑等待阶段。
 #[test]
 fn exclusive_virtual_display_ack_does_not_wait_for_topology() {
     let mut tracker = SystemControlAckTracker::default();
     let start = Instant::now();
-    tracker.begin_virtual_display_at(start);
-    tracker.apply_ack(&SystemControlAck {
+    assert!(tracker.begin_virtual_display_op_at(VirtualDisplayOpKind::CreateExclusive, start));
+    let ok = tracker.apply_ack(&SystemControlAck {
         action: SystemControlKind::VirtualDisplay,
         accepted: true,
         detail: None,
     });
+    assert_eq!(ok.tone, BannerTone::Success);
+    assert!(ok.virtual_display_accepted);
     assert!(!tracker.has_any_pending());
     assert!(
         tracker
@@ -237,6 +241,8 @@ fn new_platform_capabilities_and_input_capture_forwarding_work() {
         supports_display_scale_switch: false,
         supports_quick_launch: false,
         supports_remote_terminal: false,
+        virtual_display_control_model: VirtualDisplayControlModel::IndexedPerMonitor,
+        supports_resident_virtual_display: true,
         missing_permissions: Vec::new(),
     };
 
@@ -311,8 +317,7 @@ fn ack_tracker_reset_for_new_session_clears_committed_and_pending_states() {
 
     let _ = tracker.begin_privacy_mode_at(PrivacyScreenMode::Off, t0);
     let _ = tracker.begin_host_mute_at(false, t0);
-    tracker.begin_virtual_display_at(t0);
-    tracker.begin_restore_displays_at(t0);
+    assert!(tracker.begin_virtual_display_op_at(VirtualDisplayOpKind::CreateExtend, t0));
     tracker.begin_display_mode_at(t0);
     tracker.begin_display_scale_at(t0);
     assert!(tracker.has_any_pending());
@@ -475,34 +480,34 @@ fn other_resolutions_flyout_marks_active_resolution_while_keeping_level2_modes_e
 }
 
 /// 回归锁死 `DetachVirtualDisplay` 与 `VirtualDisplay` 回执文案隔离：
-/// 关闭虚拟屏失败时必须提示「销毁虚拟显示器失败」而非「启用虚拟屏失败」，且挂载回执保持不变。
+/// 关闭虚拟屏失败时必须提示「移除虚拟显示器失败」而非「启用虚拟屏失败」，且新建回执保持独立。
 #[test]
 fn detach_virtual_display_ack_formats_destroy_message_without_affecting_attach_ack() {
     let mut tracker = SystemControlAckTracker::default();
     let t0 = Instant::now();
 
-    tracker.begin_virtual_display_at(t0);
+    assert!(tracker.begin_virtual_display_op_at(VirtualDisplayOpKind::Remove, t0));
     let detach_err = tracker.apply_ack(&SystemControlAck {
         action: SystemControlKind::DetachVirtualDisplay,
         accepted: false,
         detail: Some("未找到已激活的虚拟显示器 #1".to_owned()),
     });
     assert_eq!(detach_err.tone, BannerTone::Error);
-    assert!(detach_err.message.contains("销毁虚拟显示器失败"));
+    assert!(detach_err.message.contains("移除虚拟显示器失败"));
     assert!(!detach_err.message.contains("启用虚拟屏失败"));
     assert!(!tracker.has_any_pending());
 
-    tracker.begin_virtual_display_at(t0);
+    assert!(tracker.begin_virtual_display_op_at(VirtualDisplayOpKind::Remove, t0));
     let detach_ok = tracker.apply_ack(&SystemControlAck {
         action: SystemControlKind::DetachVirtualDisplay,
         accepted: true,
         detail: None,
     });
     assert_eq!(detach_ok.tone, BannerTone::Success);
-    assert_eq!(detach_ok.message, "已单独销毁选中的虚拟显示器");
+    assert_eq!(detach_ok.message, "已移除选中的虚拟显示器");
     assert!(!detach_ok.virtual_display_accepted);
 
-    tracker.begin_virtual_display_at(t0);
+    assert!(tracker.begin_virtual_display_op_at(VirtualDisplayOpKind::CreateExtend, t0));
     let attach_ok = tracker.apply_ack(&SystemControlAck {
         action: SystemControlKind::VirtualDisplay,
         accepted: true,

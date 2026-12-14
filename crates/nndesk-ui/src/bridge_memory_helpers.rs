@@ -57,6 +57,7 @@ pub(crate) struct InMemoryBridgeState {
     pub(crate) update_status: crate::bridge::UpdateStatusSnapshot,
     pub(crate) opened_releases_count: usize,
     pub(crate) install_restart_count: usize,
+    pub(crate) purged_virtual_displays_count: usize,
 }
 
 impl InMemoryUiBridge {
@@ -107,6 +108,7 @@ impl InMemoryUiBridge {
                 update_status: crate::bridge::UpdateStatusSnapshot::default(),
                 opened_releases_count: 0,
                 install_restart_count: 0,
+                purged_virtual_displays_count: 0,
             }),
         }
     }
@@ -290,6 +292,11 @@ impl InMemoryUiBridge {
     /// 返回测试期间触发“重启并安装更新”的累计次数。
     pub fn install_restart_count(&self) -> usize {
         self.read_or_default(|g| g.install_restart_count)
+    }
+
+    /// 返回测试期间触发「立即清空全部虚拟屏」的累计次数。
+    pub fn purged_virtual_displays_count(&self) -> usize {
+        self.read_or_default(|g| g.purged_virtual_displays_count)
     }
 
     /// 将指定内存传输任务推进到 `InProgress` 并写入已传字节与吞吐率。

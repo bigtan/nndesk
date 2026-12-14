@@ -16,6 +16,26 @@ pub(crate) use crate::console::settings_drivers_view::render_drivers_tab;
 /// 下拉选择器「自动选择（推荐）」哨兵值（与持久化 `None` 双向映射）。
 pub const DRIVER_AUTO_VALUE: &str = "auto";
 
+/// 设置页「常驻虚拟显示器」支持的数量档位（受领域 `MAX_EXTEND_VIRTUAL_DISPLAYS = 3` 约束）。
+pub const RESIDENT_DISPLAY_COUNT_OPTIONS: [u8; 3] = [1, 2, 3];
+
+/// 设置页「常驻虚拟显示器」默认分辨率预设（均固定 60Hz 刷新率）。
+pub const RESIDENT_DISPLAY_RESOLUTION_PRESETS: [(u32, u32, u16, &str); 3] = [
+    (1920, 1080, 60, "1920×1080"),
+    (2560, 1440, 60, "2560×1440"),
+    (3840, 2160, 60, "3840×2160"),
+];
+
+/// 判断「设置 → 驱动」是否应显示「立即清空全部虚拟屏」动作按钮：
+/// 当驱动就绪或用户开启了常驻/断线保留策略时均可能存在活跃虚拟屏，提供一键清理出口。
+pub const fn should_show_purge_virtual_displays_action(
+    readiness: DriverReadiness,
+    resident_enabled: bool,
+    keep_on_disconnect: bool,
+) -> bool {
+    matches!(readiness, DriverReadiness::Ready) || resident_enabled || keep_on_disconnect
+}
+
 /// 驱动下拉框单条选项模型，实现 `gpui_kit::component::select::SelectItem`。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DriverSelectItem {
@@ -65,6 +85,7 @@ impl SelectItem for DriverSelectItem {
 pub enum DriverActionTarget {
     VirtualDisplay,
     VirtualAudio,
+    PurgeVirtualDisplays,
     Refresh,
 }
 

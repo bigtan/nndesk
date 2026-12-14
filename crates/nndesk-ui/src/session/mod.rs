@@ -66,7 +66,6 @@ pub mod uipi_elevation_model;
 pub mod video_canvas;
 
 pub use actions_controls::close_blocking_popovers_for_mini_mode;
-pub use actions_display::find_next_available_virtual_slot;
 pub use control_center::{
     CONTROL_CENTER_PANEL_MIN_WIDTH_PX, CONTROL_CENTER_PANEL_WIDTH_PX, ControlCenterPanelGeometry,
     ControlCenterTab, compute_control_center_panel_geometry,
@@ -101,8 +100,9 @@ pub use overlays::{
 pub use render::resolve_escape_disconnect_reason;
 pub use security_popover::{SecurityStatusLevel, SecurityStatusSummary, resolve_security_status};
 pub use topbar::{
-    ResolvedDisplayLabel, TopbarLayoutPolicy, compute_topbar_layout_policy,
-    estimate_topbar_left_tabs_budget_px, reconcile_virtual_display_slots, resolve_display_labels,
+    ResolvedDisplayLabel, TopbarLayoutPolicy, VirtualCloseButtonState,
+    compute_topbar_layout_policy, estimate_topbar_left_tabs_budget_px, resolve_display_labels,
+    resolve_virtual_close_button_state, virtual_lifetime_badge, virtual_lifetime_label,
 };
 pub use uipi_elevation_model::{
     INPUT_ELEVATION_REQUEST_TIMEOUT, InputElevationRequestTracker,
@@ -192,7 +192,6 @@ pub struct RemoteSessionView {
     pub(crate) native_scroll: (f32, f32),
     pub(crate) canvas_bounds: Option<Bounds<Pixels>>,
     pub(crate) control_center: ControlCenterState,
-    pub(crate) virtual_display_slots: HashMap<u16, u8>,
     pub(crate) active_topbar_popover: Option<TopbarPopover>,
     pub(crate) fullscreen_hud: FullscreenHudState,
     pub(crate) hud_visible: bool,
@@ -233,7 +232,7 @@ pub struct RemoteSessionView {
 }
 
 impl RemoteSessionView {
-    /// 创建会话时只在视图保留已确认槽位，在途挂载随控制回执统一初始化和回收。
+    /// 创建远程会话根视图并初始化光标、焦点、输入桥接与初始物理屏基线分辨率。
     pub fn new(
         device_name: impl Into<String>,
         snapshot: ViewerSessionSnapshot,
@@ -449,7 +448,6 @@ impl RemoteSessionView {
             native_scroll: (0.0, 0.0),
             canvas_bounds: None,
             control_center: ControlCenterState::default(),
-            virtual_display_slots: HashMap::new(),
             active_topbar_popover: None,
             fullscreen_hud: FullscreenHudState::default(),
             hud_visible: true,

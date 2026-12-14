@@ -5,7 +5,7 @@
 use nndesk_application::{
     IdrReason, ReliableInputEvent, RemotePowerAction, ports::storage::AppSettings,
 };
-use nndesk_domain::{EndpointIdentity, StreamProfile};
+use nndesk_domain::{EndpointIdentity, StreamProfile, VirtualDisplayMode};
 use nndesk_ui::{
     InMemoryUiBridge, SessionCommandBridge, SettingsTab, UiAppBridge,
     console::{
@@ -35,13 +35,25 @@ impl SessionCommandBridge for RecordingDropBridge {
     fn switch_display(&self, _display_id: u16) -> Result<(), String> {
         Ok(())
     }
-    fn request_virtual_display(
+    fn create_virtual_display(
         &self,
-        _spec: nndesk_application::ports::media::VirtualDisplaySpec,
+        _width: u32,
+        _height: u32,
+        _refresh_hz: u16,
+        _mode: VirtualDisplayMode,
+        _persistent: bool,
     ) -> Result<(), String> {
         Ok(())
     }
-    fn restore_physical_displays(&self) -> Result<(), String> {
+    fn remove_virtual_display(
+        &self,
+        _display_id: u16,
+        _device_name: Option<String>,
+        _allow_resident: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn restore_physical_displays(&self, _include_resident: bool) -> Result<(), String> {
         Ok(())
     }
     fn update_profile(&self, _profile: StreamProfile) -> Result<(), String> {

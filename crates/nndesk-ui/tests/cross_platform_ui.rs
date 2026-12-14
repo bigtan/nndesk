@@ -703,6 +703,8 @@ fn capability_gating_ack_state_machine_local_display_spec_and_permission_banner_
         supports_display_scale_switch: false,
         supports_quick_launch: false,
         supports_remote_terminal: false,
+        virtual_display_control_model: nndesk_ui::VirtualDisplayControlModel::IndexedPerMonitor,
+        supports_resident_virtual_display: false,
         missing_permissions: vec!["屏幕录制".to_owned()],
     };
 
@@ -866,11 +868,27 @@ impl SessionCommandBridge for MockSessionBridge {
         Ok(())
     }
 
-    fn request_virtual_display(&self, _spec: VirtualDisplaySpec) -> Result<(), String> {
+    fn create_virtual_display(
+        &self,
+        _width: u32,
+        _height: u32,
+        _refresh_hz: u16,
+        _mode: nndesk_ui::VirtualDisplayMode,
+        _persistent: bool,
+    ) -> Result<(), String> {
         Ok(())
     }
 
-    fn restore_physical_displays(&self) -> Result<(), String> {
+    fn remove_virtual_display(
+        &self,
+        _display_id: u16,
+        _device_name: Option<String>,
+        _allow_resident: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn restore_physical_displays(&self, _include_resident: bool) -> Result<(), String> {
         Ok(())
     }
 

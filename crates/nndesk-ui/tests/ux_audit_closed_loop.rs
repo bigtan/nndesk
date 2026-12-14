@@ -108,6 +108,8 @@ fn macos_real_capabilities_never_falsely_disabled_for_virtual_display_or_privacy
         supports_display_scale_switch: false,
         supports_quick_launch: true,
         supports_remote_terminal: true,
+        virtual_display_control_model: nndesk_ui::VirtualDisplayControlModel::IndexedPerMonitor,
+        supports_resident_virtual_display: true,
         missing_permissions: Vec::new(),
     };
 

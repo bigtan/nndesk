@@ -10,7 +10,7 @@ use nndesk_domain::PrivacyScreenMode;
 
 use crate::{
     bridge::SystemControlAck,
-    session::ack_tracker::{AckOutcome, BannerTone, SystemControlAckTracker},
+    session::ack_tracker::{AckOutcome, BannerTone, SystemControlAckTracker, VirtualDisplayOpKind},
 };
 
 impl SystemControlAckTracker {
@@ -196,28 +196,24 @@ impl SystemControlAckTracker {
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
-            SystemControlKind::VirtualDisplay | SystemControlKind::AttachVirtualDisplay => {
-                if self.pending_virtual_display.is_none()
-                    || self.pending_attach.as_ref().is_some_and(|op| op.accepted)
-                {
+            SystemControlKind::VirtualDisplay => {
+                let Some(op) = self.pending_virtual_display_op.filter(|op| {
+                    matches!(
+                        op.kind,
+                        VirtualDisplayOpKind::CreateExtend | VirtualDisplayOpKind::CreateExclusive
+                    )
+                }) else {
                     return AckOutcome::simple(BannerTone::Info, "");
-                }
-                if ack.accepted
-                    && let Some(attach) = &mut self.pending_attach
-                {
-                    attach.accepted = true;
-                    return AckOutcome {
-                        tone: BannerTone::Info,
-                        message: super::WAITING_FOR_VIRTUAL_TOPOLOGY.to_owned(),
-                        virtual_display_accepted: true,
-                        displays_restored: false,
-                    };
-                }
-                self.clear_virtual_display();
+                };
+                self.pending_virtual_display_op = None;
                 if ack.accepted {
+                    let default_msg = match op.kind {
+                        VirtualDisplayOpKind::CreateExclusive => "独占虚拟屏已启用",
+                        _ => "虚拟显示器已启用",
+                    };
                     AckOutcome {
                         tone: BannerTone::Success,
-                        message: custom_detail.unwrap_or("虚拟显示器已启用").to_owned(),
+                        message: custom_detail.unwrap_or(default_msg).to_owned(),
                         virtual_display_accepted: true,
                         displays_restored: false,
                     }
@@ -229,30 +225,48 @@ impl SystemControlAckTracker {
                 }
             }
             SystemControlKind::DetachVirtualDisplay => {
-                if self.pending_attach.is_some() || self.pending_virtual_display.is_none() {
+                let Some(_) = self
+                    .pending_virtual_display_op
+                    .filter(|op| op.kind == VirtualDisplayOpKind::Remove)
+                else {
                     return AckOutcome::simple(BannerTone::Info, "");
-                }
-                self.pending_virtual_display = None;
+                };
+                self.pending_virtual_display_op = None;
                 if ack.accepted {
                     AckOutcome::simple(
                         BannerTone::Success,
-                        custom_detail.unwrap_or("已单独销毁选中的虚拟显示器"),
+                        custom_detail.unwrap_or("已移除选中的虚拟显示器"),
                     )
                 } else {
                     let msg = custom_detail
-                        .map(|d| format!("销毁虚拟显示器失败：{d}"))
-                        .unwrap_or_else(|| "被控端未能销毁目标虚拟显示器".to_owned());
+                        .map(|d| format!("移除虚拟显示器失败：{d}"))
+                        .unwrap_or_else(|| "被控端未能移除目标虚拟显示器".to_owned());
                     AckOutcome::simple(BannerTone::Error, msg)
                 }
             }
             SystemControlKind::RestoreDisplays => {
-                if self.pending_restore_displays.take().is_none() {
+                let Some(op) = self
+                    .pending_virtual_display_op
+                    .filter(|op| matches!(op.kind, VirtualDisplayOpKind::Restore { .. }))
+                else {
                     return AckOutcome::simple(BannerTone::Info, "");
-                }
+                };
+                self.pending_virtual_display_op = None;
+                let include_resident = matches!(
+                    op.kind,
+                    VirtualDisplayOpKind::Restore {
+                        include_resident: true
+                    }
+                );
                 if ack.accepted {
+                    let default_msg = if include_resident {
+                        "已清除全部虚拟显示器"
+                    } else {
+                        "已恢复物理显示器拓扑"
+                    };
                     AckOutcome {
                         tone: BannerTone::Success,
-                        message: custom_detail.unwrap_or("已恢复物理显示器拓扑").to_owned(),
+                        message: custom_detail.unwrap_or(default_msg).to_owned(),
                         virtual_display_accepted: false,
                         displays_restored: true,
                     }

@@ -103,8 +103,9 @@ pub(super) fn apply_custom_relay(
     Ok(state.settings.clone())
 }
 
-/// 保存扩展界面偏好，并同步未登录快照中的服务器地址。
-pub(super) fn save_ui_preferences(state: &mut InMemoryBridgeState, prefs: UiExtraPreferences) {
+/// 保存扩展界面偏好，规范化常驻虚拟屏参数，并同步未登录快照中的服务器地址。
+pub(super) fn save_ui_preferences(state: &mut InMemoryBridgeState, mut prefs: UiExtraPreferences) {
+    prefs.resident_virtual_display = prefs.resident_virtual_display.normalized();
     state.account.server_url = prefs.server_url.clone();
     state.ui_prefs = prefs;
 }

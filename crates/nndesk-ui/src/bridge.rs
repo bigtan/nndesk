@@ -24,6 +24,9 @@ use nndesk_application::{
 use nndesk_domain::{
     Device, DeviceId, QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset, SessionId, TransferId,
 };
+pub use nndesk_domain::{
+    ResidentDisplayConfig, VirtualDisplayControlModel, VirtualDisplayLifetime, VirtualDisplayMode,
+};
 use uuid::Uuid;
 
 #[path = "bridge_memory.rs"]
@@ -466,6 +469,10 @@ pub trait UiAppBridge: Send + Sync {
     /// 安装或修复随包附带的签名虚拟显示器驱动，返回可读中文结果摘要。
     fn install_virtual_display_driver(&self) -> Result<String, String> {
         Err("当前构建暂不支持一键安装虚拟显示器驱动".to_owned())
+    }
+    /// 立即清空宿主机上全部受管虚拟显示器（含常驻与会话期临时虚拟屏，保留外部自建虚拟屏）。
+    fn purge_all_virtual_displays(&self) -> Result<(), String> {
+        Err("当前构建暂不支持一键清空全部虚拟显示器".to_owned())
     }
     /// 启用本机已安装的 Steam 官方 WHQL 虚拟音频驱动，返回可读中文结果摘要。
     fn enable_steam_virtual_audio(&self) -> Result<String, String> {

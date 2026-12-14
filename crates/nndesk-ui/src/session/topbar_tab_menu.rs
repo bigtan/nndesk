@@ -2,26 +2,43 @@
 //!
 //! @author kongweiguang
 
-use gpui_kit::{AnyElement, Context, MouseButton, assets::IconName, div, prelude::*, px};
+use gpui_kit::{
+    AnyElement, Context, MouseButton, assets::IconName, component::tooltip::Tooltip, div,
+    prelude::*, px,
+};
 
 use crate::{
-    session::{RemoteSessionView, capabilities::BannerTone},
+    session::{RemoteSessionView, capabilities::BannerTone, topbar::VirtualCloseButtonState},
     theme::{
         ThemeTokens,
         ui_popup::{menu_item_row, popup_divider, popup_surface},
     },
 };
 
-/// 渲染页签右键上下文菜单：支持拆分为独立副屏窗口、合并回主窗口及单独销毁虚拟屏。
+/// 页签右键上下文菜单渲染参数包，避免长参数列表并保持调用点自解释。
+pub(super) struct TabContextMenuSpec {
+    pub display_id: u16,
+    pub multi_display: bool,
+    pub is_detached: bool,
+    pub close_state: VirtualCloseButtonState,
+    pub is_super_screen: bool,
+    pub is_resident: bool,
+}
+
+/// 渲染页签右键上下文菜单：支持拆分为独立副屏窗口、合并回主窗口及受能力/生命周期约束的虚拟屏移除。
 pub(super) fn render_tab_context_menu(
-    display_id: u16,
-    multi_display: bool,
-    is_detached: bool,
-    is_virtual: bool,
-    is_super_screen: bool,
+    spec: TabContextMenuSpec,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
+    let TabContextMenuSpec {
+        display_id,
+        multi_display,
+        is_detached,
+        close_state,
+        is_super_screen,
+        is_resident,
+    } = spec;
     let mut panel = popup_surface(theme, px(208.0));
 
     if multi_display {
@@ -86,17 +103,21 @@ pub(super) fn render_tab_context_menu(
         );
     }
 
-    if is_virtual {
-        panel = panel.child(popup_divider(theme)).child(
+    if close_state.visible {
+        let close_label = if is_super_screen {
+            "退出独占虚拟屏"
+        } else if is_resident {
+            "移除此常驻虚拟屏"
+        } else {
+            "销毁此虚拟屏"
+        };
+        let close_tip = close_state.tooltip;
+        let close_item = if close_state.enabled {
             menu_item_row(
                 "tab-ctx-destroy-vd",
                 theme,
                 IconName::Trash,
-                if is_super_screen {
-                    "退出独占虚拟屏"
-                } else {
-                    "销毁此虚拟屏"
-                },
+                close_label,
                 None,
                 false,
                 true,
@@ -105,12 +126,33 @@ pub(super) fn render_tab_context_menu(
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.dismiss_menus_restoring_capture(window, cx);
                 if is_super_screen {
-                    view.restore_physical_displays(window, cx);
+                    view.restore_physical_displays(false, window, cx);
                 } else {
-                    view.detach_single_virtual_display(display_id, window, cx);
+                    view.remove_virtual_display(display_id, window, cx);
                 }
-            })),
-        );
+            }))
+            .into_any_element()
+        } else {
+            menu_item_row(
+                "tab-ctx-destroy-vd",
+                theme,
+                IconName::Trash,
+                close_label,
+                Some("不可移除".into()),
+                false,
+                false,
+            )
+            .opacity(0.48)
+            .cursor_not_allowed()
+            .tooltip(move |window, cx| Tooltip::new(close_tip).build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.dismiss_menus_restoring_capture(window, cx);
+                view.show_banner_with_tone(BannerTone::Info, close_tip, cx);
+            }))
+            .into_any_element()
+        };
+        panel = panel.child(popup_divider(theme)).child(close_item);
     }
 
     div()

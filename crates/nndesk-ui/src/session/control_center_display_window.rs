@@ -6,6 +6,7 @@
 
 use gpui_kit::{AnyElement, Context, SharedString, assets::IconName, div, prelude::*, px};
 use nndesk_application::ports::media::VirtualDisplaySpec;
+use nndesk_domain::VirtualDisplayControlModel;
 
 use crate::{
     session::{
@@ -19,7 +20,7 @@ use crate::{
         },
         display_resolution_model::{
             build_clean_resolution_candidates, format_clean_resolution_label,
-            resolve_virtual_display_footer_actions,
+            resolve_virtual_display_footer_actions, summarize_virtual_display_lifetimes,
         },
         video_canvas::ScaleMode,
     },
@@ -227,14 +228,16 @@ pub(super) fn render_scale_card(
         .into_any_element()
 }
 
-/// 渲染「虚拟显示器」卡片（独占虚拟屏切换/退出 + 关闭扩展虚拟屏，支持降级兜底恢复物理屏）。
+/// 渲染「虚拟显示器」卡片（按控制模型与生命周期诚实展示独占屏切换、保留常驻恢复与全量清空入口）。
 pub(super) fn render_virtual_display_card(
     view: &RemoteSessionView,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
     let footer = resolve_virtual_display_footer_actions(&view.snapshot.displays);
-    let has_virtual = view.snapshot.displays.iter().any(|d| d.is_virtual);
+    let lifetimes = summarize_virtual_display_lifetimes(&view.snapshot.displays);
+    let has_virtual = lifetimes.has_any_virtual;
+    let control_model = view.virtual_display_control_model();
     let vd_cap = view.feature_capability(SessionFeature::VirtualDisplay);
     let local_spec = view.local_display_spec;
     let can_restore = can_restore_physical_displays(vd_cap.enabled, has_virtual);
@@ -243,16 +246,34 @@ pub(super) fn render_virtual_display_card(
         .clone()
         .unwrap_or_else(|| "远端尚未安装虚拟屏驱动，请在被控端「设置 → 驱动」一键安装".to_owned());
 
-    let mut card = apple_group_card(theme).child(apple_section_header(
-        theme,
-        "虚拟显示器",
-        (!vd_cap.enabled).then(|| SharedString::from(vd_cap.badge_or_default())),
-    ));
+    let trailing_badge = if !vd_cap.enabled {
+        Some(SharedString::from(vd_cap.badge_or_default()))
+    } else if has_virtual {
+        Some(SharedString::from(match control_model {
+            VirtualDisplayControlModel::CountBasedPool => "计数池模式",
+            VirtualDisplayControlModel::IndexedPerMonitor => "独立屏模式",
+        }))
+    } else {
+        None
+    };
 
-    let mut actions = div().flex().items_center().gap(px(6.0));
+    let mut card =
+        apple_group_card(theme).child(apple_section_header(theme, "虚拟显示器", trailing_badge));
+
+    if control_model == VirtualDisplayControlModel::CountBasedPool && has_virtual {
+        card = card.child(
+            div()
+                .px(px(2.0))
+                .text_size(px(10.5))
+                .text_color(theme.subtle)
+                .child("计数池模式：增删虚拟屏时宿主机将刷新虚拟屏拓扑"),
+        );
+    }
+
+    let mut actions = div().flex().flex_col().gap(px(6.0));
     if footer.in_super_screen {
         let reason = disabled_reason.clone();
-        actions = actions.child(div().flex_1().child(apple_action_button(
+        actions = actions.child(apple_action_button(
             "cc-vd-exit-exclusive",
             Some(IconName::Monitor),
             "退出独占虚拟屏",
@@ -261,12 +282,12 @@ pub(super) fn render_virtual_display_card(
             theme,
             cx.listener(move |view, _, window, cx| {
                 if can_restore {
-                    view.restore_physical_displays(window, cx);
+                    view.restore_physical_displays(false, window, cx);
                 } else {
                     view.show_banner_with_tone(BannerTone::Info, reason.clone(), cx);
                 }
             }),
-        )));
+        ));
     } else {
         let vd_spec = VirtualDisplaySpec::super_screen(
             local_spec.width,
@@ -274,7 +295,7 @@ pub(super) fn render_virtual_display_card(
             local_spec.refresh_hz,
         );
         let reason = disabled_reason;
-        actions = actions.child(div().flex_1().child(apple_action_button(
+        actions = actions.child(apple_action_button(
             "cc-vd-enter-exclusive",
             Some(IconName::Sparkles),
             "切换至独占虚拟屏",
@@ -288,21 +309,43 @@ pub(super) fn render_virtual_display_card(
                     view.show_banner_with_tone(BannerTone::Info, reason.clone(), cx);
                 }
             }),
-        )));
-        if footer.show_close_extend_virtual {
-            actions = actions.child(div().flex_1().child(apple_action_button(
-                "cc-vd-close-extend",
-                Some(IconName::X),
-                "关闭扩展虚拟屏",
-                false,
-                !can_restore,
-                theme,
-                cx.listener(move |view, _, window, cx| {
-                    if can_restore {
-                        view.restore_physical_displays(window, cx);
-                    }
-                }),
-            )));
+        ));
+        if has_virtual || footer.show_close_extend_virtual {
+            let mut restore_row =
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_1().child(apple_action_button(
+                        "cc-vd-close-extend",
+                        Some(IconName::Monitor),
+                        "恢复物理屏（保留常驻）",
+                        false,
+                        !can_restore,
+                        theme,
+                        cx.listener(move |view, _, window, cx| {
+                            if can_restore {
+                                view.restore_physical_displays(false, window, cx);
+                            }
+                        }),
+                    )));
+            if lifetimes.has_resident || control_model == VirtualDisplayControlModel::CountBasedPool
+            {
+                restore_row = restore_row.child(div().flex_1().child(apple_action_button(
+                    "cc-vd-purge-all",
+                    Some(IconName::Trash),
+                    "清除全部虚拟屏（含常驻）",
+                    true,
+                    !can_restore,
+                    theme,
+                    cx.listener(move |view, _, window, cx| {
+                        if can_restore {
+                            view.restore_physical_displays(true, window, cx);
+                        }
+                    }),
+                )));
+            }
+            actions = actions.child(restore_row);
         }
     }
 
