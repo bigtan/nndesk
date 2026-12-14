@@ -9,7 +9,7 @@ use std::sync::{
 
 use nndesk_application::{
     AppError, AudioEndpointPort, ControlMessage, ShutdownDeadline, SystemControlKind,
-    ports::media::{AudioFrame, AudioPlayer},
+    ports::media::{AudioFrame, AudioPlayer, VirtualDisplayHandle, VirtualDisplaySpec},
 };
 use nndesk_desktop::{
     host_control::{
@@ -28,10 +28,12 @@ use nndesk_desktop::{
 };
 use nndesk_domain::AudioDeviceBrief;
 use nndesk_infrastructure::{
-    DataDirLayout, DetectedVirtualDisplayDriver, DriverHealthReport, MTT_VDD_OFFICIAL_URL,
-    PairedVirtualMicRoute as InfraPairedVirtualMicRoute, VB_CABLE_OFFICIAL_URL,
-    VirtualAudioDriverHealth, VirtualAudioFamily as InfraVirtualAudioFamily,
-    VirtualDisplayDriverHealth, create_host_power_control,
+    DataDirLayout, DetectedVirtualDisplayDriver, DisplayAdapterInfo, DisplayTopologySnapshot,
+    DriverHealthReport, InfraError, MTT_VDD_OFFICIAL_URL,
+    PairedVirtualMicRoute as InfraPairedVirtualMicRoute, PluggedIddSlot, SystemVirtualDisplayPort,
+    VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth, VirtualAudioFamily as InfraVirtualAudioFamily,
+    VirtualDisplayDriverBackend, VirtualDisplayDriverHealth, VirtualDisplayDriverKind,
+    VirtualDisplayMountMode, create_host_power_control,
 };
 use nndesk_media::{PairedVirtualMicRoute, VirtualAudioFamily};
 use nndesk_protocol::HostPlatformCapabilities;
@@ -578,7 +580,78 @@ fn maps_preferred_drivers_with_fallback_and_persists_driver_preferences() {
     );
 }
 
-/// 验证独立桌面运行期下 `DesktopUiBridge::purge_all_virtual_displays` 可干净清空虚拟屏台账并重置常驻开关。
+#[derive(Default)]
+struct FakeResidentPurgeBackend {
+    next_id: AtomicUsize,
+    create_calls: AtomicUsize,
+    destroy_calls: AtomicUsize,
+    active: Mutex<Vec<(VirtualDisplayHandle, String)>>,
+}
+
+impl VirtualDisplayDriverBackend for FakeResidentPurgeBackend {
+    fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
+        let guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(guard
+            .iter()
+            .map(|(handle, dev)| DisplayAdapterInfo {
+                device_name: dev.clone(),
+                device_string: "NNDesk Mock VDD".to_owned(),
+                device_id: format!("MOCK\\VDD\\{}", handle.display_id),
+                active: true,
+                primary: false,
+                mirroring_driver: false,
+                detected_virtual_driver: Some(VirtualDisplayDriverKind::IddSampleOrMttVdd),
+            })
+            .collect())
+    }
+
+    fn capture_topology_snapshot(&self) -> Result<DisplayTopologySnapshot, InfraError> {
+        Ok(DisplayTopologySnapshot::default())
+    }
+
+    fn create_virtual_display(
+        &self,
+        spec: VirtualDisplaySpec,
+    ) -> Result<VirtualDisplayHandle, InfraError> {
+        let id = (self.next_id.fetch_add(1, Ordering::SeqCst) + 1) as u16;
+        self.create_calls.fetch_add(1, Ordering::SeqCst);
+        let dev = format!(r"\\.\DISPLAY{}", 10 + id);
+        let handle = VirtualDisplayHandle::with_slot_mode(
+            id,
+            spec.slot,
+            spec.mode,
+            format!("slot={};device={dev}", spec.slot),
+        );
+        self.active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((handle.clone(), dev));
+        Ok(handle)
+    }
+
+    fn create_virtual_display_in_slot(
+        &self,
+        slot: u8,
+        spec: VirtualDisplaySpec,
+        _mode: VirtualDisplayMountMode,
+        _claimed_devices: &[String],
+    ) -> Result<(VirtualDisplayHandle, Option<PluggedIddSlot>), InfraError> {
+        let mut s = spec;
+        s.slot = slot;
+        Ok((self.create_virtual_display(s)?, None))
+    }
+
+    fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
+        self.destroy_calls.fetch_add(1, Ordering::SeqCst);
+        self.active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(item, _)| item.display_id != handle.display_id);
+        Ok(())
+    }
+}
+
+/// 验证独立桌面运行期下 `DesktopUiBridge` 开启常驻虚拟屏并调用 `purge_all_virtual_displays` 可干净清空虚拟屏台账。
 #[test]
 fn ui_bridge_purge_all_virtual_displays_clears_standalone_ledger() {
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
@@ -587,16 +660,24 @@ fn ui_bridge_purge_all_virtual_displays_clears_standalone_ledger() {
         .expect("build runtime");
     let temp = tempfile::TempDir::new().expect("temp dir");
     let layout = DataDirLayout::from_root(temp.path().join("desktop")).expect("layout");
+    let backend = Arc::new(FakeResidentPurgeBackend::default());
+    let vdisp = Arc::new(SystemVirtualDisplayPort::with_backend_and_ledger_file(
+        Arc::clone(&backend) as Arc<dyn VirtualDisplayDriverBackend>,
+        layout.virtual_display_ledger_path(),
+    ));
     let desktop_rt = tokio_rt
-        .block_on(DesktopRuntime::start(
+        .block_on(DesktopRuntime::start_with_virtual_display(
             tokio_rt.handle().clone(),
             layout.clone(),
             true,
+            true,
+            Some(vdisp),
         ))
         .expect("start desktop runtime");
 
     let mut ui_prefs = desktop_rt.ui_bridge().ui_preferences();
     ui_prefs.resident_virtual_display.enabled = true;
+    ui_prefs.resident_virtual_display.count = 2;
     desktop_rt
         .ui_bridge()
         .save_ui_preferences(ui_prefs)
@@ -608,11 +689,29 @@ fn ui_bridge_purge_all_virtual_displays_clears_standalone_ledger() {
             .resident_virtual_display
             .enabled
     );
+    assert_eq!(backend.create_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        desktop_rt
+            .virtual_display
+            .managed_displays()
+            .expect("managed displays")
+            .len(),
+        2
+    );
 
     desktop_rt
         .ui_bridge()
         .purge_all_virtual_displays()
         .expect("purge_all_virtual_displays succeeds in standalone mode");
+    assert_eq!(backend.destroy_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        desktop_rt
+            .virtual_display
+            .managed_displays()
+            .expect("managed displays after purge")
+            .is_empty()
+    );
+
     let _ = tokio_rt.block_on(desktop_rt.shutdown(ShutdownDeadline::from_timeout(
         std::time::Duration::from_secs(5),
     )));

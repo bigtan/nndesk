@@ -178,6 +178,18 @@ impl DesktopRuntime {
         loopback_only: bool,
         isolated_env: bool,
     ) -> Result<Arc<Self>, AppError> {
+        Self::start_with_virtual_display(runtime_handle, layout, loopback_only, isolated_env, None)
+            .await
+    }
+
+    /// 启动桌面组合根，并允许外置隔离测试注入自定义 `SystemVirtualDisplayPort`（如无驱动 CI 上的假后端）。
+    pub async fn start_with_virtual_display(
+        runtime_handle: tokio::runtime::Handle,
+        layout: DataDirLayout,
+        loopback_only: bool,
+        isolated_env: bool,
+        virtual_display_override: Option<Arc<SystemVirtualDisplayPort>>,
+    ) -> Result<Arc<Self>, AppError> {
         let executor = Arc::new(TokioTaskExecutor::new(runtime_handle.clone()));
         let device_repo = Arc::new(SqliteDeviceRepository::open(layout.devices_db_path())?);
         let settings_store = Arc::new(TomlSettingsStore::from_layout(&layout));
@@ -262,9 +274,11 @@ impl DesktopRuntime {
             );
         let clipboard = Arc::new(SystemClipboardPort::system());
         let wol = Arc::new(UdpWakeOnLanPort::new());
-        let virtual_display = Arc::new(SystemVirtualDisplayPort::with_ledger_file(
-            layout.virtual_display_ledger_path(),
-        ));
+        let virtual_display = virtual_display_override.unwrap_or_else(|| {
+            Arc::new(SystemVirtualDisplayPort::with_ledger_file(
+                layout.virtual_display_ledger_path(),
+            ))
+        });
         virtual_display.set_preferred_driver(ui_prefs.preferred_virtual_display_driver.clone());
         if service_host.is_none() {
             if let Err(err) = virtual_display.startup_self_heal() {
