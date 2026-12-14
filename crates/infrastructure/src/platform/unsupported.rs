@@ -18,7 +18,7 @@ use nndesk_application::{
         },
     },
 };
-use nndesk_domain::AudioDeviceBrief;
+use nndesk_domain::{AudioDeviceBrief, VirtualDisplayControlModel};
 
 use crate::error::InfraError;
 
@@ -58,6 +58,8 @@ impl HostPowerControlPort for UnsupportedHostPlatformAdapter {
             supports_display_scale_switch: false,
             supports_quick_launch: false,
             supports_remote_terminal: false,
+            virtual_display_control_model: VirtualDisplayControlModel::CountBasedPool,
+            supports_resident_virtual_display: false,
             missing_permissions: vec!["当前目标平台不支持作为桌面被控端宿主机运行".to_owned()],
         }
     }

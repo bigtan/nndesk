@@ -3,7 +3,7 @@
 //! @author kongweiguang
 
 use nndesk_application::ports::system::HostPlatformCapabilities;
-use nndesk_domain::PrivacyScreenMode;
+use nndesk_domain::{PrivacyScreenMode, VirtualDisplayControlModel};
 
 use crate::error::InfraError;
 
@@ -94,6 +94,8 @@ pub fn windows_host_capabilities(
         supports_display_scale_switch: true,
         supports_quick_launch: true,
         supports_remote_terminal: true,
+        virtual_display_control_model: VirtualDisplayControlModel::CountBasedPool,
+        supports_resident_virtual_display: has_virtual_display,
         missing_permissions: Vec::new(),
     }
 }

@@ -17,7 +17,7 @@ pub mod updater;
 pub use error::InfraError;
 pub use nndesk_application::ports::{
     audio::AudioEndpointPort,
-    media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
+    media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec, VirtualDisplayTarget},
     storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore, ThemePreference},
     system::{
         AutoStartPort, ClipboardPayload, ClipboardPort, HostPlatformCapabilities,
@@ -25,6 +25,10 @@ pub use nndesk_application::ports::{
         RemotePowerAction, SleepInhibitPort, WakeOnLanPort,
     },
     terminal::{PersistentTerminalPort, TerminalOutputChunk},
+};
+pub use nndesk_domain::{
+    ResidentDisplayConfig, VirtualDisplayControlModel, VirtualDisplayLifetime,
+    is_dummy_low_res_only_display,
 };
 pub use paths::{CONFIG_ROOT_ENV_VAR, DEV_DATA_DIR_NAME, DataDirLayout, RELEASE_DATA_DIR_NAME};
 pub use platform::*;

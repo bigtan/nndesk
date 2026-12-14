@@ -25,7 +25,7 @@ use nndesk_application::{
         system::HostPowerControlPort,
     },
 };
-use nndesk_domain::{PrivacyScreenMode, VirtualDisplayDriverKind};
+use nndesk_domain::{PrivacyScreenMode, VirtualDisplayDriverKind, VirtualDisplayLifetime};
 use nndesk_infrastructure::*;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -110,7 +110,10 @@ fn test_headless_and_privacy_isolation() -> TestResult {
         mb.clone(),
         virtual_display_state_path(dir.path()),
     );
-    let user_ext = mp.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+    let user_ext = mp.create_display(
+        VirtualDisplaySpec::extend(0, 1920, 1080, 60),
+        VirtualDisplayLifetime::SessionEphemeral,
+    )?;
     let priv_h = mp.acquire_privacy_takeover(2560, 1440, 144)?;
     assert_eq!(
         mp.slot_owner(priv_h.slot)?,

@@ -12,9 +12,11 @@ use std::{
 
 use nndesk_application::{
     AppError,
-    ports::media::{VirtualDisplayHandle, VirtualDisplaySpec},
+    ports::media::{
+        VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec, VirtualDisplayTarget,
+    },
 };
-use nndesk_domain::PrivacyScreenMode;
+use nndesk_domain::{PrivacyScreenMode, VirtualDisplayLifetime};
 
 use crate::{
     error::InfraError,
@@ -22,9 +24,8 @@ use crate::{
     platform::{
         virtual_display::{
             SystemVirtualDisplayPort, VirtualDisplayOwnerKind, device_name_from_token,
-            virtual_display_state_path,
+            virtual_display_ledger_path,
         },
-        virtual_display_state::VirtualDisplayRuntimeState,
         win_idd_driver::{MAX_EXTENDED_VIRTUAL_DISPLAYS, VirtualDisplayMountMode},
     },
 };
@@ -215,8 +216,8 @@ pub(crate) fn resolve_privacy_virtual_display_port() -> Arc<SystemVirtualDisplay
             return Arc::clone(existing);
         }
         let created = match DataDirLayout::resolve_default() {
-            Ok(layout) => Arc::new(SystemVirtualDisplayPort::with_state_file(
-                virtual_display_state_path(layout.root()),
+            Ok(layout) => Arc::new(SystemVirtualDisplayPort::with_ledger_file(
+                virtual_display_ledger_path(layout.root()),
             )),
             Err(_) => Arc::new(SystemVirtualDisplayPort::new()),
         };
@@ -369,7 +370,7 @@ pub fn shutdown_windows_privacy_curtain() {
     crate::platform::win_privacy_curtain_gui::shutdown();
 }
 
-/// 为 `SystemVirtualDisplayPort` 编排 `MonitorPowerOff` 防窥真熄屏接管（保留用户自建扩展虚拟屏与无头屏）。
+/// 为 `SystemVirtualDisplayPort` 编排 `MonitorPowerOff` 防窥真熄屏接管（保留常驻屏、用户扩展虚拟屏与无头屏）。
 pub(crate) fn acquire_privacy_takeover_on_port(
     port: &SystemVirtualDisplayPort,
     width: u32,
@@ -378,37 +379,41 @@ pub(crate) fn acquire_privacy_takeover_on_port(
 ) -> Result<VirtualDisplayHandle, AppError> {
     port.merge_persisted()?;
     {
-        let mut g = port.lock_state()?;
-        let existing = g
-            .find_handle_by_owner(VirtualDisplayOwnerKind::PrivacyTakeover)
+        let mut rt = port.lock_runtime()?;
+        let existing = rt
+            .find_by_lifetime(VirtualDisplayLifetime::PrivacyOverlay)
+            .cloned()
             .or_else(|| {
-                let rs = g.privacy_reused_slot?;
-                g.active_handles
+                let uid = rt.privacy_reused_uid.as_ref()?;
+                rt.ledger
+                    .managed_displays
                     .iter()
-                    .find(|x| VirtualDisplayRuntimeState::effective_slot(x) == rs)
+                    .find(|d| &d.uid == uid)
                     .cloned()
             });
-        if let Some(h) = existing {
-            g.privacy_takeover_refs = g.privacy_takeover_refs.saturating_add(1);
-            return Ok(h);
+        if let Some(d) = existing {
+            rt.privacy_takeover_refs = rt.privacy_takeover_refs.saturating_add(1);
+            return Ok(d.to_handle());
         }
     }
     let live_snap = port.backend().capture_topology_snapshot()?;
     let live_ccd = port.backend().capture_ccd_topology_snapshot()?;
     let (free_slot, first_existing, preserved) = {
-        let mut g = port.lock_state()?;
-        g.baseline_snapshot.get_or_insert(live_snap);
-        if g.baseline_ccd_snapshot.is_none() {
-            g.baseline_ccd_snapshot = live_ccd;
+        let mut rt = port.lock_runtime()?;
+        rt.ledger.physical_baseline.get_or_insert(live_snap);
+        if rt.ledger.physical_ccd_baseline.is_none() {
+            rt.ledger.physical_ccd_baseline = live_ccd;
         }
         let free = (0..(MAX_EXTENDED_VIRTUAL_DISPLAYS as u8))
             .rev()
-            .find(|&c| !g.is_slot_occupied(c));
-        (
-            free,
-            g.active_handles.first().cloned(),
-            g.collect_non_privacy_virtual_devices(),
-        )
+            .find(|&c| !rt.is_slot_occupied(c));
+        let first = rt
+            .ledger
+            .managed_displays
+            .iter()
+            .find(|d| d.lifetime != VirtualDisplayLifetime::External)
+            .cloned();
+        (free, first, rt.collect_non_privacy_virtual_devices())
     };
     let dev_of = |h: &VirtualDisplayHandle| {
         device_name_from_token(&h.token)
@@ -429,54 +434,54 @@ pub(crate) fn acquire_privacy_takeover_on_port(
             width,
             &preserved,
         ) {
-            let _ = nndesk_application::ports::media::VirtualDisplayPort::restore_physical_topology(
-                port, &attached,
-            );
+            let _ = port.remove_display(&VirtualDisplayTarget::from_handle(&attached), false);
             return Err(AppError::from(err));
         }
         attached
     } else if let Some(reused) = first_existing {
-        let vdev = dev_of(&reused);
+        let reused_handle = reused.to_handle();
+        let vdev = dev_of(&reused_handle);
         let others: Vec<String> = preserved
             .into_iter()
             .filter(|d| !d.eq_ignore_ascii_case(&vdev))
             .collect();
         port.backend()
             .blank_physical_displays_for_privacy(&vdev, width, &others)?;
-        port.lock_state()?.privacy_reused_slot =
-            Some(VirtualDisplayRuntimeState::effective_slot(&reused));
-        reused
+        port.lock_runtime()?.privacy_reused_uid = Some(reused.uid);
+        reused_handle
     } else {
         return Err(AppError::InvalidState(
             "无可用虚拟屏槽位用于防窥接管".to_owned(),
         ));
     };
-    port.lock_state()?.privacy_takeover_refs = 1;
+    port.lock_runtime()?.privacy_takeover_refs = 1;
     port.sync_persisted()?;
     Ok(handle)
 }
 
-/// 为 `SystemVirtualDisplayPort` 编排退出 `MonitorPowerOff` 真熄屏（先点亮物理屏保留用户扩展屏，再仅拆防窥专属槽位）。
+/// 为 `SystemVirtualDisplayPort` 编排退出 `MonitorPowerOff` 真熄屏（先点亮物理屏保留常驻与扩展屏，再仅拆 `PrivacyOverlay` 专属屏）。
 pub(crate) fn release_privacy_takeover_on_port(
     port: &SystemVirtualDisplayPort,
 ) -> Result<(), AppError> {
     port.merge_persisted()?;
     let (dedicated, was_reused, baseline, ccd_base, preserved) = {
-        let mut g = port.lock_state()?;
-        let ded = g.find_handle_by_owner(VirtualDisplayOwnerKind::PrivacyTakeover);
-        if g.privacy_takeover_refs == 0 && ded.is_none() && g.privacy_reused_slot.is_none() {
+        let mut rt = port.lock_runtime()?;
+        let ded = rt
+            .find_by_lifetime(VirtualDisplayLifetime::PrivacyOverlay)
+            .cloned();
+        if rt.privacy_takeover_refs == 0 && ded.is_none() && rt.privacy_reused_uid.is_none() {
             return Ok(());
         }
-        g.privacy_takeover_refs = g.privacy_takeover_refs.saturating_sub(1);
-        if g.privacy_takeover_refs > 0 {
+        rt.privacy_takeover_refs = rt.privacy_takeover_refs.saturating_sub(1);
+        if rt.privacy_takeover_refs > 0 {
             return Ok(());
         }
         (
             ded,
-            g.privacy_reused_slot.take().is_some(),
-            g.baseline_snapshot.clone(),
-            g.baseline_ccd_snapshot.clone(),
-            g.collect_non_privacy_virtual_devices(),
+            rt.privacy_reused_uid.take().is_some(),
+            rt.ledger.physical_baseline.clone(),
+            rt.ledger.physical_ccd_baseline.clone(),
+            rt.collect_non_privacy_virtual_devices(),
         )
     };
     if (dedicated.is_some() || was_reused)
@@ -485,10 +490,14 @@ pub(crate) fn release_privacy_takeover_on_port(
         port.backend()
             .restore_topology_preserving_virtuals(snap, ccd_base.as_ref(), &preserved)?;
     }
-    if let Some(ref handle) = dedicated {
-        port.backend().destroy_virtual_display(handle)?;
-        let slot = VirtualDisplayRuntimeState::effective_slot(handle);
-        port.lock_state()?.remove_slot_records(handle, slot);
+    if let Some(ref entry) = dedicated {
+        let handle = entry.to_handle();
+        port.backend().destroy_virtual_display(&handle)?;
+        let mut rt = port.lock_runtime()?;
+        rt.ledger.managed_displays.retain(|d| d.uid != entry.uid);
+        rt.in_process_uids.retain(|u| u != &entry.uid);
+        rt.ledger.pending_idd_slots.retain(|s| s.slot != entry.slot);
+        rt.clear_baseline_if_drained();
     }
     port.sync_persisted()?;
     Ok(())

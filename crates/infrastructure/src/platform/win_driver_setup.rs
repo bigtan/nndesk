@@ -916,7 +916,10 @@ mod win_ops {
                 ensure_root_vdd_device_installed, remove_root_vdd_devices,
                 trust_catalog_signer_certificate,
             },
-            win_idd_mtt::{probe_primary_hardware_encode_gpu, write_mtt_vdd_settings_xml},
+            win_idd_mtt::{
+                MTT_VDD_PIPE_PATH, probe_mtt_pipe_ready, probe_primary_hardware_encode_gpu,
+                write_mtt_vdd_settings_xml,
+            },
             win_policy_config_com::{
                 capture_default_audio_endpoints_snapshot, restore_default_audio_endpoints_snapshot,
             },
@@ -976,23 +979,22 @@ mod win_ops {
         let hardware_id = parse_inf_root_hardware_id(&inf_text)
             .unwrap_or_else(|| MTT_VDD_DEFAULT_HARDWARE_ID.to_owned());
 
-        // 1. 先准备 C:\VirtualDisplayDriver、跨语言 Users 写权限与默认 vdd_settings.xml（若尚不存在），
-        // 确保 Root\MttVDD 首次加载时立即读到合法配置并启动控制管道，同时绝不覆盖用户既有配置。
+        // 1. 先准备 C:\VirtualDisplayDriver、跨语言 Users 写权限与默认 vdd_settings.xml（若尚不存在）。
+        // 全新安装默认写入 `<count>0</count>`，避免刚装完驱动即凭空挂出幽灵虚拟屏。
         let config_dir = Path::new(MTT_VDD_CONFIG_DIR);
         fs::create_dir_all(config_dir)
             .map_err(|err| InfraError::storage_io("创建 MttVDD 配置目录", err))?;
 
         let xml_path = config_dir.join("vdd_settings.xml");
-        if !xml_path.is_file() {
-            let bundled_xml = inf_path.parent().map(|dir| dir.join("vdd_settings.xml"));
-            if let Some(src_xml) = bundled_xml.filter(|p| p.is_file()) {
-                fs::copy(&src_xml, &xml_path)
-                    .map_err(|err| InfraError::storage_io("初始化 MttVDD 默认配置文件", err))?;
-            } else {
-                let encode_gpu = probe_primary_hardware_encode_gpu();
-                write_mtt_vdd_settings_xml(&xml_path, 1, encode_gpu.as_ref(), None)
-                    .map_err(|err| err.into_infra_error())?;
-            }
+        let fresh_xml_install = !xml_path.is_file();
+        let encode_gpu = if fresh_xml_install {
+            probe_primary_hardware_encode_gpu()
+        } else {
+            None
+        };
+        if fresh_xml_install {
+            write_mtt_vdd_settings_xml(&xml_path, 0, encode_gpu.as_ref(), None, &[])
+                .map_err(|err| err.into_infra_error())?;
         }
 
         let grant_spec = format!("{BUILTIN_USERS_SID}:(OI)(CI)M");
@@ -1056,6 +1058,21 @@ mod win_ops {
         // 4. 创建（若不存在）并绑定 Root\MttVDD PnP 设备节点，确保全新主机真正拉起 MttVDD.dll 与控制管道。
         let (created_devnode, pnp_reboot_required) =
             ensure_root_vdd_device_installed(inf_path, &hardware_id)?;
+
+        // 5. 全新安装后校验 MttVDD 命名管道就绪；仅当旧版驱动在 `<count>0</count>` 下未启动管道时回退 `<count>1</count>`。
+        if fresh_xml_install {
+            let mut pipe_ready = false;
+            for _ in 0..10 {
+                if probe_mtt_pipe_ready(MTT_VDD_PIPE_PATH, 200) {
+                    pipe_ready = true;
+                    break;
+                }
+            }
+            if !pipe_ready {
+                let _ = write_mtt_vdd_settings_xml(&xml_path, 1, encode_gpu.as_ref(), None, &[]);
+                let _ = probe_mtt_pipe_ready(MTT_VDD_PIPE_PATH, 400);
+            }
+        }
 
         let source_inf_name = inf_path
             .file_name()

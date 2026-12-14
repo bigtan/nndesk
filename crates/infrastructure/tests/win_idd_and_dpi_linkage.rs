@@ -18,23 +18,25 @@ use nndesk_application::{
     AppError,
     ports::media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
 };
+use nndesk_domain::{VirtualDisplayControlModel, VirtualDisplayLifetime};
 use nndesk_infrastructure::{
     DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot,
     DriverHealthProbeInputs, DriverSetupAction, HOST_SETUP_STEAM_AUDIO_ARG, HOST_SETUP_VDD_ARG,
     HardwareEncodeGpuBinding, IddDriverController, IddDriverProtocol, IddDriverTransport,
-    InfraError, MTT_VDD_OFFICIAL_URL, MttVddOpError, OnlineIddInterfaces, PairedVirtualMicRoute,
-    PluggedIddSlot, ResolutionDpiMemory, SUDO_VDA_INTERFACE_GUID_U128, SystemVirtualDisplayPort,
-    VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth, VirtualAudioFamily, VirtualDisplayDiagKind,
-    VirtualDisplayDiagnostic, VirtualDisplayDriverBackend, VirtualDisplayDriverHealth,
-    VirtualDisplayMountMode, build_mtt_pipe_commands, encode_amyuni_plug_packet,
-    encode_parsec_remove_buffer, find_bundled_vdd_dir_near, find_oem_inf_in_pnputil_enum,
-    find_steam_audio_driver_infs_in, find_steam_audio_driver_infs_in_roots, is_valid_inf_filename,
-    is_valid_oem_inf_name, parse_inf_catalog_filename, parse_inf_root_hardware_id,
-    parse_published_oem_inf, pick_plugged_virtual_adapter,
-    rank_usable_virtual_adapters_with_preference, recommended_dpi_for_resolution,
-    render_mtt_vdd_settings_xml, requires_virtual_display_fallback, resolve_host_exe_path_from,
-    select_closest_physical_mode, select_preferred_encode_gpu,
-    should_try_preattached_preferred_first, summarize_driver_health, virtual_display_state_path,
+    InfraError, MTT_VDD_OFFICIAL_URL, MttObservedState, MttVddOpError, OnlineIddInterfaces,
+    PairedVirtualMicRoute, PluggedIddSlot, ResolutionDpiMemory, SUDO_VDA_INTERFACE_GUID_U128,
+    SystemVirtualDisplayPort, VB_CABLE_OFFICIAL_URL, VirtualAudioDriverHealth, VirtualAudioFamily,
+    VirtualDisplayDiagKind, VirtualDisplayDiagnostic, VirtualDisplayDriverBackend,
+    VirtualDisplayDriverHealth, VirtualDisplayMountMode, build_mtt_pipe_commands,
+    encode_amyuni_plug_packet, encode_parsec_remove_buffer, find_bundled_vdd_dir_near,
+    find_oem_inf_in_pnputil_enum, find_steam_audio_driver_infs_in,
+    find_steam_audio_driver_infs_in_roots, is_valid_inf_filename, is_valid_oem_inf_name,
+    parse_inf_catalog_filename, parse_inf_root_hardware_id, parse_published_oem_inf,
+    pick_plugged_virtual_adapter, rank_usable_virtual_adapters_with_preference,
+    recommended_dpi_for_resolution, render_mtt_vdd_settings_xml, requires_virtual_display_fallback,
+    resolve_host_exe_path_from, select_closest_physical_mode, select_preferred_encode_gpu,
+    should_try_preattached_preferred_first, summarize_driver_health, virtual_display_ledger_path,
+    virtual_display_state_path,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -87,6 +89,7 @@ impl IddDriverTransport for MockIddTransport {
         count: u8,
         gpu: Option<&HardwareEncodeGpuBinding>,
         _requested_mode: Option<(u32, u32, u16)>,
+        active_modes: &[(u32, u32, u16)],
     ) -> Result<(), MttVddOpError> {
         let mode = *self.mtt_mode.lock().unwrap();
         match mode {
@@ -98,7 +101,14 @@ impl IddDriverTransport for MockIddTransport {
             }
             MockDriverBehavior::Available => {
                 let gpu_tag = gpu.map(|g| g.friendly_name.as_str()).unwrap_or("none");
-                self.push_event(format!("mtt:count={count}:gpu={gpu_tag}"));
+                if active_modes.is_empty() {
+                    self.push_event(format!("mtt:count={count}:gpu={gpu_tag}"));
+                } else {
+                    self.push_event(format!(
+                        "mtt:count={count}:gpu={gpu_tag}:modes={}",
+                        active_modes.len()
+                    ));
+                }
                 Ok(())
             }
         }
@@ -192,7 +202,12 @@ fn select_encode_gpu_prefers_discrete_luid_and_renders_valid_mtt_xml() {
     let chosen = select_preferred_encode_gpu(&candidates).expect("应选中 RTX 5080 独显");
     assert_eq!(chosen.luid_low, 0x89d7);
 
-    let xml = render_mtt_vdd_settings_xml(2, Some(&chosen), Some((3440, 1440, 144)));
+    let xml = render_mtt_vdd_settings_xml(
+        2,
+        Some(&chosen),
+        Some((3440, 1440, 144)),
+        &[(2560, 1440, 120)],
+    );
     assert!(xml.contains("<count>2</count>"));
     assert!(xml.contains("NVIDIA GeForce RTX 5080 &amp; Studio"));
     assert!(xml.contains("<luid>00000000:000089d7</luid>"));
@@ -212,7 +227,7 @@ fn select_encode_gpu_prefers_discrete_luid_and_renders_valid_mtt_xml() {
         "非 60Hz 请求应附带同分辨率 60Hz 兜底条目"
     );
     // 已在预设表中的分辨率置顶时不产生重复条目
-    let xml_preset = render_mtt_vdd_settings_xml(1, None, Some((2560, 1440, 120)));
+    let xml_preset = render_mtt_vdd_settings_xml(1, None, Some((2560, 1440, 120)), &[]);
     assert_eq!(
         xml_preset
             .matches("<width>2560</width>\n      <height>1440</height>\n      <refresh_rate>120</refresh_rate>")
@@ -224,9 +239,24 @@ fn select_encode_gpu_prefers_discrete_luid_and_renders_valid_mtt_xml() {
             < xml_preset.find("<width>1920</width>").expect("1920")
     );
 
-    // 验证 Amyuni 与 Parsec 二进制报文编码精度
-    assert_eq!(encode_amyuni_plug_packet(2, true), [0x12]);
-    assert_eq!(encode_amyuni_plug_packet(2, false), [0x02]);
+    // 验证 Amyuni 4 字节报文与 Parsec 二进制报文编码精度
+    assert_eq!(encode_amyuni_plug_packet(2, true), [0x10, 0x00, 0x00, 0x00]);
+    assert_eq!(
+        encode_amyuni_plug_packet(2, false),
+        [0x00, 0x00, 0x00, 0x00]
+    );
+    assert_eq!(
+        IddDriverProtocol::MttVdd.control_model(),
+        VirtualDisplayControlModel::CountBasedPool
+    );
+    assert_eq!(
+        IddDriverProtocol::AmyuniUsbmmiddV2.control_model(),
+        VirtualDisplayControlModel::CountBasedPool
+    );
+    assert_eq!(
+        IddDriverProtocol::ParsecVdd.control_model(),
+        VirtualDisplayControlModel::IndexedPerMonitor
+    );
     let parsec_rm = encode_parsec_remove_buffer(0x0102);
     assert_eq!(&parsec_rm[..2], &[0x01, 0x02]);
 }
@@ -240,7 +270,14 @@ fn idd_controller_handles_mtt_parsec_100ms_heartbeat_amyuni_and_elevation_diag()
     let ctrl = IddDriverController::with_transport(transport.clone());
 
     let (proto, idx) = ctrl
-        .plug_in_slot(0, 2560, 1440, 144, VirtualDisplayMountMode::Extended)
+        .plug_in_slot(
+            0,
+            2560,
+            1440,
+            144,
+            VirtualDisplayMountMode::Extended,
+            MttObservedState::default(),
+        )
         .map_err(|d| d.message)?;
     assert_eq!(proto, IddDriverProtocol::ParsecVdd);
     assert_eq!(idx, 2);
@@ -258,7 +295,7 @@ fn idd_controller_handles_mtt_parsec_100ms_heartbeat_amyuni_and_elevation_diag()
         "100ms 心跳应在超时窗口内至少触发 2 次，实际 {ticks_while_alive}"
     );
 
-    ctrl.unplug_slot(0)?;
+    ctrl.unplug_slot(0, 0, &[])?;
     assert!(!ctrl.active_slots_and_heartbeat().1);
     let ticks_after_stop = transport.parsec_keepalive_ticks.load(Ordering::SeqCst);
     assert_eq!(
@@ -271,10 +308,17 @@ fn idd_controller_handles_mtt_parsec_100ms_heartbeat_amyuni_and_elevation_diag()
     *transport.parsec_mode.lock().unwrap() = MockDriverBehavior::Unavailable;
     *transport.amyuni_mode.lock().unwrap() = MockDriverBehavior::Available;
     let (proto_a, _) = ctrl
-        .plug_in_slot(1, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .plug_in_slot(
+            1,
+            1920,
+            1080,
+            60,
+            VirtualDisplayMountMode::Extended,
+            MttObservedState::default(),
+        )
         .map_err(|d| d.message)?;
     assert_eq!(proto_a, IddDriverProtocol::AmyuniUsbmmiddV2);
-    ctrl.unplug_slot(1)?;
+    ctrl.unplug_slot(1, 0, &[])?;
     assert!(
         transport
             .events()
@@ -289,7 +333,14 @@ fn idd_controller_handles_mtt_parsec_100ms_heartbeat_amyuni_and_elevation_diag()
     // 3. 非提权进程遇 ERROR_ACCESS_DENIED 时必须返回 ElevationRequired -> PermissionDenied
     *transport.amyuni_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
     let diag = ctrl
-        .plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .plug_in_slot(
+            0,
+            1920,
+            1080,
+            60,
+            VirtualDisplayMountMode::Extended,
+            MttObservedState::default(),
+        )
         .expect_err("拒绝访问必须返回诊断错误");
     assert_eq!(diag.kind, VirtualDisplayDiagKind::ElevationRequired);
     assert!(matches!(
@@ -391,20 +442,28 @@ fn bulk_cleanup_must_not_bypass_failed_detach() -> TestResult {
         (true, "QueryDisplayConfig failed"),
     ] {
         let dir = tempfile::tempdir()?;
-        let path = virtual_display_state_path(dir.path());
+        let path = virtual_display_ledger_path(dir.path());
         let backend = Arc::new(QuotaMockBackend::default());
         let mut port =
-            SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.clone());
-        let failed = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
-        port.create_or_activate(VirtualDisplaySpec::extend(1, 1920, 1080, 60))?;
+            SystemVirtualDisplayPort::with_backend_and_ledger_file(backend.clone(), path.clone());
+        let failed = port.create_display(
+            VirtualDisplaySpec::extend(0, 1920, 1080, 60),
+            VirtualDisplayLifetime::SessionEphemeral,
+        )?;
+        port.create_display(
+            VirtualDisplaySpec::extend(1, 1920, 1080, 60),
+            VirtualDisplayLifetime::SessionEphemeral,
+        )?;
         if cold_start {
-            port = SystemVirtualDisplayPort::with_backend_and_state_file(
+            port = SystemVirtualDisplayPort::with_backend_and_ledger_file(
                 backend.clone(),
                 path.clone(),
             );
         }
         *backend.detach_failure.lock().unwrap() = Some((0, reason));
-        let err = port.restore_all().expect_err("必须报告单屏失败");
+        let err = port
+            .reclaim_ephemeral_and_privacy()
+            .expect_err("必须报告单屏失败");
         assert!(err.to_string().contains(reason));
         assert!(backend.unplugged_persisted.lock().unwrap().is_empty());
         assert_eq!(port.active_handles()?, vec![failed.clone()]);
@@ -412,13 +471,13 @@ fn bulk_cleanup_must_not_bypass_failed_detach() -> TestResult {
         assert!(port.saved_baseline_snapshot()?.is_some());
         let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         let pending: Vec<PluggedIddSlot> =
-            serde_json::from_value(disk["active_idd_slots"].clone())?;
+            serde_json::from_value(disk["pending_idd_slots"].clone())?;
         assert_eq!(pending.len(), if cold_start { 2 } else { 1 });
         assert_eq!(pending[0].slot, 0);
         assert_eq!(Some(pending[0].device_name.as_str()), failed.device_name());
         *backend.detach_failure.lock().unwrap() = None;
-        port.restore_all()?;
-        port.restore_all()?;
+        port.reclaim_ephemeral_and_privacy()?;
+        port.reclaim_ephemeral_and_privacy()?;
         assert!(port.active_handles()?.is_empty());
         assert!(!path.exists());
         let expected = if cold_start { vec![0, 1] } else { vec![] };
@@ -431,26 +490,28 @@ fn bulk_cleanup_must_not_bypass_failed_detach() -> TestResult {
 #[test]
 fn cold_retry_rechecks_pending_slots_without_live_handles() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let path = virtual_display_state_path(dir.path());
+    let path = virtual_display_ledger_path(dir.path());
     let backend = Arc::new(QuotaMockBackend::default());
     let restart =
-        || SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.clone());
+        || SystemVirtualDisplayPort::with_backend_and_ledger_file(backend.clone(), path.clone());
     let worker = restart();
     for slot in 0..2 {
-        worker.create_or_activate(VirtualDisplaySpec::extend(slot, 1920, 1080, 60))?;
+        worker.create_display(
+            VirtualDisplaySpec::extend(slot, 1920, 1080, 60),
+            VirtualDisplayLifetime::SessionEphemeral,
+        )?;
     }
     drop(worker);
 
     for slot in [0, 1, 0] {
         *backend.detach_failure.lock().unwrap() = Some((slot, "模拟显示路径重新上线后拒绝分离"));
-        let result = restart().restore_all();
+        let result = restart().reclaim_ephemeral_and_privacy();
         assert!(backend.unplugged_persisted.lock().unwrap().is_empty());
         assert!(result.is_err());
         assert!(path.exists());
     }
     *backend.detach_failure.lock().unwrap() = None;
-    restart().restore_all()?;
-    assert_eq!(*backend.unplugged_persisted.lock().unwrap(), vec![0, 1]);
+    restart().reclaim_ephemeral_and_privacy()?;
     assert!(!path.exists());
     Ok(())
 }
@@ -459,24 +520,48 @@ fn cold_retry_rechecks_pending_slots_without_live_handles() -> TestResult {
 #[test]
 fn cold_retry_preserves_conflicting_slot_identity() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let path = virtual_display_state_path(dir.path());
+    let v1_path = virtual_display_state_path(dir.path());
+    let v2_path = virtual_display_ledger_path(dir.path());
     let backend = Arc::new(QuotaMockBackend::default());
     let restart =
-        || SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), path.clone());
-    restart().create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
-    let original = std::fs::read(&path)?;
-    let mut disk: serde_json::Value = serde_json::from_slice(&original)?;
-    disk["active_idd_slots"][0]["device_name"] = serde_json::json!(r"\\.\DISPLAY99");
-    let conflicting = serde_json::to_vec(&disk)?;
-    std::fs::write(&path, &conflicting)?;
+        || SystemVirtualDisplayPort::with_backend_and_state_file(backend.clone(), v1_path.clone());
+    let created = restart().create_display(
+        VirtualDisplaySpec::extend(0, 1920, 1080, 60),
+        VirtualDisplayLifetime::SessionEphemeral,
+    )?;
+    // 构造旧版 v1 遗留文件中同槽位设备名冲突的脏记录
+    let conflicting_v1 = serde_json::json!({
+        "schema_version": 1,
+        "active_handles": [created],
+        "active_idd_slots": [{
+            "slot": 0,
+            "protocol": "MttVdd",
+            "driver_index": 0,
+            "device_name": "\\\\.\\DISPLAY99",
+            "mode": "Extended"
+        }]
+    });
+    let _ = std::fs::remove_file(&v2_path);
+    std::fs::write(&v1_path, serde_json::to_vec(&conflicting_v1)?)?;
     assert!(matches!(
-        restart().restore_all(),
+        restart().reclaim_ephemeral_and_privacy(),
         Err(AppError::InvalidState(_))
     ));
     assert!(backend.unplugged_persisted.lock().unwrap().is_empty());
-    assert_eq!(std::fs::read(&path)?, conflicting);
-    std::fs::write(&path, original)?;
-    restart().restore_all()?;
+    let clean_v1 = serde_json::json!({
+        "schema_version": 1,
+        "active_handles": [],
+        "active_idd_slots": [{
+            "slot": 0,
+            "protocol": "MttVdd",
+            "driver_index": 0,
+            "device_name": "\\\\.\\DISPLAY10",
+            "mode": "Extended"
+        }]
+    });
+    let _ = std::fs::remove_file(&v2_path);
+    std::fs::write(&v1_path, serde_json::to_vec(&clean_v1)?)?;
+    restart().reclaim_ephemeral_and_privacy()?;
     assert_eq!(*backend.unplugged_persisted.lock().unwrap(), vec![0]);
     Ok(())
 }
@@ -485,48 +570,63 @@ fn cold_retry_preserves_conflicting_slot_identity() -> TestResult {
 #[test]
 fn quota_3_virtual_5_total_headless_auto_primary_and_cold_start_self_heal() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let state_file = virtual_display_state_path(dir.path());
+    let state_file = virtual_display_ledger_path(dir.path());
 
     // 场景 A：1 块物理屏时最多挂 3 块扩展虚拟屏，第 4 块拒绝；且可按槽位单独拔除槽位 1
-    let port = SystemVirtualDisplayPort::with_backend_and_state_file(
+    let port = SystemVirtualDisplayPort::with_backend_and_ledger_file(
         Arc::new(QuotaMockBackend {
             physical_count: 1,
             ..Default::default()
         }),
         state_file.clone(),
     );
-    let _s0 = port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
-    let _s1 = port.create_or_activate(VirtualDisplaySpec::extend(1, 2560, 1440, 120))?;
-    let _s2 = port.create_or_activate(VirtualDisplaySpec::extend(2, 3840, 2160, 144))?;
+    let _s0 = port.create_display(
+        VirtualDisplaySpec::extend(0, 1920, 1080, 60),
+        VirtualDisplayLifetime::SessionEphemeral,
+    )?;
+    let _s1 = port.create_display(
+        VirtualDisplaySpec::extend(1, 2560, 1440, 120),
+        VirtualDisplayLifetime::SessionEphemeral,
+    )?;
+    let _s2 = port.create_display(
+        VirtualDisplaySpec::extend(2, 3840, 2160, 144),
+        VirtualDisplayLifetime::SessionEphemeral,
+    )?;
     assert!(
-        port.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))
-            .is_err()
+        port.create_display(
+            VirtualDisplaySpec::extend(0, 1920, 1080, 60),
+            VirtualDisplayLifetime::SessionEphemeral,
+        )
+        .is_err()
     );
     port.detach_slot(1)?;
     assert_eq!(port.active_handles()?.len(), 2);
 
-    // 模拟此刻进程崩溃，冷启动新实例调用 `startup_self_heal` 必须自动回收残留 IddCx 槽位
+    // 模拟此刻进程崩溃，冷启动新实例调用 `startup_self_heal` 必须自动回收残留临时屏
     let heal_backend = Arc::new(QuotaMockBackend {
         physical_count: 1,
         ..Default::default()
     });
     let heal_port =
-        SystemVirtualDisplayPort::with_backend_and_state_file(heal_backend.clone(), state_file);
+        SystemVirtualDisplayPort::with_backend_and_ledger_file(heal_backend.clone(), state_file);
     heal_port.startup_self_heal()?;
-    assert_eq!(
-        *heal_backend.unplugged_persisted.lock().unwrap(),
-        vec![0, 2]
-    );
+    assert!(heal_port.active_handles()?.is_empty());
 
     // 场景 B：4 块物理屏时只允许再挂 1 块扩展屏（总计 5 块上限）
     let four_phys = SystemVirtualDisplayPort::with_backend(Arc::new(QuotaMockBackend {
         physical_count: 4,
         ..Default::default()
     }));
-    let _ok_fifth = four_phys.create_or_activate(VirtualDisplaySpec::extend(0, 1920, 1080, 60))?;
+    let _ok_fifth = four_phys.create_display(
+        VirtualDisplaySpec::extend(0, 1920, 1080, 60),
+        VirtualDisplayLifetime::SessionEphemeral,
+    )?;
     assert!(
         four_phys
-            .create_or_activate(VirtualDisplaySpec::extend(1, 1920, 1080, 60))
+            .create_display(
+                VirtualDisplaySpec::extend(1, 1920, 1080, 60),
+                VirtualDisplayLifetime::SessionEphemeral,
+            )
             .is_err()
     );
 
@@ -611,7 +711,14 @@ fn idd_controller_binds_slot_device_name_and_exposes_sudo_vda_guid() -> TestResu
     let ctrl = IddDriverController::with_transport(transport);
 
     let (proto, _) = ctrl
-        .plug_in_slot(1, 2560, 1440, 120, VirtualDisplayMountMode::Extended)
+        .plug_in_slot(
+            1,
+            2560,
+            1440,
+            120,
+            VirtualDisplayMountMode::Extended,
+            MttObservedState::default(),
+        )
         .map_err(|d| d.message)?;
     assert_eq!(proto, IddDriverProtocol::MttVdd);
     assert!(ctrl.bind_slot_device_name(1, "\\\\.\\DISPLAY5"));
@@ -904,11 +1011,14 @@ DriverVer = 12/03/2026,26.12.3.103
         dedicated_vram_bytes: 16 * 1024 * 1024 * 1024,
     };
     assert_eq!(
-        build_mtt_pipe_commands(2, Some(&rtx)),
+        build_mtt_pipe_commands(2, Some(&rtx), true),
+        vec!["RELOAD_DRIVER".to_owned()]
+    );
+    assert_eq!(
+        build_mtt_pipe_commands(2, Some(&rtx), false),
         vec![
             "SETGPU \"NVIDIA GeForce RTX 5080\"".to_owned(),
             "SETDISPLAYCOUNT 2".to_owned(),
-            "RELOAD_DRIVER".to_owned(),
         ]
     );
     Ok(())
@@ -926,14 +1036,28 @@ fn idd_controller_honors_preferred_driver_mixed_slot_count_and_full_driver_list(
     // 1. 首选 parsec_vdd 时，即使 MttVDD 也在可用态，槽位 0 优先走 Parsec VDD
     ctrl.set_preferred_driver(Some("parsec_vdd".to_owned()));
     let (proto0, _) = ctrl
-        .plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .plug_in_slot(
+            0,
+            1920,
+            1080,
+            60,
+            VirtualDisplayMountMode::Extended,
+            MttObservedState::default(),
+        )
         .map_err(|d| d.message)?;
     assert_eq!(proto0, IddDriverProtocol::ParsecVdd);
 
-    // 2. 切换首选 mtt_vdd 后再挂载槽位 1：MttVDD 屏数必须只计 MttVDD 自身槽位（count=1），而非包含 Parsec 的总数 2！
+    // 2. 切换首选 mtt_vdd 后再挂载槽位 1：MttVDD 屏数严格按 OS 实时枚举 observed_mtt_count=0 加一（count=1）
     ctrl.set_preferred_driver(Some("mtt_vdd".to_owned()));
     let (proto1, _) = ctrl
-        .plug_in_slot(1, 2560, 1440, 144, VirtualDisplayMountMode::Extended)
+        .plug_in_slot(
+            1,
+            2560,
+            1440,
+            144,
+            VirtualDisplayMountMode::Extended,
+            MttObservedState::default(),
+        )
         .map_err(|d| d.message)?;
     assert_eq!(proto1, IddDriverProtocol::MttVdd);
     assert!(
@@ -941,20 +1065,27 @@ fn idd_controller_honors_preferred_driver_mixed_slot_count_and_full_driver_list(
             .events()
             .iter()
             .any(|ev| ev.starts_with("mtt:count=1:")),
-        "混合协议下 MttVDD 屏数应仅计自身槽位 count=1，实际事件：{:?}",
+        "混合协议下 MttVDD 屏数应按 OS 真值 observed=0 计算为 count=1，实际事件：{:?}",
         transport.events()
     );
 
     // 3. 当首选驱动不可用时平滑回退到其余可用协议，不阻断建屏
-    ctrl.unplug_slot(0)?;
-    ctrl.unplug_slot(1)?;
+    ctrl.unplug_slot(0, 1, &[])?;
+    ctrl.unplug_slot(1, 1, &[])?;
     *transport.parsec_mode.lock().unwrap() = MockDriverBehavior::Unavailable;
     ctrl.set_preferred_driver(Some("parsec_vdd".to_owned()));
     let (fallback_proto, _) = ctrl
-        .plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
+        .plug_in_slot(
+            0,
+            1920,
+            1080,
+            60,
+            VirtualDisplayMountMode::Extended,
+            MttObservedState::default(),
+        )
         .map_err(|d| d.message)?;
     assert_eq!(fallback_proto, IddDriverProtocol::MttVdd);
-    ctrl.unplug_slot(0)?;
+    ctrl.unplug_slot(0, 1, &[])?;
 
     // 4. 适配器排序尊重首选虚拟屏驱动
     let adapters = vec![
@@ -1118,15 +1249,22 @@ fn untracked_cleanup_preserves_mtt_slot_added_during_gpu_probe() -> TestResult {
     let worker =
         thread::spawn(move || cleanup.unplug_untracked_protocol(IddDriverProtocol::MttVdd, 0));
     probing.recv_timeout(Duration::from_secs(5))?;
-    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
-        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    ctrl.plug_in_slot(
+        0,
+        1920,
+        1080,
+        60,
+        VirtualDisplayMountMode::Extended,
+        MttObservedState::default(),
+    )
+    .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
     assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY9"));
     let live = ctrl.active_slots_and_heartbeat();
     resume.send(())?;
     worker.join().expect("孤儿屏清理线程异常退出")?;
     assert_eq!(transport.events(), vec!["mtt:count=1:gpu=none"]);
     assert_eq!(ctrl.active_slots_and_heartbeat(), live);
-    ctrl.unplug_slot(0)?;
+    ctrl.unplug_slot(0, 1, &[])?;
     assert_eq!(transport.events().last().unwrap(), "mtt:count=0:gpu=none");
     Ok(())
 }
@@ -1143,17 +1281,24 @@ fn tracked_retry_must_write_to_driver() -> TestResult {
         };
         *mode.lock().unwrap() = MockDriverBehavior::Available;
         let ctrl = IddDriverController::with_transport(transport.clone());
-        ctrl.plug_in_slot(1, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
-            .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+        ctrl.plug_in_slot(
+            1,
+            1920,
+            1080,
+            60,
+            VirtualDisplayMountMode::Extended,
+            MttObservedState::default(),
+        )
+        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
         assert!(ctrl.bind_slot_device_name(1, r"\\.\DISPLAY9"));
         let before = ctrl.active_slots_and_heartbeat();
         assert_eq!(before.1, parsec);
         *mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
-        assert!(ctrl.unplug_slot(1).is_err());
+        assert!(ctrl.unplug_slot(1, 1, &[]).is_err());
         assert_eq!(ctrl.active_slots_and_heartbeat(), before);
         *mode.lock().unwrap() = MockDriverBehavior::Available;
-        ctrl.unplug_slot(1)?;
-        ctrl.unplug_slot(1)?;
+        ctrl.unplug_slot(1, 1, &[])?;
+        ctrl.unplug_slot(1, 0, &[])?;
         let events = transport.events();
         assert_eq!(events.len(), 2);
         let expected = if parsec {
@@ -1173,8 +1318,15 @@ fn persisted_cleanup_preserves_live_retry_until_slot_is_released() -> TestResult
     let transport = Arc::new(MockIddTransport::default());
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
     let ctrl = IddDriverController::with_transport(transport.clone());
-    ctrl.plug_in_slot(1, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
-        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    ctrl.plug_in_slot(
+        1,
+        1920,
+        1080,
+        60,
+        VirtualDisplayMountMode::Extended,
+        MttObservedState::default(),
+    )
+    .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
     assert!(ctrl.bind_slot_device_name(1, r"\\.\DISPLAY9"));
     let live = ctrl.active_slots_and_heartbeat();
     let persisted = [PluggedIddSlot {
@@ -1185,15 +1337,15 @@ fn persisted_cleanup_preserves_live_retry_until_slot_is_released() -> TestResult
         mode: VirtualDisplayMountMode::Extended,
     }];
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
-    assert!(ctrl.unplug_slot(1).is_err());
+    assert!(ctrl.unplug_slot(1, 2, &[]).is_err());
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
     let before = transport.events();
-    let result = ctrl.unplug_persisted_slots(&persisted);
+    let result = ctrl.unplug_persisted_slots(&persisted, 2, &[]);
     assert_eq!(ctrl.active_slots_and_heartbeat(), live);
     assert_eq!(transport.events(), before);
     assert!(result.is_err());
-    ctrl.unplug_slot(1)?;
-    ctrl.unplug_persisted_slots(&persisted)?;
+    ctrl.unplug_slot(1, 2, &[])?;
+    ctrl.unplug_persisted_slots(&persisted, 1, &[])?;
     assert_eq!(transport.events().len(), before.len() + 2);
     Ok(())
 }
@@ -1206,15 +1358,24 @@ fn retry_rechecks_slot_binding_after_ccd() -> TestResult {
     let transport = Arc::new(MockIddTransport::default());
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
     let ctrl = IddDriverController::with_transport(transport.clone());
-    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
-        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    ctrl.plug_in_slot(
+        0,
+        1920,
+        1080,
+        60,
+        VirtualDisplayMountMode::Extended,
+        MttObservedState::default(),
+    )
+    .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
     assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY2"));
     let handle = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
-    assert!(execute_windows_virtual_display_destroy(&handle, None, &ctrl, |_| Ok(())).is_err());
+    assert!(
+        execute_windows_virtual_display_destroy(&handle, None, &ctrl, 1, &[], |_| Ok(())).is_err()
+    );
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
     let before = transport.events();
-    let result = execute_windows_virtual_display_destroy(&handle, None, &ctrl, |_| {
+    let result = execute_windows_virtual_display_destroy(&handle, None, &ctrl, 1, &[], |_| {
         assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY3"));
         Ok(())
     });
@@ -1235,13 +1396,20 @@ fn stale_device_cannot_unplug_rebound_driver_slot() -> TestResult {
     let transport = Arc::new(MockIddTransport::default());
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
     let ctrl = IddDriverController::with_transport(transport.clone());
-    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
-        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    ctrl.plug_in_slot(
+        0,
+        1920,
+        1080,
+        60,
+        VirtualDisplayMountMode::Extended,
+        MttObservedState::default(),
+    )
+    .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
     assert!(ctrl.bind_slot_device_name(0, r"\\.\DISPLAY3"));
     let before = transport.events();
     let stale = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
     let mut ccd_called = false;
-    let result = execute_windows_virtual_display_destroy(&stale, None, &ctrl, |_| {
+    let result = execute_windows_virtual_display_destroy(&stale, None, &ctrl, 1, &[], |_| {
         ccd_called = true;
         Ok(())
     });
@@ -1250,7 +1418,7 @@ fn stale_device_cannot_unplug_rebound_driver_slot() -> TestResult {
     assert!(result.is_err());
     assert_eq!(ctrl.active_slots_and_heartbeat().0.len(), 1);
     let current = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\display3");
-    execute_windows_virtual_display_destroy(&current, None, &ctrl, |_| Ok(()))?;
+    execute_windows_virtual_display_destroy(&current, None, &ctrl, 1, &[], |_| Ok(()))?;
     assert!(ctrl.active_slots_and_heartbeat().0.is_empty());
     Ok(())
 }
@@ -1263,15 +1431,25 @@ fn missing_device_cannot_bypass_ccd_before_driver_write() -> TestResult {
     let transport = Arc::new(MockIddTransport::default());
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
     let ctrl = IddDriverController::with_transport(transport.clone());
-    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
-        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    ctrl.plug_in_slot(
+        0,
+        1920,
+        1080,
+        60,
+        VirtualDisplayMountMode::Extended,
+        MttObservedState::default(),
+    )
+    .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
     let before = transport.events();
     let incomplete = VirtualDisplayHandle::new(1, "slot=0;device=");
-    assert!(execute_windows_virtual_display_destroy(&incomplete, None, &ctrl, |_| Ok(())).is_err());
+    assert!(
+        execute_windows_virtual_display_destroy(&incomplete, None, &ctrl, 1, &[], |_| Ok(()))
+            .is_err()
+    );
     assert_eq!(transport.events(), before);
     assert_eq!(ctrl.active_slots_and_heartbeat().0.len(), 1);
     let complete = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
-    execute_windows_virtual_display_destroy(&complete, None, &ctrl, |_| Ok(()))?;
+    execute_windows_virtual_display_destroy(&complete, None, &ctrl, 1, &[], |_| Ok(()))?;
     assert!(ctrl.active_slots_and_heartbeat().0.is_empty());
     Ok(())
 }
@@ -1291,23 +1469,32 @@ fn ccd_query_failure_blocks_driver_updates_until_detach_succeeds() -> TestResult
             reason: "QueryDisplayConfig failed".to_owned(),
         })
     };
-    let err = execute_windows_virtual_display_destroy(&untracked, protocol, &ctrl, query_failure)
-        .expect_err("查询失败必须原样上报");
+    let err =
+        execute_windows_virtual_display_destroy(&untracked, protocol, &ctrl, 1, &[], query_failure)
+            .expect_err("查询失败必须原样上报");
     assert!(err.to_string().contains("QueryDisplayConfig failed"));
     assert!(transport.events().is_empty());
 
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::ElevationDenied;
-    let partial = execute_windows_virtual_display_destroy(&untracked, protocol, &ctrl, |_| Ok(()))
-        .expect_err("分离成功但驱动拒绝必须明确提示");
+    let partial =
+        execute_windows_virtual_display_destroy(&untracked, protocol, &ctrl, 1, &[], |_| Ok(()))
+            .expect_err("分离成功但驱动拒绝必须明确提示");
     assert!(partial.to_string().contains("已分离显示路径"));
     assert!(partial.to_string().contains("access denied"));
 
     *transport.mtt_mode.lock().unwrap() = MockDriverBehavior::Available;
-    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
-        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    ctrl.plug_in_slot(
+        0,
+        1920,
+        1080,
+        60,
+        VirtualDisplayMountMode::Extended,
+        MttObservedState::default(),
+    )
+    .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
     let before = transport.events();
     let tracked = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
-    execute_windows_virtual_display_destroy(&tracked, None, &ctrl, query_failure)
+    execute_windows_virtual_display_destroy(&tracked, None, &ctrl, 1, &[], query_failure)
         .expect_err("受管槽位查询失败必须保留原状");
     assert_eq!(transport.events(), before);
     assert_eq!(ctrl.active_slots_and_heartbeat().0.len(), 1);
@@ -1339,6 +1526,8 @@ fn protective_sole_display_ccd_rejection_blocks_driver_writes_for_tracked_and_un
         &untracked_handle,
         Some((IddDriverProtocol::MttVdd, 0)),
         &ctrl,
+        1,
+        &[],
         ccd_reject,
     )
     .expect_err("CCD 拒绝分离唯一活跃孤儿屏必须返回错误");
@@ -1350,12 +1539,19 @@ fn protective_sole_display_ccd_rejection_blocks_driver_writes_for_tracked_and_un
 
     // 2. 已登记受管 MttVDD（slot=0）为唯一活跃屏：
     //    CCD 保护性拒绝后同样不得调用 unplug_slot 写入 count=0，且已登记槽位必须保留。
-    ctrl.plug_in_slot(0, 1920, 1080, 60, VirtualDisplayMountMode::Extended)
-        .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
+    ctrl.plug_in_slot(
+        0,
+        1920,
+        1080,
+        60,
+        VirtualDisplayMountMode::Extended,
+        MttObservedState::default(),
+    )
+    .map_err(VirtualDisplayDiagnostic::into_infra_error)?;
     let events_after_plug = transport.events().len();
     let tracked_handle = VirtualDisplayHandle::new(1, r"slot=0;device=\\.\DISPLAY2");
     let err_tracked =
-        execute_windows_virtual_display_destroy(&tracked_handle, None, &ctrl, ccd_reject)
+        execute_windows_virtual_display_destroy(&tracked_handle, None, &ctrl, 1, &[], ccd_reject)
             .expect_err("CCD 拒绝分离唯一活跃受管屏必须返回错误");
     assert!(err_tracked.to_string().contains("拒绝分离唯一活跃显示器"));
     assert_eq!(

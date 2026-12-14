@@ -7,9 +7,10 @@
 //!
 //! @author kongweiguang
 
-use crate::platform::{
-    virtual_display::{DisplayAdapterInfo, DisplayTopologyEntry, DisplayTopologySnapshot},
-    virtual_display_state::classify_virtual_driver,
+use nndesk_domain::classify_virtual_driver;
+
+use crate::platform::virtual_display::{
+    DisplayAdapterInfo, DisplayTopologyEntry, DisplayTopologySnapshot,
 };
 
 /// 单个活跃显示器在拓扑重排时的目标平移记录 `(device_name, target_x, target_y)`。
