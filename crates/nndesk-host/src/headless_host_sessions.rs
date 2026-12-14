@@ -107,8 +107,9 @@ impl HeadlessHostRuntime {
                 .await
             {
                 if refresh_displays && !live_displays.is_empty() {
-                    self.orchestrator
-                        .update_displays(display_infos_to_descriptors(&live_displays));
+                    let mut descriptors = display_infos_to_descriptors(&live_displays);
+                    self.virtual_display.annotate_displays(&mut descriptors);
+                    self.orchestrator.update_displays(descriptors);
                     effective_deps.displays = live_displays;
                 }
                 let mut caps = self.orchestrator.platform_capabilities();
@@ -233,14 +234,14 @@ impl HeadlessHostRuntime {
         }
     }
 
-    /// 仅在入站视频会话鉴权通过后核验是否存在活跃显示器；若为无头主机（且无测试覆盖）则自动挂载虚拟主屏并同步拓扑。
+    /// 仅在入站视频会话鉴权通过后核验是否存在有效显示器；若无显示器或仅存在低分哑显示器（且无测试覆盖）则自动挂载虚拟主屏并同步拓扑。
     async fn prepare_headless_display_after_auth(
         &self,
         record: &mut nndesk_application::HostSessionRecord,
         effective_deps: &mut crate::session_pumps::SessionPumpDeps,
         peer: &dyn PeerTransport,
     ) {
-        if effective_deps.displays_override.is_some() || !effective_deps.displays.is_empty() {
+        if effective_deps.displays_override.is_some() {
             return;
         }
         let live_before = tokio::task::spawn_blocking(CaptureFactory::enumerate_displays)
@@ -248,9 +249,17 @@ impl HeadlessHostRuntime {
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-        if !live_before.is_empty() {
-            self.orchestrator
-                .update_displays(display_infos_to_descriptors(&live_before));
+        let sc = Arc::clone(&self.system_control);
+        let check_list = live_before.clone();
+        let needs_headless = tokio::task::spawn_blocking(move || {
+            crate::headless_display_guard::needs_headless_display_fallback(&check_list, &*sc)
+        })
+        .await
+        .unwrap_or(live_before.is_empty());
+        if !needs_headless {
+            let mut descriptors = display_infos_to_descriptors(&live_before);
+            self.virtual_display.annotate_displays(&mut descriptors);
+            self.orchestrator.update_displays(descriptors);
             effective_deps.displays = live_before;
             return;
         }
@@ -353,7 +362,7 @@ impl HeadlessHostRuntime {
         if let Some(ref audio_ep) = self.audio_endpoint {
             let _ = audio_ep.restore_original_default_mic();
         }
-        let vdisp_res = self.virtual_display.restore_all();
+        let vdisp_res = self.virtual_display.reclaim_ephemeral_and_privacy();
         self.shutdown_completed.store(true, Ordering::SeqCst);
 
         orch_res.and(ep_res).and(vdisp_res)
@@ -369,7 +378,7 @@ impl Drop for HeadlessHostRuntime {
             if let Some(ref audio_ep) = self.audio_endpoint {
                 let _ = audio_ep.restore_original_default_mic();
             }
-            let _ = self.virtual_display.restore_all();
+            let _ = self.virtual_display.reclaim_ephemeral_and_privacy();
             let _ = self.system_control.set_input_locked(false);
             let _ = self.system_control.set_privacy_mode(PrivacyScreenMode::Off);
             let _ = self.system_control.restore_display_settings();

@@ -270,3 +270,136 @@ async fn control_ipc_named_pipe_end_to_end_triggers_restart_cancel() {
         .await
         .expect("shutdown host");
 }
+
+#[tokio::test]
+async fn control_ipc_syncs_resident_virtual_display_and_handles_purge_all() {
+    use std::sync::{
+        Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use nndesk_application::{
+        AppError,
+        ports::media::{
+            VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec, VirtualDisplayTarget,
+        },
+    };
+    use nndesk_domain::{ResidentDisplayConfig, VirtualDisplayLifetime};
+    use nndesk_host::host_prefs::HostRuntimePrefs;
+
+    #[derive(Default)]
+    struct ResidentRecordingPort {
+        resident_cfg: StdMutex<ResidentDisplayConfig>,
+        reconcile_calls: AtomicUsize,
+        purge_calls: AtomicUsize,
+    }
+
+    impl VirtualDisplayPort for ResidentRecordingPort {
+        fn create_display(
+            &self,
+            spec: VirtualDisplaySpec,
+            _lifetime: VirtualDisplayLifetime,
+        ) -> Result<VirtualDisplayHandle, AppError> {
+            Ok(VirtualDisplayHandle {
+                display_id: 1,
+                slot: spec.slot,
+                mode: spec.mode,
+                token: "mock-res".to_owned(),
+            })
+        }
+
+        fn remove_display(
+            &self,
+            _target: &VirtualDisplayTarget,
+            _allow_resident: bool,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn set_resident_config(&self, config: ResidentDisplayConfig) -> Result<(), AppError> {
+            *self.resident_cfg.lock().expect("cfg lock") = config;
+            Ok(())
+        }
+
+        fn resident_config(&self) -> ResidentDisplayConfig {
+            *self.resident_cfg.lock().expect("cfg lock")
+        }
+
+        fn reconcile_resident_displays(&self) -> Result<(), AppError> {
+            self.reconcile_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn reclaim_ephemeral_and_privacy(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        fn purge_all_including_resident(&self) -> Result<(), AppError> {
+            self.purge_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
+    let vdisp = Arc::new(ResidentRecordingPort::default());
+    let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
+    cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+        layout.local_vault_key_path(),
+    )));
+    cfg.displays_override = Some(Vec::new());
+    cfg.virtual_display = Some(Arc::clone(&vdisp) as _);
+
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host");
+
+    let desired = ResidentDisplayConfig {
+        enabled: true,
+        count: 2,
+        width: 2560,
+        height: 1440,
+        refresh_hz: 60,
+    };
+    let (upd_resp, _) = execute_control_request(
+        &host,
+        HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
+            resident_virtual_display: Some(desired),
+            ..HostServiceConfigPatch::default()
+        }),
+    )
+    .await;
+    assert_eq!(upd_resp, HostServiceResponse::Ok);
+    assert_eq!(vdisp.resident_config(), desired);
+    assert_eq!(
+        HostRuntimePrefs::load_from_root(dir.path()).resident_virtual_display,
+        desired
+    );
+
+    let (purge_resp, _) =
+        execute_control_request(&host, HostServiceRequest::PurgeAllVirtualDisplays).await;
+    assert_eq!(purge_resp, HostServiceResponse::Ok);
+    assert_eq!(vdisp.purge_calls.load(Ordering::SeqCst), 1);
+
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
+
+    // 冷启动新实例应从 host_runtime_prefs.json 自动加载常驻配置并执行 reconcile_resident_displays()
+    let vdisp2 = Arc::new(ResidentRecordingPort::default());
+    let mut cfg2 = HeadlessHostConfig::production(layout.clone(), true);
+    cfg2.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
+        layout.local_vault_key_path(),
+    )));
+    cfg2.displays_override = Some(Vec::new());
+    cfg2.virtual_display = Some(Arc::clone(&vdisp2) as _);
+    let host2 = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg2)
+        .await
+        .expect("restart host");
+    assert_eq!(vdisp2.resident_config(), desired);
+    assert!(vdisp2.reconcile_calls.load(Ordering::SeqCst) >= 1);
+    host2
+        .shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host2");
+}

@@ -6,7 +6,10 @@
 
 use std::{net::TcpListener as StdTcpListener, sync::Arc, time::Duration};
 
-use nndesk_application::{AppError, ports::transport::PeerTransport};
+use nndesk_application::{
+    AppError,
+    ports::{media::VirtualDisplayPort, transport::PeerTransport},
+};
 use nndesk_domain::{DeviceId, PortForwardDirection, PortMappingRule, PortProtocol};
 use nndesk_ui::PortForwardRuleView;
 use uuid::Uuid;
@@ -321,33 +324,90 @@ impl DesktopUiBridge {
     /// 保存 UI 扩展偏好并立即同步被控端鉴权模式、文件传输开关、同账号免密策略、硬件编解码开关与首选虚拟外设驱动偏好。
     pub(super) fn save_ui_preferences_impl(
         &self,
-        prefs: nndesk_ui::UiExtraPreferences,
+        mut prefs: nndesk_ui::UiExtraPreferences,
     ) -> Result<(), String> {
+        prefs
+            .resident_virtual_display
+            .validate()
+            .map_err(|err| err.to_string())?;
+        prefs.resident_virtual_display = prefs.resident_virtual_display.normalized();
+
         let prev_prefs = self.runtime.prefs.ui_preferences();
         let hw_changed = prev_prefs.hardware_codec_enabled != prefs.hardware_codec_enabled;
         let keep_vdd_changed = prev_prefs.keep_virtual_displays_on_disconnect
             != prefs.keep_virtual_displays_on_disconnect;
-        // 服务托管模式下切换「断开远控后保留虚拟显示器」需同步等待服务确认，失败直接报错回滚 UI 开关。
-        if keep_vdd_changed && let Some(ref svc) = self.runtime.service_host {
+        let resident_changed =
+            prev_prefs.resident_virtual_display != prefs.resident_virtual_display;
+        let on_gui = is_real_gui_thread();
+
+        // 服务托管模式下切换「断开远控后保留虚拟显示器」或「常驻虚拟显示器」：
+        // - 在后台/测试线程同步等待服务确认，失败直接报错回滚；
+        // - 在 GPUI 主线程异步投递，严格遵守零 `block_on` 红线。
+        if (keep_vdd_changed || resident_changed)
+            && !on_gui
+            && let Some(ref svc) = self.runtime.service_host
+        {
+            let svc_bg = Arc::clone(svc);
             let patch = nndesk_infrastructure::HostServiceConfigPatch {
-                keep_virtual_displays_on_disconnect: Some(
-                    prefs.keep_virtual_displays_on_disconnect,
-                ),
+                keep_virtual_displays_on_disconnect: keep_vdd_changed
+                    .then_some(prefs.keep_virtual_displays_on_disconnect),
+                resident_virtual_display: resident_changed
+                    .then_some(prefs.resident_virtual_display),
                 ..nndesk_infrastructure::HostServiceConfigPatch::default()
             };
-            self.runtime
-                .runtime_handle
-                .block_on(svc.update_config(patch))
-                .map_err(|err| format!("同步「断开远控后保留虚拟显示器」至系统服务失败：{err}"))?;
+            await_off_gui(
+                &self.runtime.runtime_handle,
+                Duration::from_secs(6),
+                async move { svc_bg.update_config(patch).await },
+            )
+            .map_err(|err| format!("同步虚拟显示器配置至系统服务失败：{err}"))?;
         }
+
         self.runtime.prefs.save_ui_preferences(prefs.clone())?;
         self.runtime
             .host_orchestrator
             .set_assist_auth_mode(super::map_ui_assist_auth_mode(prefs.assist_auth_mode));
-        self.runtime
-            .host_orchestrator
-            .set_keep_virtual_displays_on_disconnect(prefs.keep_virtual_displays_on_disconnect);
-        if keep_vdd_changed && !prefs.keep_virtual_displays_on_disconnect {
+        if keep_vdd_changed {
+            self.runtime
+                .host_orchestrator
+                .set_keep_virtual_displays_on_disconnect(prefs.keep_virtual_displays_on_disconnect);
+        }
+
+        if self.runtime.service_host.is_none() && resident_changed {
+            let vdisp = Arc::clone(&self.runtime.virtual_display);
+            let host_service = Arc::clone(&self.runtime.host_service);
+            let cfg = prefs.resident_virtual_display;
+            if on_gui {
+                self.runtime.runtime_handle.spawn(async move {
+                    match tokio::task::spawn_blocking(move || vdisp.set_resident_config(cfg)).await
+                    {
+                        Ok(Ok(())) => {
+                            host_service.refresh_and_broadcast_display_topology().await;
+                        }
+                        Ok(Err(err)) => tracing::warn!("后台同步常驻虚拟显示器配置失败：{err}"),
+                        Err(err) => tracing::warn!("后台同步常驻虚拟显示器任务异常：{err}"),
+                    }
+                });
+            } else {
+                await_off_gui(
+                    &self.runtime.runtime_handle,
+                    Duration::from_secs(8),
+                    async move {
+                        tokio::task::spawn_blocking(move || vdisp.set_resident_config(cfg))
+                            .await
+                            .map_err(|err| format!("应用常驻虚拟显示器配置任务异常：{err}"))?
+                            .map_err(|err| format!("应用常驻虚拟显示器配置失败：{err}"))?;
+                        host_service.refresh_and_broadcast_display_topology().await;
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+
+        if self.runtime.service_host.is_none()
+            && keep_vdd_changed
+            && !prefs.keep_virtual_displays_on_disconnect
+        {
             let _enter = self.runtime.runtime_handle.enter();
             let _ = self
                 .runtime
@@ -375,8 +435,10 @@ impl DesktopUiBridge {
                 allow_file_transfer: Some(prefs.allow_assist_file_transfer),
                 allow_same_account: Some(prefs.allow_same_account_control),
                 hardware_codec_enabled: hw_changed.then_some(prefs.hardware_codec_enabled),
-                keep_virtual_displays_on_disconnect: (!keep_vdd_changed)
+                keep_virtual_displays_on_disconnect: (on_gui || !keep_vdd_changed)
                     .then_some(prefs.keep_virtual_displays_on_disconnect),
+                resident_virtual_display: (on_gui && resident_changed)
+                    .then_some(prefs.resident_virtual_display),
                 ..nndesk_infrastructure::HostServiceConfigPatch::default()
             });
         }

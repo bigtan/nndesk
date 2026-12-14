@@ -21,7 +21,9 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use nndesk_application::ports::transport::RelayPolicy;
-use nndesk_domain::{AccessMode, AccessPolicy, DeviceOs, EndpointIdentity, SessionId};
+use nndesk_domain::{
+    AccessMode, AccessPolicy, DeviceOs, EndpointIdentity, ResidentDisplayConfig, SessionId,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -115,6 +117,9 @@ pub struct HostServiceConfigPatch {
     /// `None` 表示不修改；`Some(enabled)` 表示同步用户「断开远控后保留虚拟显示器」开关偏好。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_virtual_displays_on_disconnect: Option<bool>,
+    /// `None` 表示不修改；`Some(config)` 表示同步宿主机常驻虚拟显示器配置并立即协调。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_virtual_display: Option<ResidentDisplayConfig>,
 }
 
 /// 首次开启系统服务时的平滑身份移交载荷（保留老用户原 `EndpointId`、云端绑定与全部安全策略）。
@@ -140,6 +145,7 @@ pub enum HostServiceRequest {
     RefreshDriversAndBroadcast,
     ReprobeHardwareCodecs,
     ClearCloudSession,
+    PurgeAllVirtualDisplays,
 }
 
 /// 系统服务被控端返回的控制面单次响应枚举。

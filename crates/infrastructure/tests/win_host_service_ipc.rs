@@ -21,12 +21,25 @@ fn host_ipc_frame_roundtrip_and_length_guards() {
             assist_auth_mode: Some(HostAssistAuthModeDto::Both),
             allow_file_transfer: Some(true),
             allow_same_account: Some(true),
+            resident_virtual_display: Some(nndesk_domain::ResidentDisplayConfig {
+                enabled: true,
+                count: 2,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 60,
+            }),
             ..HostServiceConfigPatch::default()
         },
     });
     let framed = encode_host_ipc_frame(&req).expect("encode request");
     let decoded: HostServiceRequest = decode_host_ipc_frame(&framed).expect("decode request");
     assert_eq!(decoded, req);
+
+    let purge_framed =
+        encode_host_ipc_frame(&HostServiceRequest::PurgeAllVirtualDisplays).expect("encode purge");
+    let purge_decoded: HostServiceRequest =
+        decode_host_ipc_frame(&purge_framed).expect("decode purge");
+    assert_eq!(purge_decoded, HostServiceRequest::PurgeAllVirtualDisplays);
 
     // 0 长度与超 256KiB 长度帧必须 fail-closed 拒绝
     assert!(decode_host_ipc_frame::<HostServiceRequest>(&[0, 0, 0, 0]).is_err());

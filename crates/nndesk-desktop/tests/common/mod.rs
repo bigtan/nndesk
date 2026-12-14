@@ -264,6 +264,7 @@ pub async fn setup_real_host(download_dir: PathBuf, policy: AccessPolicy) -> Rea
             is_virtual: true,
             scale_percent: 100,
             dpi_scale_percent: 100,
+            ..DisplayDescriptor::default()
         }],
         default_profile: StreamProfile::balanced(),
     };

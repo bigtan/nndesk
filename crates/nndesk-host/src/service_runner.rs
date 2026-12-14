@@ -14,7 +14,7 @@ use nndesk_infrastructure::{
     create_audio_endpoint_port, create_persistent_terminal_port, ensure_service_data_dir_acl,
     find_bundled_vdd_dir, install_or_update_windows_service, run_windows_service_dispatcher,
     setup_bundled_vdd_driver, setup_steam_virtual_audio, uninstall_managed_vdd_driver,
-    uninstall_windows_service, virtual_display_state_path,
+    uninstall_windows_service,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -56,8 +56,8 @@ impl VirtualDisplayRestoreGuard {
 
 impl Drop for VirtualDisplayRestoreGuard {
     fn drop(&mut self) {
-        if let Err(err) = self.virtual_display.restore_all() {
-            warn!("退出守卫还原虚拟显示器拓扑失败：{err}");
+        if let Err(err) = self.virtual_display.reclaim_ephemeral_and_privacy() {
+            warn!("退出守卫回收会话期虚拟显示器失败：{err}");
         }
         if let Some(ref ep) = self.audio_endpoint
             && let Err(err) = ep.restore_original_default_mic()
@@ -197,8 +197,10 @@ fn run_headless_until_signal(
 ) -> Result<(), AppError> {
     let layout = resolve_layout(&options)?;
     let rt = build_tokio_runtime()?;
-    let vdisp_state_path = virtual_display_state_path(layout.root());
-    let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_state_file(vdisp_state_path));
+    let vdisp_ledger_path = layout.virtual_display_ledger_path();
+    let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_ledger_file(
+        vdisp_ledger_path,
+    ));
     if !options.loopback_only
         && let Err(err) = sys_vdisp.startup_self_heal()
     {
@@ -324,12 +326,22 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
         exe_path.clone(),
         base_worker_args,
     ));
-    let vdisp_state_path = virtual_display_state_path(layout.root());
-    let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_state_file(vdisp_state_path));
-    if !options.loopback_only
-        && let Err(err) = sys_vdisp.startup_self_heal()
-    {
-        warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
+    let vdisp_ledger_path = layout.virtual_display_ledger_path();
+    let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_ledger_file(
+        vdisp_ledger_path,
+    ));
+    let persisted_prefs = crate::host_prefs::HostRuntimePrefs::load_from_root(layout.root());
+    sys_vdisp.set_preferred_driver(persisted_prefs.preferred_virtual_display.clone());
+    if !options.loopback_only {
+        if let Err(err) = sys_vdisp.startup_self_heal() {
+            warn!("无头被控端启动自检还原历史虚拟显示器状态失败：{err}");
+        }
+        let resident_cfg = persisted_prefs.resident_virtual_display.normalized();
+        if let Err(err) = sys_vdisp.set_resident_config(resident_cfg) {
+            warn!("无头服务启动同步常驻虚拟显示器配置失败：{err}");
+        } else if let Err(err) = sys_vdisp.reconcile_resident_displays() {
+            warn!("无头服务启动协调常驻虚拟显示器失败：{err}");
+        }
     }
     let virtual_display: Arc<dyn VirtualDisplayPort> =
         Arc::clone(&sys_vdisp) as Arc<dyn VirtualDisplayPort>;

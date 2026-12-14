@@ -13,8 +13,11 @@ use std::{
 
 use nndesk_application::{
     AppError,
-    ports::media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
+    ports::media::{
+        VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec, VirtualDisplayTarget,
+    },
 };
+use nndesk_domain::VirtualDisplayLifetime;
 use nndesk_host::{HostRunMode, VirtualDisplayRestoreGuard, format_usage, parse_cli_args};
 use nndesk_infrastructure::{
     DesktopKind, NNDESK_SERVICE_NAME, WINDOWS_DEFAULT_DESKTOP, WINDOWS_WINLOGON_DESKTOP,
@@ -24,31 +27,42 @@ use nndesk_infrastructure::{
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// 计数型虚拟显示器桩，仅记录 `restore_all` 调用次数而不触碰真实显示硬件。
+/// 计数型虚拟显示器桩，仅记录 `reclaim_ephemeral_and_privacy` 与 `purge_all_including_resident` 调用次数而不触碰真实显示硬件。
 #[derive(Default)]
 struct CountingRestorePort {
-    restore_all_calls: AtomicUsize,
+    reclaim_calls: AtomicUsize,
+    purge_calls: AtomicUsize,
 }
 
 impl VirtualDisplayPort for CountingRestorePort {
-    fn create_or_activate(
+    fn create_display(
         &self,
-        _spec: VirtualDisplaySpec,
+        spec: VirtualDisplaySpec,
+        _lifetime: VirtualDisplayLifetime,
     ) -> Result<VirtualDisplayHandle, AppError> {
         Ok(VirtualDisplayHandle {
             display_id: 1,
-            slot: 0,
-            mode: nndesk_domain::VirtualDisplayMode::Extend,
+            slot: spec.slot,
+            mode: spec.mode,
             token: "mock-vdd".to_owned(),
         })
     }
 
-    fn restore_physical_topology(&self, _handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+    fn remove_display(
+        &self,
+        _target: &VirtualDisplayTarget,
+        _allow_resident: bool,
+    ) -> Result<(), AppError> {
         Ok(())
     }
 
-    fn restore_all(&self) -> Result<(), AppError> {
-        self.restore_all_calls.fetch_add(1, Ordering::SeqCst);
+    fn reclaim_ephemeral_and_privacy(&self) -> Result<(), AppError> {
+        self.reclaim_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn purge_all_including_resident(&self) -> Result<(), AppError> {
+        self.purge_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -236,14 +250,15 @@ fn desktop_classification_and_readonly_session_snapshot_work() {
     let _snapshot = query_host_session_snapshot();
 }
 
-/// 验证 RAII `VirtualDisplayRestoreGuard` 离开作用域时无条件触发 `restore_all()`。
+/// 验证 RAII `VirtualDisplayRestoreGuard` 离开作用域时触发 `reclaim_ephemeral_and_privacy()`（保留常驻虚拟屏）。
 #[test]
 fn virtual_display_restore_guard_invokes_restore_all_on_drop() {
     let port = Arc::new(CountingRestorePort::default());
     {
         let _guard =
             VirtualDisplayRestoreGuard::new(Arc::clone(&port) as Arc<dyn VirtualDisplayPort>);
-        assert_eq!(port.restore_all_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(port.reclaim_calls.load(Ordering::SeqCst), 0);
     }
-    assert_eq!(port.restore_all_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(port.reclaim_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(port.purge_calls.load(Ordering::SeqCst), 0);
 }

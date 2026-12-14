@@ -18,7 +18,7 @@ use nndesk_application::{
     AppError, FileTransferService, HostSessionOrchestrator, PortForwardService,
     ports::{
         audio::AudioEndpointPort,
-        media::DisplayInfo,
+        media::{DisplayInfo, VirtualDisplayPort},
         storage::{AppSettings, SecretVault},
         system::{ClipboardPort, HostPowerControlPort, PlatformPermissionPort},
         terminal::PersistentTerminalPort,
@@ -105,6 +105,7 @@ pub(super) async fn connect_service_host_and_select_seed(
                 keep_virtual_displays_on_disconnect: Some(
                     args.ui_prefs.keep_virtual_displays_on_disconnect,
                 ),
+                resident_virtual_display: Some(args.ui_prefs.resident_virtual_display.normalized()),
             };
             Some(
                 ServiceHostClient::connect_and_adopt(
@@ -137,6 +138,7 @@ pub(super) async fn probe_drivers_and_apply_host_capabilities(
     ui_prefs: &UiExtraPreferences,
     power_control: &Arc<dyn HostPowerControlPort>,
     permission_checker: &Arc<dyn PlatformPermissionPort>,
+    virtual_display: &Arc<SystemVirtualDisplayPort>,
     host_orchestrator: &HostSessionOrchestrator,
 ) -> (PeripheralDriverSnapshot, Option<DriverHealthReport>) {
     let init_pref_display = ui_prefs.preferred_virtual_display_driver.clone();
@@ -182,6 +184,8 @@ pub(super) async fn probe_drivers_and_apply_host_capabilities(
         platform_caps.supports_mic_passthrough = media_mic_ok;
         platform_caps.supports_voice_intercom = playback_ok;
     }
+    platform_caps.virtual_display_control_model = virtual_display.control_model();
+    platform_caps.supports_resident_virtual_display = platform_caps.supports_virtual_display;
     platform_caps.supports_clipboard = true;
     platform_caps.supports_remote_terminal = true;
     if platform_caps.missing_permissions.is_empty() {
@@ -319,6 +323,7 @@ pub(super) fn build_and_start_host_service(
                 keep_virtual_displays_on_disconnect: Some(
                     ui_prefs.keep_virtual_displays_on_disconnect,
                 ),
+                resident_virtual_display: Some(ui_prefs.resident_virtual_display.normalized()),
             }
         })
     }));

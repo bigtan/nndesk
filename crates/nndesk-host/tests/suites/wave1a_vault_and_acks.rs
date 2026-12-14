@@ -150,14 +150,15 @@ async fn headless_host_unattended_vault_auth_host_info_virtual_display_and_acks(
     assert_eq!(re_negotiated.color_depth, ColorDepth::Bit8);
     assert_eq!(re_negotiated.target_fps, 30);
 
-    // 4. 发送 `RequestVirtualDisplay`：必须推送含虚拟屏的新 `DisplayTopology`、回发 `SystemControlAck(VirtualDisplay, true)`
+    // 4. 发送 `CreateVirtualDisplay`：必须推送含虚拟屏且带生命周期标注的新 `DisplayTopology`、回发 `SystemControlAck(VirtualDisplay, true)`
     //    并同步调用 `injector.update_displays`。
     transport
-        .send_control(&ControlMessage::RequestVirtualDisplay {
+        .send_control(&ControlMessage::CreateVirtualDisplay {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
-            make_primary: true,
+            mode: nndesk_domain::VirtualDisplayMode::SuperScreenExclusive,
+            persistent: false,
         })
         .await?;
     let mut got_vdisp_topology = None;
@@ -179,10 +180,13 @@ async fn headless_host_unattended_vault_auth_host_info_virtual_display_and_acks(
         }
     }
     let topo = got_vdisp_topology.ok_or("未收到虚拟显示器新 DisplayTopology")?;
-    assert!(
-        topo.iter()
-            .any(|d| d.is_virtual && d.width == 1920 && d.height == 1080)
-    );
+    assert!(topo.iter().any(|d| {
+        d.is_virtual
+            && d.width == 1920
+            && d.height == 1080
+            && d.virtual_lifetime == Some(nndesk_domain::VirtualDisplayLifetime::SessionEphemeral)
+            && d.removable
+    }));
     assert_eq!(got_vdisp_ack, Some((true, None)));
     {
         let logged = injector_log.lock().unwrap_or_else(|p| p.into_inner());
@@ -192,9 +196,13 @@ async fn headless_host_unattended_vault_auth_host_info_virtual_display_and_acks(
         );
     }
 
-    // 4.1 回归校验：`DetachVirtualDisplay` 失败与成功路径均回发独立的 `SystemControlKind::DetachVirtualDisplay`（绝不误归为 `VirtualDisplay`）。
+    // 4.1 回归校验：`RemoveVirtualDisplay` 失败与成功路径均回发独立的 `SystemControlKind::DetachVirtualDisplay`（绝不误归为 `VirtualDisplay`）。
     transport
-        .send_control(&ControlMessage::DetachVirtualDisplay { display_id: 999 })
+        .send_control(&ControlMessage::RemoveVirtualDisplay {
+            display_id: 999,
+            device_name: None,
+            allow_resident: false,
+        })
         .await?;
     let detach_fail_ack = wait_for_control(&transport, Duration::from_secs(3), |msg| match msg {
         ControlMessage::SystemControlAck {
@@ -214,8 +222,10 @@ async fn headless_host_unattended_vault_auth_host_info_virtual_display_and_acks(
         .map(|d| d.id)
         .ok_or("拓扑中必须存在刚创建的虚拟屏")?;
     transport
-        .send_control(&ControlMessage::DetachVirtualDisplay {
+        .send_control(&ControlMessage::RemoveVirtualDisplay {
             display_id: active_virtual_id,
+            device_name: None,
+            allow_resident: false,
         })
         .await?;
     let detach_ok_ack = wait_for_control(&transport, Duration::from_secs(3), |msg| match msg {
@@ -229,9 +239,11 @@ async fn headless_host_unattended_vault_auth_host_info_virtual_display_and_acks(
     .await?;
     assert_eq!(detach_ok_ack, (true, None));
 
-    // 5. 发送 `RestoreDisplays`：推送恢复后拓扑并回发 `SystemControlAck(RestoreDisplays, true)`。
+    // 5. 发送 `RestoreDisplays { include_resident: false }`：推送恢复后拓扑并回发 `SystemControlAck(RestoreDisplays, true)`。
     transport
-        .send_control(&ControlMessage::RestoreDisplays)
+        .send_control(&ControlMessage::RestoreDisplays {
+            include_resident: false,
+        })
         .await?;
     let restore_ack = wait_for_control(&transport, Duration::from_secs(3), |msg| match msg {
         ControlMessage::SystemControlAck {

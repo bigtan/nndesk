@@ -20,7 +20,7 @@ use nndesk_application::{
     ports::{
         media::{
             CaptureOutcome, CapturedFrame, DisplayInfo, InputInjector, PixelFormat, ScreenCapturer,
-            VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec,
+            VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec, VirtualDisplayTarget,
         },
         transport::TransportEndpoint,
     },
@@ -160,24 +160,34 @@ struct RecordingVirtualDisplay {
 }
 
 impl VirtualDisplayPort for RecordingVirtualDisplay {
-    fn create_or_activate(
+    fn create_display(
         &self,
-        _spec: VirtualDisplaySpec,
+        spec: VirtualDisplaySpec,
+        _lifetime: nndesk_domain::VirtualDisplayLifetime,
     ) -> Result<VirtualDisplayHandle, AppError> {
         let id = self.created_calls.fetch_add(1, Ordering::SeqCst) as u16 + 1;
         Ok(VirtualDisplayHandle {
             display_id: id,
-            slot: 0,
-            mode: nndesk_domain::VirtualDisplayMode::Extend,
+            slot: spec.slot,
+            mode: spec.mode,
             token: format!("mock-vdd-{id}"),
         })
     }
 
-    fn restore_physical_topology(&self, _handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+    fn remove_display(
+        &self,
+        _target: &VirtualDisplayTarget,
+        _allow_resident: bool,
+    ) -> Result<(), AppError> {
         Ok(())
     }
 
-    fn restore_all(&self) -> Result<(), AppError> {
+    fn reclaim_ephemeral_and_privacy(&self) -> Result<(), AppError> {
+        self.restore_all_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn purge_all_including_resident(&self) -> Result<(), AppError> {
         self.restore_all_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -352,13 +362,14 @@ async fn headless_host_persists_identity_serves_loopback_session_and_restores_vi
         .active_transport()
         .ok_or("建链后主控端必须持有活跃传输句柄")?;
 
-    // 在活跃会话上请求超级屏并接收至少 1 帧真实编码视频，验证四平面与虚拟显示器控制链路贯通。
+    // 在活跃会话上请求虚拟屏并接收至少 1 帧真实编码视频，验证四平面与虚拟显示器控制链路贯通。
     transport
-        .send_control(&ControlMessage::RequestVirtualDisplay {
+        .send_control(&ControlMessage::CreateVirtualDisplay {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
-            make_primary: false,
+            mode: nndesk_domain::VirtualDisplayMode::Extend,
+            persistent: false,
         })
         .await?;
 

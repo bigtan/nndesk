@@ -23,7 +23,7 @@ use nndesk_application::{
     ports::{
         media::{
             CaptureOutcome, CapturedFrame, DisplayInfo, InputInjector, PixelFormat, ScreenCapturer,
-            VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec,
+            VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec, VirtualDisplayTarget,
         },
         system::{DisplayModeDescriptor, HostPowerControlPort, InstalledAppDescriptor},
         transport::{PeerTransport, TransportEndpoint},
@@ -158,23 +158,32 @@ impl InputInjector for CountingInjector {
 struct NoopVirtualDisplay;
 
 impl VirtualDisplayPort for NoopVirtualDisplay {
-    fn create_or_activate(
+    fn create_display(
         &self,
-        _spec: VirtualDisplaySpec,
+        spec: VirtualDisplaySpec,
+        _lifetime: nndesk_domain::VirtualDisplayLifetime,
     ) -> Result<VirtualDisplayHandle, AppError> {
         Ok(VirtualDisplayHandle {
             display_id: 1,
-            slot: 0,
+            slot: spec.slot,
             mode: nndesk_domain::VirtualDisplayMode::Extend,
             token: "noop-vdd".to_owned(),
         })
     }
 
-    fn restore_physical_topology(&self, _handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+    fn remove_display(
+        &self,
+        _target: &VirtualDisplayTarget,
+        _allow_resident: bool,
+    ) -> Result<(), AppError> {
         Ok(())
     }
 
-    fn restore_all(&self) -> Result<(), AppError> {
+    fn reclaim_ephemeral_and_privacy(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn purge_all_including_resident(&self) -> Result<(), AppError> {
         Ok(())
     }
 }
@@ -246,6 +255,7 @@ impl HostPowerControlPort for SlowMockPowerControl {
             supports_quick_launch: true,
             supports_remote_terminal: false,
             missing_permissions: Vec::new(),
+            ..HostPlatformCapabilities::default()
         }
     }
 

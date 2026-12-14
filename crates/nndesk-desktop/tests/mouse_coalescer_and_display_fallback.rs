@@ -17,7 +17,10 @@ use nndesk_application::{
     KeyState, MouseButton, ReliableInputEvent, RemotePowerAction, ShutdownDeadline,
     SystemControlKind, ViewerConnectRequest,
     ports::{
-        media::{InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
+        media::{
+            InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec,
+            VirtualDisplayTarget,
+        },
         system::HostPowerControlPort,
         transport::TransportEndpoint,
     },
@@ -251,9 +254,10 @@ struct RecordingVirtualDisplayPort {
 }
 
 impl VirtualDisplayPort for RecordingVirtualDisplayPort {
-    fn create_or_activate(
+    fn create_display(
         &self,
         spec: VirtualDisplaySpec,
+        _lifetime: nndesk_domain::VirtualDisplayLifetime,
     ) -> Result<VirtualDisplayHandle, AppError> {
         self.specs.lock().expect("specs lock").push(spec);
         Ok(VirtualDisplayHandle {
@@ -263,11 +267,22 @@ impl VirtualDisplayPort for RecordingVirtualDisplayPort {
             token: "super-screen-100".to_owned(),
         })
     }
-    fn restore_physical_topology(&self, _handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+
+    fn remove_display(
+        &self,
+        _target: &VirtualDisplayTarget,
+        _allow_resident: bool,
+    ) -> Result<(), AppError> {
         self.restores.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    fn restore_all(&self) -> Result<(), AppError> {
+
+    fn reclaim_ephemeral_and_privacy(&self) -> Result<(), AppError> {
+        self.restores.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn purge_all_including_resident(&self) -> Result<(), AppError> {
         self.restores.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -469,7 +484,7 @@ async fn desktop_host_set_display_mode_mismatch_falls_back_to_super_screen_or_cl
     assert!(spec.make_primary);
     assert_eq!(spec.mode, VirtualDisplayMode::SuperScreenExclusive);
 
-    h_b.bridge.restore_physical_displays().unwrap();
+    h_b.bridge.restore_physical_displays(false).unwrap();
     let restore_ack = h_b.wait_for_ack(SystemControlKind::RestoreDisplays).await;
     assert!(restore_ack.accepted);
     assert!(vdd.restores.load(Ordering::SeqCst) >= 1);

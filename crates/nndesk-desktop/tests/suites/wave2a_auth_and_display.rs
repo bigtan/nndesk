@@ -85,6 +85,8 @@ async fn six_digit_unattended_password_and_preferred_display_id_take_effect() {
             is_virtual: d.is_virtual,
             scale_percent: d.scale_percent,
             dpi_scale_percent: d.dpi_scale_percent,
+            virtual_lifetime: None,
+            removable: false,
         })
         .collect();
 

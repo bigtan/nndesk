@@ -51,7 +51,7 @@ use nndesk_infrastructure::{
     DataDirLayout, DriverHealthReport, EncryptedSecretVault, LocalSealedKeyFileProvider,
     NodeIdentityStore, SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort,
     TomlSettingsStore, UdpWakeOnLanPort, UnattendedPasswordStore, create_audio_endpoint_port,
-    create_permission_checker, create_persistent_terminal_port, virtual_display_state_path,
+    create_permission_checker, create_persistent_terminal_port,
 };
 use nndesk_media::{CaptureFactory, CodecProbeReport};
 use nndesk_transport::{IrohTransportEndpoint, MdnsLanDiscovery};
@@ -262,12 +262,22 @@ impl DesktopRuntime {
             );
         let clipboard = Arc::new(SystemClipboardPort::system());
         let wol = Arc::new(UdpWakeOnLanPort::new());
-        let virtual_display = Arc::new(SystemVirtualDisplayPort::with_state_file(
-            virtual_display_state_path(layout.root()),
+        let virtual_display = Arc::new(SystemVirtualDisplayPort::with_ledger_file(
+            layout.virtual_display_ledger_path(),
         ));
         virtual_display.set_preferred_driver(ui_prefs.preferred_virtual_display_driver.clone());
-        if let Err(err) = virtual_display.startup_self_heal() {
-            warn!("启动自检还原历史虚拟显示器状态失败：{err}");
+        if service_host.is_none() {
+            if let Err(err) = virtual_display.startup_self_heal() {
+                warn!("启动自检还原历史虚拟显示器状态失败：{err}");
+            }
+            if !isolated_env {
+                let resident_cfg = ui_prefs.resident_virtual_display.normalized();
+                if let Err(err) = virtual_display.set_resident_config(resident_cfg) {
+                    warn!("启动同步常驻虚拟显示器配置失败：{err}");
+                } else if let Err(err) = virtual_display.reconcile_resident_displays() {
+                    warn!("启动协调常驻虚拟显示器失败：{err}");
+                }
+            }
         }
         let audio_endpoint = create_audio_endpoint_port(layout.root());
         if !loopback_only && let Err(err) = audio_endpoint.recover_stale_endpoint_on_startup() {
@@ -297,7 +307,8 @@ impl DesktopRuntime {
             &codec_outcome.guard_state,
             codec_outcome.freshly_tripped_fault,
         );
-        let display_descriptors = display_infos_to_descriptors(&displays);
+        let mut display_descriptors = display_infos_to_descriptors(&displays);
+        virtual_display.annotate_displays(&mut display_descriptors);
         info!(
             hw_encoder = codec_report.has_hardware_encoder(),
             hw_decoder = codec_report.has_hardware_decoder(),
@@ -361,6 +372,7 @@ impl DesktopRuntime {
                 &ui_prefs,
                 &power_control,
                 &permission_checker,
+                &virtual_display,
                 &host_orchestrator,
             )
             .await;
@@ -378,8 +390,9 @@ impl DesktopRuntime {
             AppAssistAuthMode::TempPinOnly
         };
         host_orchestrator.set_assist_auth_mode(effective_auth_mode);
-        host_orchestrator
-            .set_keep_virtual_displays_on_disconnect(ui_prefs.keep_virtual_displays_on_disconnect);
+        if ui_prefs.keep_virtual_displays_on_disconnect {
+            host_orchestrator.set_keep_virtual_displays_on_disconnect(true);
+        }
         let initial_pin = host_orchestrator
             .rotate_temporary_pin_with_policy(generate_pin_entropy()?, Utc::now())?;
 

@@ -152,6 +152,7 @@ async fn software_codec_preference_clamps_update_profile_and_syncs_subordinate_d
                 is_virtual: true,
                 scale_percent: 100,
                 dpi_scale_percent: 100,
+                ..DisplayDescriptor::default()
             },
             DisplayDescriptor {
                 id: 1,
@@ -166,6 +167,7 @@ async fn software_codec_preference_clamps_update_profile_and_syncs_subordinate_d
                 is_virtual: true,
                 scale_percent: 100,
                 dpi_scale_percent: 100,
+                ..DisplayDescriptor::default()
             },
         ],
         default_profile: StreamProfile::balanced(),

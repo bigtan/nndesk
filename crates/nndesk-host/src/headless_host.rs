@@ -89,7 +89,7 @@ pub struct HeadlessHostRuntime {
     pub(crate) prefer_hardware_encoder: Arc<AtomicBool>,
     pub(crate) preferred_virtual_mic: Arc<StdRwLock<Option<String>>>,
     pub(crate) runtime_prefs: std::sync::Mutex<HostRuntimePrefs>,
-    pump_deps: SessionPumpDeps,
+    pub(crate) pump_deps: SessionPumpDeps,
     pub(crate) initial_pin: String,
     pub(crate) unattended_secret_loaded: bool,
     pub(super) cancel: CancellationToken,
@@ -138,9 +138,10 @@ impl HeadlessHostRuntime {
         let seed = identity_store.load_or_create_seed().await?;
 
         let persisted_prefs = HostRuntimePrefs::load_from_root(config.layout.root());
-        let has_virtual_display = config.virtual_display.is_some()
-            || config.system_virtual_display.is_some()
-            || cfg!(any(target_os = "windows", target_os = "macos"));
+        let has_injected_vdisp =
+            config.virtual_display.is_some() || config.system_virtual_display.is_some();
+        let has_virtual_display =
+            has_injected_vdisp || cfg!(any(target_os = "windows", target_os = "macos"));
         let (virtual_display, system_virtual_display): (
             Arc<dyn VirtualDisplayPort>,
             Option<Arc<SystemVirtualDisplayPort>>,
@@ -151,8 +152,8 @@ impl HeadlessHostRuntime {
                 (trait_vdisp, Some(sys_vdisp))
             }
             (None, None) => {
-                let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_state_file(
-                    nndesk_infrastructure::virtual_display_state_path(config.layout.root()),
+                let sys_vdisp = Arc::new(SystemVirtualDisplayPort::with_ledger_file(
+                    config.layout.virtual_display_ledger_path(),
                 ));
                 sys_vdisp.set_preferred_driver(persisted_prefs.preferred_virtual_display.clone());
                 if !config.loopback_only
@@ -164,6 +165,14 @@ impl HeadlessHostRuntime {
                 (trait_vdisp, Some(sys_vdisp))
             }
         };
+        if !config.loopback_only || has_injected_vdisp {
+            let resident_cfg = persisted_prefs.resident_virtual_display.normalized();
+            if let Err(err) = virtual_display.set_resident_config(resident_cfg) {
+                warn!("无头被控端同步常驻虚拟显示器配置失败：{err}");
+            } else if let Err(err) = virtual_display.reconcile_resident_displays() {
+                warn!("无头被控端协调常驻虚拟显示器失败：{err}");
+            }
+        }
         if !config.loopback_only {
             nndesk_infrastructure::configure_global_state_watchdog_dir(
                 config.layout.root().to_path_buf(),
@@ -250,7 +259,8 @@ impl HeadlessHostRuntime {
             Some(overridden) => overridden,
             None => CaptureFactory::enumerate_displays().unwrap_or_default(),
         };
-        let display_descriptors = display_infos_to_descriptors(&displays);
+        let mut display_descriptors = display_infos_to_descriptors(&displays);
+        virtual_display.annotate_displays(&mut display_descriptors);
 
         let startup_relay_hint = if config.loopback_only {
             nndesk_transport::CustomRelayHint::default()
@@ -342,9 +352,9 @@ impl HeadlessHostRuntime {
             unattended_secret_loaded,
         );
         orchestrator.set_assist_auth_mode(effective_auth_mode);
-        orchestrator.set_keep_virtual_displays_on_disconnect(
-            persisted_prefs.keep_virtual_displays_on_disconnect,
-        );
+        if persisted_prefs.keep_virtual_displays_on_disconnect {
+            orchestrator.set_keep_virtual_displays_on_disconnect(true);
+        }
 
         let terminal_enabled = !matches!(
             config.terminal_backend,
@@ -353,6 +363,8 @@ impl HeadlessHostRuntime {
         let platform_capabilities = config.platform_capabilities_override.unwrap_or_else(|| {
             let mut caps = system_control.capabilities();
             caps.supports_virtual_display = caps.supports_virtual_display && has_virtual_display;
+            caps.virtual_display_control_model = virtual_display.control_model();
+            caps.supports_resident_virtual_display = caps.supports_virtual_display;
             caps.supports_system_audio =
                 config.enable_audio_capture && has_audio_capture_endpoint();
             caps.supports_clipboard = clipboard.is_some();

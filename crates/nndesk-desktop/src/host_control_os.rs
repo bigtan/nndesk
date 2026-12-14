@@ -1,7 +1,7 @@
-//! 桌面内嵌被控端 Plane 0 系统控制与多槽位虚拟屏显示拓扑异步执行器：
+//! 桌面内嵌被控端 Plane 0 系统控制与宿主机权威虚拟屏显示拓扑异步执行器：
 //! - 将全部可能阻塞的 Win32/IddCx/OS 系统控制统一下沉至 `tokio::spawn` + 6 秒超时 + `spawn_blocking`；
-//! - 支持多槽位 `AttachVirtualDisplay` / `DetachVirtualDisplay` / `RequestVirtualDisplay` / `RestoreDisplays`，
-//!   轮询真实 DXGI 显示器清单对齐 `display_id` 并广播最新 `DisplayTopology`。
+//! - 支持 `CreateVirtualDisplay` / `RemoveVirtualDisplay` / `RestoreDisplays`，
+//!   轮询真实 DXGI 显示器清单对齐 `display_id` 并广播带生命周期标注的最新 `DisplayTopology`。
 //!
 //! @author kongweiguang
 
@@ -27,7 +27,8 @@ use nndesk_domain::{PrivacyScreenMode, VirtualDisplayMode};
 use tracing::warn;
 
 use topology::{
-    enumerate_displays_blocking, poll_dxgi_virtual_display, switch_runner_and_broadcast_topology,
+    apply_runner_and_broadcast_topology, enumerate_displays_blocking, poll_dxgi_virtual_display,
+    switch_runner_and_broadcast_topology,
 };
 
 use crate::host_control::{
@@ -99,56 +100,35 @@ pub(crate) fn spawn_privacy_mode_op(ctx: Arc<ControlRxContext>, mode: PrivacyScr
     );
 }
 
-/// 异步派发旧版 `RequestVirtualDisplay` 兼容请求。
-pub(crate) fn spawn_virtual_display_op(
+/// 异步派发 `CreateVirtualDisplay`：由宿主机权威分配槽位/生命周期并挂载虚拟屏，轮询 DXGI 后广播最新拓扑。
+pub(crate) fn spawn_create_virtual_display_op(
     ctx: Arc<ControlRxContext>,
     width: u32,
     height: u32,
     refresh_hz: u16,
-    make_primary: bool,
-) {
-    run_virtual_display_attach_task(
-        ctx,
-        width,
-        height,
-        ControlMessage::RequestVirtualDisplay {
-            width,
-            height,
-            refresh_hz,
-            make_primary,
-        },
-    );
-}
-
-/// 异步派发多槽位 `AttachVirtualDisplay`：挂载新虚拟屏、轮询真实 DXGI 编号并广播拓扑。
-pub(crate) fn spawn_attach_virtual_display_op(
-    ctx: Arc<ControlRxContext>,
-    slot: u8,
-    width: u32,
-    height: u32,
-    refresh_hz: u32,
     mode: VirtualDisplayMode,
+    persistent: bool,
 ) {
-    run_virtual_display_attach_task(
+    run_create_virtual_display_task(
         ctx,
         width,
         height,
-        ControlMessage::AttachVirtualDisplay {
-            slot,
+        ControlMessage::CreateVirtualDisplay {
             width,
             height,
             refresh_hz,
             mode,
+            persistent,
         },
     );
 }
 
-/// 在已持有 `ctx.display_op_lock` 的前提下执行虚拟显示器挂载、轮询对齐真实 DXGI `display_id` 并广播最新拓扑与指定 `ack_kind` 成功回执。
+/// 在已持有 `ctx.display_op_lock` 的前提下执行虚拟显示器创建、轮询对齐真实 DXGI `display_id` 并广播最新拓扑与指定 `ack_kind` 成功回执。
 ///
 /// 设计原因与约束：
 /// - 供显式挂载虚拟屏（`SystemControlKind::VirtualDisplay`）与物理分辨率超上限自动回退超级屏（`SystemControlKind::DisplayMode`）复用同一闭环；
 /// - 调用方必须已获取 `ctx.display_op_lock`，内部严禁再次获取该锁以免发生非重入异步互斥锁死锁。
-async fn attach_virtual_display_locked(
+async fn create_virtual_display_locked(
     ctx: &Arc<ControlRxContext>,
     width: u32,
     height: u32,
@@ -176,25 +156,11 @@ async fn attach_virtual_display_locked(
     }
 
     let handle_display_id = ctx.orchestrator.active_display_id(sid).unwrap_or(0);
-    let expected_device_name = ctx
-        .orchestrator
-        .session_virtual_displays(sid)
-        .into_iter()
-        .find(|h| h.display_id == handle_display_id)
-        .and_then(|h| h.device_name().map(str::to_owned));
-    let (real_dxgi_id, refreshed) = poll_dxgi_virtual_display(
-        &prev_names,
-        expected_device_name.as_deref(),
-        handle_display_id,
-        width,
-        height,
-    )
-    .await;
+    let (real_dxgi_id, refreshed) =
+        poll_dxgi_virtual_display(&prev_names, None, handle_display_id, width, height).await;
 
-    if real_dxgi_id != handle_display_id {
-        let _ = ctx
-            .orchestrator
-            .rebind_virtual_display_id(sid, handle_display_id, real_dxgi_id);
+    apply_runner_and_broadcast_topology(ctx, Some(real_dxgi_id), refreshed).await;
+    if ctx.orchestrator.active_display_id(sid) != Some(real_dxgi_id) {
         let mut inj_guard = ctx
             .injector_for_ctrl
             .lock()
@@ -207,12 +173,11 @@ async fn attach_virtual_display_locked(
             &mut **inj_guard,
         );
     }
-
-    switch_runner_and_broadcast_topology(ctx, Some(real_dxgi_id), refreshed, ack_kind).await;
+    send_system_control_ack(&ctx.peer_ctrl, &ctx.webrtc_slot, ack_kind, true, None).await;
     Ok(())
 }
 
-fn run_virtual_display_attach_task(
+fn run_create_virtual_display_task(
     ctx: Arc<ControlRxContext>,
     width: u32,
     height: u32,
@@ -220,7 +185,7 @@ fn run_virtual_display_attach_task(
 ) {
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
-        if let Err(reason) = attach_virtual_display_locked(
+        if let Err(reason) = create_virtual_display_locked(
             &ctx,
             width,
             height,
@@ -242,8 +207,13 @@ fn run_virtual_display_attach_task(
     });
 }
 
-/// 异步派发 `DetachVirtualDisplay`：先回收该屏从属编码器，再卸载指定虚拟屏并刷新拓扑。
-pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, display_id: u16) {
+/// 异步派发 `RemoveVirtualDisplay`：先回收该屏从属编码器，再卸载指定虚拟屏并刷新拓扑。
+pub(crate) fn spawn_remove_virtual_display_op(
+    ctx: Arc<ControlRxContext>,
+    display_id: u16,
+    device_name: Option<String>,
+    allow_resident: bool,
+) {
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
         ctx.subordinate_runners
@@ -257,7 +227,11 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, displa
             let mut inj_guard = inj.lock().unwrap_or_else(|p| p.into_inner());
             orch.handle_control_message(
                 sid,
-                &ControlMessage::DetachVirtualDisplay { display_id },
+                &ControlMessage::RemoveVirtualDisplay {
+                    display_id,
+                    device_name,
+                    allow_resident,
+                },
                 &mut **inj_guard,
             )
         })
@@ -298,8 +272,8 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlRxContext>, displa
     });
 }
 
-/// 异步派发 `RestoreDisplays`：还原全部虚拟显示器与物理分辨率/DPI 缩放并广播拓扑。
-pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlRxContext>) {
+/// 异步派发 `RestoreDisplays`：按 `include_resident` 保留或一并清理常驻虚拟屏并还原物理分辨率/DPI 缩放后广播拓扑。
+pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlRxContext>, include_resident: bool) {
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
         ctx.subordinate_runners
@@ -317,7 +291,7 @@ pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlRxContext>) {
                     let mut inj_guard = inj.lock().unwrap_or_else(|p| p.into_inner());
                     orch.handle_control_message(
                         sid,
-                        &ControlMessage::RestoreDisplays,
+                        &ControlMessage::RestoreDisplays { include_resident },
                         &mut **inj_guard,
                     )
                 };
@@ -411,13 +385,14 @@ pub(crate) fn spawn_set_display_mode_op(
                     .await;
                     return;
                 }
-                let fallback_msg = ControlMessage::RequestVirtualDisplay {
+                let fallback_msg = ControlMessage::CreateVirtualDisplay {
                     width,
                     height,
                     refresh_hz: if refresh_hz == 0 { 60 } else { refresh_hz },
-                    make_primary: true,
+                    mode: VirtualDisplayMode::SuperScreenExclusive,
+                    persistent: false,
                 };
-                if let Err(fallback_err) = attach_virtual_display_locked(
+                if let Err(fallback_err) = create_virtual_display_locked(
                     &ctx,
                     width,
                     height,

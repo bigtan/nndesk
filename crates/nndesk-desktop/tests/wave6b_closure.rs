@@ -197,6 +197,8 @@ async fn bidirectional_clipboard_poll_pumps_sync_both_ways_without_echo_loop() {
             is_virtual: true,
             scale_percent: 100,
             dpi_scale_percent: 100,
+            virtual_lifetime: None,
+            removable: false,
         }],
         default_profile: StreamProfile::balanced(),
     };

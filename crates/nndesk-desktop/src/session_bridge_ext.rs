@@ -378,48 +378,20 @@ impl DesktopSessionBridge {
         Ok(())
     }
 
-    pub(super) fn request_virtual_display_impl(
+    /// 向远端宿主机请求创建虚拟显示器（扩展或独占超级屏，支持常驻持久化）。
+    pub(super) fn create_virtual_display_impl(
         &self,
-        spec: VirtualDisplaySpec,
-    ) -> Result<(), String> {
-        if spec.mode == VirtualDisplayMode::SuperScreenExclusive || spec.make_primary {
-            let orch = Arc::clone(&self.session.orchestrator);
-            self.session.runtime.spawn(async move {
-                if let Err(err) = orch
-                    .attach_virtual_display(
-                        0,
-                        spec.width,
-                        spec.height,
-                        u32::from(spec.refresh_hz),
-                        VirtualDisplayMode::SuperScreenExclusive,
-                    )
-                    .await
-                {
-                    warn!("挂载远端独占超级屏失败：{err}");
-                }
-            });
-            return Ok(());
-        }
-        self.attach_virtual_display_impl(
-            spec.slot,
-            spec.width,
-            spec.height,
-            u32::from(spec.refresh_hz),
-        )
-    }
-
-    pub(super) fn attach_virtual_display_impl(
-        &self,
-        slot: u8,
         width: u32,
         height: u32,
-        refresh_hz: u32,
+        refresh_hz: u16,
+        mode: VirtualDisplayMode,
+        persistent: bool,
     ) -> Result<(), String> {
         let orch = Arc::clone(&self.session.orchestrator);
         let sess = Arc::clone(&self.session);
         self.session.runtime.spawn(async move {
             if let Err(err) = orch
-                .attach_virtual_display(slot, width, height, refresh_hz, VirtualDisplayMode::Extend)
+                .create_virtual_display(width, height, refresh_hz, mode, persistent)
                 .await
             {
                 sess.push_system_control_ack(SystemControlAck {
@@ -432,13 +404,22 @@ impl DesktopSessionBridge {
         Ok(())
     }
 
-    pub(super) fn detach_virtual_display_impl(&self, display_id: u16) -> Result<(), String> {
+    /// 向远端宿主机请求移除单块虚拟显示器（`allow_resident = true` 时允许卸载常驻屏）。
+    pub(super) fn remove_virtual_display_impl(
+        &self,
+        display_id: u16,
+        device_name: Option<String>,
+        allow_resident: bool,
+    ) -> Result<(), String> {
         let orch = Arc::clone(&self.session.orchestrator);
         let sess = Arc::clone(&self.session);
         self.session.runtime.spawn(async move {
-            if let Err(err) = orch.detach_virtual_display(display_id).await {
+            if let Err(err) = orch
+                .remove_virtual_display(display_id, device_name, allow_resident)
+                .await
+            {
                 sess.push_system_control_ack(SystemControlAck {
-                    action: SystemControlKind::VirtualDisplay,
+                    action: SystemControlKind::DetachVirtualDisplay,
                     accepted: false,
                     detail: Some(err.to_string()),
                 });

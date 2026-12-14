@@ -14,9 +14,15 @@ use std::{
     time::Duration,
 };
 
-use nndesk_application::ports::media::{VirtualDisplayHandle, VirtualDisplaySpec};
-use nndesk_domain::{SessionId, VirtualDisplayMode};
-use nndesk_host::headless_display_guard::HeadlessDisplayGuard;
+use nndesk_application::{
+    AppError, HostPlatformCapabilities, RemotePowerAction,
+    ports::{
+        media::{DisplayInfo, VirtualDisplayHandle, VirtualDisplaySpec},
+        system::{DisplayModeDescriptor, HostPowerControlPort},
+    },
+};
+use nndesk_domain::{PrivacyScreenMode, SessionId, VirtualDisplayMode};
+use nndesk_host::headless_display_guard::{HeadlessDisplayGuard, needs_headless_display_fallback};
 use nndesk_infrastructure::{
     DisplayAdapterInfo, DisplayTopologySnapshot, InfraError, PluggedIddSlot,
     STATE_WATCHDOG_CLI_FLAG, SystemVirtualDisplayPort, VirtualDisplayDriverBackend,
@@ -390,4 +396,97 @@ fn host_state_watchdog_cli_args_parse_correctly() {
         parsed.state_dir,
         std::path::PathBuf::from(r"C:\ProgramData\nnDesk\host")
     );
+}
+
+struct StubDisplayModeControl {
+    modes: Vec<DisplayModeDescriptor>,
+}
+
+impl HostPowerControlPort for StubDisplayModeControl {
+    fn capabilities(&self) -> HostPlatformCapabilities {
+        HostPlatformCapabilities::default()
+    }
+    fn execute_power_action(&self, _: RemotePowerAction) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn set_privacy_screen(&self, _: bool) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn set_privacy_mode(&self, _: PrivacyScreenMode) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn set_input_locked(&self, _: bool) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn set_host_audio_muted(&self, _: bool) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn restore_host_audio_state(&self) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn list_display_modes(&self, _: u16) -> Result<Vec<DisplayModeDescriptor>, AppError> {
+        Ok(self.modes.clone())
+    }
+    fn set_display_mode(&self, _: u16, _: u32, _: u32, _: u16) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn set_display_scale(&self, _: u16, _: u16) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+/// 验证单块低分哑屏（仅支持 <=1024x1024 分辨率）被识别为需要无头虚拟主屏兜底。
+#[test]
+fn needs_headless_display_fallback_detects_single_dummy_low_res_display() {
+    let dummy_ctrl = StubDisplayModeControl {
+        modes: vec![
+            DisplayModeDescriptor {
+                width: 800,
+                height: 600,
+                refresh_hz: 60,
+            },
+            DisplayModeDescriptor {
+                width: 1024,
+                height: 768,
+                refresh_hz: 60,
+            },
+        ],
+    };
+    let single_physical = vec![DisplayInfo {
+        id: 1,
+        name: r"\\.\DISPLAY1".to_owned(),
+        model_name: None,
+        width: 800,
+        height: 600,
+        refresh_hz: 60,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        is_virtual: false,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    }];
+    assert!(needs_headless_display_fallback(&[], &dummy_ctrl));
+    assert!(needs_headless_display_fallback(
+        &single_physical,
+        &dummy_ctrl
+    ));
+
+    let single_virtual = vec![DisplayInfo {
+        is_virtual: true,
+        ..single_physical[0].clone()
+    }];
+    assert!(!needs_headless_display_fallback(
+        &single_virtual,
+        &dummy_ctrl
+    ));
+
+    let hd_ctrl = StubDisplayModeControl {
+        modes: vec![DisplayModeDescriptor {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        }],
+    };
+    assert!(!needs_headless_display_fallback(&single_physical, &hd_ctrl));
 }

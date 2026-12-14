@@ -18,9 +18,11 @@ use std::{
 
 use nndesk_application::{
     AppError, AudioEndpointPort,
-    ports::media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
+    ports::media::{
+        VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec, VirtualDisplayTarget,
+    },
 };
-use nndesk_domain::{AudioDeviceBrief, VirtualDisplayMode};
+use nndesk_domain::{AudioDeviceBrief, VirtualDisplayLifetime, VirtualDisplayMode};
 use nndesk_host::{
     HostRunMode, Session0Supervisor, SupervisorConfig, TerminalHelperSpawner, TerminalPipeManifest,
     build_terminal_pipe_sddl, is_non_system_interactive_user_sid, parse_cli_args,
@@ -40,23 +42,33 @@ struct CountingVddAndMic {
 }
 
 impl VirtualDisplayPort for CountingVddAndMic {
-    fn create_or_activate(
+    fn create_display(
         &self,
-        _spec: VirtualDisplaySpec,
+        spec: VirtualDisplaySpec,
+        _lifetime: VirtualDisplayLifetime,
     ) -> Result<VirtualDisplayHandle, AppError> {
         Ok(VirtualDisplayHandle {
             display_id: 1,
-            slot: 0,
+            slot: spec.slot,
             mode: VirtualDisplayMode::Extend,
             token: "vdd-m5".to_owned(),
         })
     }
 
-    fn restore_physical_topology(&self, _handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+    fn remove_display(
+        &self,
+        _target: &VirtualDisplayTarget,
+        _allow_resident: bool,
+    ) -> Result<(), AppError> {
         Ok(())
     }
 
-    fn restore_all(&self) -> Result<(), AppError> {
+    fn reclaim_ephemeral_and_privacy(&self) -> Result<(), AppError> {
+        self.vdd_restores.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn purge_all_including_resident(&self) -> Result<(), AppError> {
         self.vdd_restores.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

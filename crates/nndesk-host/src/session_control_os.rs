@@ -102,40 +102,23 @@ pub(crate) fn spawn_privacy_mode_op(ctx: Arc<ControlContext>, mode: PrivacyScree
     );
 }
 
-pub(crate) fn spawn_virtual_display_op(
+/// 异步派发 `CreateVirtualDisplay`：由宿主机权威分配槽位/生命周期并挂载虚拟屏，轮询 DXGI 后广播最新拓扑。
+pub(crate) fn spawn_create_virtual_display_op(
     ctx: Arc<ControlContext>,
     width: u32,
     height: u32,
     refresh_hz: u16,
-    make_primary: bool,
-) {
-    run_attach_virtual_display_task(
-        ctx,
-        ControlMessage::RequestVirtualDisplay {
-            width,
-            height,
-            refresh_hz,
-            make_primary,
-        },
-    );
-}
-
-pub(crate) fn spawn_attach_virtual_display_op(
-    ctx: Arc<ControlContext>,
-    slot: u8,
-    width: u32,
-    height: u32,
-    refresh_hz: u32,
     mode: VirtualDisplayMode,
+    persistent: bool,
 ) {
-    run_attach_virtual_display_task(
+    run_create_virtual_display_task(
         ctx,
-        ControlMessage::AttachVirtualDisplay {
-            slot,
+        ControlMessage::CreateVirtualDisplay {
             width,
             height,
             refresh_hz,
             mode,
+            persistent,
         },
     );
 }
@@ -159,19 +142,13 @@ async fn handle_control_blocking(
 /// 在已持有 `ctx.display_op_lock` 的前提下激活虚拟屏、对齐 DXGI `display_id` 并广播最新拓扑与指定 `ack_kind` 回执。
 ///
 /// 设计原因与约束：供显式虚拟屏请求与 `SetDisplayMode` 超物理屏上限自动回退超级屏复用，调用方必须已持有 `display_op_lock`。
-pub(super) async fn attach_virtual_display_locked(
+pub(super) async fn create_virtual_display_locked(
     ctx: &Arc<ControlContext>,
     req_msg: ControlMessage,
     ack_kind: SystemControlKind,
 ) -> Result<(), String> {
     let (width, height, refresh_hz, make_primary) = match &req_msg {
-        ControlMessage::RequestVirtualDisplay {
-            width,
-            height,
-            refresh_hz,
-            make_primary,
-        } => (*width, *height, *refresh_hz, *make_primary),
-        ControlMessage::AttachVirtualDisplay {
+        ControlMessage::CreateVirtualDisplay {
             width,
             height,
             refresh_hz,
@@ -180,7 +157,7 @@ pub(super) async fn attach_virtual_display_locked(
         } => (
             *width,
             *height,
-            u16::try_from((*refresh_hz).clamp(1, u32::from(u16::MAX))).unwrap_or(60),
+            *refresh_hz,
             *mode == VirtualDisplayMode::SuperScreenExclusive,
         ),
         _ => (1920, 1080, 60, false),
@@ -199,12 +176,6 @@ pub(super) async fn attach_virtual_display_locked(
 
     let sid = ctx.session_id;
     let handle_display_id = ctx.orchestrator.active_display_id(sid).unwrap_or(0);
-    let expected_device_name = ctx
-        .orchestrator
-        .session_virtual_displays(sid)
-        .into_iter()
-        .find(|h| h.display_id == handle_display_id)
-        .and_then(|h| h.device_name().map(str::to_owned));
     let (real_dxgi_id, refreshed) = match &ctx.deps.displays_override {
         Some(base_displays) => (
             handle_display_id,
@@ -218,21 +189,12 @@ pub(super) async fn attach_virtual_display_locked(
             ),
         ),
         None => {
-            poll_dxgi_virtual_display(
-                &prev_names,
-                expected_device_name.as_deref(),
-                handle_display_id,
-                width,
-                height,
-            )
-            .await
+            poll_dxgi_virtual_display(&prev_names, None, handle_display_id, width, height).await
         }
     };
 
-    if real_dxgi_id != handle_display_id {
-        let _ = ctx
-            .orchestrator
-            .rebind_virtual_display_id(sid, handle_display_id, real_dxgi_id);
+    apply_runner_and_broadcast_topology(ctx, Some(real_dxgi_id), refreshed).await;
+    if ctx.orchestrator.active_display_id(sid) != Some(real_dxgi_id) {
         let mut inj_guard = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
         let _ = ctx.orchestrator.handle_control_message(
             sid,
@@ -242,16 +204,15 @@ pub(super) async fn attach_virtual_display_locked(
             &mut **inj_guard,
         );
     }
-
-    switch_runner_and_broadcast_topology(ctx, Some(real_dxgi_id), refreshed, ack_kind).await;
+    send_system_control_ack(&ctx.peer, &ctx.webrtc_slot, ack_kind, true, None).await;
     Ok(())
 }
 
-fn run_attach_virtual_display_task(ctx: Arc<ControlContext>, req_msg: ControlMessage) {
+fn run_create_virtual_display_task(ctx: Arc<ControlContext>, req_msg: ControlMessage) {
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
         if let Err(reason) =
-            attach_virtual_display_locked(&ctx, req_msg, SystemControlKind::VirtualDisplay).await
+            create_virtual_display_locked(&ctx, req_msg, SystemControlKind::VirtualDisplay).await
         {
             warn!(session_id = %ctx.session_id, "激活虚拟显示器失败：{reason}");
             send_system_control_ack(
@@ -266,7 +227,13 @@ fn run_attach_virtual_display_task(ctx: Arc<ControlContext>, req_msg: ControlMes
     });
 }
 
-pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlContext>, display_id: u16) {
+/// 异步派发 `RemoveVirtualDisplay`：先退订并回收从属编码器，再卸载指定虚拟屏并刷新拓扑。
+pub(crate) fn spawn_remove_virtual_display_op(
+    ctx: Arc<ControlContext>,
+    display_id: u16,
+    device_name: Option<String>,
+    allow_resident: bool,
+) {
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
         ctx.subordinate_runners
@@ -275,7 +242,11 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlContext>, display_
         if let Err(reason) = handle_control_blocking(
             &ctx,
             "卸载虚拟显示器",
-            ControlMessage::DetachVirtualDisplay { display_id },
+            ControlMessage::RemoveVirtualDisplay {
+                display_id,
+                device_name,
+                allow_resident,
+            },
         )
         .await
         {
@@ -288,7 +259,14 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlContext>, display_
         let next_active = ctx
             .orchestrator
             .active_display_id(ctx.session_id)
-            .or_else(|| refreshed.first().map(|d| d.id));
+            .filter(|id| refreshed.is_empty() || refreshed.iter().any(|d| d.id == *id))
+            .or_else(|| {
+                refreshed
+                    .iter()
+                    .find(|d| d.is_primary)
+                    .or_else(|| refreshed.first())
+                    .map(|d| d.id)
+            });
         switch_runner_and_broadcast_topology(
             &ctx,
             next_active,
@@ -299,7 +277,8 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlContext>, display_
     });
 }
 
-pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlContext>) {
+/// 异步派发 `RestoreDisplays`：按 `include_resident` 决定保留或一并清理常驻虚拟屏并还原物理分辨率/缩放。
+pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlContext>, include_resident: bool) {
     tokio::spawn(async move {
         let _display_guard = ctx.display_op_lock.lock().await;
         ctx.subordinate_runners
@@ -307,8 +286,12 @@ pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlContext>) {
                 Duration::from_secs(2),
             ))
             .await;
-        let virtual_res =
-            handle_control_blocking(&ctx, "还原虚拟显示器", ControlMessage::RestoreDisplays).await;
+        let virtual_res = handle_control_blocking(
+            &ctx,
+            "还原虚拟显示器",
+            ControlMessage::RestoreDisplays { include_resident },
+        )
+        .await;
 
         let control = Arc::clone(&ctx.system_control);
         let mode_res = run_blocking_bounded("还原物理分辨率与缩放设置", move || {

@@ -292,6 +292,8 @@ async fn fifo_reliable_input_pump_preserves_strict_order() {
             is_virtual: true,
             scale_percent: 100,
             dpi_scale_percent: 100,
+            virtual_lifetime: None,
+            removable: false,
         }],
         default_profile: StreamProfile::balanced(),
     };

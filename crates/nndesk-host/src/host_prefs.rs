@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use nndesk_application::AssistAuthMode;
+use nndesk_domain::ResidentDisplayConfig;
 use nndesk_infrastructure::HostAssistAuthModeDto;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -36,6 +37,8 @@ pub struct HostRuntimePrefs {
     pub hardware_codec_enabled: bool,
     #[serde(default)]
     pub keep_virtual_displays_on_disconnect: bool,
+    #[serde(default)]
+    pub resident_virtual_display: ResidentDisplayConfig,
 }
 
 impl Default for HostRuntimePrefs {
@@ -48,6 +51,7 @@ impl Default for HostRuntimePrefs {
             preferred_virtual_audio: None,
             hardware_codec_enabled: true,
             keep_virtual_displays_on_disconnect: false,
+            resident_virtual_display: ResidentDisplayConfig::default(),
         }
     }
 }

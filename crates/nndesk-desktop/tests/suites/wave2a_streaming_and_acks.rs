@@ -35,6 +35,8 @@ async fn streaming_large_file_transfer_and_system_control_ack_roundtrip() {
             is_virtual: false,
             scale_percent: 100,
             dpi_scale_percent: 100,
+            virtual_lifetime: None,
+            removable: false,
         }],
         default_profile: StreamProfile::balanced(),
     };

@@ -141,6 +141,8 @@ async fn host_capture_access_denied_propagates_failed_phase_and_uac_warning() {
             is_virtual: false,
             scale_percent: 100,
             dpi_scale_percent: 100,
+            virtual_lifetime: None,
+            removable: false,
         }],
         default_profile: StreamProfile::balanced(),
     };

@@ -324,7 +324,9 @@ async fn restore_displays_restores_physical_settings_and_failed_ops_skip_dirty_f
     assert!(mode_ack);
 
     transport_ok
-        .send_control(&ControlMessage::RestoreDisplays)
+        .send_control(&ControlMessage::RestoreDisplays {
+            include_resident: false,
+        })
         .await?;
     let mut got_restore_topo = false;
     let mut got_restore_ack = false;

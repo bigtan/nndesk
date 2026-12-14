@@ -161,6 +161,8 @@ async fn blocking_viewer_clipboard_does_not_stall_plane0_and_inputs_deliver_end_
             is_virtual: true,
             scale_percent: 100,
             dpi_scale_percent: 100,
+            virtual_lifetime: None,
+            removable: false,
         }],
         default_profile: StreamProfile::balanced(),
     };

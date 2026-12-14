@@ -283,6 +283,23 @@ impl HostRuntimeService {
         self.broadcast_control_to_active_sessions(&msg).await
     }
 
+    /// 重新枚举宿主机显示器列表、标注虚拟屏生命周期后更新编排器并向在途会话广播 `DisplayTopology`。
+    pub async fn refresh_and_broadcast_display_topology(&self) -> usize {
+        let displays = tokio::task::spawn_blocking(|| {
+            nndesk_media::CaptureFactory::enumerate_displays().unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        let mut descriptors = crate::shared_peer::display_infos_to_descriptors(&displays);
+        if let Some(port) = self.deps.orchestrator.virtual_display_port() {
+            port.annotate_displays(&mut descriptors);
+        }
+        self.deps.orchestrator.update_displays(descriptors);
+        let annotated = self.deps.orchestrator.displays();
+        self.broadcast_control_to_active_sessions(&ControlMessage::DisplayTopology(annotated))
+            .await
+    }
+
     /// 依据当前非免视频桌面远控连接数自动开启或释放 `SleepInhibitPort`（空闲轻量连接不阻止系统休眠）。
     pub(super) fn sync_sleep_inhibition(&self, active_desktop_count: usize) {
         let Some(ref inhibitor) = self.deps.sleep_inhibitor else {

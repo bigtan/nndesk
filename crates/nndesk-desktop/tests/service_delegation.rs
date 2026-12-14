@@ -105,7 +105,7 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
     let pipe_for_srv = pipe_name.clone();
     let srv = tokio::spawn(async move {
         let mut received = Vec::new();
-        for expected_idx in 0..3 {
+        for expected_idx in 0..4 {
             let mut server = create_host_control_pipe_server(&pipe_for_srv, expected_idx == 0)
                 .expect("create pipe");
             server.connect().await.expect("connect");
@@ -118,9 +118,9 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
                 HostServiceRequest::RotatePin => HostServiceResponse::PinRotated {
                     pin: "998877".to_owned(),
                 },
-                HostServiceRequest::UpdateConfig(_) | HostServiceRequest::ClearCloudSession => {
-                    HostServiceResponse::Ok
-                }
+                HostServiceRequest::UpdateConfig(_)
+                | HostServiceRequest::ClearCloudSession
+                | HostServiceRequest::PurgeAllVirtualDisplays => HostServiceResponse::Ok,
                 other => panic!("unexpected req #{expected_idx}: {other:?}"),
             };
             received.push(req);
@@ -157,10 +157,19 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
         .await
         .expect("clear cloud session");
 
+    client
+        .purge_all_virtual_displays()
+        .await
+        .expect("purge all virtual displays");
+
     let recorded = srv.await.expect("join server");
     assert!(matches!(recorded[0], HostServiceRequest::RotatePin));
     assert!(matches!(recorded[1], HostServiceRequest::UpdateConfig(_)));
     assert!(matches!(recorded[2], HostServiceRequest::ClearCloudSession));
+    assert!(matches!(
+        recorded[3],
+        HostServiceRequest::PurgeAllVirtualDisplays
+    ));
 }
 
 #[test]

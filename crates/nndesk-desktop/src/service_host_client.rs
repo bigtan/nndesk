@@ -404,6 +404,22 @@ impl ServiceHostClient {
         });
     }
 
+    /// 异步请求系统服务立即清空全部受管虚拟显示器（含常驻与临时屏，保留外部自建屏）。
+    pub async fn purge_all_virtual_displays(&self) -> Result<(), String> {
+        match send_host_control_request(
+            &self.pipe_name,
+            &HostServiceRequest::PurgeAllVirtualDisplays,
+            Duration::from_secs(8),
+        )
+        .await
+        {
+            Ok(HostServiceResponse::Ok) => Ok(()),
+            Ok(HostServiceResponse::Error { message }) => Err(message),
+            Ok(other) => Err(format!("清空系统服务虚拟显示器返回异常：{other:?}")),
+            Err(err) => Err(format!("清空系统服务虚拟显示器失败：{err}")),
+        }
+    }
+
     /// 桌面端退出时仅停止本地轮询任务，绝不干扰后台持续运行的系统服务。
     pub fn shutdown(&self) {
         self.poll_cancel.cancel();

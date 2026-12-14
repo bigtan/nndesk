@@ -35,6 +35,8 @@ async fn real_iroh_and_codec_e2e_loopback_full_pipeline() {
         is_virtual: true,
         scale_percent: 100,
         dpi_scale_percent: 100,
+        virtual_lifetime: None,
+        removable: false,
     }];
     let host_config = HostSessionConfig {
         host_name: "e2e-host".to_owned(),

@@ -21,8 +21,7 @@ use tracing::warn;
 
 use super::{ControlRxContext, enqueue_system_control_ack};
 use crate::host_control_os::{
-    spawn_attach_virtual_display_op, spawn_detach_virtual_display_op, spawn_restore_displays_op,
-    spawn_virtual_display_op,
+    spawn_create_virtual_display_op, spawn_remove_virtual_display_op, spawn_restore_displays_op,
 };
 
 /// 断开会话时还原物理显示器分辨率/DPI 与系统音频/防窥保护的阻塞超时上限（3s，留足物理屏刚从超级屏点亮后切回原始分辨率与 DPI 的时间）。
@@ -258,37 +257,12 @@ pub(super) fn try_intercept_blocking_display_msg(
     msg: &ControlMessage,
 ) -> bool {
     match msg {
-        ControlMessage::RequestVirtualDisplay {
-            width,
-            height,
-            refresh_hz,
-            make_primary,
-        } => {
-            if ctx.granted_mode == AccessMode::ViewOnly {
-                enqueue_system_control_ack(
-                    &ctx.peer_ctrl,
-                    &ctx.webrtc_slot,
-                    SystemControlKind::VirtualDisplay,
-                    false,
-                    Some("观看模式会话禁止变更远端显示器拓扑".to_owned()),
-                );
-            } else {
-                spawn_virtual_display_op(
-                    Arc::clone(ctx),
-                    *width,
-                    *height,
-                    *refresh_hz,
-                    *make_primary,
-                );
-            }
-            true
-        }
-        ControlMessage::AttachVirtualDisplay {
-            slot,
+        ControlMessage::CreateVirtualDisplay {
             width,
             height,
             refresh_hz,
             mode,
+            persistent,
         } => {
             if ctx.granted_mode == AccessMode::ViewOnly {
                 enqueue_system_control_ack(
@@ -299,32 +273,41 @@ pub(super) fn try_intercept_blocking_display_msg(
                     Some("观看模式会话禁止挂载远端虚拟显示器".to_owned()),
                 );
             } else {
-                spawn_attach_virtual_display_op(
+                spawn_create_virtual_display_op(
                     Arc::clone(ctx),
-                    *slot,
                     *width,
                     *height,
                     *refresh_hz,
                     *mode,
+                    *persistent,
                 );
             }
             true
         }
-        ControlMessage::DetachVirtualDisplay { display_id } => {
+        ControlMessage::RemoveVirtualDisplay {
+            display_id,
+            device_name,
+            allow_resident,
+        } => {
             if ctx.granted_mode == AccessMode::ViewOnly {
                 enqueue_system_control_ack(
                     &ctx.peer_ctrl,
                     &ctx.webrtc_slot,
-                    SystemControlKind::VirtualDisplay,
+                    SystemControlKind::DetachVirtualDisplay,
                     false,
                     Some("观看模式会话禁止卸载远端虚拟显示器".to_owned()),
                 );
             } else {
-                spawn_detach_virtual_display_op(Arc::clone(ctx), *display_id);
+                spawn_remove_virtual_display_op(
+                    Arc::clone(ctx),
+                    *display_id,
+                    device_name.clone(),
+                    *allow_resident,
+                );
             }
             true
         }
-        ControlMessage::RestoreDisplays => {
+        ControlMessage::RestoreDisplays { include_resident } => {
             if ctx.granted_mode == AccessMode::ViewOnly {
                 enqueue_system_control_ack(
                     &ctx.peer_ctrl,
@@ -334,7 +317,7 @@ pub(super) fn try_intercept_blocking_display_msg(
                     Some("观看模式会话禁止还原远端显示器拓扑".to_owned()),
                 );
             } else {
-                spawn_restore_displays_op(Arc::clone(ctx));
+                spawn_restore_displays_op(Arc::clone(ctx), *include_resident);
             }
             true
         }

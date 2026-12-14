@@ -25,7 +25,7 @@ use nndesk_application::{
     ports::{
         media::{
             CaptureOutcome, CapturedFrame, DisplayInfo, InputInjector, PixelFormat, ScreenCapturer,
-            VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec,
+            VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec, VirtualDisplayTarget,
         },
         storage::{AppSettings, SecretVault, SettingsStore},
         transport::{PeerTransport, TransportEndpoint},
@@ -179,27 +179,52 @@ struct MockVirtualDisplay {
 }
 
 impl VirtualDisplayPort for MockVirtualDisplay {
-    fn create_or_activate(
+    fn create_display(
         &self,
-        _spec: VirtualDisplaySpec,
+        spec: VirtualDisplaySpec,
+        _lifetime: nndesk_domain::VirtualDisplayLifetime,
     ) -> Result<VirtualDisplayHandle, AppError> {
         let id = self.created_calls.fetch_add(1, Ordering::SeqCst) as u16 + 1;
         Ok(VirtualDisplayHandle {
             display_id: id,
-            slot: 0,
-            mode: nndesk_domain::VirtualDisplayMode::Extend,
+            slot: spec.slot,
+            mode: spec.mode,
             token: format!("vdd-{id}"),
         })
     }
 
-    fn restore_physical_topology(&self, _handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+    fn remove_display(
+        &self,
+        target: &VirtualDisplayTarget,
+        _allow_resident: bool,
+    ) -> Result<(), AppError> {
+        if target.display_id == Some(999) {
+            return Err(AppError::NotFound("未找到目标虚拟显示器 #999".to_owned()));
+        }
         self.restore_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    fn restore_all(&self) -> Result<(), AppError> {
+    fn reclaim_ephemeral_and_privacy(&self) -> Result<(), AppError> {
         self.restore_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn purge_all_including_resident(&self) -> Result<(), AppError> {
+        self.restore_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn annotate_displays(&self, displays: &mut [nndesk_application::DisplayDescriptor]) {
+        for d in displays.iter_mut() {
+            if d.is_virtual {
+                d.virtual_lifetime = Some(nndesk_domain::VirtualDisplayLifetime::SessionEphemeral);
+                d.removable = true;
+            } else {
+                d.virtual_lifetime = None;
+                d.removable = false;
+            }
+        }
     }
 }
 

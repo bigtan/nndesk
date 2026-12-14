@@ -524,6 +524,9 @@ impl UiAppBridge for DesktopUiBridge {
     fn install_virtual_display_driver(&self) -> Result<String, String> {
         self.install_virtual_display_driver_impl()
     }
+    fn purge_all_virtual_displays(&self) -> Result<(), String> {
+        self.purge_all_virtual_displays_impl()
+    }
     fn enable_steam_virtual_audio(&self) -> Result<String, String> {
         self.enable_steam_virtual_audio_impl()
     }

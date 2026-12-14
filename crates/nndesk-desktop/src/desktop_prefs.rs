@@ -21,7 +21,7 @@ use nndesk_application::{
     ShareTicket,
     ports::system::{AutoStartPort, SleepInhibitPort},
 };
-use nndesk_domain::{DeviceId, EndpointIdentity, PortMappingRule};
+use nndesk_domain::{DeviceId, EndpointIdentity, PortMappingRule, ResidentDisplayConfig};
 use nndesk_infrastructure::{CONFIG_ROOT_ENV_VAR, create_auto_start, create_sleep_inhibitor};
 use nndesk_ui::{AssistAuthMode, MacKeyMapping, MacModifierTarget, UiExtraPreferences};
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,8 @@ struct PersistedUiPrefs {
     hardware_codec_enabled: bool,
     #[serde(default)]
     keep_virtual_displays_on_disconnect: bool,
+    #[serde(default)]
+    resident_virtual_display: ResidentDisplayConfig,
 }
 
 impl From<&UiExtraPreferences> for PersistedUiPrefs {
@@ -90,6 +92,7 @@ impl From<&UiExtraPreferences> for PersistedUiPrefs {
             ),
             hardware_codec_enabled: prefs.hardware_codec_enabled,
             keep_virtual_displays_on_disconnect: prefs.keep_virtual_displays_on_disconnect,
+            resident_virtual_display: prefs.resident_virtual_display.normalized(),
         }
     }
 }
@@ -120,6 +123,7 @@ impl From<PersistedUiPrefs> for UiExtraPreferences {
             ),
             hardware_codec_enabled: raw.hardware_codec_enabled,
             keep_virtual_displays_on_disconnect: raw.keep_virtual_displays_on_disconnect,
+            resident_virtual_display: raw.resident_virtual_display.normalized(),
         }
     }
 }

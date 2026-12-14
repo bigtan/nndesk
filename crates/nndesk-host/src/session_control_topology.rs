@@ -177,11 +177,15 @@ pub(super) async fn apply_runner_and_broadcast_topology(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .update_displays(refreshed.clone());
-    let descriptors = display_infos_to_descriptors(&refreshed);
-    ctx.orchestrator.update_displays(descriptors.clone());
+    let mut descriptors = display_infos_to_descriptors(&refreshed);
+    if let Some(port) = ctx.orchestrator.virtual_display_port() {
+        port.annotate_displays(&mut descriptors);
+    }
+    ctx.orchestrator.update_displays(descriptors);
+    let annotated = ctx.orchestrator.displays();
     let _ = ctx
         .webrtc_slot
-        .send_control_prefer_p2p(&ctx.peer, &ControlMessage::DisplayTopology(descriptors))
+        .send_control_prefer_p2p(&ctx.peer, &ControlMessage::DisplayTopology(annotated))
         .await;
 }
 

@@ -442,7 +442,9 @@ impl DesktopRuntime {
             let _ = mdns.stop_advertising().await;
         }
         let _ = self.endpoint.shutdown(deadline.as_instant()).await;
-        let _ = self.virtual_display.restore_all();
+        if self.service_host.is_none() {
+            let _ = self.virtual_display.reclaim_ephemeral_and_privacy();
+        }
         self.executor.shutdown(deadline).await
     }
 }

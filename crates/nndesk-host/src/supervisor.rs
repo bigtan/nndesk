@@ -398,13 +398,13 @@ impl Session0Supervisor {
         );
     }
 
-    /// 幂等还原虚拟显示器物理拓扑与系统默认麦克风端点。
+    /// 幂等回收会话期临时与隐私虚拟显示器（严格保留常驻与外部自建虚拟屏）并还原系统默认麦克风端点。
     fn restore_host_safety_guards(&self, reason: &'static str) {
         self.metrics
             .virtual_display_restores
             .fetch_add(1, Ordering::Relaxed);
-        if let Err(err) = self.virtual_display.restore_all() {
-            warn!(reason, "执行虚拟显示器物理拓扑还原失败：{err}");
+        if let Err(err) = self.virtual_display.reclaim_ephemeral_and_privacy() {
+            warn!(reason, "执行会话期虚拟显示器回收失败：{err}");
         }
         if let Some(ref audio_ep) = self.audio_endpoint {
             self.metrics

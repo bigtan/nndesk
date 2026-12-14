@@ -8,12 +8,13 @@ use std::{
 };
 
 use nndesk_application::ControlMessage;
+use nndesk_domain::VirtualDisplayMode;
 use nndesk_infrastructure::PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE;
 use nndesk_protocol::SystemControlKind;
 use tracing::warn;
 
 use super::{
-    PHYSICAL_DISPLAY_FALLBACK_USER_HINT, attach_virtual_display_locked, run_blocking_bounded,
+    PHYSICAL_DISPLAY_FALLBACK_USER_HINT, create_virtual_display_locked, run_blocking_bounded,
     topology::{enumerate_displays_or_override, switch_runner_and_broadcast_topology},
 };
 use crate::session_control::{
@@ -119,13 +120,14 @@ pub(crate) fn spawn_set_display_mode_op(
                     .await;
                     return;
                 }
-                let fallback_msg = ControlMessage::RequestVirtualDisplay {
+                let fallback_msg = ControlMessage::CreateVirtualDisplay {
                     width,
                     height,
                     refresh_hz: if refresh_hz == 0 { 60 } else { refresh_hz },
-                    make_primary: true,
+                    mode: VirtualDisplayMode::SuperScreenExclusive,
+                    persistent: false,
                 };
-                if let Err(fallback_err) = attach_virtual_display_locked(
+                if let Err(fallback_err) = create_virtual_display_locked(
                     &ctx,
                     fallback_msg,
                     SystemControlKind::DisplayMode,

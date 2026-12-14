@@ -17,7 +17,7 @@ use nndesk_application::{
     ports::{
         media::{
             CaptureOutcome, CapturedFrame, DisplayInfo, InputInjector, PixelFormat, ScreenCapturer,
-            VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec,
+            VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec, VirtualDisplayTarget,
         },
         system::{DisplayModeDescriptor, HostPowerControlPort, InstalledAppDescriptor},
         transport::{PeerTransport, TransportEndpoint},
@@ -199,9 +199,10 @@ impl MockSuperScreenVdd {
 }
 
 impl VirtualDisplayPort for MockSuperScreenVdd {
-    fn create_or_activate(
+    fn create_display(
         &self,
         spec: VirtualDisplaySpec,
+        _lifetime: nndesk_domain::VirtualDisplayLifetime,
     ) -> Result<VirtualDisplayHandle, AppError> {
         if !self.driver_available {
             return Err(AppError::InvalidState(
@@ -220,12 +221,21 @@ impl VirtualDisplayPort for MockSuperScreenVdd {
         })
     }
 
-    fn restore_physical_topology(&self, _handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+    fn remove_display(
+        &self,
+        _target: &VirtualDisplayTarget,
+        _allow_resident: bool,
+    ) -> Result<(), AppError> {
         self.restore_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    fn restore_all(&self) -> Result<(), AppError> {
+    fn reclaim_ephemeral_and_privacy(&self) -> Result<(), AppError> {
+        self.restore_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn purge_all_including_resident(&self) -> Result<(), AppError> {
         self.restore_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -414,7 +424,9 @@ async fn headless_host_set_display_mode_auto_mounts_super_screen_and_handles_ele
 
     // 3. 验证 RestoreDisplays 拔除超级屏还原物理屏闭环
     transport
-        .send_control(&ControlMessage::RestoreDisplays)
+        .send_control(&ControlMessage::RestoreDisplays {
+            include_resident: false,
+        })
         .await?;
     let mut restored_topology: Option<Vec<DisplayDescriptor>> = None;
     recv_matching_control(&transport, Duration::from_secs(4), |msg| match msg {

@@ -12,7 +12,9 @@ use nndesk_application::{
     ControlMessage, DisplayModeDescriptor, IdrReason, ReliableInputEvent, RemotePowerAction,
     ShutdownDeadline, ports::media::VirtualDisplaySpec,
 };
-use nndesk_domain::{LinkDiagReport, PeerNetEnvSnapshot, PrivacyScreenMode, StreamProfile};
+use nndesk_domain::{
+    LinkDiagReport, PeerNetEnvSnapshot, PrivacyScreenMode, StreamProfile, VirtualDisplayMode,
+};
 use nndesk_ui::{
     AudioDeviceItem, MacKeyMapping, OfferedRemoteFilesSummary, PortForwardRuleView,
     SessionCommandBridge, SystemControlAck,
@@ -84,26 +86,31 @@ impl SessionCommandBridge for DesktopSessionBridge {
         Ok(())
     }
 
-    fn request_virtual_display(&self, spec: VirtualDisplaySpec) -> Result<(), String> {
-        self.request_virtual_display_impl(spec)
-    }
-
-    fn attach_virtual_display(
+    fn create_virtual_display(
         &self,
-        slot: u8,
         width: u32,
         height: u32,
-        refresh_hz: u32,
+        refresh_hz: u16,
+        mode: VirtualDisplayMode,
+        persistent: bool,
     ) -> Result<(), String> {
-        self.attach_virtual_display_impl(slot, width, height, refresh_hz)
+        self.create_virtual_display_impl(width, height, refresh_hz, mode, persistent)
     }
 
-    fn detach_virtual_display(&self, display_id: u16) -> Result<(), String> {
-        self.detach_virtual_display_impl(display_id)
+    fn remove_virtual_display(
+        &self,
+        display_id: u16,
+        device_name: Option<String>,
+        allow_resident: bool,
+    ) -> Result<(), String> {
+        self.remove_virtual_display_impl(display_id, device_name, allow_resident)
     }
 
-    fn restore_physical_displays(&self) -> Result<(), String> {
-        self.spawn_control(ControlMessage::RestoreDisplays, "restore_physical_displays")
+    fn restore_physical_displays(&self, include_resident: bool) -> Result<(), String> {
+        self.spawn_control(
+            ControlMessage::RestoreDisplays { include_resident },
+            "restore_physical_displays",
+        )
     }
 
     fn detach_display_window(&self, display_id: u16) -> Result<(), String> {

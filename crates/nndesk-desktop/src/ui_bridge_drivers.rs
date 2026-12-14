@@ -6,6 +6,7 @@
 //!
 //! @author kongweiguang
 
+use nndesk_application::ports::media::VirtualDisplayPort;
 use nndesk_infrastructure::{
     DriverHealthReport, DriverSetupAction, MTT_VDD_OFFICIAL_URL, VB_CABLE_OFFICIAL_URL,
     VirtualAudioDriverHealth, VirtualAudioFamily, VirtualDisplayDriverHealth,
@@ -326,6 +327,7 @@ pub fn sync_host_capabilities_from_driver_report(
         report.virtual_display,
         VirtualDisplayDriverHealth::Ready { .. }
     );
+    caps.supports_resident_virtual_display = caps.supports_virtual_display;
     caps.supports_mic_passthrough =
         matches!(report.virtual_audio, VirtualAudioDriverHealth::Ready { .. })
             || media_paired_virtual_mic_ready;
@@ -388,6 +390,8 @@ impl DesktopUiBridge {
             has_audio_playback_endpoint(),
             has_audio_capture_endpoint(),
         );
+        caps.virtual_display_control_model = self.runtime.virtual_display.control_model();
+        caps.supports_resident_virtual_display = caps.supports_virtual_display;
         self.runtime
             .host_orchestrator
             .set_platform_capabilities(caps);
@@ -442,5 +446,34 @@ impl DesktopUiBridge {
     pub(super) fn open_external_driver_url_impl(&self, url: &str) -> Result<(), String> {
         let safe_url = validate_external_driver_url(url)?;
         open_url_in_browser(safe_url).map_err(|err| format!("打开外部驱动页面失败：{err}"))
+    }
+
+    /// 立即清空宿主机全部受管虚拟显示器（含常驻与临时屏，保留外部自建屏）；
+    /// 系统服务托管时统一通过控制面 IPC 委派给系统服务执行，禁止桌面进程直写驱动配置或账本。
+    pub(super) fn purge_all_virtual_displays_impl(&self) -> Result<(), String> {
+        if let Some(ref svc) = self.runtime.service_host {
+            let svc_bg = std::sync::Arc::clone(svc);
+            return super::await_off_gui(
+                &self.runtime.runtime_handle,
+                std::time::Duration::from_secs(10),
+                async move { svc_bg.purge_all_virtual_displays().await },
+            );
+        }
+        let rt = std::sync::Arc::clone(&self.runtime);
+        super::await_off_gui(
+            &self.runtime.runtime_handle,
+            std::time::Duration::from_secs(10),
+            async move {
+                let vdisp = std::sync::Arc::clone(&rt.virtual_display);
+                tokio::task::spawn_blocking(move || vdisp.purge_all_including_resident())
+                    .await
+                    .map_err(|err| format!("清空虚拟显示器任务异常：{err}"))?
+                    .map_err(|err| format!("清空虚拟显示器失败：{err}"))?;
+                rt.host_service
+                    .refresh_and_broadcast_display_topology()
+                    .await;
+                Ok(())
+            },
+        )
     }
 }

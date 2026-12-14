@@ -185,6 +185,12 @@ pub async fn execute_control_request(
             }
             (HostServiceResponse::Ok, false)
         }
+        HostServiceRequest::PurgeAllVirtualDisplays => {
+            match purge_all_virtual_displays(host).await {
+                Ok(()) => (HostServiceResponse::Ok, false),
+                Err(message) => (HostServiceResponse::Error { message }, false),
+            }
+        }
     }
 }
 
@@ -361,6 +367,7 @@ async fn apply_config_patch(
     // 持久化不在 `settings.toml` 中的安全开关与驱动偏好，确保重启或未登录开机态策略不回退。
     let mut prefs_dirty = false;
     let mut hw_pref_changed = false;
+    let mut resident_update = None;
     let prefs_snapshot = {
         let mut prefs = host.runtime_prefs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(allow_ft) = patch.allow_file_transfer {
@@ -424,10 +431,29 @@ async fn apply_config_patch(
                 prefs_dirty = true;
             }
         }
+        if let Some(resident_cfg) = patch.resident_virtual_display {
+            resident_cfg
+                .validate()
+                .map_err(|err| format!("常驻虚拟显示器配置无效：{err}"))?;
+            let normalized = resident_cfg.normalized();
+            if prefs.resident_virtual_display != normalized {
+                prefs.resident_virtual_display = normalized;
+                prefs_dirty = true;
+            }
+            resident_update = Some(normalized);
+        }
         prefs.clone()
     };
     if prefs_dirty {
         prefs_snapshot.save_atomic(host.layout.root())?;
+    }
+    if let Some(resident_cfg) = resident_update {
+        let vdisp = Arc::clone(&host.virtual_display);
+        tokio::task::spawn_blocking(move || vdisp.set_resident_config(resident_cfg))
+            .await
+            .map_err(|err| format!("同步常驻虚拟显示器配置任务异常：{err}"))?
+            .map_err(|err| format!("同步常驻虚拟显示器配置失败：{err}"))?;
+        refresh_and_broadcast_topology(host).await;
     }
     if hw_pref_changed && let Some(hw_enabled) = patch.hardware_codec_enabled {
         if !host.loopback_only {
@@ -614,6 +640,8 @@ async fn refresh_drivers_and_broadcast(host: &HeadlessHostRuntime) {
     {
         let mut caps = host.orchestrator.platform_capabilities();
         caps.supports_virtual_display = vdisp_ready;
+        caps.virtual_display_control_model = host.virtual_display.control_model();
+        caps.supports_resident_virtual_display = vdisp_ready;
         caps.supports_mic_passthrough = mic_ready;
         caps.supports_voice_intercom = playback_ok;
         caps.supports_system_audio = capture_ok;
@@ -672,4 +700,45 @@ async fn reprobe_hardware_codecs_and_refresh(host: &HeadlessHostRuntime, force_r
 
 fn identity_adopted_marker_path(host: &HeadlessHostRuntime) -> PathBuf {
     host.layout.root().join(IDENTITY_ADOPTED_MARKER_FILENAME)
+}
+
+async fn purge_all_virtual_displays(host: &HeadlessHostRuntime) -> Result<(), String> {
+    let vdisp = Arc::clone(&host.virtual_display);
+    tokio::task::spawn_blocking(move || vdisp.purge_all_including_resident())
+        .await
+        .map_err(|err| format!("清空全部虚拟显示器任务异常：{err}"))?
+        .map_err(|err| format!("清空全部虚拟显示器失败：{err}"))?;
+    refresh_and_broadcast_topology(host).await;
+    Ok(())
+}
+
+async fn refresh_and_broadcast_topology(host: &HeadlessHostRuntime) {
+    let displays = if let Some(ref overridden) = host.pump_deps.displays_override {
+        overridden.clone()
+    } else {
+        tokio::task::spawn_blocking(|| {
+            nndesk_media::CaptureFactory::enumerate_displays().unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    };
+    let mut descriptors = crate::shared_peer::display_infos_to_descriptors(&displays);
+    host.virtual_display.annotate_displays(&mut descriptors);
+    host.orchestrator.update_displays(descriptors);
+    let annotated = host.orchestrator.displays();
+    let peers: Vec<Arc<IrohPeerTransport>> = {
+        let guard = host.active_sessions.lock().await;
+        guard
+            .values()
+            .filter(|sess| !sess.is_cancelled())
+            .map(|sess| Arc::clone(sess.peer()))
+            .collect()
+    };
+    if peers.is_empty() {
+        return;
+    }
+    let msg = ControlMessage::DisplayTopology(annotated);
+    for peer in peers {
+        let _ = tokio::time::timeout(Duration::from_secs(2), peer.send_control(&msg)).await;
+    }
 }

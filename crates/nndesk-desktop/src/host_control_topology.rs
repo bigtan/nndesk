@@ -106,12 +106,11 @@ pub(super) async fn enumerate_displays_blocking() -> Vec<DisplayInfo> {
         .unwrap_or_default()
 }
 
-/// 切换主采集运行器目标屏幕、同步输入注入边界并广播最新 `DisplayTopology` + `SystemControlAck`。
-pub(super) async fn switch_runner_and_broadcast_topology(
+/// 切换主采集运行器目标屏幕、同步输入注入边界并广播最新带生命周期标注的 `DisplayTopology`。
+pub(super) async fn apply_runner_and_broadcast_topology(
     ctx: &ControlRxContext,
     switch_to_display: Option<u16>,
     refreshed: Vec<DisplayInfo>,
-    ack_kind: SystemControlKind,
 ) {
     if let Some(runner) = ctx
         .runner_for_ctrl
@@ -137,14 +136,25 @@ pub(super) async fn switch_runner_and_broadcast_topology(
         inj.update_displays(refreshed.clone());
     }
 
-    let descriptors = display_infos_to_descriptors(&refreshed);
-    ctx.orchestrator.update_displays(descriptors.clone());
+    let mut descriptors = display_infos_to_descriptors(&refreshed);
+    if let Some(port) = ctx.orchestrator.virtual_display_port() {
+        port.annotate_displays(&mut descriptors);
+    }
+    ctx.orchestrator.update_displays(descriptors);
+    let annotated = ctx.orchestrator.displays();
     let _ = ctx
         .webrtc_slot
-        .send_control_prefer_p2p(
-            &ctx.peer_ctrl,
-            &ControlMessage::DisplayTopology(descriptors),
-        )
+        .send_control_prefer_p2p(&ctx.peer_ctrl, &ControlMessage::DisplayTopology(annotated))
         .await;
+}
+
+/// 切换主采集运行器目标屏幕、同步输入注入边界并广播最新 `DisplayTopology` + `SystemControlAck`。
+pub(super) async fn switch_runner_and_broadcast_topology(
+    ctx: &ControlRxContext,
+    switch_to_display: Option<u16>,
+    refreshed: Vec<DisplayInfo>,
+    ack_kind: SystemControlKind,
+) {
+    apply_runner_and_broadcast_topology(ctx, switch_to_display, refreshed).await;
     send_system_control_ack(&ctx.peer_ctrl, &ctx.webrtc_slot, ack_kind, true, None).await;
 }

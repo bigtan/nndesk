@@ -137,6 +137,8 @@ async fn plane0_control_handshake_roundtrip_over_real_iroh()
         is_virtual: false,
         scale_percent: 150,
         dpi_scale_percent: 150,
+        virtual_lifetime: None,
+        removable: false,
     }]);
     let negotiated = ControlMessage::NegotiateStream(StreamNegotiation {
         selected_codec: nndesk_domain::VideoCodecKind::Hevc,
@@ -486,6 +488,8 @@ async fn orchestrators_complete_real_iroh_pin_handshake_and_bounded_disconnect()
                 is_virtual: false,
                 scale_percent: 100,
                 dpi_scale_percent: 100,
+                virtual_lifetime: None,
+                removable: false,
             }],
             default_profile: StreamProfile::balanced(),
         },

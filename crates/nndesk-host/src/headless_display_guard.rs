@@ -16,9 +16,13 @@ use std::{
 
 use nndesk_application::{
     AppError, ControlMessage, HostSessionOrchestrator,
-    ports::{media::DisplayInfo, transport::PeerTransport},
+    ports::{
+        media::{DisplayInfo, VirtualDisplayPort},
+        system::HostPowerControlPort,
+        transport::PeerTransport,
+    },
 };
-use nndesk_domain::SessionId;
+use nndesk_domain::{SessionId, is_dummy_low_res_only_display};
 use nndesk_infrastructure::{HEADLESS_RECLAIM_GRACE, SystemVirtualDisplayPort};
 use nndesk_media::CaptureFactory;
 use tokio_util::sync::CancellationToken;
@@ -272,7 +276,11 @@ impl HeadlessDisplayGuard {
             }
             let active_now = active_sessions_count();
             let res = tokio::task::spawn_blocking(move || {
-                port.reclaim_headless_if_idle(epoch, active_now)
+                let reclaimed = port.reclaim_headless_if_idle(epoch, active_now)?;
+                if reclaimed {
+                    let _ = port.reclaim_ephemeral_and_privacy();
+                }
+                Ok::<bool, AppError>(reclaimed)
             })
             .await;
             match res {
@@ -299,6 +307,27 @@ impl HeadlessDisplayGuard {
     }
 }
 
+/// 判断当前宿主显示器列表是否为空或仅包含单块低分哑显示器（<= 1024x1024），从而需要挂载无头虚拟主屏。
+pub fn needs_headless_display_fallback(
+    displays: &[DisplayInfo],
+    system_control: &dyn HostPowerControlPort,
+) -> bool {
+    if displays.is_empty() {
+        return true;
+    }
+    if displays.len() == 1 && !displays[0].is_virtual {
+        let d = &displays[0];
+        let modes: Vec<(u32, u32)> = system_control
+            .list_display_modes(d.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.width, m.height))
+            .collect();
+        return is_dummy_low_res_only_display(d.width, d.height, &modes);
+    }
+    false
+}
+
 /// 等待刚挂载的无头主虚拟屏在系统采集枚举中可见，并刷新编排器与对端显示拓扑。
 pub(crate) async fn wait_and_publish_headless_displays(
     orchestrator: &HostSessionOrchestrator,
@@ -314,18 +343,25 @@ pub(crate) async fn wait_and_publish_headless_displays(
             && let Ok(list) = found
             && !list.is_empty()
         {
+            let has_virtual = list.iter().any(|d| d.is_virtual);
             latest = list;
-            break;
+            if has_virtual {
+                break;
+            }
         }
     }
     if latest.is_empty() {
         return fallback_displays.to_vec();
     }
-    let descriptors = display_infos_to_descriptors(&latest);
-    orchestrator.update_displays(descriptors.clone());
+    let mut descriptors = display_infos_to_descriptors(&latest);
+    if let Some(port) = orchestrator.virtual_display_port() {
+        port.annotate_displays(&mut descriptors);
+    }
+    orchestrator.update_displays(descriptors);
+    let annotated = orchestrator.displays();
     let _ = tokio::time::timeout(
         Duration::from_secs(1),
-        peer.send_control(&ControlMessage::DisplayTopology(descriptors)),
+        peer.send_control(&ControlMessage::DisplayTopology(annotated)),
     )
     .await;
     latest

@@ -16,9 +16,13 @@ use std::{
 
 use nndesk_application::{
     AppError, ControlMessage, HostSessionOrchestrator,
-    ports::{media::DisplayInfo, transport::PeerTransport},
+    ports::{
+        media::{DisplayInfo, VirtualDisplayPort},
+        system::HostPowerControlPort,
+        transport::PeerTransport,
+    },
 };
-use nndesk_domain::SessionId;
+use nndesk_domain::{SessionId, is_dummy_low_res_only_display};
 use nndesk_infrastructure::{HEADLESS_RECLAIM_GRACE, SystemVirtualDisplayPort};
 use nndesk_media::CaptureFactory;
 use tokio_util::sync::CancellationToken;
@@ -286,7 +290,11 @@ impl HeadlessDisplayCoordinator {
             }
             let active_now = active_sessions_count();
             let res = tokio::task::spawn_blocking(move || {
-                port.reclaim_headless_if_idle(epoch, active_now)
+                let reclaimed = port.reclaim_headless_if_idle(epoch, active_now)?;
+                if reclaimed {
+                    let _ = port.reclaim_ephemeral_and_privacy();
+                }
+                Ok::<bool, AppError>(reclaimed)
             })
             .await;
             match res {
@@ -300,7 +308,7 @@ impl HeadlessDisplayCoordinator {
         });
     }
 
-    /// 清空全部已登记无头会话引用（整机停机时调用，配合上层 `restore_all` 回收）。
+    /// 清空全部已登记无头会话引用（整机停机时调用，配合上层 `reclaim_ephemeral_and_privacy` 回收）。
     pub fn clear_all(&self) {
         self.held_sessions
             .lock()
@@ -311,6 +319,27 @@ impl HeadlessDisplayCoordinator {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
     }
+}
+
+/// 判断当前宿主显示器列表是否为空或仅包含单块低分哑显示器（<= 1024x1024），从而需要挂载无头虚拟主屏。
+pub(crate) fn needs_headless_display_fallback(
+    displays: &[DisplayInfo],
+    system_control: &dyn HostPowerControlPort,
+) -> bool {
+    if displays.is_empty() {
+        return true;
+    }
+    if displays.len() == 1 && !displays[0].is_virtual {
+        let d = &displays[0];
+        let modes: Vec<(u32, u32)> = system_control
+            .list_display_modes(d.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.width, m.height))
+            .collect();
+        return is_dummy_low_res_only_display(d.width, d.height, &modes);
+    }
+    false
 }
 
 /// 在无头虚拟主屏刚挂载完成后轮询等待系统枚举出可见显示器，刷新编排器并向主控端推送最新拓扑。
@@ -328,24 +357,31 @@ pub(crate) async fn wait_and_publish_headless_displays(
             && let Ok(list) = found
             && !list.is_empty()
         {
+            let has_virtual = list.iter().any(|d| d.is_virtual);
             latest = list;
-            break;
+            if has_virtual {
+                break;
+            }
         }
     }
     if latest.is_empty() {
         return fallback_displays.to_vec();
     }
-    let descriptors = display_infos_to_descriptors(&latest);
-    orchestrator.update_displays(descriptors.clone());
+    let mut descriptors = display_infos_to_descriptors(&latest);
+    if let Some(port) = orchestrator.virtual_display_port() {
+        port.annotate_displays(&mut descriptors);
+    }
+    orchestrator.update_displays(descriptors);
+    let annotated = orchestrator.displays();
     let _ = tokio::time::timeout(
         Duration::from_secs(1),
-        peer.send_control(&ControlMessage::DisplayTopology(descriptors)),
+        peer.send_control(&ControlMessage::DisplayTopology(annotated)),
     )
     .await;
     latest
 }
 
-/// 仅在入站视频会话鉴权通过后核验是否存在活跃显示器；若为无头主机则自动挂载虚拟主屏并同步拓扑。
+/// 仅在入站视频会话鉴权通过后核验是否存在有效显示器；若无显示器或仅存在低分哑显示器则自动挂载虚拟主屏并同步拓扑。
 pub(super) async fn prepare_headless_display_after_auth(
     coordinator: &HeadlessDisplayCoordinator,
     orchestrator: &HostSessionOrchestrator,
@@ -353,7 +389,7 @@ pub(super) async fn prepare_headless_display_after_auth(
     effective_deps: &mut super::HostRuntimeDeps,
     peer: &dyn PeerTransport,
 ) {
-    if !effective_deps.displays.is_empty() {
+    if !effective_deps.use_paired_capture_and_input && !effective_deps.displays.is_empty() {
         return;
     }
     let live_before = tokio::task::spawn_blocking(CaptureFactory::enumerate_displays)
@@ -361,7 +397,18 @@ pub(super) async fn prepare_headless_display_after_auth(
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
-    if !live_before.is_empty() {
+    let sc = Arc::clone(&effective_deps.system_control);
+    let check_list = live_before.clone();
+    let needs_headless =
+        tokio::task::spawn_blocking(move || needs_headless_display_fallback(&check_list, &*sc))
+            .await
+            .unwrap_or(live_before.is_empty());
+    if !needs_headless {
+        let mut descriptors = display_infos_to_descriptors(&live_before);
+        if let Some(port) = orchestrator.virtual_display_port() {
+            port.annotate_displays(&mut descriptors);
+        }
+        orchestrator.update_displays(descriptors);
         effective_deps.displays = live_before;
         return;
     }

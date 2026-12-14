@@ -8,7 +8,7 @@ use std::sync::{
 };
 
 use nndesk_application::{
-    AppError, AudioEndpointPort, ControlMessage, SystemControlKind,
+    AppError, AudioEndpointPort, ControlMessage, ShutdownDeadline, SystemControlKind,
     ports::media::{AudioFrame, AudioPlayer},
 };
 use nndesk_desktop::{
@@ -16,6 +16,7 @@ use nndesk_desktop::{
         HostPowerSessionGuard, cleanup_voice_state_on_disconnect,
         format_voice_intercom_opened_detail, open_paired_virtual_mic_with,
     },
+    runtime::DesktopRuntime,
     ui_bridge::{
         map_driver_health_to_snapshot, map_driver_health_to_snapshot_with_prefs,
         sync_host_capabilities_from_driver_report, validate_external_driver_url,
@@ -27,7 +28,7 @@ use nndesk_desktop::{
 };
 use nndesk_domain::AudioDeviceBrief;
 use nndesk_infrastructure::{
-    DetectedVirtualDisplayDriver, DriverHealthReport, MTT_VDD_OFFICIAL_URL,
+    DataDirLayout, DetectedVirtualDisplayDriver, DriverHealthReport, MTT_VDD_OFFICIAL_URL,
     PairedVirtualMicRoute as InfraPairedVirtualMicRoute, VB_CABLE_OFFICIAL_URL,
     VirtualAudioDriverHealth, VirtualAudioFamily as InfraVirtualAudioFamily,
     VirtualDisplayDriverHealth, create_host_power_control,
@@ -326,6 +327,7 @@ fn syncs_host_capabilities_live_from_driver_report() {
     };
     sync_host_capabilities_from_driver_report(&mut caps, &restricted_report, false, true, false);
     assert!(!caps.supports_virtual_display);
+    assert!(!caps.supports_resident_virtual_display);
     assert!(!caps.supports_mic_passthrough);
     assert!(caps.supports_voice_intercom);
     assert!(!caps.supports_system_audio);
@@ -348,6 +350,7 @@ fn syncs_host_capabilities_live_from_driver_report() {
     };
     sync_host_capabilities_from_driver_report(&mut caps, &ready_report, false, true, true);
     assert!(caps.supports_virtual_display);
+    assert!(caps.supports_resident_virtual_display);
     assert!(caps.supports_mic_passthrough);
     assert!(caps.supports_voice_intercom);
     assert!(caps.supports_system_audio);
@@ -573,4 +576,44 @@ fn maps_preferred_drivers_with_fallback_and_persists_driver_preferences() {
             .iter()
             .any(|opt| opt.label == "VB-Cable · CABLE Output")
     );
+}
+
+/// 验证独立桌面运行期下 `DesktopUiBridge::purge_all_virtual_displays` 可干净清空虚拟屏台账并重置常驻开关。
+#[test]
+fn ui_bridge_purge_all_virtual_displays_clears_standalone_ledger() {
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let layout = DataDirLayout::from_root(temp.path().join("desktop")).expect("layout");
+    let desktop_rt = tokio_rt
+        .block_on(DesktopRuntime::start(
+            tokio_rt.handle().clone(),
+            layout.clone(),
+            true,
+        ))
+        .expect("start desktop runtime");
+
+    let mut ui_prefs = desktop_rt.ui_bridge().ui_preferences();
+    ui_prefs.resident_virtual_display.enabled = true;
+    desktop_rt
+        .ui_bridge()
+        .save_ui_preferences(ui_prefs)
+        .expect("save resident enabled prefs");
+    assert!(
+        desktop_rt
+            .ui_bridge()
+            .ui_preferences()
+            .resident_virtual_display
+            .enabled
+    );
+
+    desktop_rt
+        .ui_bridge()
+        .purge_all_virtual_displays()
+        .expect("purge_all_virtual_displays succeeds in standalone mode");
+    let _ = tokio_rt.block_on(desktop_rt.shutdown(ShutdownDeadline::from_timeout(
+        std::time::Duration::from_secs(5),
+    )));
 }

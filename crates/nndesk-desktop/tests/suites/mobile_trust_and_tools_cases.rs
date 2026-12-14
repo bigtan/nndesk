@@ -326,6 +326,8 @@ async fn lightweight_mobile_quick_launch_and_http_half_close_port_forward() {
                     is_virtual: false,
                     scale_percent: 100,
                     dpi_scale_percent: 100,
+                    virtual_lifetime: None,
+                    removable: false,
                 }],
                 default_profile: StreamProfile::balanced(),
             },

@@ -58,6 +58,8 @@ pub fn detect_host_platform_capabilities(
             supports_quick_launch: true,
             supports_remote_terminal: true,
             missing_permissions: Vec::new(),
+            supports_resident_virtual_display: supports_virtual_display,
+            ..HostPlatformCapabilities::default()
         }
     }
     #[cfg(target_os = "macos")]

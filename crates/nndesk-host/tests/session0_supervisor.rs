@@ -1,5 +1,5 @@
 //! Session 0 交互式 Worker 监管器集成测试：使用可注入 Mock 后端验证控制台会话切换、
-//! UAC/锁屏安全桌面跃迁、Worker 崩溃看门狗、指数退避恢复与停机 `restore_all` 保障。
+//! UAC/锁屏安全桌面跃迁、Worker 崩溃看门狗、指数退避恢复与停机 `reclaim_ephemeral_and_privacy` 保障（严格保留常驻虚拟屏）。
 //!
 //! @author kongweiguang
 
@@ -14,8 +14,11 @@ use std::{
 
 use nndesk_application::{
     AppError,
-    ports::media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
+    ports::media::{
+        VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec, VirtualDisplayTarget,
+    },
 };
+use nndesk_domain::VirtualDisplayLifetime;
 use nndesk_host::{Session0Supervisor, SupervisorConfig};
 use nndesk_infrastructure::{
     DesktopKind, InfraError, ManagedWorkerProcess, SessionSnapshot, SessionSupervisorBackend,
@@ -25,31 +28,56 @@ use tokio_util::sync::CancellationToken;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// 模拟虚拟显示器端口，精确计数 `restore_all()` 调用。
+/// 模拟虚拟显示器端口，精确计数会话临时屏回收与全量清空调用，验证常驻屏在崩溃/会话切换/停机期间存活。
 #[derive(Default)]
 struct CountingVirtualDisplay {
-    restore_all_calls: AtomicUsize,
+    reclaim_calls: AtomicUsize,
+    purge_calls: AtomicUsize,
+    resident_count: AtomicUsize,
+    ephemeral_count: AtomicUsize,
 }
 
 impl VirtualDisplayPort for CountingVirtualDisplay {
-    fn create_or_activate(
+    fn create_display(
         &self,
-        _spec: VirtualDisplaySpec,
+        spec: VirtualDisplaySpec,
+        lifetime: VirtualDisplayLifetime,
     ) -> Result<VirtualDisplayHandle, AppError> {
+        match lifetime {
+            VirtualDisplayLifetime::Resident => {
+                self.resident_count.fetch_add(1, Ordering::SeqCst);
+            }
+            VirtualDisplayLifetime::SessionEphemeral | VirtualDisplayLifetime::PrivacyOverlay => {
+                self.ephemeral_count.fetch_add(1, Ordering::SeqCst);
+            }
+            VirtualDisplayLifetime::External => {}
+        }
         Ok(VirtualDisplayHandle {
             display_id: 1,
-            slot: 0,
-            mode: nndesk_domain::VirtualDisplayMode::Extend,
+            slot: spec.slot,
+            mode: spec.mode,
             token: "mock".to_owned(),
         })
     }
 
-    fn restore_physical_topology(&self, _handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+    fn remove_display(
+        &self,
+        _target: &VirtualDisplayTarget,
+        _allow_resident: bool,
+    ) -> Result<(), AppError> {
         Ok(())
     }
 
-    fn restore_all(&self) -> Result<(), AppError> {
-        self.restore_all_calls.fetch_add(1, Ordering::SeqCst);
+    fn reclaim_ephemeral_and_privacy(&self) -> Result<(), AppError> {
+        self.reclaim_calls.fetch_add(1, Ordering::SeqCst);
+        self.ephemeral_count.store(0, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn purge_all_including_resident(&self) -> Result<(), AppError> {
+        self.purge_calls.fetch_add(1, Ordering::SeqCst);
+        self.ephemeral_count.store(0, Ordering::SeqCst);
+        self.resident_count.store(0, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -197,7 +225,7 @@ where
     predicate()
 }
 
-/// 验证控制台会话切换、UAC/锁屏跃迁、Worker 崩溃看门狗重建以及停机强制 `restore_all`。
+/// 验证控制台会话切换、UAC/锁屏跃迁、Worker 崩溃看门狗重建以及停机执行 `reclaim_ephemeral_and_privacy`（保留常驻虚拟屏）。
 #[tokio::test]
 async fn supervisor_handles_session_switch_uac_crash_and_shutdown_restore() -> TestResult {
     let backend = Arc::new(MockSessionBackend::new(SessionSnapshot {
@@ -206,6 +234,25 @@ async fn supervisor_handles_session_switch_uac_crash_and_shutdown_restore() -> T
         session_locked: false,
     }));
     let vdisp = Arc::new(CountingVirtualDisplay::default());
+    // 预置 2 块常驻虚拟屏与 1 块会话临时屏，验证崩溃/会话切换/停机仅回收临时屏而常驻屏 100% 存活。
+    vdisp
+        .create_display(
+            VirtualDisplaySpec::extend(0, 1920, 1080, 60),
+            VirtualDisplayLifetime::Resident,
+        )
+        .expect("resident 1");
+    vdisp
+        .create_display(
+            VirtualDisplaySpec::extend(1, 1920, 1080, 60),
+            VirtualDisplayLifetime::Resident,
+        )
+        .expect("resident 2");
+    vdisp
+        .create_display(
+            VirtualDisplaySpec::extend(2, 1920, 1080, 60),
+            VirtualDisplayLifetime::SessionEphemeral,
+        )
+        .expect("ephemeral");
     let supervisor = Arc::new(Session0Supervisor::new(
         Arc::clone(&backend) as Arc<dyn SessionSupervisorBackend>,
         Arc::clone(&vdisp) as Arc<dyn VirtualDisplayPort>,
@@ -243,12 +290,15 @@ async fn supervisor_handles_session_switch_uac_crash_and_shutdown_restore() -> T
     assert!(!first_terminated.load(Ordering::SeqCst));
     assert_eq!(backend.spawns().len(), 1);
 
-    // 3. 模拟安全桌面期间 Worker 意外崩溃：看门狗立即触发 `restore_all()` 并在会话 1 重建常驻 Worker。
-    let restores_before_crash = vdisp.restore_all_calls.load(Ordering::SeqCst);
+    // 3. 模拟安全桌面期间 Worker 意外崩溃：看门狗立即触发 `reclaim_ephemeral_and_privacy()` 并在会话 1 重建常驻 Worker，常驻屏保持存活。
+    let restores_before_crash = vdisp.reclaim_calls.load(Ordering::SeqCst);
     backend.spawns()[0].alive.store(false, Ordering::SeqCst);
     wake.notify_one();
     assert!(wait_until(Duration::from_secs(1), || backend.spawns().len() == 2).await);
-    assert!(vdisp.restore_all_calls.load(Ordering::SeqCst) > restores_before_crash);
+    assert!(vdisp.reclaim_calls.load(Ordering::SeqCst) > restores_before_crash);
+    assert_eq!(vdisp.purge_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(vdisp.resident_count.load(Ordering::SeqCst), 2);
+    assert_eq!(vdisp.ephemeral_count.load(Ordering::SeqCst), 0);
     assert_eq!(supervisor.metrics().crash_restarts, 1);
     assert_eq!(backend.spawns()[1].session_id, 1);
     assert_eq!(backend.spawns()[1].desktop, WINDOWS_DEFAULT_DESKTOP);
@@ -270,7 +320,7 @@ async fn supervisor_handles_session_switch_uac_crash_and_shutdown_restore() -> T
     assert!(!recovered_terminated.load(Ordering::SeqCst));
     assert_eq!(backend.spawns().len(), 2);
 
-    // 5. 模拟控制台会话从 1 切换至 2：终止旧 Worker、触发 `restore_all()` 并在会话 2 重建。
+    // 5. 模拟控制台会话从 1 切换至 2（如 RDP 切换）：终止旧 Worker、触发 `reclaim_ephemeral_and_privacy()` 并在会话 2 重建，常驻屏仍存活。
     let old_terminated = Arc::clone(&backend.spawns()[1].terminated);
     backend.set_snapshot(SessionSnapshot {
         active_console_session_id: Some(2),
@@ -283,14 +333,17 @@ async fn supervisor_handles_session_switch_uac_crash_and_shutdown_restore() -> T
     assert_eq!(backend.spawns()[2].session_id, 2);
     assert_eq!(backend.spawns()[2].desktop, WINDOWS_DEFAULT_DESKTOP);
     assert_eq!(supervisor.metrics().session_switches, 1);
+    assert_eq!(vdisp.resident_count.load(Ordering::SeqCst), 2);
 
-    // 6. 触发停机信号：活跃 Worker 被干净终止且无条件执行 `restore_all()`。
+    // 6. 触发停机信号：活跃 Worker 被干净终止且执行 `reclaim_ephemeral_and_privacy()`，绝不误删常驻虚拟屏。
     let last_terminated = Arc::clone(&backend.spawns()[2].terminated);
-    let restores_before_stop = vdisp.restore_all_calls.load(Ordering::SeqCst);
+    let restores_before_stop = vdisp.reclaim_calls.load(Ordering::SeqCst);
     cancel.cancel();
     sup_task.await??;
     assert!(last_terminated.load(Ordering::SeqCst));
-    assert!(vdisp.restore_all_calls.load(Ordering::SeqCst) > restores_before_stop);
+    assert!(vdisp.reclaim_calls.load(Ordering::SeqCst) > restores_before_stop);
+    assert_eq!(vdisp.purge_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(vdisp.resident_count.load(Ordering::SeqCst), 2);
     Ok(())
 }
 
@@ -323,7 +376,7 @@ async fn supervisor_recovers_from_spawn_failure_and_console_disconnect() -> Test
     assert!(wait_until(Duration::from_secs(1), || backend.spawns().len() == 1).await);
     let worker_terminated = Arc::clone(&backend.spawns()[0].terminated);
 
-    // 控制台会话断开时回收 Worker 并调用 `restore_all()`。
+    // 控制台会话断开时回收 Worker 并调用 `reclaim_ephemeral_and_privacy()`。
     backend.set_snapshot(SessionSnapshot {
         active_console_session_id: None,
         desktop: DesktopKind::Disconnected,
@@ -335,7 +388,8 @@ async fn supervisor_recovers_from_spawn_failure_and_console_disconnect() -> Test
             .load(Ordering::SeqCst))
         .await
     );
-    assert!(vdisp.restore_all_calls.load(Ordering::SeqCst) >= 1);
+    assert!(vdisp.reclaim_calls.load(Ordering::SeqCst) >= 1);
+    assert_eq!(vdisp.purge_calls.load(Ordering::SeqCst), 0);
 
     cancel.cancel();
     sup_task.await??;
