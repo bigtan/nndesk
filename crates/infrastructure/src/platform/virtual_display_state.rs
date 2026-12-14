@@ -18,9 +18,9 @@ use nndesk_application::ports::media::VirtualDisplayHandle;
 pub use nndesk_domain::{ResidentDisplayConfig, VirtualDisplayLifetime, VirtualDisplayMode};
 use serde::{Deserialize, Serialize};
 pub use virtual_display_match::{
-    format_disp_change_error, pick_plugged_virtual_adapter, probe_from_adapters,
-    rank_usable_virtual_adapters, rank_usable_virtual_adapters_with_preference,
-    select_best_display_mode,
+    format_disp_change_error, parse_windows_display_ordinal, pick_plugged_virtual_adapter,
+    probe_from_adapters, rank_usable_virtual_adapters,
+    rank_usable_virtual_adapters_with_preference, select_best_display_mode,
 };
 pub use virtual_display_restore_tracker::{
     DeviceSettingEntry, DisplayRestoreSnapshot, DisplayRestoreTracker, device_name_from_token,

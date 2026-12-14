@@ -2,7 +2,10 @@
 //!
 //! @author kongweiguang
 
-use std::error::Error;
+use std::{
+    error::Error,
+    time::{Duration, Instant},
+};
 
 use nndesk_application::ports::media::{CapturedFrame, EncoderConfig, PixelFormat, VideoEncoder};
 use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
@@ -92,5 +95,27 @@ fn openh264_downscales_retina_and_5k_frames_instead_of_failing() -> TestResult {
     assert!(!out_fhd.is_empty());
     assert_eq!(enc_1080.active_config().width, 1920);
     assert_eq!(enc_1080.active_config().height, 1080);
+
+    // 4. 模拟 ABR `pin_reconfigure_to_captured_dimensions` 回写 3456x2234：软编上限仍锁定在 1920x1080，绝不撑大到 3342x2160
+    let mut enc_locked = OpenH264Encoder::new(sample_config(
+        OPENH264_SOFT_CAP_WIDTH,
+        OPENH264_SOFT_CAP_HEIGHT,
+    ))?;
+    let mut inflight_cfg = sample_config(3456, 2234);
+    inflight_cfg.bitrate_kbps = 12_000;
+    let _ = enc_locked.reconfigure_at(&inflight_cfg, Instant::now() + Duration::from_secs(3))?;
+    let mut out_locked = Vec::new();
+    let meta_locked = enc_locked.encode(&retina, &mut out_locked)?;
+    assert!(meta_locked.is_keyframe);
+    assert!(!out_locked.is_empty());
+    assert!(enc_locked.active_config().width <= OPENH264_SOFT_CAP_WIDTH);
+    assert!(enc_locked.active_config().height <= OPENH264_SOFT_CAP_HEIGHT);
+    assert_eq!(
+        (
+            enc_locked.active_config().width,
+            enc_locked.active_config().height
+        ),
+        (1670, 1080)
+    );
     Ok(())
 }

@@ -335,7 +335,8 @@ pub(crate) fn count_live_active_displays(port: &SystemVirtualDisplayPort) -> usi
         .unwrap_or(0)
 }
 
-/// 无物理屏或仅存在低分哑显示器时兜底确保一块高清虚拟显示器；无需兜底时返回 `Ok(None)`。
+/// 无物理屏或仅存在低分哑显示器时兜底确保一块高清虚拟显示器；
+/// 若宿主机已有 `MttVDD` 既有在线屏，则原地收编为受管 `SessionEphemeral` 屏避免误标 `External` 或重复建屏。
 pub(crate) fn ensure_headless_display_locked(
     port: &SystemVirtualDisplayPort,
     lock: &MutexGuard<'_, ()>,
@@ -348,17 +349,48 @@ pub(crate) fn ensure_headless_display_locked(
     let snap = port.backend().capture_topology_snapshot()?;
     {
         let rt = port.lock_runtime()?;
-        if rt
-            .ledger
-            .managed_displays
-            .iter()
-            .any(|d| d.lifetime != VirtualDisplayLifetime::PrivacyOverlay)
-        {
+        if rt.ledger.managed_displays.iter().any(|d| {
+            !matches!(
+                d.lifetime,
+                VirtualDisplayLifetime::PrivacyOverlay | VirtualDisplayLifetime::External
+            )
+        }) {
             return Ok(None);
         }
     }
     if !snapshot_needs_headless_fallback(port, &snap) {
         return Ok(None);
+    }
+    let adopted_handle = {
+        let mut rt = port.lock_runtime()?;
+        if let Some(entry) = rt.ledger.managed_displays.iter_mut().find(|d| {
+            d.lifetime == VirtualDisplayLifetime::External
+                && d.protocol == IddDriverProtocol::MttVdd
+                && !d.device_name.trim().is_empty()
+        }) {
+            entry.lifetime = VirtualDisplayLifetime::SessionEphemeral;
+            entry.headless_primary = true;
+            entry.token = format!("device={}", entry.device_name);
+            let uid = entry.uid.clone();
+            let handle = entry.to_handle();
+            if !rt.in_process_uids.iter().any(|existing| existing == &uid) {
+                rt.in_process_uids.push(uid);
+            }
+            Some(handle)
+        } else if rt
+            .ledger
+            .managed_displays
+            .iter()
+            .any(|d| d.lifetime == VirtualDisplayLifetime::External)
+        {
+            return Ok(None);
+        } else {
+            None
+        }
+    };
+    if let Some(handle) = adopted_handle {
+        reconcile::persist_runtime_ledger(port)?;
+        return Ok(Some(handle));
     }
     let slot = port.lock_runtime()?.next_free_slot()?;
     let spec = VirtualDisplaySpec::super_screen(
@@ -426,6 +458,9 @@ pub(crate) fn reconcile_resident_displays_locked(
     };
 
     while residents.len() > target_count {
+        if count_live_active_displays(port) <= 1 {
+            break;
+        }
         if let Some(excess) = residents.pop() {
             remove_display_locked(
                 port,
@@ -584,10 +619,10 @@ pub(crate) fn annotate_displays_snapshot(
             Some(m) => {
                 d.virtual_lifetime = Some(m.lifetime);
                 d.removable = match m.lifetime {
-                    VirtualDisplayLifetime::External => total_displays > 1,
-                    VirtualDisplayLifetime::Resident
-                    | VirtualDisplayLifetime::SessionEphemeral
-                    | VirtualDisplayLifetime::PrivacyOverlay => true,
+                    VirtualDisplayLifetime::External
+                    | VirtualDisplayLifetime::Resident
+                    | VirtualDisplayLifetime::SessionEphemeral => total_displays > 1,
+                    VirtualDisplayLifetime::PrivacyOverlay => true,
                 };
             }
             None => {

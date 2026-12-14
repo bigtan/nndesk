@@ -43,6 +43,23 @@ pub fn probe_from_adapters(adapters: &[DisplayAdapterInfo]) -> VirtualDisplayPro
     }
 }
 
+/// 解析 Win32 显示器设备名（如 `\\.\DISPLAY10`）尾部十进制序号，用于严格数值排序。
+pub fn parse_windows_display_ordinal(device_name: &str) -> Option<u32> {
+    let trimmed = device_name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let suffix_len = lower
+        .strip_prefix(r"\\.\display")
+        .or_else(|| lower.strip_prefix(r"\\?\display"))?
+        .len();
+    let tail = &trimmed[trimmed.len() - suffix_len..];
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
 /// 规范化首选驱动选择器（空白或 `"auto"` 视为无偏好）。
 fn normalize_preferred_selector(sel: Option<&str>) -> Option<&str> {
     sel.map(str::trim)
@@ -89,6 +106,7 @@ pub fn rank_usable_virtual_adapters_with_preference(
             u8::from(pref.is_some_and(|s| !kind.matches_selector(s))),
             kind.priority_rank(),
             !a.active,
+            parse_windows_display_ordinal(&a.device_name).unwrap_or(u32::MAX),
             a.device_name.to_ascii_lowercase(),
         )
     });
@@ -96,6 +114,9 @@ pub fn rank_usable_virtual_adapters_with_preference(
 }
 
 /// 从当前在线显示适配器列表中挑选刚完成插屏握手的未认领虚拟显示适配器。
+///
+/// 对于计数池模型驱动（MttVDD），PnP 重启增屏时可能整体重排已有屏幕与新屏的 `\\.\DISPLAY#` 编号，
+/// 因此优先挑选未认领同族适配器中数值序号最大（最新追加）的设备，避免新分辨率与新归属错落到已有老屏上。
 pub fn pick_plugged_virtual_adapter(
     adapters: &[DisplayAdapterInfo],
     is_usable: impl FnMut(&DisplayAdapterInfo) -> bool,
@@ -104,7 +125,7 @@ pub fn pick_plugged_virtual_adapter(
     allow_fallback: bool,
 ) -> Option<DisplayAdapterInfo> {
     let pref = normalize_preferred_selector(preferred_selector);
-    let mut unclaimed = rank_usable_virtual_adapters_with_preference(adapters, is_usable, pref)
+    let unclaimed = rank_usable_virtual_adapters_with_preference(adapters, is_usable, pref)
         .into_iter()
         .map(|(_, item)| item)
         .filter(|item| {
@@ -112,15 +133,36 @@ pub fn pick_plugged_virtual_adapter(
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case(&item.device_name))
         });
-    if let Some(sel) = pref
+    let mut matching: Vec<DisplayAdapterInfo> = if let Some(sel) = pref
         && !allow_fallback
     {
-        return unclaimed.find(|i| {
-            i.detected_virtual_driver
-                .is_some_and(|k| k.matches_selector(sel))
-        });
+        unclaimed
+            .filter(|i| {
+                i.detected_virtual_driver
+                    .is_some_and(|k| k.matches_selector(sel))
+            })
+            .collect()
+    } else {
+        unclaimed.collect()
+    };
+    if pref.is_some_and(|sel| VirtualDisplayDriverKind::IddSampleOrMttVdd.matches_selector(sel))
+        && let Some(pos) = matching
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                item.detected_virtual_driver == Some(VirtualDisplayDriverKind::IddSampleOrMttVdd)
+            })
+            .max_by_key(|(_, item)| {
+                (
+                    parse_windows_display_ordinal(&item.device_name).unwrap_or(0),
+                    item.device_name.to_ascii_lowercase(),
+                )
+            })
+            .map(|(idx, _)| idx)
+    {
+        return Some(matching.remove(pos));
     }
-    unclaimed.next()
+    matching.into_iter().next()
 }
 
 /// 将 Win32 `ChangeDisplaySettingsExW` 返回的 `DISP_CHANGE_*` 状态码翻译为可读中文诊断文案。

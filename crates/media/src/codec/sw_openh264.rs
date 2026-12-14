@@ -137,20 +137,15 @@ impl OpenH264Encoder {
         self.rebuild_count
     }
 
-    /// 在指定单调时间戳 `now` 下执行防抖重配：更新分辨率钳制上限并在命中阈值时重建，跳过返回 `Ok(false)`。
+    /// 在指定单调时间戳 `now` 下执行防抖重配：严格沿用构造时锁定的协商软编上限钳制目标分辨率
+    ///（绝不被 ABR 回写的大屏原始采集宽高反向撑破 `1920×1080` 基线），并在命中阈值时重建。
     pub fn reconfigure_at(&mut self, cfg: &EncoderConfig, now: Instant) -> Result<bool, AppError> {
-        let next_cap_w = cfg.width.clamp(OPENH264_SOFT_CAP_WIDTH, OPENH264_MAX_WIDTH) & !1;
-        let next_cap_h = cfg
-            .height
-            .clamp(OPENH264_SOFT_CAP_HEIGHT, OPENH264_MAX_HEIGHT)
-            & !1;
-        let (clamped_w, clamped_h) =
-            clamp_encode_dimensions(cfg.width, cfg.height, next_cap_w, next_cap_h);
+        let cap_w = self.max_encode_width.min(OPENH264_MAX_WIDTH);
+        let cap_h = self.max_encode_height.min(OPENH264_MAX_HEIGHT);
+        let (clamped_w, clamped_h) = clamp_encode_dimensions(cfg.width, cfg.height, cap_w, cap_h);
         let mut clamped_cfg = cfg.clone();
         clamped_cfg.width = clamped_w;
         clamped_cfg.height = clamped_h;
-        self.max_encode_width = next_cap_w;
-        self.max_encode_height = next_cap_h;
         let elapsed = now.saturating_duration_since(self.last_rebuild_at);
         if !should_rebuild_openh264(&self.config, &clamped_cfg, elapsed) {
             return Ok(false);

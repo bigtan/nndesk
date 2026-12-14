@@ -129,8 +129,8 @@ pub(crate) fn is_active_mtt_adapter(adapter: &DisplayAdapterInfo) -> bool {
             == Some(VirtualDisplayDriverKind::IddSampleOrMttVdd)
 }
 
-/// 将既有复合句柄令牌中的 `device=...` 片段原地替换为重排后的真实设备名。
-fn rewrite_token_device_name(token: &str, slot: u8, new_device: &str) -> String {
+/// 将既有复合句柄令牌中的 `device=...` 片段原地替换为重排后的真实设备名（绝不凭空伪造 `slot=` 前缀）。
+fn rewrite_token_device_name(token: &str, new_device: &str) -> String {
     let mut parts: Vec<String> = token
         .split(';')
         .map(str::trim)
@@ -145,12 +145,6 @@ fn rewrite_token_device_name(token: &str, slot: u8, new_device: &str) -> String 
         .collect();
     if !parts
         .iter()
-        .any(|p| p.to_ascii_lowercase().starts_with("slot="))
-    {
-        parts.insert(0, format!("slot={slot}"));
-    }
-    if !parts
-        .iter()
         .any(|p| p.to_ascii_lowercase().starts_with("device="))
     {
         parts.push(format!("device={new_device}"));
@@ -158,8 +152,8 @@ fn rewrite_token_device_name(token: &str, slot: u8, new_device: &str) -> String 
     parts.join(";")
 }
 
-/// 当 MttVDD PnP 重启导致 Windows 重排 `\\.\DISPLAY#` 编号时，将账本中失联的受管 MttVDD 屏
-/// 按确定性槽位顺序原地重绑到剩余未被认领的在线 MttVDD 适配器，防止既有软件管理屏退化为 `External`。
+/// 当 MttVDD PnP 重启导致 Windows 重排 `\\.\DISPLAY#` 编号时，将账本中失联的 MttVDD 屏（含已有 `External` 与受管屏）
+/// 按确定性槽位顺序原地重绑到剩余未被认领的在线 MttVDD 适配器，防止旧屏与新屏身份互换。
 pub(crate) fn realign_mtt_managed_devices(
     ledger: &mut VirtualDisplayLedger,
     live_mtt_adapters: &[DisplayAdapterInfo],
@@ -184,9 +178,7 @@ pub(crate) fn realign_mtt_managed_devices(
 
     let mut drifted_indices: Vec<usize> = Vec::new();
     for (idx, entry) in ledger.managed_displays.iter().enumerate() {
-        if entry.lifetime == VirtualDisplayLifetime::External
-            || entry.protocol != IddDriverProtocol::MttVdd
-        {
+        if entry.protocol != IddDriverProtocol::MttVdd {
             continue;
         }
         let dev = entry.device_name.trim();
@@ -220,12 +212,22 @@ pub(crate) fn realign_mtt_managed_devices(
         .into_iter()
         .filter(|live| !claimed.iter().any(|c| same_device_identity(c, live)))
         .collect();
-    unmatched_live.sort_by_key(|name| name.to_ascii_lowercase());
+    unmatched_live.sort_by_key(|name| {
+        (
+            parse_windows_display_ordinal(name).unwrap_or(u32::MAX),
+            name.to_ascii_lowercase(),
+        )
+    });
     if unmatched_live.is_empty() {
         return Vec::new();
     }
 
-    drifted_indices.sort_by_key(|&idx| ledger.managed_displays[idx].slot);
+    drifted_indices.sort_by_key(|&idx| {
+        (
+            u8::from(ledger.managed_displays[idx].lifetime == VirtualDisplayLifetime::External),
+            ledger.managed_displays[idx].slot,
+        )
+    });
     let mut rebound = Vec::new();
     let mut live_iter = unmatched_live.into_iter();
     for idx in drifted_indices {
@@ -234,18 +236,25 @@ pub(crate) fn realign_mtt_managed_devices(
         };
         let entry = &mut ledger.managed_displays[idx];
         let slot = entry.slot;
+        let is_external = entry.lifetime == VirtualDisplayLifetime::External;
         entry.device_name = new_dev.clone();
-        entry.token = rewrite_token_device_name(&entry.token, slot, &new_dev);
+        entry.token = if is_external {
+            format!("external;device={new_dev}")
+        } else {
+            rewrite_token_device_name(&entry.token, &new_dev)
+        };
         entry.seen_live_in_os = true;
         entry.loaded_from_disk = false;
-        if let Some(pending) = ledger
-            .pending_idd_slots
-            .iter_mut()
-            .find(|s| s.slot == slot && s.protocol == IddDriverProtocol::MttVdd)
-        {
-            pending.device_name = new_dev.clone();
+        if !is_external {
+            if let Some(pending) = ledger
+                .pending_idd_slots
+                .iter_mut()
+                .find(|s| s.slot == slot && s.protocol == IddDriverProtocol::MttVdd)
+            {
+                pending.device_name = new_dev.clone();
+            }
+            rebound.push((slot, new_dev));
         }
-        rebound.push((slot, new_dev));
     }
     rebound
 }
