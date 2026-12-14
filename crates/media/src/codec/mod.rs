@@ -5,6 +5,8 @@
 
 pub mod annex_b;
 #[cfg(feature = "desktop")]
+pub mod frame_scale;
+#[cfg(feature = "desktop")]
 pub mod hw_guard;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux_probe;

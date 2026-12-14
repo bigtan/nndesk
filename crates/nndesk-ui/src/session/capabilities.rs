@@ -265,6 +265,37 @@ pub fn resolve_local_display_spec(
     VirtualDisplaySpec::super_screen(width, height, hz)
 }
 
+/// 结合被控端硬件编码能力解析一键 `+` 新建扩展虚拟屏的安全默认规格：
+/// - 纯软编或未知编码能力的宿主一律默认采用 `1920×1080 @ 60Hz`，避免把本机 Retina 超高分辨率
+///   设为初始屏触发 OpenH264 `3840×2160` 编码超限或严重软编卡顿；
+/// - 确认具备硬件编码能力的宿主可将本机分辨率按宽高比钳制到 `3840×2160`（偶数对齐）与 `60..=120Hz`。
+pub fn resolve_default_virtual_display_spec(
+    local_spec: VirtualDisplaySpec,
+    host_hw_encode: Option<bool>,
+) -> VirtualDisplaySpec {
+    if host_hw_encode != Some(true) {
+        return VirtualDisplaySpec::extend(0, 1920, 1080, 60);
+    }
+    let hz = local_spec.refresh_hz.clamp(60, 120);
+    let src_w = local_spec.width.max(640);
+    let src_h = local_spec.height.max(480);
+    let (w, h) = if src_w <= 3840 && src_h <= 2160 {
+        ((src_w & !1).max(640), (src_h & !1).max(480))
+    } else {
+        let sw = u64::from(src_w);
+        let sh = u64::from(src_h);
+        let cw = 3840u64;
+        let ch = 2160u64;
+        let (scaled_w, scaled_h) = if sw.saturating_mul(ch) >= cw.saturating_mul(sh) {
+            (cw as u32, ((sh.saturating_mul(cw) + sw / 2) / sw) as u32)
+        } else {
+            (((sw.saturating_mul(ch) + sh / 2) / sh) as u32, ch as u32)
+        };
+        ((scaled_w & !1).max(640), (scaled_h & !1).max(480))
+    };
+    VirtualDisplaySpec::extend(0, w, h, hz)
+}
+
 /// 判定是否允许在画布上叠加 0ms 远端硬件光标所需的无窗口纯状态参数。
 #[derive(Clone, Copy, Debug)]
 pub struct CustomCursorGateInput {

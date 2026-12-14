@@ -213,12 +213,12 @@ fn select_encode_gpu_prefers_discrete_luid_and_renders_valid_mtt_xml() {
     assert!(xml.contains("<luid>00000000:000089d7</luid>"));
     assert!(xml.contains("<width>3440</width>"));
     assert!(xml.contains("<refresh_rate>144</refresh_rate>"));
-    // 请求分辨率必须置顶到 `<resolutions>` 首项（位于默认 1920x1080 之前），并紧随提供同分辨率 60Hz 兜底
-    let pos_req = xml.find("<width>3440</width>").expect("3440 entry");
+    // 通用安全模式 1920×1080@60 必须永久固定在 `<resolutions>` 首项，请求与活跃自定义分辨率去重追加在后
     let pos_1080 = xml.find("<width>1920</width>").expect("1920 entry");
+    let pos_req = xml.find("<width>3440</width>").expect("3440 entry");
     assert!(
-        pos_req < pos_1080,
-        "requested_mode 应置顶到 MttVDD <resolutions> 首项以便热重载默认命中"
+        pos_1080 < pos_req,
+        "1920×1080 @ 60Hz 安全默认模式应永久固定在 MttVDD <resolutions> 首项"
     );
     assert!(
         xml.contains(
@@ -226,7 +226,7 @@ fn select_encode_gpu_prefers_discrete_luid_and_renders_valid_mtt_xml() {
         ),
         "非 60Hz 请求应附带同分辨率 60Hz 兜底条目"
     );
-    // 已在预设表中的分辨率置顶时不产生重复条目
+    // 已在预设表中的分辨率追加时不产生重复条目，且仍位于 1920×1080@60 之后
     let xml_preset = render_mtt_vdd_settings_xml(1, None, Some((2560, 1440, 120)), &[]);
     assert_eq!(
         xml_preset
@@ -235,8 +235,8 @@ fn select_encode_gpu_prefers_discrete_luid_and_renders_valid_mtt_xml() {
         1
     );
     assert!(
-        xml_preset.find("<width>2560</width>").expect("2560")
-            < xml_preset.find("<width>1920</width>").expect("1920")
+        xml_preset.find("<width>1920</width>").expect("1920")
+            < xml_preset.find("<width>2560</width>").expect("2560")
     );
 
     // 验证 Amyuni 4 字节报文与 Parsec 二进制报文编码精度

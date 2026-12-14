@@ -189,6 +189,7 @@ pub(crate) struct ReconcilerRuntime {
     pub(crate) privacy_takeover_refs: usize,
     pub(crate) privacy_reused_uid: Option<String>,
     pub(crate) disk_loaded: bool,
+    pub(crate) last_disk_stamp: Option<(std::time::SystemTime, u64)>,
 }
 
 impl ReconcilerRuntime {
@@ -316,6 +317,51 @@ impl ReconcilerRuntime {
                 self.ledger.pending_idd_slots.push(idd);
             }
         }
+        self.disk_loaded = true;
+    }
+
+    /// 跨进程磁盘快照变更同步：以最新持久化的 `disk` 替换非本进程独占的受管列表并刷新待回收槽位。
+    pub(crate) fn sync_from_cross_process_disk(&mut self, disk: VirtualDisplayLedger) {
+        let mut next_displays: Vec<ManagedVirtualDisplay> = disk
+            .managed_displays
+            .into_iter()
+            .map(|mut item| {
+                item.loaded_from_disk = true;
+                item
+            })
+            .collect();
+        for local in &self.ledger.managed_displays {
+            if local.lifetime == VirtualDisplayLifetime::External {
+                let exists = next_displays.iter().any(|d| {
+                    !local.device_name.trim().is_empty()
+                        && same_device_identity(&d.device_name, &local.device_name)
+                });
+                if !exists {
+                    next_displays.push(local.clone());
+                }
+            }
+        }
+        self.ledger.resident_config = disk.resident_config;
+        self.ledger.managed_displays = next_displays;
+        self.ledger.pending_idd_slots = disk.pending_idd_slots;
+        if disk.physical_baseline.is_some() {
+            self.ledger.physical_baseline = disk.physical_baseline;
+        } else if self
+            .ledger
+            .managed_displays
+            .iter()
+            .all(|d| d.lifetime == VirtualDisplayLifetime::External)
+            && self.ledger.pending_idd_slots.is_empty()
+        {
+            self.ledger.physical_baseline = None;
+        }
+        if disk.physical_ccd_baseline.is_some() {
+            self.ledger.physical_ccd_baseline = disk.physical_ccd_baseline;
+        } else if self.ledger.physical_baseline.is_none() {
+            self.ledger.physical_ccd_baseline = None;
+        }
+        self.in_process_uids
+            .retain(|u| self.ledger.managed_displays.iter().any(|d| &d.uid == u));
         self.disk_loaded = true;
     }
 
@@ -495,6 +541,13 @@ pub(crate) fn save_ledger_v2(path: &Path, ledger: &VirtualDisplayLedger) -> Resu
     let bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| state_err(format!("序列化账本失败：{e}")))?;
     atomic_write_file(path, &bytes)
+}
+
+/// 轻量读取 Ledger 文件修改时间戳与字节长度，用于跨进程变更快速检测。
+pub(crate) fn read_ledger_file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
 }
 
 /// 幂等移除指定状态或账本文件。

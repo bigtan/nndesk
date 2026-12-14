@@ -16,7 +16,7 @@ use std::{
 
 use nndesk_application::{
     DisplayDescriptor, DisplayModeDescriptor, IdrReason, ReliableInputEvent, RemotePowerAction,
-    SystemControlKind,
+    SystemControlKind, ports::media::VirtualDisplaySpec,
 };
 use nndesk_domain::{
     StreamProfile, VirtualDisplayControlModel, VirtualDisplayLifetime, VirtualDisplayMode,
@@ -710,4 +710,49 @@ fn virtual_display_ack_failure_releases_pending_op_without_client_slot_guessing(
     });
     assert_eq!(err.tone, BannerTone::Error);
     assert!(!tracker.has_any_pending());
+}
+
+/// 能力感知一键 `+` 默认虚拟屏规格校验：纯软编或未知能力锁定 1920×1080@60Hz，硬编钳制在 3840×2160@60..=120Hz。
+#[test]
+fn capability_aware_default_virtual_display_spec_avoids_retina_black_screen() {
+    use nndesk_ui::resolve_default_virtual_display_spec;
+
+    let mbp16_retina = VirtualDisplaySpec::super_screen(3456, 2234, 120);
+    // 1. 纯软编宿主遇到 3456×2234@120Hz 必须回落到 1920×1080@60Hz
+    let sw_spec = resolve_default_virtual_display_spec(mbp16_retina, Some(false));
+    assert_eq!(
+        (sw_spec.width, sw_spec.height, sw_spec.refresh_hz),
+        (1920, 1080, 60)
+    );
+
+    // 2. 未知编码能力的宿主遇到 5K@60Hz 同样安全锁定 1920×1080@60Hz
+    let unknown_spec = resolve_default_virtual_display_spec(
+        VirtualDisplaySpec::super_screen(5120, 2880, 60),
+        None,
+    );
+    assert_eq!(
+        (
+            unknown_spec.width,
+            unknown_spec.height,
+            unknown_spec.refresh_hz
+        ),
+        (1920, 1080, 60)
+    );
+
+    // 3. 硬编宿主遇到 3456×2234@120Hz 按比例钳制到 3342×2160@120Hz（偶数对齐）
+    let hw_retina = resolve_default_virtual_display_spec(mbp16_retina, Some(true));
+    assert_eq!(
+        (hw_retina.width, hw_retina.height, hw_retina.refresh_hz),
+        (3342, 2160, 120)
+    );
+
+    // 4. 硬编宿主遇到 2560×1440@144Hz 刷新率安全钳制至 120Hz
+    let hw_qhd = resolve_default_virtual_display_spec(
+        VirtualDisplaySpec::super_screen(2560, 1440, 144),
+        Some(true),
+    );
+    assert_eq!(
+        (hw_qhd.width, hw_qhd.height, hw_qhd.refresh_hz),
+        (2560, 1440, 120)
+    );
 }

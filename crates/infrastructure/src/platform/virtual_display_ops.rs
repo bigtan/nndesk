@@ -8,13 +8,13 @@ use nndesk_application::{
     AppError, DisplayDescriptor,
     ports::media::{VirtualDisplayHandle, VirtualDisplaySpec, VirtualDisplayTarget},
 };
-use nndesk_domain::{VirtualDisplayLifetime, VirtualDisplayMode};
+use nndesk_domain::{VirtualDisplayLifetime, VirtualDisplayMode, classify_virtual_driver};
 
 use crate::platform::{
-    virtual_display::DisplayTopologySnapshot,
+    virtual_display::{DisplayAdapterInfo, DisplayTopologySnapshot},
     virtual_display_manager::{SystemVirtualDisplayPort, reconcile},
     virtual_display_state::*,
-    win_idd_driver::{MAX_EXTENDED_VIRTUAL_DISPLAYS, VirtualDisplayMountMode},
+    win_idd_driver::{IddDriverProtocol, MAX_EXTENDED_VIRTUAL_DISPLAYS, VirtualDisplayMountMode},
 };
 
 /// 按目标定位条件精确移除单块虚拟显示器；`allow_resident == false` 时拒绝移除常驻屏；
@@ -47,6 +47,17 @@ pub(crate) fn remove_display_locked(
 
     let handle = entry.to_handle();
     port.backend().destroy_virtual_display(&handle)?;
+    let post_adapters = if entry.protocol == IddDriverProtocol::MttVdd {
+        port.backend().enumerate_adapters().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let active_mtt: Vec<DisplayAdapterInfo> = post_adapters
+        .iter()
+        .filter(|a| reconcile::is_active_mtt_adapter(a))
+        .cloned()
+        .collect();
+    let mut rebound_slots = Vec::new();
     {
         let mut rt = port.lock_runtime()?;
         rt.ledger.managed_displays.retain(|d| d.uid != entry.uid);
@@ -56,10 +67,30 @@ pub(crate) fn remove_display_locked(
                 && (entry.device_name.trim().is_empty()
                     || !same_device_identity(&s.device_name, &entry.device_name))
         });
+        if !active_mtt.is_empty() {
+            rebound_slots =
+                reconcile::realign_mtt_managed_devices(&mut rt.ledger, &active_mtt, None);
+        }
         if entry.headless_primary {
             rt.headless_session_refs = 0;
         }
         rt.clear_baseline_if_drained();
+    }
+    for (rslot, rdev) in rebound_slots {
+        port.backend().rebind_virtual_slot_device(rslot, &rdev);
+    }
+    if !post_adapters.is_empty() {
+        let live_names: Vec<String> = post_adapters
+            .into_iter()
+            .filter(|a| {
+                !a.mirroring_driver
+                    && a.active
+                    && (a.detected_virtual_driver.is_some()
+                        || classify_virtual_driver(&a.device_string, &a.device_id).is_some())
+            })
+            .map(|a| a.device_name)
+            .collect();
+        port.backend().sync_live_virtual_devices(&live_names);
     }
     reconcile::persist_runtime_ledger(port)?;
     Ok(())
@@ -498,11 +529,43 @@ pub(crate) fn promote_ephemeral_to_resident_locked(
     Ok(promoted)
 }
 
-/// 为系统枚举到的显示器列表补充生命周期归属与可移除标志。
+/// 为系统枚举到的显示器列表补充生命周期归属与可移除标志（支持轻量跨进程账本时间戳同步）。
 pub(crate) fn annotate_displays_snapshot(
     port: &SystemVirtualDisplayPort,
     displays: &mut [DisplayDescriptor],
 ) {
+    if let Some(ref path) = port.ledger_path {
+        let current_stamp = read_ledger_file_stamp(path);
+        let stamp_changed = port
+            .lock_runtime()
+            .map(|rt| rt.last_disk_stamp != current_stamp)
+            .unwrap_or(false);
+        if stamp_changed {
+            match current_stamp {
+                Some(_) => {
+                    if let Ok(Some(disk)) = load_ledger_v2(path)
+                        && let Ok(mut rt) = port.lock_runtime()
+                    {
+                        rt.sync_from_cross_process_disk(disk);
+                        rt.last_disk_stamp = current_stamp;
+                    }
+                }
+                None => {
+                    if let Ok(mut rt) = port.lock_runtime()
+                        && rt.last_disk_stamp.is_some()
+                    {
+                        rt.ledger
+                            .managed_displays
+                            .retain(|d| d.lifetime == VirtualDisplayLifetime::External);
+                        rt.ledger.pending_idd_slots.clear();
+                        rt.clear_baseline_if_drained();
+                        rt.last_disk_stamp = None;
+                    }
+                }
+            }
+        }
+    }
+
     let total_displays = displays.len();
     let Ok(rt) = port.lock_runtime() else {
         return;

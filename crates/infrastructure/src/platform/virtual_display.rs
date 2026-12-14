@@ -240,6 +240,9 @@ pub trait VirtualDisplayDriverBackend: Send + Sync {
     /// 设置用户首选虚拟显示器驱动标识（`None` 或 `"auto"` 表示自动选择，默认无操作）。
     fn set_preferred_driver(&self, _preferred: Option<String>) {}
 
+    /// 当计数池驱动（如 MttVDD）PnP 重启导致既有槽位设备名重排时，同步回填 IddCx 控制器槽位设备名（默认无操作）。
+    fn rebind_virtual_slot_device(&self, _slot: u8, _device_name: &str) {}
+
     /// 根据操作系统实时在线虚拟显示设备名同步清理底层陈旧槽位状态（默认无操作）。
     fn sync_live_virtual_devices(&self, _live_devices: &[String]) {}
 }
@@ -533,14 +536,27 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
                 };
                 let snapshot = self.capture_topology_snapshot()?;
                 if let Err(err) = try_activate(&adapter, &snapshot) {
-                    let (rollback_count, rollback_modes) =
-                        self.observe_mtt_state(Some(&adapter.device_name));
-                    let _ = self.idd_controller.unplug_slot(
-                        slot,
-                        rollback_count.max(observed_mtt_count.saturating_add(1)),
-                        &rollback_modes,
-                    );
-                    return Err(err);
+                    let fallback_ok = (w, h, hz) != (1920, 1080, 60)
+                        && activate_windows_virtual_adapter(
+                            &adapter, &snapshot, 1920, 1080, 60, mode,
+                        )
+                        .is_ok();
+                    if !fallback_ok {
+                        let (rollback_count, rollback_modes) =
+                            self.observe_mtt_state(Some(&adapter.device_name));
+                        let _ = self.idd_controller.unplug_slot(
+                            slot,
+                            rollback_count.max(observed_mtt_count.saturating_add(1)),
+                            &rollback_modes,
+                        );
+                        if protocol == IddDriverProtocol::MttVdd && observed_mtt_count > 0 {
+                            wait_for_mtt_adapter_count(
+                                usize::from(observed_mtt_count),
+                                Duration::from_secs(3),
+                            );
+                        }
+                        return Err(err);
+                    }
                 }
                 let _ = self
                     .idd_controller
@@ -630,6 +646,12 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
     /// 更新 IddCx 控制器首选虚拟屏驱动选择器。
     fn set_preferred_driver(&self, preferred: Option<String>) {
         self.idd_controller.set_preferred_driver(preferred);
+    }
+    /// 当 MttVDD PnP 重启导致设备编号漂移时，同步更新驱动控制器中的槽位设备名绑定。
+    fn rebind_virtual_slot_device(&self, slot: u8, device_name: &str) {
+        let _ = self
+            .idd_controller
+            .bind_slot_device_name(slot, device_name.to_owned());
     }
     /// 将当前实时在线的虚拟显示器设备名同步给 IddCx 控制器以清理陈旧槽位记录。
     fn sync_live_virtual_devices(&self, live_devices: &[String]) {

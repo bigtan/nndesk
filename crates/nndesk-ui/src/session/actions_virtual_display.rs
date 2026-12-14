@@ -11,7 +11,10 @@ use nndesk_domain::{
 
 use crate::session::{
     RemoteSessionView, ResolutionPreset,
-    capabilities::{BannerTone, SessionFeature, VIRTUAL_DISPLAY_ACK_TIMEOUT, VirtualDisplayOpKind},
+    capabilities::{
+        BannerTone, SessionFeature, VIRTUAL_DISPLAY_ACK_TIMEOUT, VirtualDisplayOpKind,
+        resolve_default_virtual_display_spec,
+    },
     capture_policy::can_restore_physical_displays,
     display_resolution_model::DisplayResolutionMode,
     topbar::{is_exclusive_in_topology, resolve_virtual_close_button_state},
@@ -36,9 +39,23 @@ impl RemoteSessionView {
         true
     }
 
-    /// 请求宿主机新建一块临时扩展虚拟显示器（由宿主机权威分配设备与编号，绝不在客户端猜槽位）。
+    /// 请求宿主机按能力感知的安全默认规格（纯软编默认 `1920×1080@60Hz`）新建临时扩展虚拟屏。
     pub(crate) fn create_next_virtual_display(
         &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = resolve_default_virtual_display_spec(
+            self.local_display_spec,
+            self.snapshot.telemetry.host_hw_encode,
+        );
+        self.create_virtual_display_with_spec(spec, window, cx);
+    }
+
+    /// 按显式指定规格请求宿主机新建一块临时扩展虚拟显示器（由宿主机权威分配设备与编号）。
+    pub(crate) fn create_virtual_display_with_spec(
+        &mut self,
+        spec: VirtualDisplaySpec,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -73,7 +90,6 @@ impl RemoteSessionView {
             );
             return;
         }
-        let spec = self.local_display_spec;
         let control_model = self.virtual_display_control_model();
         match self.bridge.create_virtual_display(
             spec.width,

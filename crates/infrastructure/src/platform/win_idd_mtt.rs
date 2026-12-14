@@ -163,8 +163,10 @@ pub fn probe_primary_hardware_encode_gpu() -> Option<HardwareEncodeGpuBinding> {
 /// 生成绑定目标 GPU 友好名称、LUID、虚拟屏数量与高刷分辨率表的标准 `vdd_settings.xml` 文本。
 ///
 /// 设计原因与约束：
-/// - 同时内置主流 16:9 / 16:10 / 21:9 分辨率及 60/90/120/144Hz 刷新率，并把本次客户端请求的自定义尺寸并入，
-///   保证后续 `ChangeDisplaySettingsExW(dwFlags=0)` 切换临时分辨率或高刷时驱动已暴露精确模式；
+/// - 永久将通用安全模式 `1920×1080 @ 60Hz` 固定在 `<resolutions>` 索引 0，避免客户端超高 Retina 分辨率或
+///   非常规刷新率占居首项并在 MttVDD 重载时污染所有虚拟显示器初始模式（如超过 OpenH264 `3840×2160` 软编上限导致黑屏）；
+/// - 已在线活跃模式与本次客户端请求模式按去重追加到列表末尾，确保后续 `ChangeDisplaySettingsExW(dwFlags=0)`
+///   能精确切换到目标分辨率与刷新率；
 /// - 严格执行 XML 实体转义，杜绝显卡名含 `&`（如 `Radeon(TM) R7 & R9`）破坏配置文件。
 pub fn render_mtt_vdd_settings_xml(
     monitor_count: u8,
@@ -179,6 +181,7 @@ pub fn render_mtt_vdd_settings_xml(
         .map(HardwareEncodeGpuBinding::format_luid)
         .unwrap_or_else(|| "00000000:00000000".to_owned());
 
+    // 索引 0 永久固定 `1920×1080 @ 60Hz` 作为 MttVDD 启动/重启的通用安全默认模式。
     let mut base_modes: Vec<(u32, u32, u16)> = vec![
         (1920, 1080, 60),
         (1920, 1080, 120),
@@ -193,30 +196,24 @@ pub fn render_mtt_vdd_settings_xml(
         (3840, 2160, 120),
         (3840, 2160, 144),
     ];
-    // 先保留所有已在线 MttVDD 虚拟屏的当前分辨率与刷新率，防止 RELOAD_DRIVER 重载时丢失已有虚拟屏模式。
-    for &(aw, ah, ahz) in active_modes {
-        if aw >= 640 && ah >= 480 {
-            let ahz = ahz.clamp(30, 240);
-            if !base_modes.contains(&(aw, ah, ahz)) {
-                base_modes.insert(0, (aw, ah, ahz));
-            }
-            if ahz != 60 && !base_modes.contains(&(aw, ah, 60)) {
-                base_modes.insert(1, (aw, ah, 60));
-            }
+    let mut append_mode = |w: u32, h: u32, hz: u16| {
+        if w < 640 || h < 480 {
+            return;
         }
-    }
-    if let Some((w, h, hz)) = requested_mode
-        && w >= 640
-        && h >= 480
-    {
         let hz = hz.clamp(30, 240);
-        // 将客户端请求分辨率置顶到 `<resolutions>` 索引 0，非 60Hz 时将同分辨率 60Hz 兜底置于索引 1。
-        base_modes.retain(|&m| m != (w, h, hz));
-        base_modes.insert(0, (w, h, hz));
-        if hz != 60 {
-            base_modes.retain(|&m| m != (w, h, 60));
-            base_modes.insert(1, (w, h, 60));
+        if !base_modes.contains(&(w, h, hz)) {
+            base_modes.push((w, h, hz));
         }
+        if hz != 60 && !base_modes.contains(&(w, h, 60)) {
+            base_modes.push((w, h, 60));
+        }
+    };
+    // 保留所有已在线 MttVDD 虚拟屏的当前分辨率与刷新率，去重追加以免覆盖索引 0 默认安全模式。
+    for &(aw, ah, ahz) in active_modes {
+        append_mode(aw, ah, ahz);
+    }
+    if let Some((w, h, hz)) = requested_mode {
+        append_mode(w, h, hz);
     }
 
     let mut resolutions_xml = String::new();

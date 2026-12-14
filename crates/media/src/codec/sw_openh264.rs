@@ -24,12 +24,24 @@ use openh264::{
 };
 
 use crate::{
-    codec::annex_b::ParameterSetCache,
+    codec::{
+        annex_b::ParameterSetCache,
+        frame_scale::{clamp_encode_dimensions, downscale_captured_frame_into},
+    },
     color::{
         ColorSpace, I420Layout, Nv12Layout, bgra_to_i420_into, i420_planes_to_bgra_into,
         nv12_to_i420_into,
     },
 };
+
+/// OpenH264 上游编码器支持的硬分辨率上限（宽 3840）。
+pub const OPENH264_MAX_WIDTH: u32 = 3840;
+/// OpenH264 上游编码器支持的硬分辨率上限（高 2160；超出如 3456×2234 会直接触发编码报错）。
+pub const OPENH264_MAX_HEIGHT: u32 = 2160;
+/// 纯软编宿主协商基线默认编码宽上限（1920）。
+pub const OPENH264_SOFT_CAP_WIDTH: u32 = 1920;
+/// 纯软编宿主协商基线默认编码高上限（1080）。
+pub const OPENH264_SOFT_CAP_HEIGHT: u32 = 1080;
 
 /// OpenH264 仅码率变化时触发重建的最小时间冷却窗口（2 秒），防止 250ms ABR 轮询引发 IDR 风暴。
 pub const OPENH264_REBUILD_MIN_INTERVAL: Duration = Duration::from_secs(2);
@@ -58,13 +70,16 @@ pub fn should_rebuild_openh264(
     diff_kbps.saturating_mul(100) >= cur_kbps.saturating_mul(OPENH264_REBUILD_BITRATE_RATIO_PERCENT)
 }
 
-/// 基于 OpenH264 的低延迟软件 H.264 编码器，复用内部 I420 暂存缓冲以消除稳态每帧堆分配。
+/// 基于 OpenH264 的低延迟软件 H.264 编码器，复用内部 I420 与降采样暂存缓冲以消除稳态每帧堆分配。
 pub struct OpenH264Encoder {
     encoder: Encoder,
     config: EncoderConfig,
+    max_encode_width: u32,
+    max_encode_height: u32,
     h264_profile_hint: H264ProfileHint,
     color_space: ColorSpace,
     i420_scratch: Vec<u8>,
+    scale_scratch: Vec<u8>,
     force_next_keyframe: bool,
     param_cache: ParameterSetCache,
     last_rebuild_at: Instant,
@@ -72,15 +87,34 @@ pub struct OpenH264Encoder {
 }
 
 impl OpenH264Encoder {
-    /// 以低延迟实时屏幕共享参数创建 OpenH264 软编码器。
-    pub fn new(config: EncoderConfig) -> Result<Self, AppError> {
+    /// 以低延迟实时屏幕共享参数创建 OpenH264 软编码器，并锁定受 `3840×2160` 硬上限保护的编码宽高上限。
+    pub fn new(mut config: EncoderConfig) -> Result<Self, AppError> {
+        let max_encode_width = config
+            .width
+            .clamp(OPENH264_SOFT_CAP_WIDTH, OPENH264_MAX_WIDTH)
+            & !1;
+        let max_encode_height = config
+            .height
+            .clamp(OPENH264_SOFT_CAP_HEIGHT, OPENH264_MAX_HEIGHT)
+            & !1;
+        let (init_w, init_h) = clamp_encode_dimensions(
+            config.width,
+            config.height,
+            max_encode_width,
+            max_encode_height,
+        );
+        config.width = init_w;
+        config.height = init_h;
         let encoder = build_openh264_encoder(&config)?;
         Ok(Self {
             encoder,
             config,
+            max_encode_width,
+            max_encode_height,
             h264_profile_hint: H264ProfileHint::ConstrainedBaseline,
             color_space: ColorSpace::Bt709Limited,
             i420_scratch: Vec::new(),
+            scale_scratch: Vec::new(),
             force_next_keyframe: true,
             param_cache: ParameterSetCache::new(),
             last_rebuild_at: Instant::now(),
@@ -103,14 +137,26 @@ impl OpenH264Encoder {
         self.rebuild_count
     }
 
-    /// 在指定单调时间戳 `now` 下执行防抖重配：若命中阈值并完成重建返回 `Ok(true)`，跳过重建返回 `Ok(false)`。
+    /// 在指定单调时间戳 `now` 下执行防抖重配：更新分辨率钳制上限并在命中阈值时重建，跳过返回 `Ok(false)`。
     pub fn reconfigure_at(&mut self, cfg: &EncoderConfig, now: Instant) -> Result<bool, AppError> {
+        let next_cap_w = cfg.width.clamp(OPENH264_SOFT_CAP_WIDTH, OPENH264_MAX_WIDTH) & !1;
+        let next_cap_h = cfg
+            .height
+            .clamp(OPENH264_SOFT_CAP_HEIGHT, OPENH264_MAX_HEIGHT)
+            & !1;
+        let (clamped_w, clamped_h) =
+            clamp_encode_dimensions(cfg.width, cfg.height, next_cap_w, next_cap_h);
+        let mut clamped_cfg = cfg.clone();
+        clamped_cfg.width = clamped_w;
+        clamped_cfg.height = clamped_h;
+        self.max_encode_width = next_cap_w;
+        self.max_encode_height = next_cap_h;
         let elapsed = now.saturating_duration_since(self.last_rebuild_at);
-        if !should_rebuild_openh264(&self.config, cfg, elapsed) {
+        if !should_rebuild_openh264(&self.config, &clamped_cfg, elapsed) {
             return Ok(false);
         }
-        self.encoder = build_openh264_encoder(cfg)?;
-        self.config = cfg.clone();
+        self.encoder = build_openh264_encoder(&clamped_cfg)?;
+        self.config = clamped_cfg;
         self.force_next_keyframe = true;
         self.param_cache.clear();
         self.last_rebuild_at = now;
@@ -206,8 +252,12 @@ impl VideoEncoder for OpenH264Encoder {
                 frame.width, frame.height
             )));
         }
-        let target_w = frame.width & !1;
-        let target_h = frame.height & !1;
+        let (target_w, target_h) = clamp_encode_dimensions(
+            frame.width,
+            frame.height,
+            self.max_encode_width.min(OPENH264_MAX_WIDTH),
+            self.max_encode_height.min(OPENH264_MAX_HEIGHT),
+        );
         if target_w != self.config.width || target_h != self.config.height {
             let mut next_cfg = self.config.clone();
             next_cfg.width = target_w;
@@ -219,7 +269,23 @@ impl VideoEncoder for OpenH264Encoder {
             self.last_rebuild_at = started;
             self.rebuild_count = self.rebuild_count.saturating_add(1);
         }
-        let layout = self.prepare_i420_input(frame, target_w, target_h)?;
+        let needs_downscale = target_w < (frame.width & !1) || target_h < (frame.height & !1);
+        let mut scaled_frame = if needs_downscale {
+            Some(downscale_captured_frame_into(
+                frame,
+                target_w,
+                target_h,
+                &mut self.scale_scratch,
+            )?)
+        } else {
+            None
+        };
+        let effective_frame = scaled_frame.as_ref().unwrap_or(frame);
+        let layout_res = self.prepare_i420_input(effective_frame, target_w, target_h);
+        if let Some(scaled) = scaled_frame.take() {
+            self.scale_scratch = scaled.data;
+        }
+        let layout = layout_res?;
 
         if self.force_next_keyframe {
             self.encoder.force_intra_frame();

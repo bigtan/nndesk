@@ -258,7 +258,7 @@ pub fn render_display_picker_popover(
         ..view.local_display_spec
     };
     let local_label = format!(
-        "新建扩展虚拟屏 ({}×{} @ {}Hz)",
+        "新建扩展虚拟屏 · 本机 ({}×{} @ {}Hz)",
         local_spec.width, local_spec.height, local_spec.refresh_hz
     );
     let max_body_height = (f32::from(window.viewport_size().height) - 48.0).max(80.0);
@@ -296,11 +296,47 @@ pub fn render_display_picker_popover(
     if vd_cap.enabled {
         panel = panel
             .child(
+                submenu_option_row(
+                    "topbar-add-vd-1080p",
+                    theme,
+                    "新建扩展虚拟屏 · 1080p (1920×1080 @ 60Hz)",
+                    false,
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.dismiss_menus_restoring_capture(window, cx);
+                    view.create_virtual_display_with_spec(
+                        VirtualDisplaySpec::extend(0, 1920, 1080, 60),
+                        window,
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                submenu_option_row(
+                    "topbar-add-vd-1440p",
+                    theme,
+                    "新建扩展虚拟屏 · 2K (2560×1440 @ 60Hz)",
+                    false,
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.dismiss_menus_restoring_capture(window, cx);
+                    view.create_virtual_display_with_spec(
+                        VirtualDisplaySpec::extend(0, 2560, 1440, 60),
+                        window,
+                        cx,
+                    );
+                })),
+            )
+            .child(
                 submenu_option_row("topbar-add-vd-local", theme, local_label, false, false)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|view, _, window, cx| {
+                    .on_click(cx.listener(move |view, _, window, cx| {
                         view.dismiss_menus_restoring_capture(window, cx);
-                        view.create_next_virtual_display(window, cx);
+                        view.create_virtual_display_with_spec(local_spec, window, cx);
                     })),
             )
             .child(

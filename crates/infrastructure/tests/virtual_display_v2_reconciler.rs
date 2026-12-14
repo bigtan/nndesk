@@ -524,14 +524,15 @@ fn driver_root_fixes_os_truth_mtt_count_xml_reload_amyuni_and_macos_cg_id() -> T
         }
     }
 
-    // MttVDD XML 保留已有活跃屏模式，并置顶新请求模式 + 60Hz 兜底
+    // MttVDD XML 永久将 1920×1080@60 置顶为首项，同时去重追加已有活跃屏模式与新请求模式（附 60Hz 兜底）
     let xml = render_mtt_vdd_settings_xml(2, None, Some((3440, 1440, 144)), &[(2880, 1800, 90)]);
     assert!(xml.contains(
         "<width>2880</width>\n      <height>1800</height>\n      <refresh_rate>90</refresh_rate>"
     ));
-    let p_req = xml.find("<width>3440</width>").unwrap();
+    let p_1080 = xml.find("<width>1920</width>").unwrap();
     let p_active = xml.find("<width>2880</width>").unwrap();
-    assert!(p_req < p_active);
+    let p_req = xml.find("<width>3440</width>").unwrap();
+    assert!(p_1080 < p_active && p_1080 < p_req);
 
     // 3x reload 修复：xml_written=true 仅发 ["RELOAD_DRIVER"]
     assert_eq!(
@@ -611,5 +612,228 @@ fn driver_root_fixes_os_truth_mtt_count_xml_reload_amyuni_and_macos_cg_id() -> T
         let valid_missing = VirtualDisplayHandle::new(1, "slot=0;device=cgdisplay:999999");
         assert!(mac.destroy_virtual_display(&valid_missing).is_ok());
     }
+    Ok(())
+}
+
+/// 5. 验证 MttVDD 计数池 PnP 重启导致 `\\.\DISPLAY#` 编号漂移及跨进程账本同步时，受管虚拟屏绝不误标为 `External`。
+#[test]
+fn mtt_pnp_renumbering_and_cross_process_sync_preserve_managed_ownership() -> TestResult {
+    use nndesk_infrastructure::{IddDriverProtocol, PluggedIddSlot};
+
+    struct MttRenumberMockBackend {
+        live: Mutex<Vec<(String, u32, u32, u16)>>,
+        rebound_log: Mutex<Vec<(u8, String)>>,
+    }
+
+    impl MttRenumberMockBackend {
+        fn new() -> Self {
+            Self {
+                live: Mutex::new(Vec::new()),
+                rebound_log: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl VirtualDisplayDriverBackend for MttRenumberMockBackend {
+        fn control_model(&self) -> VirtualDisplayControlModel {
+            VirtualDisplayControlModel::CountBasedPool
+        }
+
+        fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
+            let mut out = vec![DisplayAdapterInfo {
+                device_name: r"\\.\DISPLAY1".to_owned(),
+                device_string: "Physical Monitor".to_owned(),
+                device_id: "PCI\\PHYS".to_owned(),
+                active: true,
+                primary: true,
+                mirroring_driver: false,
+                detected_virtual_driver: None,
+            }];
+            for (dev, _, _, _) in self.live.lock().unwrap().iter() {
+                out.push(DisplayAdapterInfo {
+                    device_name: dev.clone(),
+                    device_string: "Virtual Display Driver".to_owned(),
+                    device_id: r"ROOT\MTTVDD".to_owned(),
+                    active: true,
+                    primary: false,
+                    mirroring_driver: false,
+                    detected_virtual_driver: Some(VirtualDisplayDriverKind::IddSampleOrMttVdd),
+                });
+            }
+            Ok(out)
+        }
+
+        fn create_virtual_display(
+            &self,
+            spec: VirtualDisplaySpec,
+        ) -> Result<VirtualDisplayHandle, InfraError> {
+            let mut g = self.live.lock().unwrap();
+            let next_count = g.len() + 1;
+            let assigned = if next_count == 1 {
+                g.push((
+                    r"\\.\DISPLAY2".to_owned(),
+                    spec.width,
+                    spec.height,
+                    spec.refresh_hz,
+                ));
+                r"\\.\DISPLAY2".to_owned()
+            } else {
+                // 模拟 MttVDD PnP 重启 1 -> 2：原有 \\.\DISPLAY2 重排成 \\.\DISPLAY3，新建屏为 \\.\DISPLAY4
+                g[0].0 = r"\\.\DISPLAY3".to_owned();
+                g.push((
+                    r"\\.\DISPLAY4".to_owned(),
+                    spec.width,
+                    spec.height,
+                    spec.refresh_hz,
+                ));
+                r"\\.\DISPLAY4".to_owned()
+            };
+            let id = u16::try_from(next_count).unwrap_or(1);
+            Ok(VirtualDisplayHandle::with_slot_mode(
+                id,
+                spec.slot,
+                spec.mode,
+                format!("slot={};device={assigned}", spec.slot),
+            ))
+        }
+
+        fn create_virtual_display_in_slot(
+            &self,
+            slot: u8,
+            spec: VirtualDisplaySpec,
+            mode: VirtualDisplayMountMode,
+            _claimed_devices: &[String],
+        ) -> Result<(VirtualDisplayHandle, Option<PluggedIddSlot>), InfraError> {
+            let handle = self.create_virtual_display(spec)?;
+            let dev = handle.device_name().unwrap_or_default().to_owned();
+            Ok((
+                handle,
+                Some(PluggedIddSlot {
+                    slot,
+                    protocol: IddDriverProtocol::MttVdd,
+                    driver_index: u16::from(slot),
+                    device_name: dev,
+                    mode,
+                }),
+            ))
+        }
+
+        fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
+            let mut g = self.live.lock().unwrap();
+            if let Some(dev) = handle.device_name() {
+                g.retain(|(d, _, _, _)| !d.eq_ignore_ascii_case(dev));
+            }
+            // 模拟 MttVDD 2 -> 1 减屏重启：存活屏编号重排为 \\.\DISPLAY5
+            if let Some(survivor) = g.first_mut() {
+                survivor.0 = r"\\.\DISPLAY5".to_owned();
+            }
+            Ok(())
+        }
+
+        fn rebind_virtual_slot_device(&self, slot: u8, device_name: &str) {
+            self.rebound_log
+                .lock()
+                .unwrap()
+                .push((slot, device_name.to_owned()));
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let ledger_path = virtual_display_ledger_path(dir.path());
+    let backend = Arc::new(MttRenumberMockBackend::new());
+    let port_a = SystemVirtualDisplayPort::with_backend_and_ledger_file(
+        backend.clone(),
+        ledger_path.clone(),
+    );
+
+    // 1. 先初始化常驻屏 \\.\DISPLAY2（Resident），再模拟第二个观测实例加载初始账本
+    let _res = port_a.create_display(
+        VirtualDisplaySpec::extend(0, 1920, 1080, 60),
+        VirtualDisplayLifetime::Resident,
+    )?;
+    let port_b = SystemVirtualDisplayPort::with_backend_and_ledger_file(
+        backend.clone(),
+        ledger_path.clone(),
+    );
+    let mut init_descs = vec![DisplayDescriptor {
+        id: 1,
+        name: r"\\.\DISPLAY2".to_owned(),
+        is_virtual: true,
+        ..Default::default()
+    }];
+    port_b.annotate_displays(&mut init_descs);
+    assert_eq!(
+        init_descs[0].virtual_lifetime,
+        Some(VirtualDisplayLifetime::Resident)
+    );
+
+    // 2. 手动新建第二块扩展屏：驱动重启后旧常驻屏移位为 DISPLAY3，新建屏为 DISPLAY4
+    let _eph = port_a.create_display(
+        VirtualDisplaySpec::extend(0, 1920, 1080, 60),
+        VirtualDisplayLifetime::SessionEphemeral,
+    )?;
+    assert_eq!(
+        backend.rebound_log.lock().unwrap().as_slice(),
+        &[(0, r"\\.\DISPLAY3".to_owned())]
+    );
+
+    let mut two_descs = vec![
+        DisplayDescriptor {
+            id: 1,
+            name: r"\\.\DISPLAY3".to_owned(),
+            is_virtual: true,
+            ..Default::default()
+        },
+        DisplayDescriptor {
+            id: 2,
+            name: r"\\.\DISPLAY4".to_owned(),
+            is_virtual: true,
+            ..Default::default()
+        },
+    ];
+    port_a.annotate_displays(&mut two_descs);
+    assert_eq!(
+        two_descs[0].virtual_lifetime,
+        Some(VirtualDisplayLifetime::Resident)
+    );
+    assert_eq!(
+        two_descs[1].virtual_lifetime,
+        Some(VirtualDisplayLifetime::SessionEphemeral)
+    );
+    assert!(two_descs[0].removable && two_descs[1].removable);
+
+    // 3. 另一进程共享同一账本文件调用 annotate_displays 时也能立即识别新建临时屏而非 External
+    let mut cross_proc_descs = two_descs.clone();
+    for d in &mut cross_proc_descs {
+        d.virtual_lifetime = None;
+        d.removable = false;
+    }
+    port_b.annotate_displays(&mut cross_proc_descs);
+    assert_eq!(
+        cross_proc_descs[0].virtual_lifetime,
+        Some(VirtualDisplayLifetime::Resident)
+    );
+    assert_eq!(
+        cross_proc_descs[1].virtual_lifetime,
+        Some(VirtualDisplayLifetime::SessionEphemeral)
+    );
+
+    // 4. 移除临时屏（2 -> 1），存活常驻屏编号移位为 \\.\DISPLAY5：重绑后仍为 Resident 而非 External
+    port_a.remove_display(
+        &VirtualDisplayTarget::by_id_and_device(2, Some(r"\\.\DISPLAY4".to_owned())),
+        false,
+    )?;
+    let mut after_remove = vec![DisplayDescriptor {
+        id: 1,
+        name: r"\\.\DISPLAY5".to_owned(),
+        is_virtual: true,
+        ..Default::default()
+    }];
+    port_a.annotate_displays(&mut after_remove);
+    assert_eq!(
+        after_remove[0].virtual_lifetime,
+        Some(VirtualDisplayLifetime::Resident)
+    );
+    assert!(after_remove[0].removable);
     Ok(())
 }

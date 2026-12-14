@@ -71,13 +71,19 @@ pub(crate) fn relight_from_live_takeover(
         .restore_topology_preserving_virtuals(&baseline, ccd.as_ref(), &preserved)
 }
 
-/// 原子持久化当前运行时 Ledger v2 到磁盘。
+/// 原子持久化当前运行时 Ledger v2 到磁盘并刷新文件时间戳快照。
 pub(crate) fn persist_runtime_ledger(port: &SystemVirtualDisplayPort) -> Result<(), InfraError> {
     let Some(ref path) = port.ledger_path else {
         return Ok(());
     };
-    let rt = port.lock_runtime()?;
-    save_ledger_v2(path, &rt.ledger)
+    {
+        let rt = port.lock_runtime()?;
+        save_ledger_v2(path, &rt.ledger)?;
+    }
+    if let Ok(mut rt) = port.lock_runtime() {
+        rt.last_disk_stamp = read_ledger_file_stamp(path);
+    }
+    Ok(())
 }
 
 /// 从磁盘加载 Ledger v2，若检测到旧版 v1 `virtual_display_state.json` 则无损迁移并清理 v1 文件。
@@ -102,6 +108,7 @@ pub(crate) fn ensure_ledger_loaded_locked(
         if let Some(v1) = disk_v1 {
             rt.merge_v1_disk(v1);
         }
+        rt.last_disk_stamp = read_ledger_file_stamp(v2_path);
     }
     if migrated_v1 {
         persist_runtime_ledger(port)?;
@@ -110,6 +117,137 @@ pub(crate) fn ensure_ledger_loaded_locked(
         }
     }
     Ok(())
+}
+
+/// 判断显示适配器是否为在线活跃的 MttVDD 计数池虚拟显示器。
+pub(crate) fn is_active_mtt_adapter(adapter: &DisplayAdapterInfo) -> bool {
+    !adapter.mirroring_driver
+        && adapter.active
+        && adapter
+            .detected_virtual_driver
+            .or_else(|| classify_virtual_driver(&adapter.device_string, &adapter.device_id))
+            == Some(VirtualDisplayDriverKind::IddSampleOrMttVdd)
+}
+
+/// 将既有复合句柄令牌中的 `device=...` 片段原地替换为重排后的真实设备名。
+fn rewrite_token_device_name(token: &str, slot: u8, new_device: &str) -> String {
+    let mut parts: Vec<String> = token
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            if p.to_ascii_lowercase().starts_with("device=") {
+                format!("device={new_device}")
+            } else {
+                p.to_owned()
+            }
+        })
+        .collect();
+    if !parts
+        .iter()
+        .any(|p| p.to_ascii_lowercase().starts_with("slot="))
+    {
+        parts.insert(0, format!("slot={slot}"));
+    }
+    if !parts
+        .iter()
+        .any(|p| p.to_ascii_lowercase().starts_with("device="))
+    {
+        parts.push(format!("device={new_device}"));
+    }
+    parts.join(";")
+}
+
+/// 当 MttVDD PnP 重启导致 Windows 重排 `\\.\DISPLAY#` 编号时，将账本中失联的受管 MttVDD 屏
+/// 按确定性槽位顺序原地重绑到剩余未被认领的在线 MttVDD 适配器，防止既有软件管理屏退化为 `External`。
+pub(crate) fn realign_mtt_managed_devices(
+    ledger: &mut VirtualDisplayLedger,
+    live_mtt_adapters: &[DisplayAdapterInfo],
+    newly_assigned_device: Option<&str>,
+) -> Vec<(u8, String)> {
+    let live_names: Vec<String> = live_mtt_adapters
+        .iter()
+        .filter(|a| is_active_mtt_adapter(a))
+        .map(|a| a.device_name.clone())
+        .collect();
+    if live_names.is_empty() {
+        return Vec::new();
+    }
+
+    let mut claimed: Vec<String> = Vec::new();
+    if let Some(new_dev) = newly_assigned_device
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        claimed.push(new_dev.to_owned());
+    }
+
+    let mut drifted_indices: Vec<usize> = Vec::new();
+    for (idx, entry) in ledger.managed_displays.iter().enumerate() {
+        if entry.lifetime == VirtualDisplayLifetime::External
+            || entry.protocol != IddDriverProtocol::MttVdd
+        {
+            continue;
+        }
+        let dev = entry.device_name.trim();
+        let still_live = !dev.is_empty()
+            && !newly_assigned_device.is_some_and(|assigned| same_device_identity(dev, assigned))
+            && live_names
+                .iter()
+                .find(|live| same_device_identity(live, dev))
+                .cloned()
+                .is_some_and(|matched_live| {
+                    if !claimed
+                        .iter()
+                        .any(|c| same_device_identity(c, &matched_live))
+                    {
+                        claimed.push(matched_live);
+                        true
+                    } else {
+                        false
+                    }
+                });
+        if !still_live {
+            drifted_indices.push(idx);
+        }
+    }
+
+    if drifted_indices.is_empty() {
+        return Vec::new();
+    }
+
+    let mut unmatched_live: Vec<String> = live_names
+        .into_iter()
+        .filter(|live| !claimed.iter().any(|c| same_device_identity(c, live)))
+        .collect();
+    unmatched_live.sort_by_key(|name| name.to_ascii_lowercase());
+    if unmatched_live.is_empty() {
+        return Vec::new();
+    }
+
+    drifted_indices.sort_by_key(|&idx| ledger.managed_displays[idx].slot);
+    let mut rebound = Vec::new();
+    let mut live_iter = unmatched_live.into_iter();
+    for idx in drifted_indices {
+        let Some(new_dev) = live_iter.next() else {
+            break;
+        };
+        let entry = &mut ledger.managed_displays[idx];
+        let slot = entry.slot;
+        entry.device_name = new_dev.clone();
+        entry.token = rewrite_token_device_name(&entry.token, slot, &new_dev);
+        entry.seen_live_in_os = true;
+        entry.loaded_from_disk = false;
+        if let Some(pending) = ledger
+            .pending_idd_slots
+            .iter_mut()
+            .find(|s| s.slot == slot && s.protocol == IddDriverProtocol::MttVdd)
+        {
+            pending.device_name = new_dev.clone();
+        }
+        rebound.push((slot, new_dev));
+    }
+    rebound
 }
 
 /// 判断系统既有虚拟屏适配器是否属于本机可控且可收编为 `Resident` 的驱动家族（排除 GameViewer/Oray 等他端驱动）。
@@ -166,8 +304,13 @@ pub(crate) fn observe_and_sync_locked(
         .collect();
 
     let mut dirty = false;
+    let rebound_slots;
     {
         let mut rt = port.lock_runtime()?;
+        rebound_slots = realign_mtt_managed_devices(&mut rt.ledger, &active_virtuals, None);
+        if !rebound_slots.is_empty() {
+            dirty = true;
+        }
         let uses_os = port.uses_os_backend;
         let before_len = rt.ledger.managed_displays.len();
         rt.ledger.managed_displays.retain_mut(|entry| {
@@ -302,6 +445,9 @@ pub(crate) fn observe_and_sync_locked(
         if rt.ledger.managed_displays.is_empty() && rt.ledger.pending_idd_slots.is_empty() {
             rt.clear_baseline_if_drained();
         }
+    }
+    for (slot, new_dev) in rebound_slots {
+        port.backend().rebind_virtual_slot_device(slot, &new_dev);
     }
     let live_names: Vec<String> = active_virtuals
         .iter()
@@ -576,12 +722,39 @@ pub(crate) fn attach_slot_locked(
     let dev_name = device_name_from_token(&handle.token)
         .unwrap_or_default()
         .to_owned();
+    let is_mtt_protocol = maybe_idd
+        .as_ref()
+        .is_some_and(|p| p.protocol == IddDriverProtocol::MttVdd)
+        || port.lock_runtime().is_ok_and(|rt| {
+            rt.ledger.managed_displays.iter().any(|d| {
+                d.lifetime != VirtualDisplayLifetime::External
+                    && d.protocol == IddDriverProtocol::MttVdd
+            })
+        });
+    let post_adapters = if is_mtt_protocol {
+        port.backend().enumerate_adapters().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let active_mtt: Vec<DisplayAdapterInfo> = post_adapters
+        .iter()
+        .filter(|a| is_active_mtt_adapter(a))
+        .cloned()
+        .collect();
     let uid = format!("vd-{}", uuid::Uuid::new_v4());
+    let mut rebound_slots = Vec::new();
     {
         let mut rt = port.lock_runtime()?;
         if need_base && rt.ledger.physical_baseline.is_none() {
             rt.ledger.physical_baseline = Some(live_snapshot);
             rt.ledger.physical_ccd_baseline = live_ccd;
+        }
+        if !active_mtt.is_empty() {
+            rebound_slots = realign_mtt_managed_devices(
+                &mut rt.ledger,
+                &active_mtt,
+                (!dev_name.trim().is_empty()).then_some(dev_name.as_str()),
+            );
         }
         if !dev_name.is_empty() {
             rt.ledger.managed_displays.retain(|d| {
@@ -621,6 +794,22 @@ pub(crate) fn attach_slot_locked(
             loaded_from_disk: false,
         });
         rt.in_process_uids.push(uid);
+    }
+    for (rslot, rdev) in rebound_slots {
+        port.backend().rebind_virtual_slot_device(rslot, &rdev);
+    }
+    if !post_adapters.is_empty() {
+        let live_names: Vec<String> = post_adapters
+            .into_iter()
+            .filter(|a| {
+                !a.mirroring_driver
+                    && a.active
+                    && (a.detected_virtual_driver.is_some()
+                        || classify_virtual_driver(&a.device_string, &a.device_id).is_some())
+            })
+            .map(|a| a.device_name)
+            .collect();
+        port.backend().sync_live_virtual_devices(&live_names);
     }
     persist_runtime_ledger(port)?;
     Ok(handle)
