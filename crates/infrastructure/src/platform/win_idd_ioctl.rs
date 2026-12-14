@@ -2,14 +2,16 @@
 //!
 //! @author kongweiguang
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Mutex, time::Duration};
 
 #[cfg(windows)]
-use crate::platform::win_idd_driver::{AMYUNI_USBMMIDD_GUID_U128, PARSEC_VDD_ADAPTER_GUID_U128};
+use crate::platform::win_idd_driver::{
+    AMYUNI_USBMMIDD_GUID_U128, PARSEC_VDD_ADAPTER_GUID_U128, PARSEC_VDD_IOCTL_ADD,
+    PARSEC_VDD_IOCTL_REMOVE, PARSEC_VDD_IOCTL_UPDATE,
+};
 use crate::platform::{
     win_idd_driver::{
-        AMYUNI_IOCTL_PLUG, IddDriverTransport, PARSEC_VDD_IOCTL_ADD, PARSEC_VDD_IOCTL_REMOVE,
-        PARSEC_VDD_IOCTL_UPDATE, VirtualDisplayDiagKind, VirtualDisplayDiagnostic,
+        AMYUNI_IOCTL_PLUG, IddDriverTransport, VirtualDisplayDiagKind, VirtualDisplayDiagnostic,
     },
     win_idd_mtt::{
         HardwareEncodeGpuBinding, MTT_VDD_DEFAULT_XML_PATH, MTT_VDD_PIPE_PATH, MttVddOpError,
@@ -18,10 +20,16 @@ use crate::platform::{
     },
 };
 
-/// 构造 Amyuni `usbmmidd_v2` IOCTL `0x00234004` 的单字节插拔报文：高半字节 `0x10` 为插屏，`0x00` 为拔屏。
-pub const fn encode_amyuni_plug_packet(slot: u8, plug_in: bool) -> [u8; 1] {
-    let masked = slot & 0x0F;
-    if plug_in { [0x10 | masked] } else { [masked] }
+/// Amyuni `usbmmidd_v2` IOCTL 插拔后的驱动稳定冷却时间，避免连续调用引发驱动内部竞态。
+pub const AMYUNI_IOCTL_COOLDOWN: Duration = Duration::from_millis(150);
+
+/// 构造 Amyuni `usbmmidd_v2` IOCTL `0x00234004` 的 4 字节插拔报文：`[0x10, 0x00, 0x00, 0x00]` 为插屏，`[0x00, 0x00, 0x00, 0x00]` 为拔屏。
+pub const fn encode_amyuni_plug_packet(_slot: u8, plug_in: bool) -> [u8; 4] {
+    if plug_in {
+        [0x10, 0x00, 0x00, 0x00]
+    } else {
+        [0x00, 0x00, 0x00, 0x00]
+    }
 }
 
 /// 构造 Parsec VDD `VDD_IOCTL_REMOVE (0x0022a008)` 所需的 32 字节定长输入缓冲（前 2 字节为大端 `u16` 索引）。
@@ -34,9 +42,13 @@ pub fn encode_parsec_remove_buffer(driver_index: u16) -> [u8; 32] {
 }
 
 /// 基于真实 Win32 `cfgmgr32` 设备接口枚举、`CreateFileW` 与 `DeviceIoControl` 的生产传输实现。
+///
+/// Parsec VDD 驱动按打开的文件句柄绑定虚拟显示器生命周期：必须在互斥锁保护下持久持有同一 `HANDLE`，
+/// 并在 `ADD` / `REMOVE` / `UPDATE` 心跳间复用，仅在剩余 Parsec 屏幕归零或传输器析构时关闭。
 pub struct WindowsIddDriverTransport {
     mtt_pipe_path: String,
     mtt_xml_path: PathBuf,
+    parsec_state: Mutex<sys_ioctl::ParsecHandleState>,
 }
 
 impl Default for WindowsIddDriverTransport {
@@ -51,6 +63,7 @@ impl WindowsIddDriverTransport {
         Self {
             mtt_pipe_path: MTT_VDD_PIPE_PATH.to_owned(),
             mtt_xml_path: PathBuf::from(MTT_VDD_DEFAULT_XML_PATH),
+            parsec_state: Mutex::new(sys_ioctl::ParsecHandleState::new()),
         }
     }
 }
@@ -65,17 +78,29 @@ impl IddDriverTransport for WindowsIddDriverTransport {
         count: u8,
         gpu: Option<&HardwareEncodeGpuBinding>,
         requested_mode: Option<(u32, u32, u16)>,
+        active_modes: &[(u32, u32, u16)],
     ) -> Result<(), MttVddOpError> {
-        if self.mtt_xml_path.parent().is_some_and(|dir| dir.exists()) {
-            let _ = write_mtt_vdd_settings_xml(&self.mtt_xml_path, count, gpu, requested_mode);
-        }
-        let cmds = build_mtt_pipe_commands(count, gpu);
+        let xml_written = if self.mtt_xml_path.parent().is_some_and(|dir| dir.exists()) {
+            write_mtt_vdd_settings_xml(&self.mtt_xml_path, count, gpu, requested_mode, active_modes)
+                .is_ok()
+        } else {
+            false
+        };
+        let cmds = build_mtt_pipe_commands(count, gpu, xml_written);
         send_mtt_pipe_commands(&self.mtt_pipe_path, &cmds)
     }
 
     fn parsec_add_display(&self) -> Result<u16, VirtualDisplayDiagnostic> {
+        let mut guard = self
+            .parsec_state
+            .lock()
+            .map_err(|_| VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
+                message: "Parsec VDD 句柄状态锁已中毒".to_owned(),
+                user_action_hint: "请重启服务后重试".to_owned(),
+            })?;
         let in_buf = [0u8; 32];
-        let out = sys_ioctl::parsec_ioctl(PARSEC_VDD_IOCTL_ADD, &in_buf)?;
+        let out = guard.add_display(&in_buf)?;
         u16::try_from(out).map_err(|_| VirtualDisplayDiagnostic {
             kind: VirtualDisplayDiagKind::DriverNotInstalled,
             message: format!("Parsec VDD 返回异常槽位索引 {out}"),
@@ -84,20 +109,42 @@ impl IddDriverTransport for WindowsIddDriverTransport {
     }
 
     fn parsec_remove_display(&self, driver_index: u16) -> Result<(), VirtualDisplayDiagnostic> {
+        let mut guard = self
+            .parsec_state
+            .lock()
+            .map_err(|_| VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
+                message: "Parsec VDD 句柄状态锁已中毒".to_owned(),
+                user_action_hint: "请重启服务后重试".to_owned(),
+            })?;
         let in_buf = encode_parsec_remove_buffer(driver_index);
-        let _ = sys_ioctl::parsec_ioctl(PARSEC_VDD_IOCTL_REMOVE, &in_buf)?;
-        Ok(())
+        guard.remove_display(&in_buf)
     }
 
     fn parsec_ping_keepalive(&self) -> Result<(), VirtualDisplayDiagnostic> {
+        let mut guard = self
+            .parsec_state
+            .lock()
+            .map_err(|_| VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
+                message: "Parsec VDD 句柄状态锁已中毒".to_owned(),
+                user_action_hint: "请重启服务后重试".to_owned(),
+            })?;
         let in_buf = [0u8; 32];
-        let _ = sys_ioctl::parsec_ioctl(PARSEC_VDD_IOCTL_UPDATE, &in_buf)?;
-        Ok(())
+        guard.ping_keepalive(&in_buf)
+    }
+
+    fn parsec_close_handle(&self) {
+        if let Ok(mut guard) = self.parsec_state.lock() {
+            guard.close_handle();
+        }
     }
 
     fn amyuni_set_slot(&self, slot: u8, plug_in: bool) -> Result<(), VirtualDisplayDiagnostic> {
         let packet = encode_amyuni_plug_packet(slot, plug_in);
-        sys_ioctl::amyuni_ioctl(AMYUNI_IOCTL_PLUG, &packet)
+        sys_ioctl::amyuni_ioctl(AMYUNI_IOCTL_PLUG, &packet)?;
+        std::thread::sleep(AMYUNI_IOCTL_COOLDOWN);
+        Ok(())
     }
 }
 
@@ -206,7 +253,9 @@ mod sys_ioctl {
         Some(first)
     }
 
-    struct OwnedRawHandle(isize);
+    pub(super) struct OwnedRawHandle(isize);
+    // SAFETY: Win32 设备 HANDLE 仅在 `parsec_state` 互斥锁保护下串行使用并在唯一持有者析构时关闭。
+    unsafe impl Send for OwnedRawHandle {}
     impl Drop for OwnedRawHandle {
         fn drop(&mut self) {
             if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE.0 as isize {
@@ -216,43 +265,117 @@ mod sys_ioctl {
         }
     }
 
-    pub(super) fn parsec_ioctl(
+    #[derive(Default)]
+    pub(super) struct ParsecHandleState {
+        handle: Option<OwnedRawHandle>,
+        active_count: usize,
+    }
+
+    impl ParsecHandleState {
+        pub(super) const fn new() -> Self {
+            Self {
+                handle: None,
+                active_count: 0,
+            }
+        }
+
+        fn ensure_open(&mut self) -> Result<isize, VirtualDisplayDiagnostic> {
+            if let Some(ref existing) = self.handle {
+                return Ok(existing.0);
+            }
+            let path =
+                first_device_interface_path(PARSEC_VDD_ADAPTER_GUID_U128).ok_or_else(|| {
+                    VirtualDisplayDiagnostic {
+                        kind: VirtualDisplayDiagKind::DriverNotInstalled,
+                        message: "未检测到 Parsec VDD 在线设备接口".to_owned(),
+                        user_action_hint: "请安装受支持的虚拟显示器驱动".to_owned(),
+                    }
+                })?;
+            let raw = unsafe {
+                CreateFileW(
+                    path.as_ptr(),
+                    GENERIC_RW,
+                    SHARE_RW,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    0,
+                )
+            };
+            if raw == INVALID_HANDLE_VALUE.0 as isize {
+                let err = unsafe { GetLastError() };
+                let kind = if err == ERROR_ACCESS_DENIED {
+                    VirtualDisplayDiagKind::ElevationRequired
+                } else {
+                    VirtualDisplayDiagKind::DriverNotInstalled
+                };
+                return Err(VirtualDisplayDiagnostic {
+                    kind,
+                    message: format!("打开 Parsec VDD 接口失败（错误码 {}）", err.0),
+                    user_action_hint: "请以管理员或系统服务运行".to_owned(),
+                });
+            }
+            self.handle = Some(OwnedRawHandle(raw));
+            Ok(raw)
+        }
+
+        pub(super) fn add_display(
+            &mut self,
+            in_buf: &[u8; 32],
+        ) -> Result<u32, VirtualDisplayDiagnostic> {
+            let handle = self.ensure_open()?;
+            match parsec_ioctl_on_handle(handle, super::PARSEC_VDD_IOCTL_ADD, in_buf) {
+                Ok(idx) => {
+                    self.active_count = self.active_count.saturating_add(1);
+                    Ok(idx)
+                }
+                Err(err) => {
+                    if self.active_count == 0 {
+                        self.handle = None;
+                    }
+                    Err(err)
+                }
+            }
+        }
+
+        pub(super) fn remove_display(
+            &mut self,
+            in_buf: &[u8; 32],
+        ) -> Result<(), VirtualDisplayDiagnostic> {
+            let Some(ref existing) = self.handle else {
+                return Ok(());
+            };
+            let res = parsec_ioctl_on_handle(existing.0, super::PARSEC_VDD_IOCTL_REMOVE, in_buf);
+            if res.is_ok() {
+                self.active_count = self.active_count.saturating_sub(1);
+                if self.active_count == 0 {
+                    self.handle = None;
+                }
+            }
+            res.map(|_| ())
+        }
+
+        pub(super) fn ping_keepalive(
+            &mut self,
+            in_buf: &[u8; 32],
+        ) -> Result<(), VirtualDisplayDiagnostic> {
+            let Some(ref existing) = self.handle else {
+                return Ok(());
+            };
+            parsec_ioctl_on_handle(existing.0, super::PARSEC_VDD_IOCTL_UPDATE, in_buf).map(|_| ())
+        }
+
+        pub(super) fn close_handle(&mut self) {
+            self.active_count = 0;
+            self.handle = None;
+        }
+    }
+
+    fn parsec_ioctl_on_handle(
+        handle: isize,
         code: u32,
         in_buf: &[u8; 32],
     ) -> Result<u32, VirtualDisplayDiagnostic> {
-        let path = first_device_interface_path(PARSEC_VDD_ADAPTER_GUID_U128).ok_or_else(|| {
-            VirtualDisplayDiagnostic {
-                kind: VirtualDisplayDiagKind::DriverNotInstalled,
-                message: "未检测到 Parsec VDD 在线设备接口".to_owned(),
-                user_action_hint: "请安装受支持的虚拟显示器驱动".to_owned(),
-            }
-        })?;
-        let handle = unsafe {
-            CreateFileW(
-                path.as_ptr(),
-                GENERIC_RW,
-                SHARE_RW,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                0,
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE.0 as isize {
-            let err = unsafe { GetLastError() };
-            let kind = if err == ERROR_ACCESS_DENIED {
-                VirtualDisplayDiagKind::ElevationRequired
-            } else {
-                VirtualDisplayDiagKind::DriverNotInstalled
-            };
-            return Err(VirtualDisplayDiagnostic {
-                kind,
-                message: format!("打开 Parsec VDD 接口失败（错误码 {}）", err.0),
-                user_action_hint: "请以管理员或系统服务运行".to_owned(),
-            });
-        }
-        let _dev_guard = OwnedRawHandle(handle);
-
         // SAFETY: `GetOverlappedResult(..., bWait=TRUE)` 规范要求必须绑定手动重置（`manual_reset = 1`）专用事件句柄。
         let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
         if event == 0 {
@@ -364,15 +487,48 @@ mod sys_ioctl {
 mod sys_ioctl {
     use super::{VirtualDisplayDiagKind, VirtualDisplayDiagnostic};
 
-    pub(super) fn parsec_ioctl(
-        _code: u32,
-        _in_buf: &[u8; 32],
-    ) -> Result<u32, VirtualDisplayDiagnostic> {
-        Err(VirtualDisplayDiagnostic {
-            kind: VirtualDisplayDiagKind::DriverNotInstalled,
-            message: "非 Windows 平台不支持 Parsec IOCTL".to_owned(),
-            user_action_hint: String::new(),
-        })
+    #[derive(Default)]
+    pub(super) struct ParsecHandleState;
+
+    impl ParsecHandleState {
+        pub(super) const fn new() -> Self {
+            Self
+        }
+
+        pub(super) fn add_display(
+            &mut self,
+            _in_buf: &[u8; 32],
+        ) -> Result<u32, VirtualDisplayDiagnostic> {
+            Err(VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverNotInstalled,
+                message: "非 Windows 平台不支持 Parsec IOCTL".to_owned(),
+                user_action_hint: String::new(),
+            })
+        }
+
+        pub(super) fn remove_display(
+            &mut self,
+            _in_buf: &[u8; 32],
+        ) -> Result<(), VirtualDisplayDiagnostic> {
+            Err(VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverNotInstalled,
+                message: "非 Windows 平台不支持 Parsec IOCTL".to_owned(),
+                user_action_hint: String::new(),
+            })
+        }
+
+        pub(super) fn ping_keepalive(
+            &mut self,
+            _in_buf: &[u8; 32],
+        ) -> Result<(), VirtualDisplayDiagnostic> {
+            Err(VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverNotInstalled,
+                message: "非 Windows 平台不支持 Parsec IOCTL".to_owned(),
+                user_action_hint: String::new(),
+            })
+        }
+
+        pub(super) fn close_handle(&mut self) {}
     }
 
     pub(super) fn amyuni_ioctl(_code: u32, _packet: &[u8]) -> Result<(), VirtualDisplayDiagnostic> {

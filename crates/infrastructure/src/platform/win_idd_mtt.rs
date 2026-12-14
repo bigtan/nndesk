@@ -170,6 +170,7 @@ pub fn render_mtt_vdd_settings_xml(
     monitor_count: u8,
     gpu: Option<&HardwareEncodeGpuBinding>,
     requested_mode: Option<(u32, u32, u16)>,
+    active_modes: &[(u32, u32, u16)],
 ) -> String {
     let gpu_name = gpu
         .map(|g| escape_xml_text(&g.friendly_name))
@@ -192,16 +193,28 @@ pub fn render_mtt_vdd_settings_xml(
         (3840, 2160, 120),
         (3840, 2160, 144),
     ];
+    // 先保留所有已在线 MttVDD 虚拟屏的当前分辨率与刷新率，防止 RELOAD_DRIVER 重载时丢失已有虚拟屏模式。
+    for &(aw, ah, ahz) in active_modes {
+        if aw >= 640 && ah >= 480 {
+            let ahz = ahz.clamp(30, 240);
+            if !base_modes.contains(&(aw, ah, ahz)) {
+                base_modes.insert(0, (aw, ah, ahz));
+            }
+            if ahz != 60 && !base_modes.contains(&(aw, ah, 60)) {
+                base_modes.insert(1, (aw, ah, 60));
+            }
+        }
+    }
     if let Some((w, h, hz)) = requested_mode
         && w >= 640
         && h >= 480
     {
         let hz = hz.clamp(30, 240);
-        // 将客户端请求分辨率置顶到 `<resolutions>` 首项，让 MttVDD 热重载挂起新屏时默认即命中目标分辨率；
-        // 若请求刷新率非 60Hz，同时紧随其后提供同分辨率 60Hz 兜底，避免无独显主机拒绝高刷时整档回落到 1920x1080。
+        // 将客户端请求分辨率置顶到 `<resolutions>` 索引 0，非 60Hz 时将同分辨率 60Hz 兜底置于索引 1。
         base_modes.retain(|&m| m != (w, h, hz));
         base_modes.insert(0, (w, h, hz));
-        if hz != 60 && !base_modes.contains(&(w, h, 60)) {
+        if hz != 60 {
+            base_modes.retain(|&m| m != (w, h, 60));
             base_modes.insert(1, (w, h, 60));
         }
     }
@@ -247,8 +260,9 @@ pub fn write_mtt_vdd_settings_xml(
     monitor_count: u8,
     gpu: Option<&HardwareEncodeGpuBinding>,
     requested_mode: Option<(u32, u32, u16)>,
+    active_modes: &[(u32, u32, u16)],
 ) -> Result<(), MttVddOpError> {
-    let xml = render_mtt_vdd_settings_xml(monitor_count, gpu, requested_mode);
+    let xml = render_mtt_vdd_settings_xml(monitor_count, gpu, requested_mode, active_modes);
     atomic_write_file(xml_path, xml.as_bytes()).map_err(|err| match err {
         InfraError::StorageIo { ref source, .. }
             if source.kind() == std::io::ErrorKind::PermissionDenied
@@ -268,23 +282,44 @@ pub fn write_mtt_vdd_settings_xml(
 
 /// 构造发往 `\\.\pipe\MttVirtualDisplayPipe` 的标准控制命令序列（对齐 `MttVDD 26.12.3` `Driver.cpp` 协议）。
 ///
-/// 协议约束（源自 `VirtualDrivers/Virtual-Display-Driver@26.12.3` `Driver.cpp`）：
-/// - `SETGPU "<friendly_name>"`：驱动对 `buffer + 7` 执行 `substr(1, size - 2)` 剥离首尾双引号；
-/// - `SETDISPLAYCOUNT <count>`：驱动以 `swscanf_s(buffer + 15, L"%d", ...)` 解析屏幕数量；
-/// - `RELOAD_DRIVER`：触发 `ReloadDriver(hPipe)` 重新读取 `vdd_settings.xml` 并热重载显示适配器。
+/// 根因修复（消除 3 次连续 ReloadDriver）：
+/// - `MttVDD` 对 `SETGPU`、`SETDISPLAYCOUNT` 与 `RELOAD_DRIVER` 均会触发一次 `ReloadDriver`；
+/// - 当 `xml_written == true` 时，`vdd_settings.xml` 已包含最新的数量、GPU 与分辨率表，仅发送单条 `RELOAD_DRIVER` 即可一次生效；
+/// - 仅当 XML 写入被跳过（`xml_written == false`）时才回退发送 `SETGPU` + `SETDISPLAYCOUNT`。
 pub fn build_mtt_pipe_commands(
     monitor_count: u8,
     gpu: Option<&HardwareEncodeGpuBinding>,
+    xml_written: bool,
 ) -> Vec<String> {
-    let mut cmds = Vec::with_capacity(3);
+    if xml_written {
+        return vec!["RELOAD_DRIVER".to_owned()];
+    }
+    let mut cmds = Vec::with_capacity(2);
     if let Some(binding) = gpu
         && !binding.friendly_name.is_empty()
     {
         cmds.push(format!("SETGPU \"{}\"", binding.friendly_name));
     }
     cmds.push(format!("SETDISPLAYCOUNT {monitor_count}"));
-    cmds.push("RELOAD_DRIVER".to_owned());
     cmds
+}
+
+/// 通过 `WaitNamedPipeW` 非破坏性地探测 MttVDD 控制命名管道是否已就绪。
+#[cfg(windows)]
+pub fn probe_mtt_pipe_ready(pipe_path: &str, timeout_ms: u32) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WaitNamedPipeW(named_pipe_name: *const u16, timeout_ms: u32) -> i32;
+    }
+    let wide_pipe: Vec<u16> = pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide_pipe` 为 NUL 结尾宽字符串，仅探测管道就绪状态。
+    unsafe { WaitNamedPipeW(wide_pipe.as_ptr(), timeout_ms) != 0 }
+}
+
+/// 非 Windows 平台无 MttVDD 命名管道，返回 `false`。
+#[cfg(not(windows))]
+pub fn probe_mtt_pipe_ready(_pipe_path: &str, _timeout_ms: u32) -> bool {
+    false
 }
 
 /// 通过 Windows 命名管道 `\\.\pipe\MttVirtualDisplayPipe` 发送实时控制命令。

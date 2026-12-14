@@ -25,7 +25,7 @@ use nndesk_application::{
         PlatformPermissionPort, RemotePowerAction,
     },
 };
-use nndesk_domain::PrivacyScreenMode;
+use nndesk_domain::{PrivacyScreenMode, VirtualDisplayControlModel};
 
 pub use apps::list_mac_installed_apps_v2;
 pub use sleep::{
@@ -64,6 +64,8 @@ pub fn mac_host_capabilities(missing_permissions: Vec<String>) -> HostPlatformCa
         supports_display_scale_switch: false,
         supports_quick_launch: true,
         supports_remote_terminal: true,
+        virtual_display_control_model: VirtualDisplayControlModel::IndexedPerMonitor,
+        supports_resident_virtual_display: false,
         missing_permissions,
     }
 }
@@ -216,6 +218,7 @@ impl HostPowerControlPort for MacPowerControl {
             caps.supports_system_audio = mute::supports_process_tap_runtime();
             caps.supports_virtual_display =
                 crate::platform::mac_virtual_display::is_mac_virtual_display_supported();
+            caps.supports_resident_virtual_display = caps.supports_virtual_display;
             caps.supports_privacy_screen = self.privacy_exclusion_sync.is_some()
                 && crate::platform::mac_privacy_curtain::is_mac_privacy_curtain_supported();
             caps

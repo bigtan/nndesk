@@ -124,9 +124,14 @@ impl DataDirLayout {
         self.root.join("vault.key")
     }
 
-    /// 返回虚拟显示器跨进程拓扑恢复状态文件路径（`virtual_display_state.json`）。
+    /// 返回虚拟显示器跨进程拓扑恢复状态文件路径（旧版 v1 `virtual_display_state.json`）。
     pub fn virtual_display_state_path(&self) -> PathBuf {
         self.root.join("virtual_display_state.json")
+    }
+
+    /// 返回宿主机权威虚拟显示器 Ledger v2 持久化文件路径（`virtual_display_ledger.json`）。
+    pub fn virtual_display_ledger_path(&self) -> PathBuf {
+        self.root.join("virtual_display_ledger.json")
     }
 
     /// 返回崩溃安全的默认麦克风录音端点备份文件路径（`audio_endpoint_state.json`）。

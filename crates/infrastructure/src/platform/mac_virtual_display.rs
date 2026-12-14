@@ -11,6 +11,7 @@
 use std::{collections::HashMap, ffi::CString, os::raw::c_void, sync::Mutex};
 
 use nndesk_application::ports::media::{VirtualDisplayHandle, VirtualDisplaySpec};
+use nndesk_domain::VirtualDisplayControlModel;
 #[cfg(target_os = "macos")]
 use nndesk_domain::VirtualDisplayDriverKind;
 
@@ -51,6 +52,25 @@ unsafe extern "C" {
         out_actual_hz: *mut u32,
     ) -> *mut c_void;
     fn nndesk_mac_vd_destroy(raw_handle: *mut c_void);
+}
+
+/// 从 macOS 显示器设备名或复合句柄令牌（如 `cgdisplay:65537`、`cgdisplay:virtual:65537`、
+/// `slot=0;device=cgdisplay:65537`）中解析不可变的 CoreGraphics `CGDirectDisplayID`（`u32`）。
+pub fn parse_cg_display_id(input: &str) -> Option<u32> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dev = trimmed
+        .split(';')
+        .find_map(|seg| seg.trim().strip_prefix("device=").map(str::trim))
+        .unwrap_or(trimmed);
+    let suffix = dev.strip_prefix("cgdisplay:")?;
+    let number = suffix.strip_prefix("virtual:").unwrap_or(suffix);
+    if number.is_empty() || number.starts_with(['+', '0']) {
+        return None;
+    }
+    number.parse::<u32>().ok().filter(|&id| id > 0)
 }
 
 /// 判定给定 CoreGraphics 显示器的 `(vendor_id, model_id)` 是否属于 macOS 无显示器时的系统占位屏。
@@ -192,10 +212,13 @@ impl Drop for OwnedCgVirtualDisplayPtr {
 }
 
 /// 基于 macOS `CGVirtualDisplay` 动态反射的虚拟显示器驱动后端。
+///
+/// 关键不变式：`active_displays` 必须以不可变的 `cg_display_id: u32` 为键，
+/// 严禁以可重编号的 `u16 display_id` 定位销毁，避免多屏增删后误删错屏幕。
 #[derive(Default)]
 pub struct MacVirtualDisplayBackend {
     #[cfg(target_os = "macos")]
-    active_displays: Mutex<HashMap<u16, (u32, MacVirtualDisplaySpec, OwnedCgVirtualDisplayPtr)>>,
+    active_displays: Mutex<HashMap<u32, (u16, MacVirtualDisplaySpec, OwnedCgVirtualDisplayPtr)>>,
     #[cfg(target_os = "macos")]
     viewer_scale_hint_pct: Mutex<u16>,
 }
@@ -204,6 +227,15 @@ impl MacVirtualDisplayBackend {
     /// 构造默认 macOS 虚拟显示器后端。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 供测试注入模拟激活项或核对不可变 `cg_display_id` 索引（仅非空占位指针由内部安全托管）。
+    #[cfg(target_os = "macos")]
+    pub fn active_cg_display_ids(&self) -> Vec<u32> {
+        self.active_displays
+            .lock()
+            .map(|g| g.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// 更新当前远控客户端屏幕缩放比例提示（例如 `200` 表示 200% Retina），供下次建屏决策 HiDPI。
@@ -218,6 +250,11 @@ impl MacVirtualDisplayBackend {
 }
 
 impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
+    /// macOS `CGVirtualDisplay` 支持按独立显示器对象精准创建与销毁。
+    fn control_model(&self) -> VirtualDisplayControlModel {
+        VirtualDisplayControlModel::IndexedPerMonitor
+    }
+
     /// 枚举当前 macOS 在线真实物理屏幕（过滤无头占位屏）与本进程托管的 `CGVirtualDisplay`。
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
         #[cfg(target_os = "macos")]
@@ -237,7 +274,7 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
                 });
             }
             if let Ok(guard) = self.active_displays.lock() {
-                for (&handle_id, &(cg_id, _, _)) in guard.iter() {
+                for (&cg_id, &(handle_id, _, _)) in guard.iter() {
                     out.push(DisplayAdapterInfo {
                         device_name: format!("cgdisplay:virtual:{cg_id}"),
                         device_string: "NNDesk Virtual Display".to_owned(),
@@ -370,8 +407,8 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
                         reason: "macOS 虚拟屏状态锁已中毒".to_owned(),
                     })?;
             guard.insert(
-                handle_id,
-                (cg_display_id, resolved, OwnedCgVirtualDisplayPtr(raw_ptr)),
+                cg_display_id,
+                (handle_id, resolved, OwnedCgVirtualDisplayPtr(raw_ptr)),
             );
             let handle = VirtualDisplayHandle::with_slot_mode(
                 handle_id,
@@ -383,17 +420,25 @@ impl VirtualDisplayDriverBackend for MacVirtualDisplayBackend {
         }
     }
 
-    /// 从托管表中移除并释放对应的 `CGVirtualDisplay` 实例。
+    /// 从托管表中按不可变 `cg_display_id` 移除并释放对应的 `CGVirtualDisplay` 实例。
     fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError> {
         #[cfg(target_os = "macos")]
         {
+            let cg_id = parse_cg_display_id(&handle.token).ok_or_else(|| {
+                InfraError::VirtualDisplay {
+                    reason: format!(
+                        "无法从句柄令牌 `{}` 解析不可变 macOS CGDirectDisplayID，拒绝按易变 display_id 误删",
+                        handle.token
+                    ),
+                }
+            })?;
             let mut guard =
                 self.active_displays
                     .lock()
                     .map_err(|_| InfraError::VirtualDisplay {
                         reason: "macOS 虚拟屏状态锁已中毒".to_owned(),
                     })?;
-            let _removed = guard.remove(&handle.display_id);
+            let _removed = guard.remove(&cg_id);
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]

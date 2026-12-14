@@ -2,7 +2,7 @@
 //!
 //! 根因防递归设计：
 //! - `HealReentrancyGuard` 以进程级 `AtomicBool` 拦截任何重入自愈调用；
-//! - `WindowsCcdDisplayOff` 紧急还原直接调用 `VirtualDisplayPort::restore_all` 与 `viewport_ledger` 恢复，
+//! - `WindowsCcdDisplayOff` 紧急还原直接调用 `VirtualDisplayPort::reclaim_ephemeral_and_privacy` 与 `viewport_ledger` 恢复，
 //!   **严禁回调 `SystemVirtualDisplayPort::startup_self_heal()`**，从架构根源斩断互调递归环。
 //!
 //! @author kongweiguang
@@ -229,20 +229,19 @@ pub(super) fn execute_idempotent_emergency_heal_with(
         {
             use nndesk_application::ports::media::VirtualDisplayPort;
             let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
-            let vdd_path = crate::platform::virtual_display::virtual_display_state_path(state_dir);
-            let saved_ccd = crate::platform::virtual_display_state::load_persisted_state(&vdd_path)
-                .ok()
-                .flatten()
-                .and_then(|s| s.baseline_ccd_snapshot);
+            let ledger_path =
+                crate::platform::virtual_display::virtual_display_ledger_path(state_dir);
+            let saved_ccd =
+                crate::platform::virtual_display_state::load_saved_ccd_baseline_any(state_dir);
             let _ = crate::platform::virtual_display_ccd_restore::restore_windows_ccd_with_three_tier_fallback(
                 saved_ccd.as_ref(),
                 &[],
             );
             // 严禁调用 port.startup_self_heal() 以免反向重入 recover_lingering_global_state_on_startup！
-            let port = crate::platform::virtual_display::SystemVirtualDisplayPort::with_state_file(
-                vdd_path,
+            let port = crate::platform::virtual_display::SystemVirtualDisplayPort::with_ledger_file(
+                ledger_path,
             );
-            let _ = port.restore_all();
+            let _ = port.reclaim_ephemeral_and_privacy();
             let _ = crate::platform::viewport_ledger::recover_host_display_and_viewport_on_startup(
                 state_dir,
                 crate::platform::viewport_ledger::OwnerKind::UserWorker,

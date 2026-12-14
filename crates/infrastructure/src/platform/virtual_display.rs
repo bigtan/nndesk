@@ -5,13 +5,17 @@
 use std::{sync::Arc, time::Duration};
 
 use nndesk_application::ports::media::{VirtualDisplayHandle, VirtualDisplaySpec};
-use nndesk_domain::VirtualDisplayMode;
-pub use nndesk_domain::{VirtualDisplayDriverKind, classify_virtual_driver};
+pub use nndesk_domain::{
+    VirtualDisplayControlModel, VirtualDisplayDriverKind, VirtualDisplayMode,
+    classify_virtual_driver,
+};
 use serde::{Deserialize, Serialize};
 
 pub use crate::platform::{
     virtual_display_ccd_restore::*,
-    virtual_display_manager::{HEADLESS_RECLAIM_GRACE, SystemVirtualDisplayPort},
+    virtual_display_manager::{
+        HEADLESS_RECLAIM_GRACE, SystemVirtualDisplayPort, VirtualDisplayReconciler,
+    },
     virtual_display_state::*,
     virtual_display_win::{
         OnlineIddInterfaces, evaluate_virtual_display_capability, probe_online_idd_interfaces,
@@ -139,6 +143,16 @@ impl VirtualDisplayProbeReport {
 
 /// 超级屏驱动控制与拓扑快照后端抽象。
 pub trait VirtualDisplayDriverBackend: Send + Sync {
+    /// 返回当前驱动后端的虚拟显示器控制语义模型（默认 `CountBasedPool`）。
+    fn control_model(&self) -> VirtualDisplayControlModel {
+        VirtualDisplayControlModel::CountBasedPool
+    }
+
+    /// 枚举指定显示设备当前驱动支持的所有分辨率 `(width, height)` 列表，供哑显示器识别。
+    fn supported_resolutions(&self, _device_name: &str) -> Vec<(u32, u32)> {
+        Vec::new()
+    }
+
     /// 枚举当前主机显示适配器列表。
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError>;
 
@@ -281,6 +295,40 @@ impl WindowsDisplayBackend {
         Self { idd_controller }
     }
 
+    /// 从实时操作系统枚举结果观测活跃 MttVDD 虚拟屏数量与其余在线屏当前分辨率模式。
+    ///
+    /// 设计约束：`observed_mtt_count` 统计**当前所有活跃 MttVDD 适配器**（含 `exclude_device`），
+    /// 以便上层严格执行 `add => observed + 1`、`remove => observed.saturating_sub(1)`；
+    /// `active_modes` 则排除 `exclude_device`，确保删除时只保留仍将存活的虚拟屏模式。
+    fn observe_mtt_state(&self, exclude_device: Option<&str>) -> (u8, Vec<(u32, u32, u16)>) {
+        let Ok(adapters) = self.enumerate_adapters() else {
+            return (0, Vec::new());
+        };
+        let is_mtt = |a: &DisplayAdapterInfo| {
+            a.active
+                && a.detected_virtual_driver == Some(VirtualDisplayDriverKind::IddSampleOrMttVdd)
+        };
+        let observed_count =
+            u8::try_from(adapters.iter().filter(|a| is_mtt(a)).count()).unwrap_or(u8::MAX);
+        let snap = self.capture_topology_snapshot().ok();
+        let mut active_modes = Vec::new();
+        for adapter in adapters.into_iter().filter(|a| is_mtt(a)) {
+            if exclude_device.is_some_and(|ex| adapter.device_name.eq_ignore_ascii_case(ex)) {
+                continue;
+            }
+            if let Some(entry) = snap.as_ref().and_then(|s| {
+                s.entries
+                    .iter()
+                    .find(|e| e.device_name.eq_ignore_ascii_case(&adapter.device_name))
+            }) && entry.width >= 640
+                && entry.height >= 480
+            {
+                active_modes.push((entry.width, entry.height, entry.refresh_hz.clamp(30, 240)));
+            }
+        }
+        (observed_count, active_modes)
+    }
+
     /// 根据当前显示适配器元数据解析孤儿虚拟屏所属的 IddCx 控制协议，并统计同协议下其余所有适配器数（含非活跃）。
     ///
     /// 设计约束：
@@ -315,6 +363,26 @@ impl WindowsDisplayBackend {
 }
 
 impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
+    /// 返回 Windows 当前生效虚拟显示驱动的控制语义模型。
+    fn control_model(&self) -> VirtualDisplayControlModel {
+        self.idd_controller.control_model()
+    }
+
+    /// 查询指定 Windows 显示设备当前支持的所有 `(width, height)` 分辨率列表。
+    fn supported_resolutions(&self, device_name: &str) -> Vec<(u32, u32)> {
+        #[cfg(windows)]
+        {
+            crate::platform::virtual_display_win::enumerate_supported_modes(device_name)
+                .map(|modes| modes.into_iter().map(|m| (m.width, m.height)).collect())
+                .unwrap_or_default()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = device_name;
+            Vec::new()
+        }
+    }
+
     /// 枚举当前 Windows 宿主在线显示适配器。
     fn enumerate_adapters(&self) -> Result<Vec<DisplayAdapterInfo>, InfraError> {
         enumerate_host_display_adapters()
@@ -420,7 +488,18 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
             }
         }
 
-        let plugged_diag = match self.idd_controller.plug_in_slot(slot, w, h, hz, mode) {
+        let (observed_mtt_count, active_mtt_modes) = self.observe_mtt_state(None);
+        let plugged_diag = match self.idd_controller.plug_in_slot(
+            slot,
+            w,
+            h,
+            hz,
+            mode,
+            MttObservedState {
+                active_count: observed_mtt_count,
+                active_modes: &active_mtt_modes,
+            },
+        ) {
             Ok((protocol, driver_index)) => {
                 let arrived = wait_for_plugged_virtual_adapter(
                     claimed_devices,
@@ -430,13 +509,24 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
                 let adapter = match arrived {
                     Ok(a) => a,
                     Err(e) => {
-                        let _ = self.idd_controller.unplug_slot(slot);
+                        let (rollback_count, rollback_modes) = self.observe_mtt_state(None);
+                        let _ = self.idd_controller.unplug_slot(
+                            slot,
+                            rollback_count.max(observed_mtt_count.saturating_add(1)),
+                            &rollback_modes,
+                        );
                         return Err(e);
                     }
                 };
                 let snapshot = self.capture_topology_snapshot()?;
                 if let Err(err) = try_activate(&adapter, &snapshot) {
-                    let _ = self.idd_controller.unplug_slot(slot);
+                    let (rollback_count, rollback_modes) =
+                        self.observe_mtt_state(Some(&adapter.device_name));
+                    let _ = self.idd_controller.unplug_slot(
+                        slot,
+                        rollback_count.max(observed_mtt_count.saturating_add(1)),
+                        &rollback_modes,
+                    );
                     return Err(err);
                 }
                 let _ = self
@@ -504,16 +594,21 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
         } else {
             None
         };
+        let (observed_mtt_count, remaining_mtt_modes) = self.observe_mtt_state(device_name);
         execute_windows_virtual_display_destroy(
             handle,
             untracked_protocol,
             &self.idd_controller,
+            observed_mtt_count,
+            &remaining_mtt_modes,
             detach_windows_virtual_adapter,
         )
     }
     /// 批量拔除跨进程持久化的遗留 IddCx 虚拟屏槽位。
     fn unplug_persisted_idd_slots(&self, slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
-        self.idd_controller.unplug_persisted_slots(slots)
+        let (observed_mtt_count, active_mtt_modes) = self.observe_mtt_state(None);
+        self.idd_controller
+            .unplug_persisted_slots(slots, observed_mtt_count, &active_mtt_modes)
     }
     /// 更新 IddCx 控制器首选虚拟屏驱动选择器。
     fn set_preferred_driver(&self, preferred: Option<String>) {
@@ -527,6 +622,8 @@ pub fn execute_windows_virtual_display_destroy<F>(
     handle: &VirtualDisplayHandle,
     untracked_protocol: Option<(IddDriverProtocol, usize)>,
     idd_controller: &IddDriverController,
+    observed_mtt_count: u8,
+    remaining_mtt_modes: &[(u32, u32, u16)],
     detach_adapter: F,
 ) -> Result<(), InfraError>
 where
@@ -548,9 +645,19 @@ where
     }
     detach_adapter(device_name)?;
     let result = if let Some(slot) = slot {
-        idd_controller.unplug_slot_if(slot, |entry| bindings.contains(entry))
+        idd_controller.unplug_slot_if(slot, observed_mtt_count, remaining_mtt_modes, |entry| {
+            bindings.contains(entry)
+        })
     } else if let Some((protocol, other_same_protocol_adapters)) = untracked_protocol {
-        idd_controller.unplug_untracked_protocol(protocol, other_same_protocol_adapters)
+        if protocol == IddDriverProtocol::MttVdd && observed_mtt_count > 0 {
+            idd_controller.unplug_untracked_protocol_observed(
+                protocol,
+                observed_mtt_count,
+                remaining_mtt_modes,
+            )
+        } else {
+            idd_controller.unplug_untracked_protocol(protocol, other_same_protocol_adapters)
+        }
     } else {
         Ok(())
     };

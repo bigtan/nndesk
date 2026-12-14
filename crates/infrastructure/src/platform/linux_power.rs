@@ -27,6 +27,7 @@ use nndesk_application::{
         PlatformPermissionPort, RemotePowerAction, SleepInhibitPort,
     },
 };
+use nndesk_domain::VirtualDisplayControlModel;
 
 use crate::{
     error::InfraError,
@@ -52,6 +53,8 @@ pub fn linux_host_capabilities(missing_permissions: Vec<String>) -> HostPlatform
         supports_display_scale_switch: false,
         supports_quick_launch: true,
         supports_remote_terminal: true,
+        virtual_display_control_model: VirtualDisplayControlModel::CountBasedPool,
+        supports_resident_virtual_display: false,
         missing_permissions,
     }
 }

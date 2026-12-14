@@ -17,7 +17,7 @@ use nndesk_application::{
         InstalledAppDescriptor,
     },
 };
-use nndesk_domain::PrivacyScreenMode;
+use nndesk_domain::{PrivacyScreenMode, VirtualDisplayControlModel};
 
 #[cfg(windows)]
 use crate::platform::win_privacy_curtain::register_privacy_emergency_exit_callback;
@@ -364,7 +364,15 @@ impl HostPowerControlPort for SystemControlAdapter {
             let elevated =
                 crate::platform::win_power_win32::is_current_process_elevated().unwrap_or(false);
             let has_vdd = crate::platform::win_power_win32::has_virtual_display_driver();
-            windows_host_capabilities(elevated, has_vdd)
+            let mut caps = windows_host_capabilities(elevated, has_vdd);
+            let online = crate::platform::virtual_display_win::probe_online_idd_interfaces();
+            if !(online.mtt_vdd_pipe_online && !online.mtt_vdd_pipe_access_denied)
+                && online.parsec_vdd_online
+                && !online.amyuni_vdd_online
+            {
+                caps.virtual_display_control_model = VirtualDisplayControlModel::IndexedPerMonitor;
+            }
+            caps
         }
         #[cfg(not(windows))]
         {
@@ -382,6 +390,8 @@ impl HostPowerControlPort for SystemControlAdapter {
                 supports_display_scale_switch: false,
                 supports_quick_launch: false,
                 supports_remote_terminal: false,
+                virtual_display_control_model: VirtualDisplayControlModel::CountBasedPool,
+                supports_resident_virtual_display: false,
                 missing_permissions: Vec::new(),
             }
         }
