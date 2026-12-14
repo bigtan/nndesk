@@ -1,0 +1,246 @@
+# @author kongweiguang
+name: Build Test Installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      vdd_driver_url:
+        description: "Optional HTTPS URL to MttVDD driver zip archive"
+        required: false
+        type: string
+        default: ""
+      vdd_driver_sha256:
+        description: "Optional SHA-256 hex digest for vdd_driver_url"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  meta:
+    name: Resolve workspace version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.cargo.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read Cargo.toml workspace version
+        id: cargo
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 - <<'PY'
+          import re
+          import tomllib
+          from pathlib import Path
+
+          with Path("Cargo.toml").open("rb") as fh:
+              data = tomllib.load(fh)
+          version = data.get("workspace", {}).get("package", {}).get("version", "")
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", version):
+              raise SystemExit(f"Invalid Cargo.toml [workspace.package].version: {version!r}")
+          print(version)
+          PY
+          )"
+          echo "Resolved workspace version: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build & Smoke (${{ matrix.platform }} / ${{ matrix.target }})
+    needs: meta
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-aarch64
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on Linux runner
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install Linux system and packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            nasm \
+            file \
+            patchelf \
+            desktop-file-utils \
+            squashfs-tools \
+            libasound2-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libegl-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libssl-dev
+          curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod 0755 "$RUNNER_TEMP/appimagetool"
+
+      - name: Install pinned Inno Setup 6 on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install innosetup --version=6.7.1 -y --no-progress
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add "${{ matrix.target }}"
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-installer-${{ matrix.target }}
+
+      - name: Export optional updater public key if configured
+        shell: bash
+        env:
+          UPDATE_PUBLIC_KEY_BASE64: ${{ vars.NNDESK_UPDATE_PUBLIC_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEY="$(printf '%s' "$UPDATE_PUBLIC_KEY_BASE64" | tr -d '\r\n ')"
+          if [[ -n "$KEY" ]]; then
+            echo "NNDESK_UPDATE_PUBLIC_KEY_BASE64=$KEY" >> "$GITHUB_ENV"
+            echo "Exported NNDESK_UPDATE_PUBLIC_KEY_BASE64 from repository variable."
+          else
+            echo "NNDESK_UPDATE_PUBLIC_KEY_BASE64 not set; building test installer with updater disabled."
+          fi
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          cargo build --locked --release --target "${{ matrix.target }}" -p nndesk-desktop -p nndesk-host
+
+      - name: Package and smoke-test Windows Inno Setup installer
+        if: matrix.platform == 'windows-x86_64'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          INPUT_VDD_DRIVER_URL: ${{ inputs.vdd_driver_url }}
+          INPUT_VDD_DRIVER_SHA256: ${{ inputs.vdd_driver_sha256 }}
+          VAR_VDD_DRIVER_URL: ${{ vars.NNDESK_VDD_DRIVER_URL }}
+          VAR_VDD_DRIVER_SHA256: ${{ vars.NNDESK_VDD_DRIVER_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageArgs = @(
+            '-NoProfile',
+            '-File', 'scripts/package-windows-installer.ps1',
+            '-Version', $env:RELEASE_VERSION,
+            '-Target', '${{ matrix.target }}',
+            '-OutputDirectory', 'dist'
+          )
+
+          $rawUrl = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VDD_DRIVER_URL)) { $env:INPUT_VDD_DRIVER_URL } else { $env:VAR_VDD_DRIVER_URL }
+          $rawSha = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VDD_DRIVER_SHA256)) { $env:INPUT_VDD_DRIVER_SHA256 } else { $env:VAR_VDD_DRIVER_SHA256 }
+
+          $hasUrl = -not [string]::IsNullOrWhiteSpace($rawUrl)
+          $hasSha = -not [string]::IsNullOrWhiteSpace($rawSha)
+          if ($hasUrl -xor $hasSha) {
+            throw 'vdd_driver_url and vdd_driver_sha256 must both be configured together so external drivers are always SHA-256 verified.'
+          }
+          if ($hasUrl -and $hasSha) {
+            $driverUrl = $rawUrl.Trim()
+            if (-not $driverUrl.StartsWith('https://', [StringComparison]::OrdinalIgnoreCase)) {
+              throw "vdd_driver_url must use HTTPS: $driverUrl"
+            }
+            $driverZip = Join-Path $env:RUNNER_TEMP 'mttvdd-driver.zip'
+            $driverExtractDir = Join-Path $env:RUNNER_TEMP 'mttvdd-driver'
+            Invoke-WebRequest -Uri $driverUrl -OutFile $driverZip
+            $actualSha = (Get-FileHash -LiteralPath $driverZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expectedSha = $rawSha.Trim().ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+              throw "Pinned VDD driver archive SHA-256 mismatch: expected=$expectedSha, actual=$actualSha"
+            }
+            if (Test-Path -LiteralPath $driverExtractDir) {
+              Remove-Item -LiteralPath $driverExtractDir -Recurse -Force
+            }
+            Expand-Archive -LiteralPath $driverZip -DestinationPath $driverExtractDir -Force
+            $packageArgs += @('-DriverSourceDir', $driverExtractDir)
+          }
+
+          pwsh @packageArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File scripts/smoke-windows-installer.ps1 `
+            -Installer "dist/nnDesk-v$env:RELEASE_VERSION-windows-x86_64-setup.exe" `
+            -ExpectedVersion $env:RELEASE_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package and smoke-test macOS DMG and updater archive
+        if: matrix.platform == 'macos-aarch64'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/package-macos-dmg.sh "$RELEASE_VERSION" dist "${{ matrix.target }}"
+          bash scripts/smoke-macos-dmg.sh \
+            "dist/nnDesk-v${RELEASE_VERSION}-macos-aarch64.dmg" \
+            "dist/nnDesk-v${RELEASE_VERSION}-macos-aarch64.app.tar.gz" \
+            "$RELEASE_VERSION"
+
+      - name: Package and smoke-test Linux AppImage and DEB
+        if: matrix.platform == 'linux-x86_64'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          APPIMAGETOOL: ${{ runner.temp }}/appimagetool
+        run: |
+          set -euo pipefail
+          bash scripts/package-linux-installers.sh "$RELEASE_VERSION" dist "${{ matrix.target }}"
+          bash scripts/smoke-linux-installers.sh \
+            "dist/nnDesk-v${RELEASE_VERSION}-linux-x86_64.AppImage" \
+            "dist/nnDesk-v${RELEASE_VERSION}-linux-x86_64.deb" \
+            "$RELEASE_VERSION"
+
+      - name: Upload platform installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-installer-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Verify workspace test targets compile on platform
+        shell: bash
+        run: |
+          cargo test --no-run --locked --target "${{ matrix.target }}" --workspace
