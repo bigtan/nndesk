@@ -64,6 +64,8 @@ fn sample_host_config(host_os: DeviceOs, host_name: &str) -> HostSessionConfig {
             is_virtual: false,
             scale_percent: 100,
             dpi_scale_percent: 100,
+            virtual_lifetime: None,
+            removable: false,
         }],
         default_profile: StreamProfile::balanced(),
     }
@@ -313,6 +315,7 @@ async fn host_info_propagates_to_viewer_snapshot_and_enforces_generation_guard()
         supports_quick_launch: true,
         supports_remote_terminal: true,
         missing_permissions: vec!["Accessibility".to_owned()],
+        ..HostPlatformCapabilities::default()
     };
     host.set_platform_capabilities(expected_caps.clone());
     assert_eq!(host.platform_capabilities(), expected_caps);

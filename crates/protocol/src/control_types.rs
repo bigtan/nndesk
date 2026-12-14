@@ -6,6 +6,7 @@
 
 use nndesk_domain::{
     AccessMode, AudioDeviceBrief, ChromaSubsampling, ColorDepth, DeviceOs, VideoCodecKind,
+    VirtualDisplayControlModel, VirtualDisplayLifetime,
 };
 use serde::{Deserialize, Serialize};
 
@@ -93,6 +94,12 @@ pub struct HostPlatformCapabilities {
     pub supports_quick_launch: bool,
     #[serde(default)]
     pub supports_remote_terminal: bool,
+    /// 被控端当前虚拟显示器驱动的控制模型（按块精确增删或驱动级数量池）。
+    #[serde(default)]
+    pub virtual_display_control_model: VirtualDisplayControlModel,
+    /// 被控端是否支持宿主机常驻虚拟显示器持久化维持。
+    #[serde(default)]
+    pub supports_resident_virtual_display: bool,
     pub missing_permissions: Vec<String>,
 }
 
@@ -175,6 +182,12 @@ pub struct DisplayDescriptor {
     pub scale_percent: u16,
     #[serde(default)]
     pub dpi_scale_percent: u16,
+    /// 虚拟显示器在宿主机侧的生命周期归属（物理显示器恒为 `None`）。
+    #[serde(default)]
+    pub virtual_lifetime: Option<VirtualDisplayLifetime>,
+    /// 该显示器是否允许通过控制消息直接卸载移除。
+    #[serde(default)]
+    pub removable: bool,
 }
 
 impl Default for DisplayDescriptor {
@@ -192,6 +205,8 @@ impl Default for DisplayDescriptor {
             is_virtual: false,
             scale_percent: 100,
             dpi_scale_percent: 100,
+            virtual_lifetime: None,
+            removable: false,
         }
     }
 }
@@ -269,7 +284,6 @@ pub enum SystemControlKind {
     LockRemoteInput,
     MuteHostAudio,
     VirtualDisplay,
-    AttachVirtualDisplay,
     DetachVirtualDisplay,
     RestoreDisplays,
     SubscribeDisplay,

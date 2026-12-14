@@ -88,11 +88,11 @@ fn standalone_messages_round_trip() {
             executable_path: "app.exe".into(),
         },
     ];
-    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 69);
+    assert_eq!(MAX_CONTROL_MESSAGE_DISCRIMINANT, 68);
     assert_eq!((FEAT_STANDALONE_APP, FEAT_APP_ICONS), (128, 256));
     for (index, message) in messages.into_iter().enumerate() {
         let wire = encode_control_frame(&message).unwrap();
-        assert_eq!(wire[4], 56 + index as u8);
+        assert_eq!(wire[4], 55 + index as u8);
         assert_eq!(
             message.required_feature_bit(),
             if matches!(index, 1 | 2) {
@@ -103,9 +103,9 @@ fn standalone_messages_round_trip() {
         );
         assert_eq!(decode_control_frame(&wire).unwrap(), message);
     }
-    assert!(try_decode_control_frame_tolerant(&[0, 0, 0, 1, 56]).is_err());
+    assert!(try_decode_control_frame_tolerant(&[0, 0, 0, 1, 55]).is_err());
     assert_eq!(
-        try_decode_control_frame_tolerant(&[0, 0, 0, 1, 70]).unwrap(),
+        try_decode_control_frame_tolerant(&[0, 0, 0, 1, 69]).unwrap(),
         Some((None, 5))
     );
 }
@@ -115,9 +115,9 @@ fn standalone_messages_round_trip() {
 fn standalone_catalog_messages_round_trip() {
     assert_eq!(FEAT_STANDALONE_APP_CATALOG, 512);
     for (tag, message) in [
-        (68, ControlMessage::ListStandaloneApps { request_id: 42 }),
+        (67, ControlMessage::ListStandaloneApps { request_id: 42 }),
         (
-            69,
+            68,
             ControlMessage::StandaloneApps {
                 request_id: 42,
                 apps: Vec::new(),

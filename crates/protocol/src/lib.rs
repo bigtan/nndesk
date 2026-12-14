@@ -53,7 +53,8 @@ pub use hid::{
 pub use input::{KeyState, ModifierFlags, MouseButton, NormalizedCoord, ReliableInputEvent};
 pub use nndesk_domain::{
     AudioDeviceBrief, LinkDiagReport, MAX_PERSISTENT_TERMINAL_SESSIONS, NatTopologyKind,
-    PeerNetEnvSnapshot, TerminalSessionInfo, VirtualDisplayMode,
+    PeerNetEnvSnapshot, TerminalSessionInfo, VirtualDisplayControlModel, VirtualDisplayLifetime,
+    VirtualDisplayMode,
 };
 pub use webrtc_chunk::{
     WEBRTC_BULK_MUX_PREFIX_SIZE, WEBRTC_CHUNK_HEADER_SIZE, WEBRTC_DC_BULK, WEBRTC_DC_CTRL,

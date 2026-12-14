@@ -37,7 +37,7 @@ use crate::{error::ProtocolError, input::ReliableInputEvent};
 pub const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// 当前 `ControlMessage` 最后一个已知变体的 0-based `postcard` 判别子序号。
 /// 以后每次在末尾追加新变体时同步递增，供 `try_decode_control_frame_tolerant` 精确区分「新版未知变体」与「已知变体内部载荷损坏」。
-pub const MAX_CONTROL_MESSAGE_DISCRIMINANT: u32 = 69;
+pub const MAX_CONTROL_MESSAGE_DISCRIMINANT: u32 = 68;
 const LENGTH_PREFIX_BYTES: usize = 4;
 
 /// Plane 0 可靠控制消息枚举，使用 4 字节大端长度前缀 + `postcard` 编码。
@@ -64,25 +64,24 @@ pub enum ControlMessage {
     SwitchDisplay {
         display_id: u16,
     },
-    RequestVirtualDisplay {
+    /// 请求在宿主机创建并挂载虚拟显示器（支持扩展副屏或独占超级屏，可选持久化为常驻虚拟屏）。
+    CreateVirtualDisplay {
         width: u32,
         height: u32,
         refresh_hz: u16,
-        make_primary: bool,
-    },
-    /// 按槽位挂载或更新虚拟显示器（扩展虚拟屏上限 3 块、物理+虚拟总屏上限 5 块，或独占超级屏模式）。
-    AttachVirtualDisplay {
-        slot: u8,
-        width: u32,
-        height: u32,
-        refresh_hz: u32,
         mode: VirtualDisplayMode,
+        persistent: bool,
     },
-    /// 单独拔除并销毁指定 `display_id` 的虚拟显示器，不影响其他已挂载虚拟屏或主屏。
-    DetachVirtualDisplay {
+    /// 单独拔除并销毁指定远端虚拟显示器（`allow_resident = true` 时才允许移除常驻虚拟屏）。
+    RemoveVirtualDisplay {
         display_id: u16,
+        device_name: Option<String>,
+        allow_resident: bool,
     },
-    RestoreDisplays,
+    /// 还原宿主机虚拟显示器拓扑（`include_resident = true` 时一并清理常驻虚拟屏）。
+    RestoreDisplays {
+        include_resident: bool,
+    },
     /// 单连接多屏独立分窗：在同一会话内订阅额外显示器的独立视频流。
     SubscribeDisplay {
         display_id: u16,

@@ -22,9 +22,8 @@ use std::{
 
 use chrono::Utc;
 use nndesk_application::{
-    AUTO_VIRTUAL_DISPLAY_SLOT, AppError, AuthMethod, CodecCapabilities, ControlMessage,
-    DisplayDescriptor, HostSessionOrchestrator, HostSessionRecord, ShutdownDeadline,
-    ViewerConnectRequest,
+    AppError, AuthMethod, CodecCapabilities, ControlMessage, DisplayDescriptor,
+    HostSessionOrchestrator, HostSessionRecord, ShutdownDeadline, ViewerConnectRequest,
     ports::transport::{ConnectionPurpose, PeerAddress, PeerTransport, TransportEndpoint},
     viewer::handshake::execute_viewer_auth,
 };
@@ -125,9 +124,9 @@ async fn handshake(
     Ok((record?, client_result?))
 }
 
-/// 换网只有携带显式新代次才可回收黑洞连接，旧泵滞后清理不能误拆新屏。
+/// 换网携带显式新代次无损顶替黑洞旧连接时保留宿主机虚拟屏，旧泵滞后清理绝不误拆；仅末会话退出才回收。
 #[tokio::test]
-async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields_new_session() {
+async fn same_peer_reconnect_before_idle_timeout_preserves_vdd_and_shields_new_session() {
     let vdd = SpyVirtualDisplayPort::new();
     let host = build_host(Arc::clone(&vdd));
     let pin = host
@@ -136,7 +135,7 @@ async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields
     let mobile_id = endpoint_id("mobile_wifi_5g");
     let host_id = endpoint_id("pc_host_main");
 
-    // 1. Wi-Fi 阶段建立旧会话 S1（其底层 close 模拟 1.5s 网络黑洞挂起），并挂载独占自适应超级屏。
+    // 1. Wi-Fi 阶段建立旧会话 S1（其底层 close 模拟 1.5s 网络黑洞挂起），并创建会话期虚拟屏。
     let (v_t1, h_t1_raw) = MemoryPeerTransport::pair(mobile_id.clone(), host_id.clone());
     let h_t1_blackhole = Box::new(SlowClosePeerTransport {
         inner: h_t1_raw,
@@ -157,52 +156,40 @@ async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields
     let mut inj = NoopInjector;
     host.handle_control_message(
         rec1.session_id,
-        &ControlMessage::AttachVirtualDisplay {
-            slot: 0,
+        &ControlMessage::CreateVirtualDisplay {
             width: 1080,
             height: 2400,
             refresh_hz: 120,
-            mode: VirtualDisplayMode::SuperScreenExclusive,
+            mode: VirtualDisplayMode::Extend,
+            persistent: false,
         },
         &mut inj,
     )
-    .expect("s1 attach super screen");
-    let s1_vdd_id = host.session_virtual_displays(rec1.session_id)[0].display_id;
-    host.update_displays(vec![DisplayDescriptor {
-        id: s1_vdd_id,
-        name: "Virtual-Super".to_owned(),
-        model_name: None,
-        width: 1080,
-        height: 2400,
-        refresh_hz: 120,
-        x: 0,
-        y: 0,
-        is_primary: true,
-        is_virtual: true,
-        scale_percent: 100,
-        dpi_scale_percent: 100,
-    }]);
+    .expect("s1 create virtual display");
+    let s1_vdd_id = host.active_display_id(rec1.session_id).expect("vdd id");
+    host.update_displays(vec![
+        reconnect_harness::physical_display(0, true),
+        DisplayDescriptor {
+            id: s1_vdd_id,
+            name: format!("\\\\.\\DISPLAY{s1_vdd_id}"),
+            model_name: None,
+            width: 1080,
+            height: 2400,
+            refresh_hz: 120,
+            x: 1920,
+            y: 0,
+            is_primary: false,
+            is_virtual: true,
+            scale_percent: 100,
+            dpi_scale_percent: 100,
+            virtual_lifetime: None,
+            removable: false,
+        },
+    ]);
     assert_eq!(vdd.active_specs().len(), 1);
-
-    vdd.fail_restore
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let failed = handshake(
-        &host,
-        mobile_id.clone(),
-        pin.code(),
-        ConnectionPurpose::Desktop,
-        AccessMode::FullControl,
-        Some((rec1.logical_session_id, rec1.session_generation + 1)),
-    )
-    .await;
-    assert!(matches!(failed, Err(AppError::InvalidState(_))));
-    assert_eq!(host.active_sessions()[0].session_id, rec1.session_id);
-    assert_eq!(vdd.active_specs().len(), 1);
-    vdd.fail_restore
-        .store(false, std::sync::atomic::Ordering::Relaxed);
 
     // 2. 切 5G 在 QUIC 20s 超时前用同一 peer_endpoint 重连 S2：
-    //    必须有界（~200ms，远小于 1.5s 黑洞）完成顶替、立即还原 S1 虚拟屏并恢复物理主屏 0 协商！
+    //    必须有界（~200ms，远小于 1.5s 黑洞）完成顶替，且重连交接期间绝不拆毁宿主机现有虚拟屏！
     let reconnect_started = Instant::now();
     let (rec2, displays) = handshake(
         &host,
@@ -222,35 +209,22 @@ async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields
     );
     assert_eq!(host.active_sessions().len(), 1);
     assert_eq!(host.active_sessions()[0].session_id, rec2.session_id);
-    assert!(
-        vdd.active_specs().is_empty(),
-        "被顶替旧会话 S1 的虚拟屏必须在新会话协商前即刻还原，严禁泄漏"
-    );
     assert_eq!(
-        rec2.negotiated.display_id, 0,
-        "新会话 S2 必须回落协商到已恢复的物理主屏 0，不得命中已销毁虚拟屏"
+        vdd.active_specs().len(),
+        1,
+        "重连顶替交接期间不得撕毁宿主机现有虚拟屏"
     );
-    assert_eq!(displays.len(), 1);
-    assert!(!displays[0].is_virtual);
+    assert_eq!(displays.len(), 2);
+    assert!(displays.iter().any(|d| d.is_virtual && d.id == s1_vdd_id));
 
-    // 3. S2 重新挂载槽位 0 虚拟屏；随后模拟 20s 后 S1 超时触发滞后清理与控制残留，绝不能误拆 S2 的屏幕！
-    host.handle_control_message(
-        rec2.session_id,
-        &ControlMessage::AttachVirtualDisplay {
-            slot: 0,
-            width: 1280,
-            height: 720,
-            refresh_hz: 60,
-            mode: VirtualDisplayMode::Extend,
+    // 3. 模拟 20s 后 S1 超时触发滞后清理与控制残留，绝不能误拆 S2 正在使用的虚拟屏！
+    let stale_ctrl_res = host.handle_control_message(
+        rec1.session_id,
+        &ControlMessage::RestoreDisplays {
+            include_resident: false,
         },
         &mut inj,
-    )
-    .expect("s2 attach slot 0");
-    let s2_handles = host.session_virtual_displays(rec2.session_id);
-    assert_eq!(s2_handles.len(), 1);
-
-    let stale_ctrl_res =
-        host.handle_control_message(rec1.session_id, &ControlMessage::RestoreDisplays, &mut inj);
+    );
     assert!(matches!(stale_ctrl_res, Err(AppError::NotFound(_))));
 
     let stale_disc = host
@@ -265,9 +239,20 @@ async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields
     assert_eq!(
         vdd.active_specs().len(),
         1,
-        "S1 的滞后超时清理严禁误还原 S2 正在使用的槽位 0 虚拟屏"
+        "S1 的滞后超时清理严禁误还原宿主机虚拟屏"
     );
-    assert!(vdd.active_specs().contains_key(&s2_handles[0].display_id));
+
+    // 4. 仅当最后一条桌面视频会话 S2 退出时才回收临时虚拟屏
+    assert!(
+        host.disconnect_session(
+            rec2.session_id,
+            "s2 closed",
+            ShutdownDeadline::from_timeout(Duration::from_secs(1)),
+        )
+        .await
+        .expect("disconnect s2")
+    );
+    assert!(vdd.active_specs().is_empty());
 }
 
 #[tokio::test]
@@ -296,12 +281,12 @@ async fn failed_auth_and_video_free_tool_sessions_preserve_active_video_session(
     let mut inj = NoopInjector;
     host.handle_control_message(
         rec_video.session_id,
-        &ControlMessage::AttachVirtualDisplay {
-            slot: 0,
+        &ControlMessage::CreateVirtualDisplay {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
             mode: VirtualDisplayMode::Extend,
+            persistent: false,
         },
         &mut inj,
     )
@@ -384,17 +369,16 @@ async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassign
     let mut inj = NoopInjector;
     host.handle_control_message(
         rec_a.session_id,
-        &ControlMessage::AttachVirtualDisplay {
-            slot: AUTO_VIRTUAL_DISPLAY_SLOT,
+        &ControlMessage::CreateVirtualDisplay {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
             mode: VirtualDisplayMode::Extend,
+            persistent: false,
         },
         &mut inj,
     )
-    .expect("peer A auto slot");
-    assert_eq!(host.session_virtual_displays(rec_a.session_id)[0].slot, 0);
+    .expect("peer A create vdd");
 
     let steal = handshake(
         &host,
@@ -438,24 +422,22 @@ async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassign
     .unwrap();
     host.handle_control_message(
         rec_b.session_id,
-        &ControlMessage::AttachVirtualDisplay {
-            slot: 0,
+        &ControlMessage::CreateVirtualDisplay {
             width: 1600,
             height: 900,
             refresh_hz: 60,
             mode: VirtualDisplayMode::Extend,
+            persistent: false,
         },
         &mut inj,
     )
-    .expect("peer B claims freed slot 0 while A transport is still closing");
+    .expect("peer B creates vdd while A transport is still closing");
 
     assert!(disc_task.await.expect("join disc A"));
-    let b_handles = host.session_virtual_displays(rec_b.session_id);
-    assert_eq!(b_handles.len(), 1);
     assert_eq!(
         vdd.active_specs().len(),
         1,
-        "Peer A 慢速 close 收尾后，Peer B 持有的槽位 0 必须存活"
+        "Peer A 慢速 close 收尾后，Peer B 创建的虚拟屏必须存活"
     );
 }
 
@@ -806,13 +788,15 @@ async fn app_requires_full_control_and_never_routes_desktop_actions() {
     let mut injector = NoopInjector;
     for message in [
         ControlMessage::SwitchDisplay { display_id: 0 },
-        ControlMessage::RestoreDisplays,
-        ControlMessage::AttachVirtualDisplay {
-            slot: 0,
+        ControlMessage::RestoreDisplays {
+            include_resident: false,
+        },
+        ControlMessage::CreateVirtualDisplay {
             width: 800,
             height: 600,
             refresh_hz: 60,
             mode: VirtualDisplayMode::Extend,
+            persistent: false,
         },
         ControlMessage::InputReliable(nndesk_protocol::ReliableInputEvent::ReleaseAllModifiers),
         ControlMessage::PowerAction(nndesk_protocol::RemotePowerAction::LockScreen),
@@ -823,7 +807,11 @@ async fn app_requires_full_control_and_never_routes_desktop_actions() {
             profile: StreamProfile::balanced(),
         },
         ControlMessage::UnsubscribeDisplay { display_id: 1 },
-        ControlMessage::DetachVirtualDisplay { display_id: 1 },
+        ControlMessage::RemoveVirtualDisplay {
+            display_id: 1,
+            device_name: None,
+            allow_resident: false,
+        },
     ] {
         assert!(matches!(
             host.handle_control_message(record.session_id, &message, &mut injector),
@@ -872,16 +860,16 @@ async fn update_displays_recomputes_session_negotiation_after_virtual_display_mo
     let mut injector = NoopInjector;
     host.handle_control_message(
         rec.session_id,
-        &ControlMessage::AttachVirtualDisplay {
-            slot: 0,
+        &ControlMessage::CreateVirtualDisplay {
             width: 3456,
             height: 2234,
             refresh_hz: 60,
             mode: VirtualDisplayMode::Extend,
+            persistent: false,
         },
         &mut injector,
     )
-    .expect("attach virtual display");
+    .expect("create virtual display");
 
     let before = host
         .active_sessions()
@@ -908,6 +896,8 @@ async fn update_displays_recomputes_session_negotiation_after_virtual_display_mo
         is_virtual: true,
         scale_percent: 100,
         dpi_scale_percent: 100,
+        virtual_lifetime: None,
+        removable: false,
     });
     host.update_displays(settled_displays);
 
@@ -963,25 +953,20 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
     let mut injector = NoopInjector;
     host.handle_control_message(
         rec_a.session_id,
-        &ControlMessage::AttachVirtualDisplay {
-            slot: 0,
+        &ControlMessage::CreateVirtualDisplay {
             width: 3456,
             height: 2234,
             refresh_hz: 60,
             mode: VirtualDisplayMode::Extend,
+            persistent: false,
         },
         &mut injector,
     )
-    .expect("attach virtual display");
-    let vdisp_handle = host
-        .session_virtual_displays(rec_a.session_id)
-        .pop()
-        .expect("vdisp handle");
-    let vdisp_id = vdisp_handle.display_id;
-    let vdisp_name = vdisp_handle
-        .device_name()
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!(r"\\.\DISPLAY{}", vdisp_id + 1));
+    .expect("create virtual display");
+    let vdisp_id = host
+        .active_display_id(rec_a.session_id)
+        .expect("vdisp active id");
+    let vdisp_name = format!(r"\\.\DISPLAY{vdisp_id}");
     let mut initial_with_vdisp = host.displays();
     initial_with_vdisp.push(DisplayDescriptor {
         id: vdisp_id,
@@ -996,6 +981,8 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
         is_virtual: true,
         scale_percent: 100,
         dpi_scale_percent: 100,
+        virtual_lifetime: None,
+        removable: false,
     });
     host.update_displays(initial_with_vdisp.clone());
 
@@ -1046,12 +1033,14 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
     let (gen_before_enum, stale_snapshot_with_vdisp) = host.displays_with_generation();
     host.handle_control_message(
         rec_a.session_id,
-        &ControlMessage::DetachVirtualDisplay {
+        &ControlMessage::RemoveVirtualDisplay {
             display_id: vdisp_id,
+            device_name: None,
+            allow_resident: false,
         },
         &mut injector,
     )
-    .expect("detach virtual display during async enum");
+    .expect("remove virtual display during async enum");
     assert!(
         !host.displays().iter().any(|d| d.id == vdisp_id),
         "关闭后虚拟屏应已从拓扑移除"

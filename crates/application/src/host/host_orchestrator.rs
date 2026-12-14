@@ -10,7 +10,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use nndesk_domain::{
     AccessMode, AccessPolicy, BruteForceGuard, DeviceOs, EndpointIdentity, SessionId,
-    StreamProfile, TemporaryPin,
+    StreamProfile, TemporaryPin, VirtualDisplayLifetime,
 };
 use nndesk_protocol::{
     AuthMethod, CodecCapabilities, DisplayDescriptor, HostPlatformCapabilities,
@@ -23,15 +23,12 @@ use crate::{
     executor::ShutdownDeadline,
     host::{
         auth::HostAuthVerifier,
-        control_router::recompute_session_negotiation,
-        display_slots::SessionVirtualDisplaySlots,
+        control_router::{recompute_session_negotiation, select_fallback_display},
+        display_slots::SessionDisplaySubscriptions,
         incoming_handshake::pin_params_for_policy,
-        slot_ownership::{VirtualDisplaySlotRegistry, extract_physical_displays},
+        slot_ownership::{extract_physical_displays, purge_virtual_displays_by_lifetime},
     },
-    ports::{
-        media::{VirtualDisplayHandle, VirtualDisplayPort},
-        transport::PeerTransport,
-    },
+    ports::{media::VirtualDisplayPort, transport::PeerTransport},
 };
 
 /// 远程协助鉴权方式门控策略：严格约束入站连接允许使用的交互式认证方式。
@@ -100,7 +97,7 @@ impl HostSessionRecord {
 pub(crate) struct ActiveHostSession {
     pub record: HostSessionRecord,
     pub transport: Arc<dyn PeerTransport>,
-    pub display_slots: SessionVirtualDisplaySlots,
+    pub display_subscriptions: SessionDisplaySubscriptions,
     pub prefer_hardware_codec: bool,
     pub peer_capabilities_ext: Option<PeerCapabilitiesExtInfo>,
 }
@@ -115,10 +112,8 @@ pub(crate) struct HostInternalState {
     pub config: HostSessionConfig,
     pub topology_generation: u64,
     pub last_physical_displays: Vec<DisplayDescriptor>,
-    pub slot_registry: VirtualDisplaySlotRegistry,
     pub keep_virtual_displays_on_disconnect: bool,
-    pub retained_virtual_displays: Vec<VirtualDisplayHandle>,
-    pub discarded_retained_displays: Vec<VirtualDisplayHandle>,
+    pub pending_virtual_displays: HashMap<u16, (String, VirtualDisplayLifetime)>,
     pub sessions: HashMap<SessionId, ActiveHostSession>,
     pub revoked_app_claims: VecDeque<(EndpointIdentity, uuid::Uuid)>,
     pub replaced_app_sessions: VecDeque<(SessionId, EndpointIdentity, uuid::Uuid)>,
@@ -187,10 +182,8 @@ impl HostSessionOrchestrator {
                 config,
                 topology_generation: 1,
                 last_physical_displays,
-                slot_registry: VirtualDisplaySlotRegistry::new(),
                 keep_virtual_displays_on_disconnect: false,
-                retained_virtual_displays: Vec::new(),
-                discarded_retained_displays: Vec::new(),
+                pending_virtual_displays: HashMap::new(),
                 sessions: HashMap::new(),
                 revoked_app_claims: VecDeque::new(),
                 replaced_app_sessions: VecDeque::new(),
@@ -241,15 +234,15 @@ impl HostSessionOrchestrator {
 
     /// 热更新「断开远控后保留虚拟显示器」开关（默认关闭）。
     ///
-    /// 设计意图：开启后远控会话断开（含同对端重连顶替）不再自动卸载该会话挂载的虚拟屏，
-    /// 而是将句柄暂存于 `retained_virtual_displays` 供后续重连自动重新纳管，满足服务器常驻高分桌面需求。
+    /// 设计意图：开启后最后一条桌面远控会话正常断开时，会将临时虚拟屏晋升为宿主机 `Resident`
+    /// 常驻虚拟屏维持在线；关闭开关且无活跃桌面会话时，立即回收残留的临时/隐私虚拟屏。
     pub fn set_keep_virtual_displays_on_disconnect(&self, enabled: bool) {
         self.state
             .lock()
             .expect("host state mutex poisoned")
             .keep_virtual_displays_on_disconnect = enabled;
         if !enabled {
-            self.cleanup_retained_virtual_displays_if_disabled();
+            self.reclaim_if_no_active_desktop_video();
         }
     }
 
@@ -261,24 +254,9 @@ impl HostSessionOrchestrator {
             .keep_virtual_displays_on_disconnect
     }
 
-    /// 返回当前因断开保留而暂存、等待下次重连纳管的虚拟显示器句柄快照。
-    pub fn retained_virtual_displays(&self) -> Vec<VirtualDisplayHandle> {
-        self.state
-            .lock()
-            .expect("host state mutex poisoned")
-            .retained_virtual_displays
-            .clone()
-    }
-
-    /// 取出并清空重连纳管时因设备已离线或失效而被丢弃的保留虚拟显示器句柄列表，供宿主日志/诊断显式记录。
-    pub fn take_discarded_retained_displays(&self) -> Vec<VirtualDisplayHandle> {
-        std::mem::take(
-            &mut self
-                .state
-                .lock()
-                .expect("host state mutex poisoned")
-                .discarded_retained_displays,
-        )
+    /// 返回当前装配的宿主机虚拟显示器端口句柄（未装配时为 `None`）。
+    pub fn virtual_display_port(&self) -> Option<Arc<dyn VirtualDisplayPort>> {
+        self.virtual_display_port.clone()
     }
 
     /// 轮换本机 6 位临时协助 PIN 并返回新 PIN。
@@ -394,8 +372,11 @@ impl HostSessionOrchestrator {
             .clone()
     }
 
-    /// 按稳定设备名原子迁移槽位、订阅与主流编号，避免旧编号被其他屏幕复用后串流，并同步重算活跃屏的 `StreamNegotiation` 分辨率。
-    pub fn update_displays(&self, displays: Vec<DisplayDescriptor>) {
+    /// 按稳定设备名原子迁移订阅与主流编号，避免旧编号被其他屏幕复用后串流，并同步重算活跃屏的 `StreamNegotiation` 分辨率。
+    pub fn update_displays(&self, mut displays: Vec<DisplayDescriptor>) {
+        if let Some(port) = self.virtual_display_port.as_deref() {
+            port.annotate_displays(&mut displays);
+        }
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         Self::apply_displays_locked(&mut guard, displays);
     }
@@ -422,8 +403,11 @@ impl HostSessionOrchestrator {
         &self,
         session_id: SessionId,
         expected_generation: u64,
-        displays: Vec<DisplayDescriptor>,
+        mut displays: Vec<DisplayDescriptor>,
     ) -> Option<u64> {
+        if let Some(port) = self.virtual_display_port.as_deref() {
+            port.annotate_displays(&mut displays);
+        }
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         if guard.topology_generation != expected_generation
             || !guard.sessions.contains_key(&session_id)
@@ -433,7 +417,7 @@ impl HostSessionOrchestrator {
         Some(Self::apply_displays_locked(&mut guard, displays))
     }
 
-    /// 锁内原子刷新缓存拓扑、对齐全部活跃/暂存虚拟屏编号、重算活跃会话协商参数并递增拓扑代际。
+    /// 锁内原子刷新缓存拓扑、对齐全部活跃会话的订阅与主屏编号、重算活跃会话协商参数并递增拓扑代际。
     fn apply_displays_locked(
         guard: &mut HostInternalState,
         displays: Vec<DisplayDescriptor>,
@@ -442,37 +426,77 @@ impl HostSessionOrchestrator {
         if !physical.is_empty() {
             guard.last_physical_displays = physical;
         }
-        let host_caps = guard.config.capabilities.clone();
-        for entry in guard.sessions.values_mut() {
-            let remapped = entry.display_slots.reconcile_display_ids(&displays);
-            if !remapped.is_empty() {
-                entry.record.subscribed_displays =
-                    entry.display_slots.subscribed_displays().clone();
-                if let Some(&(_, new_active)) = remapped
-                    .iter()
-                    .find(|&&(old_id, _)| old_id == entry.record.active_display_id)
-                {
-                    entry.record.remap_active_display(new_active);
+        let prev_displays = std::mem::take(&mut guard.config.displays);
+        guard.config.displays = displays;
+
+        let mut pending_remaps = Vec::new();
+        let mut resolved_pending_ids = Vec::new();
+        for (&pending_id, (dev, _)) in &guard.pending_virtual_displays {
+            if let Some(live) = guard
+                .config
+                .displays
+                .iter()
+                .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+            {
+                resolved_pending_ids.push(pending_id);
+                if live.id != pending_id {
+                    pending_remaps.push((pending_id, live.id));
                 }
             }
-            if displays
+        }
+        for id in resolved_pending_ids {
+            guard.pending_virtual_displays.remove(&id);
+        }
+
+        let host_caps = guard.config.capabilities.clone();
+        for entry in guard.sessions.values_mut() {
+            if !entry.record.is_desktop_video_session() {
+                continue;
+            }
+            let outcome = entry
+                .display_subscriptions
+                .reconcile_with_topology(&prev_displays, &guard.config.displays);
+            if !pending_remaps.is_empty() {
+                entry.display_subscriptions.apply_remaps(&pending_remaps);
+            }
+            if !outcome.remapped.is_empty()
+                || !outcome.removed_ids.is_empty()
+                || !pending_remaps.is_empty()
+            {
+                entry.record.subscribed_displays =
+                    entry.display_subscriptions.subscribed_displays().clone();
+            }
+            if let Some(&(_, new_active)) = outcome
+                .remapped
+                .iter()
+                .chain(pending_remaps.iter())
+                .find(|&&(old_id, _)| old_id == entry.record.active_display_id)
+            {
+                entry.record.remap_active_display(new_active);
+            } else if outcome
+                .removed_ids
+                .contains(&entry.record.active_display_id)
+                && !guard.config.displays.is_empty()
+            {
+                let _ = select_fallback_display(entry, &guard.config.displays);
+                entry.record.subscribed_displays =
+                    entry.display_subscriptions.subscribed_displays().clone();
+            }
+            if guard
+                .config
+                .displays
                 .iter()
                 .any(|d| d.id == entry.record.active_display_id)
             {
-                recompute_session_negotiation(entry, None, &host_caps, &displays, None);
+                recompute_session_negotiation(
+                    entry,
+                    None,
+                    &host_caps,
+                    &guard.config.displays,
+                    None,
+                );
             }
         }
-        // 同步按稳定设备名对齐暂存的常驻虚拟屏句柄编号，防止重编号后旧 ID 被其他虚拟屏复用导致误清。
-        for handle in &mut guard.retained_virtual_displays {
-            if let Some(dev) = handle.device_name()
-                && let Some(live) = displays
-                    .iter()
-                    .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
-            {
-                handle.display_id = live.id;
-            }
-        }
-        guard.config.displays = displays;
         guard.bump_topology_generation()
     }
 
@@ -487,19 +511,26 @@ impl HostSessionOrchestrator {
             return false;
         }
         let mut guard = self.state.lock().expect("host state mutex poisoned");
+        if let Some(pending) = guard.pending_virtual_displays.remove(&old_display_id) {
+            guard
+                .pending_virtual_displays
+                .insert(new_display_id, pending);
+        }
         let Some(entry) = guard.sessions.get_mut(&session_id) else {
             return false;
         };
-        let rebound = entry
-            .display_slots
+        let rebound_sub = entry
+            .display_subscriptions
             .rebind_display_id(old_display_id, new_display_id);
-        if rebound {
-            entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
-            if entry.record.active_display_id == old_display_id {
-                entry.record.remap_active_display(new_display_id);
-            }
+        let rebound_active = entry.record.active_display_id == old_display_id;
+        if rebound_sub {
+            entry.record.subscribed_displays =
+                entry.display_subscriptions.subscribed_displays().clone();
         }
-        rebound
+        if rebound_active {
+            entry.record.remap_active_display(new_display_id);
+        }
+        rebound_sub || rebound_active
     }
 
     /// 返回当前被控端已缓存的显示器拓扑快照。
@@ -522,17 +553,6 @@ impl HostSessionOrchestrator {
             .map(|entry| entry.record.active_display_id)
     }
 
-    /// 查询指定会话已激活的全部多槽位虚拟显示器句柄快照。
-    pub fn session_virtual_displays(&self, session_id: SessionId) -> Vec<VirtualDisplayHandle> {
-        self.state
-            .lock()
-            .expect("host state mutex poisoned")
-            .sessions
-            .get(&session_id)
-            .map(|entry| entry.display_slots.active_handles())
-            .unwrap_or_default()
-    }
-
     /// 查询指定会话当前所有单连接分窗订阅的 `(display_id -> StreamProfile)` 映射。
     pub fn subscribed_displays(&self, session_id: SessionId) -> BTreeMap<u16, StreamProfile> {
         self.state
@@ -540,7 +560,7 @@ impl HostSessionOrchestrator {
             .expect("host state mutex poisoned")
             .sessions
             .get(&session_id)
-            .map(|entry| entry.display_slots.subscribed_displays().clone())
+            .map(|entry| entry.display_subscriptions.subscribed_displays().clone())
             .unwrap_or_default()
     }
 
@@ -694,47 +714,43 @@ impl HostSessionOrchestrator {
         Ok(true)
     }
 
-    /// 按统一绝对截止时间关闭所有活跃入站连接，并无条件还原所有已激活虚拟显示器拓扑。
+    /// 按统一绝对截止时间关闭所有活跃入站连接，并仅回收临时/隐私虚拟屏（保留宿主机 `Resident` 常驻虚拟屏）。
     pub async fn shutdown_all(&self, deadline: ShutdownDeadline) -> Result<(), AppError> {
         let drained: Vec<ActiveHostSession> = {
             let mut guard = self.state.lock().expect("host state mutex poisoned");
-            guard.slot_registry.clear_all();
-            guard.retained_virtual_displays.clear();
-            if !guard.last_physical_displays.is_empty() {
-                guard.config.displays = guard.last_physical_displays.clone();
-            } else {
-                guard.config.displays.retain(|d| !d.is_virtual);
-            }
+            let last_physical = guard.last_physical_displays.clone();
+            let _ = purge_virtual_displays_by_lifetime(
+                &mut guard.config.displays,
+                &last_physical,
+                false,
+            );
+            guard.pending_virtual_displays.retain(|_, (_, lt)| {
+                matches!(
+                    lt,
+                    VirtualDisplayLifetime::Resident | VirtualDisplayLifetime::External
+                )
+            });
             guard.bump_topology_generation();
             guard.sessions.drain().map(|(_, value)| value).collect()
         };
 
-        for mut session in drained {
-            {
-                let _vdd_guard = self
-                    .virtual_display_op_lock
-                    .lock()
-                    .expect("virtual display op mutex poisoned");
-                if let Some(port) = self.virtual_display_port.as_deref() {
-                    let _ = session.display_slots.restore_all_for_session(port);
-                }
-            }
+        for session in drained {
             let _ = session
                 .transport
                 .close("host shutting down", deadline.as_instant())
                 .await;
         }
 
-        let restore_all_res = {
+        let reclaim_res = {
             let _vdd_guard = self
                 .virtual_display_op_lock
                 .lock()
                 .expect("virtual display op mutex poisoned");
             self.virtual_display_port
                 .as_ref()
-                .map_or(Ok(()), |port| port.restore_all())
+                .map_or(Ok(()), |port| port.reclaim_ephemeral_and_privacy())
         };
-        restore_all_res?;
+        reclaim_res?;
         Ok(())
     }
 }

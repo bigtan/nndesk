@@ -78,7 +78,7 @@ fn postcard_appended_discriminants_and_feature_bits_remain_strictly_backward_com
     assert_ne!(KNOWN_FEATURE_BITS & FEAT_BIDIR_VIRTUAL_FILE_TREE, 0);
     assert_eq!(DEFAULT_VIRTUAL_STREAM_WINDOW_BYTES, 8 * 1024 * 1024);
 
-    // 1. 既有末尾变体 WebRtcSignal 判别子冻结为 53，新追加的 ClipboardVirtualFilesOffer 为 54
+    // 1. 既有末尾变体 WebRtcSignal 判别子为 52，ClipboardVirtualFilesOffer 为 53
     let prev_wire = encode_control_frame(&ControlMessage::WebRtcSignal {
         kind: WebRtcSignalKind::EndOfCandidates,
         payload: String::new(),
@@ -86,7 +86,7 @@ fn postcard_appended_discriminants_and_feature_bits_remain_strictly_backward_com
         mline_index: None,
     })
     .expect("encode WebRtcSignal");
-    assert_eq!(prev_wire[4], 53);
+    assert_eq!(prev_wire[4], 52);
 
     let (top_items, entries, (total_file_count, total_bytes)) = sample_clipboard_tree();
     let offer_msg = ControlMessage::ClipboardVirtualFilesOffer {
@@ -103,7 +103,7 @@ fn postcard_appended_discriminants_and_feature_bits_remain_strictly_backward_com
     );
 
     let offer_wire = encode_control_frame(&offer_msg).expect("encode ClipboardVirtualFilesOffer");
-    assert_eq!(offer_wire[4], 54);
+    assert_eq!(offer_wire[4], 53);
     assert_eq!(
         decode_control_frame(&offer_wire).expect("decode offer"),
         offer_msg

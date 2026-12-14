@@ -17,7 +17,10 @@ use nndesk_application::{
     HostSessionOrchestrator, PortForwardService, ReliableInputEvent, ShutdownDeadline,
     ViewerConnectRequest, ViewerSessionOrchestrator,
     ports::{
-        media::{InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
+        media::{
+            InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec,
+            VirtualDisplayTarget,
+        },
         storage::DeviceRepository,
         transport::{DiscoveredLanPeer, LanDiscovery, PeerAddress, TransportEndpoint},
     },
@@ -66,27 +69,40 @@ struct SpyVirtualDisplay {
 }
 
 impl VirtualDisplayPort for SpyVirtualDisplay {
-    fn create_or_activate(
+    fn create_display(
         &self,
         spec: VirtualDisplaySpec,
+        lifetime: nndesk_domain::VirtualDisplayLifetime,
     ) -> Result<VirtualDisplayHandle, AppError> {
+        let mut active = self.active.lock().expect("lock");
+        if lifetime == nndesk_domain::VirtualDisplayLifetime::PrivacyOverlay {
+            active.clear();
+        }
         let handle = VirtualDisplayHandle::with_slot_mode(99, spec.slot, spec.mode, "vdisp-99");
-        self.active.lock().expect("lock").push(handle.clone());
+        active.push(handle.clone());
         Ok(handle)
     }
 
-    fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+    fn remove_display(
+        &self,
+        target: &VirtualDisplayTarget,
+        _allow_resident: bool,
+    ) -> Result<(), AppError> {
         self.active
             .lock()
             .expect("lock")
-            .retain(|item| item.token != handle.token);
+            .retain(|item| Some(item.display_id) != target.display_id);
         Ok(())
     }
 
-    fn restore_all(&self) -> Result<(), AppError> {
+    fn reclaim_ephemeral_and_privacy(&self) -> Result<(), AppError> {
         self.active.lock().expect("lock").clear();
         *self.restored_all.lock().expect("lock") = true;
         Ok(())
+    }
+
+    fn purge_all_including_resident(&self) -> Result<(), AppError> {
+        self.reclaim_ephemeral_and_privacy()
     }
 }
 
@@ -189,6 +205,8 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
                     is_virtual: false,
                     scale_percent: 100,
                     dpi_scale_percent: 100,
+                    virtual_lifetime: None,
+                    removable: false,
                 }],
                 default_profile: StreamProfile::balanced(),
             },
@@ -315,23 +333,25 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
     let mut injector = SpyInputInjector::default();
     host.handle_control_message(
         record.session_id,
-        &ControlMessage::RequestVirtualDisplay {
+        &ControlMessage::CreateVirtualDisplay {
             width: 2560,
             height: 1440,
             refresh_hz: 120,
-            make_primary: true,
+            mode: nndesk_domain::VirtualDisplayMode::SuperScreenExclusive,
+            persistent: false,
         },
         &mut injector,
     )
     .expect("virtual display activated");
-    // 连续请求虚拟显示器必须先还原旧句柄，避免重复堆叠泄漏
+    // 连续请求独占超级屏必须先还原旧句柄，避免重复堆叠泄漏
     host.handle_control_message(
         record.session_id,
-        &ControlMessage::RequestVirtualDisplay {
+        &ControlMessage::CreateVirtualDisplay {
             width: 3840,
             height: 2160,
             refresh_hz: 60,
-            make_primary: true,
+            mode: nndesk_domain::VirtualDisplayMode::SuperScreenExclusive,
+            persistent: false,
         },
         &mut injector,
     )

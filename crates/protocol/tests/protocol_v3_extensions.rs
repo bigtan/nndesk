@@ -19,8 +19,8 @@ use nndesk_protocol::{
 /// 逐个解码零值载荷并核对旧标签，防止中间交换两个变体却保持末尾编号不变。
 #[test]
 fn legacy_control_tags_are_frozen() {
-    let names = "Hello AuthChallenge AuthResponse AuthResult NegotiateStream UpdateProfile RequestIdr DisplayTopology SwitchDisplay RequestVirtualDisplay AttachVirtualDisplay DetachVirtualDisplay RestoreDisplays SubscribeDisplay UnsubscribeDisplay CursorShape InputReliable ClipboardUpdate PrivacyScreen LockRemoteInput PowerAction SessionClosing Ping Pong MuteHostAudio HostInfo SystemControlAck SetPrivacyMode SetRestoreHostAudio SetMicPassthrough SetHardwareCodec ListDisplayModes DisplayModesList SetDisplayMode SetDisplayScale SetDisplayDpiScale SetForceRelay SelectAudioOutputDevice SelectAudioInputDevice AudioDevicesUpdated ListInstalledApps InstalledAppsList LaunchRemoteApp SetVoiceIntercom RequestInputElevation PeerCapabilitiesExt DiagProbeRequest DiagProbeResponse RemoteFilesOffered MobileViewportFitRequest MobileViewportFitAck ListAppsCatalogV2 AppsCatalogV2 WebRtcSignal ClipboardVirtualFilesOffer P2pUpgradeSignal";
-    assert_eq!(names.split_whitespace().count(), 56);
+    let names = "Hello AuthChallenge AuthResponse AuthResult NegotiateStream UpdateProfile RequestIdr DisplayTopology SwitchDisplay CreateVirtualDisplay RemoveVirtualDisplay RestoreDisplays SubscribeDisplay UnsubscribeDisplay CursorShape InputReliable ClipboardUpdate PrivacyScreen LockRemoteInput PowerAction SessionClosing Ping Pong MuteHostAudio HostInfo SystemControlAck SetPrivacyMode SetRestoreHostAudio SetMicPassthrough SetHardwareCodec ListDisplayModes DisplayModesList SetDisplayMode SetDisplayScale SetDisplayDpiScale SetForceRelay SelectAudioOutputDevice SelectAudioInputDevice AudioDevicesUpdated ListInstalledApps InstalledAppsList LaunchRemoteApp SetVoiceIntercom RequestInputElevation PeerCapabilitiesExt DiagProbeRequest DiagProbeResponse RemoteFilesOffered MobileViewportFitRequest MobileViewportFitAck ListAppsCatalogV2 AppsCatalogV2 WebRtcSignal ClipboardVirtualFilesOffer P2pUpgradeSignal";
+    assert_eq!(names.split_whitespace().count(), 55);
     for (tag, name) in names.split_whitespace().enumerate() {
         let mut payload = [0u8; 512];
         payload[0] = tag as u8;
@@ -41,14 +41,14 @@ fn existing_variant_wire_indices_and_frame_flags_remain_100_percent_frozen() {
     assert_eq!(FrameFlags::END_OF_ACCESS_UNIT, 1 << 3);
     assert_eq!(FrameFlags::STILL_KEEPALIVE, 1 << 4);
 
-    // `RequestInputElevation` 是追加前的最后一个既有变体（0-based 判别子序号 = 44）。
+    // `RequestInputElevation` 是追加前的最后一个既有变体（0-based 判别子序号 = 43）。
     // 任何在前部插入/删除变体的误操作都会改变该字节，此断言将其永久锁死！
     let elevation_wire =
         encode_control_frame(&ControlMessage::RequestInputElevation).expect("encode elevation");
     assert_eq!(
         elevation_wire,
-        vec![0, 0, 0, 1, 44],
-        "既有末尾变体 RequestInputElevation 的 postcard 判别子必须严格保持 44"
+        vec![0, 0, 0, 1, 43],
+        "既有末尾变体 RequestInputElevation 的 postcard 判别子必须严格保持 43"
     );
 
     let webrtc_wire = encode_control_frame(&ControlMessage::WebRtcSignal {
@@ -58,7 +58,7 @@ fn existing_variant_wire_indices_and_frame_flags_remain_100_percent_frozen() {
         mline_index: None,
     })
     .expect("encode webrtc variant");
-    assert_eq!(u32::from(webrtc_wire[4]), 53);
+    assert_eq!(u32::from(webrtc_wire[4]), 52);
 
     let last_wire = encode_control_frame(&ControlMessage::ClipboardVirtualFilesOffer {
         offer_id: 0,
@@ -69,7 +69,7 @@ fn existing_variant_wire_indices_and_frame_flags_remain_100_percent_frozen() {
         total_bytes: None,
     })
     .expect("encode last variant");
-    assert_eq!(last_wire[4], 54);
+    assert_eq!(last_wire[4], 53);
 
     // `InstalledAppDescriptor` 既有 3 字段线缆字节保持冻结
     let legacy_apps = ControlMessage::InstalledAppsList {

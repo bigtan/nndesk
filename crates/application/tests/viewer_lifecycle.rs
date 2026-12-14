@@ -38,6 +38,8 @@ fn sample_displays() -> Vec<DisplayDescriptor> {
             is_virtual: false,
             scale_percent: 150,
             dpi_scale_percent: 150,
+            virtual_lifetime: None,
+            removable: false,
         },
         DisplayDescriptor {
             id: 1,
@@ -52,6 +54,8 @@ fn sample_displays() -> Vec<DisplayDescriptor> {
             is_virtual: false,
             scale_percent: 100,
             dpi_scale_percent: 100,
+            virtual_lifetime: None,
+            removable: false,
         },
     ]
 }

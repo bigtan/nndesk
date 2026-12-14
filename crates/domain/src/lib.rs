@@ -14,6 +14,7 @@ pub mod session;
 pub mod stream;
 pub mod terminal;
 pub mod transfer;
+pub mod virtual_display;
 pub mod virtual_display_classify;
 
 pub use device::{
@@ -57,6 +58,12 @@ pub use terminal::{
 pub use transfer::{
     DEFAULT_TRANSFER_CHUNK_SIZE, MAX_TRANSFER_CHUNK_SIZE, PortForwardDirection, PortMappingRule,
     PortProtocol, TransferDirection, TransferId, TransferState, TransferTask, TransferTaskSpec,
+};
+pub use virtual_display::{
+    MAX_RESIDENT_DISPLAY_HEIGHT, MAX_RESIDENT_DISPLAY_WIDTH, MAX_RESIDENT_REFRESH_HZ,
+    MIN_RESIDENT_DISPLAY_HEIGHT, MIN_RESIDENT_DISPLAY_WIDTH, MIN_RESIDENT_REFRESH_HZ,
+    ResidentDisplayConfig, VirtualDisplayControlModel, VirtualDisplayLifetime,
+    is_dummy_low_res_only_display,
 };
 pub use virtual_display_classify::{
     DISPLAY_MONITOR_ACTIVE_FLAG, DxgiRawOutputMeta, GdiMonitorRecord, MS_BASIC_RENDER_DEVICE_ID,

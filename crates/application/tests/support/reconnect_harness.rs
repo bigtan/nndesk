@@ -18,14 +18,20 @@ use nndesk_application::{
     HostSessionRecord, ReliableInputEvent, ShutdownDeadline, ViewerConnectRequest,
     ViewerSessionOrchestrator,
     ports::{
-        media::{InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
+        media::{
+            InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec,
+            VirtualDisplayTarget,
+        },
         transport::{
             BulkStream, IncomingVideoFrame, PeerAddress, PeerConnectionStats, PeerTransport,
             RelayPolicy, TransportEndpoint,
         },
     },
 };
-use nndesk_domain::{AccessMode, AccessPolicy, DeviceOs, EndpointIdentity, StreamProfile};
+use nndesk_domain::{
+    AccessMode, AccessPolicy, DeviceOs, EndpointIdentity, StreamProfile, VirtualDisplayLifetime,
+    VirtualDisplayMode,
+};
 use nndesk_protocol::{DatagramPacket, VideoFrameHeader};
 
 use crate::support::MemoryPeerTransport;
@@ -56,12 +62,12 @@ impl InputInjector for NoopInjector {
     }
 }
 
-/// 记录所有活跃虚拟屏槽位与历史卸载令牌的确定性测试桩。
+/// 记录所有活跃虚拟屏及其生命周期的宿主机权威测试桩。
 #[derive(Default)]
 pub struct SpyVirtualDisplayPort {
     pub fail_restore: std::sync::atomic::AtomicBool,
     next_id: AtomicU16,
-    active_by_id: Mutex<BTreeMap<u16, VirtualDisplaySpec>>,
+    active_by_id: Mutex<BTreeMap<u16, (VirtualDisplaySpec, VirtualDisplayLifetime, String)>>,
 }
 
 impl SpyVirtualDisplayPort {
@@ -76,41 +82,126 @@ impl SpyVirtualDisplayPort {
 
     /// 返回当前仍处于激活状态的全部虚拟屏 `(display_id -> VirtualDisplaySpec)` 映射。
     pub fn active_specs(&self) -> BTreeMap<u16, VirtualDisplaySpec> {
-        self.active_by_id.lock().expect("spy lock").clone()
+        self.active_by_id
+            .lock()
+            .expect("spy lock")
+            .iter()
+            .map(|(&id, (spec, _, _))| (id, *spec))
+            .collect()
     }
 }
 
 impl VirtualDisplayPort for SpyVirtualDisplayPort {
-    /// 创建或激活指定规格的虚拟显示器槽位。
-    fn create_or_activate(
+    /// 创建指定规格与生命周期的虚拟显示器。
+    fn create_display(
         &self,
         spec: VirtualDisplaySpec,
+        lifetime: VirtualDisplayLifetime,
     ) -> Result<VirtualDisplayHandle, AppError> {
+        let mut guard = self.active_by_id.lock().expect("spy lock");
+        if spec.mode == VirtualDisplayMode::SuperScreenExclusive
+            || lifetime == VirtualDisplayLifetime::PrivacyOverlay
+        {
+            guard.retain(|_, (_, lt, _)| *lt != VirtualDisplayLifetime::PrivacyOverlay);
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let token = format!("vdd-{id}-slot{}-{:?}", spec.slot, spec.mode);
-        self.active_by_id.lock().expect("spy lock").insert(id, spec);
+        let device = format!("\\\\.\\DISPLAY{id}");
+        let token = format!("device={device}");
+        guard.insert(id, (spec, lifetime, device));
         Ok(VirtualDisplayHandle::with_slot_mode(
             id, spec.slot, spec.mode, token,
         ))
     }
 
-    /// 允许模拟驱动拒绝还原，以验证换主失败仍保留原持有者。
-    fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+    /// 按目标移除单块虚拟显示器；`allow_resident == false` 时拒绝移除常驻虚拟屏。
+    fn remove_display(
+        &self,
+        target: &VirtualDisplayTarget,
+        allow_resident: bool,
+    ) -> Result<(), AppError> {
+        if self.fail_restore.load(Ordering::Relaxed) {
+            return Err(AppError::InvalidState("模拟驱动恢复失败".into()));
+        }
+        let mut guard = self.active_by_id.lock().expect("spy lock");
+        let matched_id = guard
+            .iter()
+            .find(|&(&id, (_, _, dev))| {
+                target
+                    .device_name
+                    .as_deref()
+                    .is_some_and(|name| dev.eq_ignore_ascii_case(name))
+                    || target.display_id == Some(id)
+            })
+            .map(|(&id, _)| id);
+        let Some(id) = matched_id else {
+            return Err(AppError::NotFound(format!("missing vdd {target:?}")));
+        };
+        if let Some((_, lifetime, _)) = guard.get(&id)
+            && *lifetime == VirtualDisplayLifetime::Resident
+            && !allow_resident
+        {
+            return Err(AppError::PermissionDenied(
+                "常驻虚拟显示器不允许常规移除".into(),
+            ));
+        }
+        guard.remove(&id);
+        Ok(())
+    }
+
+    /// 将所有 `SessionEphemeral` 虚拟屏晋升为 `Resident`，并回收 `PrivacyOverlay`。
+    fn promote_ephemeral_to_resident(&self) -> Result<usize, AppError> {
+        let mut guard = self.active_by_id.lock().expect("spy lock");
+        guard.retain(|_, (_, lt, _)| *lt != VirtualDisplayLifetime::PrivacyOverlay);
+        let mut promoted = 0;
+        for (_, lifetime, _) in guard.values_mut() {
+            if *lifetime == VirtualDisplayLifetime::SessionEphemeral {
+                *lifetime = VirtualDisplayLifetime::Resident;
+                promoted += 1;
+            }
+        }
+        Ok(promoted)
+    }
+
+    /// 回收所有临时与隐私虚拟屏，保留 `Resident` 与 `External`。
+    fn reclaim_ephemeral_and_privacy(&self) -> Result<(), AppError> {
         if self.fail_restore.load(Ordering::Relaxed) {
             return Err(AppError::InvalidState("模拟驱动恢复失败".into()));
         }
         self.active_by_id
             .lock()
             .expect("spy lock")
-            .remove(&handle.display_id)
-            .map(|_| ())
-            .ok_or_else(|| AppError::NotFound(format!("missing vdd {}", handle.display_id)))
+            .retain(|_, (_, lt, _)| {
+                matches!(
+                    lt,
+                    VirtualDisplayLifetime::Resident | VirtualDisplayLifetime::External
+                )
+            });
+        Ok(())
     }
 
-    /// 清空全部已激活虚拟显示器。
-    fn restore_all(&self) -> Result<(), AppError> {
-        self.active_by_id.lock().expect("spy lock").clear();
+    /// 强制清理所有受管虚拟屏（含 `Resident`，保留 `External`）。
+    fn purge_all_including_resident(&self) -> Result<(), AppError> {
+        if self.fail_restore.load(Ordering::Relaxed) {
+            return Err(AppError::InvalidState("模拟驱动恢复失败".into()));
+        }
+        self.active_by_id
+            .lock()
+            .expect("spy lock")
+            .retain(|_, (_, lt, _)| *lt == VirtualDisplayLifetime::External);
         Ok(())
+    }
+
+    fn annotate_displays(&self, displays: &mut [DisplayDescriptor]) {
+        let guard = self.active_by_id.lock().expect("spy lock");
+        for d in displays.iter_mut().filter(|d| d.is_virtual) {
+            if let Some((_, (_, lt, _))) = guard
+                .iter()
+                .find(|&(&id, (_, _, dev))| dev.eq_ignore_ascii_case(&d.name) || id == d.id)
+            {
+                d.virtual_lifetime = Some(*lt);
+                d.removable = *lt != VirtualDisplayLifetime::External;
+            }
+        }
     }
 }
 
@@ -234,6 +325,8 @@ pub fn physical_display(id: u16, is_primary: bool) -> DisplayDescriptor {
         is_virtual: false,
         scale_percent: 100,
         dpi_scale_percent: 100,
+        virtual_lifetime: None,
+        removable: false,
     }
 }
 

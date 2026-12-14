@@ -4,7 +4,8 @@
 
 use nndesk_domain::{
     AccessMode, AudioDeviceBrief, ChromaSubsampling, ColorDepth, DeviceOs, PortProtocol,
-    StreamProfile, TerminalSessionInfo, TransferId, VideoCodecKind, VirtualDisplayMode,
+    StreamProfile, TerminalSessionInfo, TransferId, VideoCodecKind, VirtualDisplayControlModel,
+    VirtualDisplayLifetime, VirtualDisplayMode,
 };
 use nndesk_protocol::{
     AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload, CodecCapabilities,
@@ -214,28 +215,55 @@ fn control_messages_v3_roundtrip_multi_display_dpi_relay_and_audio_devices() {
             display_id: 0,
             reason: IdrReason::PacketLoss,
         },
-        ControlMessage::DisplayTopology(vec![DisplayDescriptor {
-            id: 0,
-            name: "显示屏 1".to_owned(),
-            model_name: Some("Q27G2G3R4B".to_owned()),
-            width: 2560,
-            height: 1440,
-            refresh_hz: 144,
-            x: 0,
-            y: 0,
-            is_primary: true,
-            is_virtual: false,
-            scale_percent: 125,
-            dpi_scale_percent: 125,
-        }]),
-        ControlMessage::AttachVirtualDisplay {
-            slot: 1,
+        ControlMessage::DisplayTopology(vec![
+            DisplayDescriptor {
+                id: 0,
+                name: "显示屏 1".to_owned(),
+                model_name: Some("Q27G2G3R4B".to_owned()),
+                width: 2560,
+                height: 1440,
+                refresh_hz: 144,
+                x: 0,
+                y: 0,
+                is_primary: true,
+                is_virtual: false,
+                scale_percent: 125,
+                dpi_scale_percent: 125,
+                virtual_lifetime: None,
+                removable: false,
+            },
+            DisplayDescriptor {
+                id: 101,
+                name: "NNDesk Virtual Display 1".to_owned(),
+                model_name: None,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                x: 2560,
+                y: 0,
+                is_primary: false,
+                is_virtual: true,
+                scale_percent: 100,
+                dpi_scale_percent: 100,
+                virtual_lifetime: Some(VirtualDisplayLifetime::Resident),
+                removable: true,
+            },
+        ]),
+        ControlMessage::CreateVirtualDisplay {
             width: 3840,
             height: 2160,
             refresh_hz: 120,
             mode: VirtualDisplayMode::Extend,
+            persistent: true,
         },
-        ControlMessage::DetachVirtualDisplay { display_id: 101 },
+        ControlMessage::RemoveVirtualDisplay {
+            display_id: 101,
+            device_name: Some(r"\\.\DISPLAY2".to_owned()),
+            allow_resident: true,
+        },
+        ControlMessage::RestoreDisplays {
+            include_resident: false,
+        },
         ControlMessage::SubscribeDisplay {
             display_id: 101,
             profile: StreamProfile::balanced(),
@@ -297,6 +325,8 @@ fn control_messages_v3_roundtrip_multi_display_dpi_relay_and_audio_devices() {
                 supports_display_scale_switch: true,
                 supports_quick_launch: true,
                 supports_remote_terminal: true,
+                virtual_display_control_model: VirtualDisplayControlModel::IndexedPerMonitor,
+                supports_resident_virtual_display: true,
                 missing_permissions: Vec::new(),
             },
         },
@@ -608,5 +638,10 @@ fn voice_intercom_wire_roundtrip_and_capabilities_missing_field_compat() {
         "缺失 supports_voice_intercom 字段时必须向后兼容默认 false"
     );
     assert!(!decoded_caps.supports_display_mode_switch);
+    assert_eq!(
+        decoded_caps.virtual_display_control_model,
+        VirtualDisplayControlModel::CountBasedPool
+    );
+    assert!(!decoded_caps.supports_resident_virtual_display);
     assert_eq!(decoded_caps.missing_permissions, vec!["Audio".to_owned()]);
 }

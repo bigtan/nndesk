@@ -21,7 +21,10 @@ use nndesk_application::{
     TerminalColor, TerminalOutputChunk, TerminalScreenGrid, TerminalSessionInfo,
     ViewerConnectRequest, ViewerSessionOrchestrator, VirtualDisplayMode,
     ports::{
-        media::{InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
+        media::{
+            InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec,
+            VirtualDisplayTarget,
+        },
         transport::{PeerAddress, TransportEndpoint},
     },
 };
@@ -56,9 +59,10 @@ struct SimpleVddPort {
 }
 
 impl VirtualDisplayPort for SimpleVddPort {
-    fn create_or_activate(
+    fn create_display(
         &self,
         spec: VirtualDisplaySpec,
+        _lifetime: nndesk_domain::VirtualDisplayLifetime,
     ) -> Result<VirtualDisplayHandle, AppError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 200;
         let h = VirtualDisplayHandle::with_slot_mode(id, spec.slot, spec.mode, format!("vdd-{id}"));
@@ -66,17 +70,25 @@ impl VirtualDisplayPort for SimpleVddPort {
         Ok(h)
     }
 
-    fn restore_physical_topology(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
+    fn remove_display(
+        &self,
+        target: &VirtualDisplayTarget,
+        _allow_resident: bool,
+    ) -> Result<(), AppError> {
         self.active
             .lock()
             .expect("lock")
-            .retain(|item| item.token != handle.token);
+            .retain(|item| Some(item.display_id) != target.display_id);
         Ok(())
     }
 
-    fn restore_all(&self) -> Result<(), AppError> {
+    fn reclaim_ephemeral_and_privacy(&self) -> Result<(), AppError> {
         self.active.lock().expect("lock").clear();
         Ok(())
+    }
+
+    fn purge_all_including_resident(&self) -> Result<(), AppError> {
+        self.reclaim_ephemeral_and_privacy()
     }
 }
 
@@ -94,6 +106,8 @@ fn physical_display(id: u16, is_primary: bool) -> DisplayDescriptor {
         is_virtual: false,
         scale_percent: 100,
         dpi_scale_percent: 100,
+        virtual_lifetime: None,
+        removable: false,
     }
 }
 
@@ -338,12 +352,12 @@ async fn host_software_codec_clamp_and_virtual_display_switch_keep_negotiated_in
     // 1. 挂载虚拟屏（此时 orchestrator.displays 尚未刷新该新屏 id=200）：negotiated.display_id 必须同步为 200 绝不闪回 0
     host.handle_control_message(
         record.session_id,
-        &ControlMessage::AttachVirtualDisplay {
-            slot: 0,
+        &ControlMessage::CreateVirtualDisplay {
             width: 3840,
             height: 2160,
             refresh_hz: 144,
             mode: VirtualDisplayMode::Extend,
+            persistent: false,
         },
         &mut injector,
     )

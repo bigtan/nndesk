@@ -138,36 +138,49 @@ impl ViewerSessionOrchestrator {
             .await
     }
 
-    /// 按槽位请求挂载扩展虚拟显示器或切换独占超级屏（观看模式下拦截）。
-    pub async fn attach_virtual_display(
+    /// 请求宿主机创建并挂载虚拟显示器（支持扩展副屏或独占超级屏，可选持久化为常驻虚拟屏）。
+    pub async fn create_virtual_display(
         &self,
-        slot: u8,
         width: u32,
         height: u32,
-        refresh_hz: u32,
+        refresh_hz: u16,
         mode: VirtualDisplayMode,
+        persistent: bool,
     ) -> Result<(), AppError> {
         let transport = self.require_control_transport()?;
         transport
-            .send_control(&ControlMessage::AttachVirtualDisplay {
-                slot,
+            .send_control(&ControlMessage::CreateVirtualDisplay {
                 width,
                 height,
                 refresh_hz,
                 mode,
+                persistent,
             })
             .await
     }
 
-    /// 单独拔除并销毁指定远端虚拟显示器（观看模式下拦截）。
-    pub async fn detach_virtual_display(&self, display_id: u16) -> Result<(), AppError> {
+    /// 单独拔除并销毁指定远端虚拟显示器（`allow_resident = true` 时才允许移除常驻虚拟屏）。
+    pub async fn remove_virtual_display(
+        &self,
+        display_id: u16,
+        device_name: Option<String>,
+        allow_resident: bool,
+    ) -> Result<(), AppError> {
         let transport = self.require_control_transport()?;
-        {
-            let mut guard = self.state.lock().expect("viewer state mutex poisoned");
-            guard.subscribed_displays.remove(&display_id);
-        }
         transport
-            .send_control(&ControlMessage::DetachVirtualDisplay { display_id })
+            .send_control(&ControlMessage::RemoveVirtualDisplay {
+                display_id,
+                device_name,
+                allow_resident,
+            })
+            .await
+    }
+
+    /// 请求宿主机还原虚拟显示器拓扑（`include_resident = true` 时一并清理常驻虚拟屏）。
+    pub async fn restore_displays(&self, include_resident: bool) -> Result<(), AppError> {
+        let transport = self.require_control_transport()?;
+        transport
+            .send_control(&ControlMessage::RestoreDisplays { include_resident })
             .await
     }
 

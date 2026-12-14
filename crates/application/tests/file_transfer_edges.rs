@@ -224,6 +224,8 @@ async fn host_filters_expired_pin_and_blocks_all_view_only_mutations() {
                     is_virtual: false,
                     scale_percent: 100,
                     dpi_scale_percent: 100,
+                    virtual_lifetime: None,
+                    removable: false,
                 }],
                 default_profile: StreamProfile::balanced(),
             },
@@ -326,13 +328,21 @@ async fn host_filters_expired_pin_and_blocks_all_view_only_mutations() {
     let mut injector = NoopInjector;
     let forbidden_msgs = [
         ControlMessage::InputReliable(ReliableInputEvent::ReleaseAllModifiers),
-        ControlMessage::RequestVirtualDisplay {
+        ControlMessage::CreateVirtualDisplay {
             width: 1920,
             height: 1080,
             refresh_hz: 60,
-            make_primary: true,
+            mode: nndesk_domain::VirtualDisplayMode::SuperScreenExclusive,
+            persistent: false,
         },
-        ControlMessage::RestoreDisplays,
+        ControlMessage::RemoveVirtualDisplay {
+            display_id: 1,
+            device_name: None,
+            allow_resident: false,
+        },
+        ControlMessage::RestoreDisplays {
+            include_resident: false,
+        },
         ControlMessage::PrivacyScreen { enabled: true },
         ControlMessage::LockRemoteInput { locked: true },
         ControlMessage::MuteHostAudio { muted: true },
@@ -388,6 +398,8 @@ async fn host_allows_mute_host_audio_for_full_control_session() {
                     is_virtual: false,
                     scale_percent: 100,
                     dpi_scale_percent: 100,
+                    virtual_lifetime: None,
+                    removable: false,
                 }],
                 default_profile: StreamProfile::balanced(),
             },

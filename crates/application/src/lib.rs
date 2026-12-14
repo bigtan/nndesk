@@ -19,23 +19,23 @@ pub use error::{
 };
 pub use executor::{ApplicationTaskExecutor, ShutdownDeadline, TaskHandle, TokioTaskExecutor};
 pub use host::{
-    AUTO_VIRTUAL_DISPLAY_SLOT, AssistAuthMode, ColorFormatArbitration, DefaultHostAuthVerifier,
-    HostAuthVerifier, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
-    SessionTopologySyncState, SessionVirtualDisplaySlots, apply_software_codec_clamp,
-    negotiate_stream_for_display, negotiate_stream_parameters, resolve_color_and_hdr_exclusivity,
-    resolve_h264_profile_hint,
+    AssistAuthMode, ColorFormatArbitration, DefaultHostAuthVerifier, HostAuthVerifier,
+    HostSessionConfig, HostSessionOrchestrator, HostSessionRecord, SessionDisplaySubscriptions,
+    SessionTopologySyncState, apply_software_codec_clamp, negotiate_stream_for_display,
+    negotiate_stream_parameters, resolve_color_and_hdr_exclusivity, resolve_h264_profile_hint,
 };
 pub use nndesk_domain::{
     AiPromptRole, AudioDeviceBrief, DOMESTIC_STUN_HOSTS, DiagHealthLevel, LinkDiagReport,
     LinkDiagnosis, LinkPathMode, LinkQualityVerdict, LinkRootCause, LocalEnvDiagnosis,
     LocalEnvStatus, MAX_EXTEND_VIRTUAL_DISPLAYS, MAX_PERSISTENT_TERMINAL_SESSIONS,
     MAX_STREAM_BITRATE_KBPS, MAX_TOTAL_DISPLAYS, NNDESK_DIRECT_PROCESS_NAMES, NatTopologyKind,
-    P2pUpgradePhase, PeerNetEnvSnapshot, ProxyDirectTargets, ProxyRuleFlavor, RttStats,
-    TerminalSessionInfo, VirtualDisplayMode, build_ai_troubleshoot_prompt, build_fake_ip_filter,
+    P2pUpgradePhase, PeerNetEnvSnapshot, ProxyDirectTargets, ProxyRuleFlavor,
+    ResidentDisplayConfig, RttStats, TerminalSessionInfo, VirtualDisplayControlModel,
+    VirtualDisplayLifetime, VirtualDisplayMode, build_ai_troubleshoot_prompt, build_fake_ip_filter,
     build_local_ai_troubleshoot_prompt, build_proxy_direct_rules, char_pinyin,
     collect_direct_targets, compute_rtt_stats, diagnose_link, diagnose_local_env,
-    evaluate_link_quality, ipv6_status_note, matches_app_query, throughput_mbps, to_pinyin_full,
-    to_pinyin_initials,
+    evaluate_link_quality, ipv6_status_note, is_dummy_low_res_only_display, matches_app_query,
+    throughput_mbps, to_pinyin_full, to_pinyin_initials,
 };
 pub use nndesk_protocol::{
     AppCatalogEntryV2, AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload,

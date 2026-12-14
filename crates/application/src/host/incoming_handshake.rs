@@ -13,7 +13,7 @@ use crate::{
     executor::ShutdownDeadline,
     host::{
         auth::{HostAuthVerifier, generate_challenge_nonce, negotiate_stream_parameters},
-        display_slots::SessionVirtualDisplaySlots,
+        display_slots::SessionDisplaySubscriptions,
         host_orchestrator::{
             ActiveHostSession, AssistAuthMode, HostInternalState, HostSessionOrchestrator,
             HostSessionRecord,
@@ -240,15 +240,12 @@ impl HostSessionOrchestrator {
         } else {
             None
         };
-        if desktop_video {
-            self.cleanup_retained_virtual_displays_if_disabled();
-        }
         let (displays, host_caps, host_os, host_name, platform_capabilities) = {
             let guard = self.state.lock().expect("host state mutex poisoned");
             let displays = if standalone {
                 Vec::new()
             } else {
-                guard.displays_for_admission(replaced)
+                guard.displays_for_admission()
             };
             (
                 displays,
@@ -291,13 +288,13 @@ impl HostSessionOrchestrator {
         )
         .await?;
 
-        let display_slots = if desktop_video {
-            SessionVirtualDisplaySlots::with_primary_subscription(
+        let display_subscriptions = if desktop_video {
+            SessionDisplaySubscriptions::with_primary_subscription(
                 negotiated.display_id,
                 requested_profile.clone(),
             )
         } else {
-            SessionVirtualDisplaySlots::default()
+            SessionDisplaySubscriptions::default()
         };
         let session_id = SessionId::new();
         let (logical_session_id, session_generation) = claim.unwrap_or((session_id.0, 1));
@@ -317,7 +314,7 @@ impl HostSessionOrchestrator {
             peer_capabilities: hello.capabilities,
             initial_profile: requested_profile.clone(),
             current_profile: requested_profile,
-            subscribed_displays: display_slots.subscribed_displays().clone(),
+            subscribed_displays: display_subscriptions.subscribed_displays().clone(),
             force_relay: false,
             selected_audio_output_device: None,
             selected_audio_input_device: None,
@@ -327,7 +324,7 @@ impl HostSessionOrchestrator {
         let incoming = ActiveHostSession {
             record,
             transport: Arc::clone(&transport),
-            display_slots,
+            display_subscriptions,
             prefer_hardware_codec: true,
             peer_capabilities_ext: initial_peer_capabilities_ext,
         };
