@@ -29,6 +29,8 @@ use crate::platform::virtual_display::{
     DisplayModeCandidate, DisplayTopologyEntry, classify_virtual_driver, format_disp_change_error,
     pick_plugged_virtual_adapter, select_best_display_mode,
 };
+#[cfg(windows)]
+use crate::platform::win_idd_mtt_pnp::{MttVddPnpState, probe_mtt_vdd_pnp_state};
 use crate::{
     error::InfraError,
     platform::virtual_display::{
@@ -41,6 +43,8 @@ use crate::{
 pub struct OnlineIddInterfaces {
     /// `\\.\pipe\MttVirtualDisplayPipe` 真实命名管道是否在线。
     pub mtt_vdd_pipe_online: bool,
+    /// `GUID_DEVCLASS_DISPLAY` 中是否存在真实 `Root\MttVDD` PnP 设备节点（包含零屏禁用态）。
+    pub mtt_vdd_pnp_installed: bool,
     /// MttVDD 控制管道在线但当前令牌触发 `ERROR_ACCESS_DENIED`。
     pub mtt_vdd_pipe_access_denied: bool,
     /// SudoVDA（`SUDO_VDA_INTERFACE_GUID_U128`）PnP 设备接口是否在线。
@@ -52,24 +56,28 @@ pub struct OnlineIddInterfaces {
 }
 
 impl OnlineIddInterfaces {
-    /// 判断是否存在至少一个真实在线且当前进程可直接主动握手的 IddCx 驱动接口。
+    /// 判断是否存在至少一个真实在线或已安装待唤醒的 IddCx 驱动接口。
     ///
     /// 设计约束与取舍：
-    /// - `mtt_vdd_pipe_online` 仅在 `!mtt_vdd_pipe_access_denied` 时算可握手，杜绝管道拒绝访问却误报能力可用；
+    /// - 当 MttVDD 因 `count == 0` 处于 PnP 禁用态时命名管道离线，但 `mtt_vdd_pnp_installed` 仍为 `true`，
+    ///   建屏时可通过 `DICS_ENABLE` 自动唤醒；若已知控制管道触发 `ERROR_ACCESS_DENIED` 则排除；
     /// - `sudo_vda_online` 在接入真实 SudoVDA IOCTL 插屏握手前不计入主动可握手接口，
     ///   仅当其已作为可用 GDI 显示适配器出现时由 `rank_usable_virtual_adapters` 承接，防止空壳误报 `Ready` 后点击超级屏报错。
     pub const fn has_any_connectable(&self) -> bool {
-        (self.mtt_vdd_pipe_online && !self.mtt_vdd_pipe_access_denied)
+        ((self.mtt_vdd_pipe_online || self.mtt_vdd_pnp_installed)
+            && !self.mtt_vdd_pipe_access_denied)
             || self.parsec_vdd_online
             || self.amyuni_vdd_online
     }
 
-    /// 按驱动优先级返回首选在线可握手驱动的可读名称，供健康报告与 UI 卡片展示。
+    /// 按驱动优先级返回首选在线/已安装可握手驱动的可读名称，供健康报告与 UI 卡片展示。
     ///
     /// 与 `has_any_connectable()` 保持严格一致：仅返回当前确实可主动握手的驱动标签，
     /// 排除无 IOCTL 握手的 `sudo_vda_online` 及权限被拒的 MttVDD 管道。
     pub const fn primary_driver_label(&self) -> Option<&'static str> {
-        if self.mtt_vdd_pipe_online && !self.mtt_vdd_pipe_access_denied {
+        if (self.mtt_vdd_pipe_online || self.mtt_vdd_pnp_installed)
+            && !self.mtt_vdd_pipe_access_denied
+        {
             Some("Virtual Display Driver (MttVDD)")
         } else if self.parsec_vdd_online {
             Some("Parsec Virtual Display Adapter")
@@ -79,6 +87,37 @@ impl OnlineIddInterfaces {
             None
         }
     }
+}
+
+/// 纯函数判定同协议可用虚拟显示器适配器数量是否已达到期望最低数量（用于 MttVDD PnP 重启多屏同时到达校验）。
+pub fn has_reached_min_protocol_adapters<F>(
+    adapters: &[DisplayAdapterInfo],
+    mut is_usable: F,
+    preferred_selector: Option<&str>,
+    min_count: Option<usize>,
+) -> bool
+where
+    F: FnMut(&DisplayAdapterInfo) -> bool,
+{
+    let Some(required) = min_count.filter(|&n| n > 0) else {
+        return true;
+    };
+    let Some(selector) = preferred_selector
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    else {
+        return true;
+    };
+    let count = adapters
+        .iter()
+        .filter(|adapter| {
+            is_usable(adapter)
+                && adapter
+                    .detected_virtual_driver
+                    .is_some_and(|kind| kind.matches_selector(selector))
+        })
+        .count();
+    count >= required
 }
 
 /// 纯函数综合评估虚拟显示器能力：仅当存在真实在线 IddCx 接口或可用虚拟显示适配器时返回 `true`。
@@ -320,8 +359,11 @@ pub fn probe_online_idd_interfaces() -> OnlineIddInterfaces {
         rc == 0 && len > 1
     };
 
+    let mtt_vdd_pnp_installed = probe_mtt_vdd_pnp_state() != MttVddPnpState::NotInstalled;
+
     OnlineIddInterfaces {
         mtt_vdd_pipe_online,
+        mtt_vdd_pnp_installed,
         mtt_vdd_pipe_access_denied,
         sudo_vda_online: has_pnp_interface(SUDO_VDA_INTERFACE_GUID_U128),
         parsec_vdd_online: has_pnp_interface(PARSEC_VDD_ADAPTER_GUID_U128),
@@ -468,6 +510,7 @@ pub(crate) fn apply_in_memory_display_mode(
 pub(crate) fn wait_for_plugged_virtual_adapter(
     previously_claimed: &[String],
     preferred_selector: Option<&str>,
+    min_protocol_adapters: Option<usize>,
     timeout: Duration,
 ) -> Result<DisplayAdapterInfo, InfraError> {
     use windows::Win32::{
@@ -480,7 +523,12 @@ pub(crate) fn wait_for_plugged_virtual_adapter(
     let wait_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok() };
     let res = loop {
         let adapters = enumerate_host_display_adapters()?;
-        if let Some(found) = pick_plugged_virtual_adapter(
+        if has_reached_min_protocol_adapters(
+            &adapters,
+            is_windows_virtual_adapter_usable,
+            preferred_selector,
+            min_protocol_adapters,
+        ) && let Some(found) = pick_plugged_virtual_adapter(
             &adapters,
             is_windows_virtual_adapter_usable,
             previously_claimed,
@@ -522,6 +570,7 @@ pub(crate) fn wait_for_plugged_virtual_adapter(
 pub(crate) fn wait_for_plugged_virtual_adapter(
     _previously_claimed: &[String],
     _preferred_selector: Option<&str>,
+    _min_protocol_adapters: Option<usize>,
     _timeout: Duration,
 ) -> Result<DisplayAdapterInfo, InfraError> {
     Err(InfraError::VirtualDisplay {

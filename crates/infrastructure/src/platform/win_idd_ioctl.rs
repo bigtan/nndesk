@@ -14,10 +14,10 @@ use crate::platform::{
         AMYUNI_IOCTL_PLUG, IddDriverTransport, VirtualDisplayDiagKind, VirtualDisplayDiagnostic,
     },
     win_idd_mtt::{
-        HardwareEncodeGpuBinding, MTT_VDD_DEFAULT_XML_PATH, MTT_VDD_PIPE_PATH, MttVddOpError,
-        build_mtt_pipe_commands, probe_primary_hardware_encode_gpu, send_mtt_pipe_commands,
-        write_mtt_vdd_settings_xml,
+        HardwareEncodeGpuBinding, MTT_VDD_DEFAULT_XML_PATH, MttVddOpError,
+        probe_primary_hardware_encode_gpu, write_mtt_vdd_settings_xml,
     },
+    win_idd_mtt_pnp::{restart_mtt_vdd_pnp_device, set_mtt_vdd_pnp_enabled},
 };
 
 /// Amyuni `usbmmidd_v2` IOCTL 插拔后的驱动稳定冷却时间，避免连续调用引发驱动内部竞态。
@@ -46,7 +46,6 @@ pub fn encode_parsec_remove_buffer(driver_index: u16) -> [u8; 32] {
 /// Parsec VDD 驱动按打开的文件句柄绑定虚拟显示器生命周期：必须在互斥锁保护下持久持有同一 `HANDLE`，
 /// 并在 `ADD` / `REMOVE` / `UPDATE` 心跳间复用，仅在剩余 Parsec 屏幕归零或传输器析构时关闭。
 pub struct WindowsIddDriverTransport {
-    mtt_pipe_path: String,
     mtt_xml_path: PathBuf,
     parsec_state: Mutex<sys_ioctl::ParsecHandleState>,
 }
@@ -61,7 +60,6 @@ impl WindowsIddDriverTransport {
     /// 以标准生产管道与配置路径构造 Windows IddCx 驱动传输器。
     pub fn new() -> Self {
         Self {
-            mtt_pipe_path: MTT_VDD_PIPE_PATH.to_owned(),
             mtt_xml_path: PathBuf::from(MTT_VDD_DEFAULT_XML_PATH),
             parsec_state: Mutex::new(sys_ioctl::ParsecHandleState::new()),
         }
@@ -80,14 +78,33 @@ impl IddDriverTransport for WindowsIddDriverTransport {
         requested_mode: Option<(u32, u32, u16)>,
         active_modes: &[(u32, u32, u16)],
     ) -> Result<(), MttVddOpError> {
-        let xml_written = if self.mtt_xml_path.parent().is_some_and(|dir| dir.exists()) {
-            write_mtt_vdd_settings_xml(&self.mtt_xml_path, count, gpu, requested_mode, active_modes)
-                .is_ok()
+        if count == 0 {
+            let xml_res = if self.mtt_xml_path.parent().is_some_and(|dir| dir.exists()) {
+                write_mtt_vdd_settings_xml(&self.mtt_xml_path, 0, gpu, None, &[])
+            } else {
+                Ok(())
+            };
+            match set_mtt_vdd_pnp_enabled(false) {
+                Ok(()) => Ok(()),
+                Err(pnp_err) => match xml_res {
+                    Err(MttVddOpError::ElevationRequired(msg))
+                        if !matches!(pnp_err, MttVddOpError::ElevationRequired(_)) =>
+                    {
+                        Err(MttVddOpError::ElevationRequired(msg))
+                    }
+                    _ => Err(pnp_err),
+                },
+            }
         } else {
-            false
-        };
-        let cmds = build_mtt_pipe_commands(count, gpu, xml_written);
-        send_mtt_pipe_commands(&self.mtt_pipe_path, &cmds)
+            write_mtt_vdd_settings_xml(
+                &self.mtt_xml_path,
+                count,
+                gpu,
+                requested_mode,
+                active_modes,
+            )?;
+            restart_mtt_vdd_pnp_device()
+        }
     }
 
     fn parsec_add_display(&self) -> Result<u16, VirtualDisplayDiagnostic> {

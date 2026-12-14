@@ -32,10 +32,30 @@ use topology::{
 use crate::session_control::{ControlContext, SessionControlState, send_system_control_ack};
 
 pub(crate) const OS_CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(6);
+/// 虚拟显示器 PnP 重启、IddCx 枚举与拓扑恢复专用有界超时（15 秒）。
+pub(crate) const VIRTUAL_DISPLAY_OP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 物理屏分辨率超限且未启用虚拟屏驱动时返回给主控端的人性化中文引导（严禁裸露内部英文标识）。
 pub(super) const PHYSICAL_DISPLAY_FALLBACK_USER_HINT: &str =
     "被控端物理屏不支持该分辨率，请在被控端「设置 → 驱动」启用虚拟屏驱动后使用超高分或窗口自适应";
+
+/// 在阻塞线程池中按指定超时上限有界执行同步 OS 操作。
+pub(crate) async fn run_blocking_bounded_with_timeout<T, F>(
+    op_label: &'static str,
+    timeout: Duration,
+    op: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+{
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(op)).await {
+        Ok(Ok(Ok(val))) => Ok(val),
+        Ok(Ok(Err(err))) => Err(err.to_string()),
+        Ok(Err(err)) => Err(format!("{op_label}任务执行异常：{err}")),
+        Err(_) => Err(format!("{op_label}执行超时（{}s）", timeout.as_secs())),
+    }
+}
 
 /// 在阻塞线程池中有界执行同步 OS 操作。
 pub(crate) async fn run_blocking_bounded<T, F>(op_label: &'static str, op: F) -> Result<T, String>
@@ -43,12 +63,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, AppError> + Send + 'static,
 {
-    match tokio::time::timeout(OS_CONTROL_OP_TIMEOUT, tokio::task::spawn_blocking(op)).await {
-        Ok(Ok(Ok(val))) => Ok(val),
-        Ok(Ok(Err(err))) => Err(err.to_string()),
-        Ok(Err(err)) => Err(format!("{op_label}任务执行异常：{err}")),
-        Err(_) => Err(format!("{op_label}执行超时（6s）")),
-    }
+    run_blocking_bounded_with_timeout(op_label, OS_CONTROL_OP_TIMEOUT, op).await
 }
 
 /// 在独立后台任务中有界执行单项宿主机 OS 控制动作并回发 `SystemControlAck`。
@@ -132,7 +147,7 @@ async fn handle_control_blocking(
     let orch = Arc::clone(&ctx.orchestrator);
     let inj = Arc::clone(&ctx.injector);
     let sid = ctx.session_id;
-    run_blocking_bounded(op_label, move || {
+    run_blocking_bounded_with_timeout(op_label, VIRTUAL_DISPLAY_OP_TIMEOUT, move || {
         let mut inj_guard = inj.lock().unwrap_or_else(|p| p.into_inner());
         orch.handle_control_message(sid, &msg, &mut **inj_guard)
     })

@@ -11,7 +11,7 @@ use nndesk_domain::{
 
 use crate::session::{
     RemoteSessionView, ResolutionPreset,
-    capabilities::{BannerTone, SessionFeature, VirtualDisplayOpKind},
+    capabilities::{BannerTone, SessionFeature, VIRTUAL_DISPLAY_ACK_TIMEOUT, VirtualDisplayOpKind},
     capture_policy::can_restore_physical_displays,
     display_resolution_model::DisplayResolutionMode,
     topbar::{is_exclusive_in_topology, resolve_virtual_close_button_state},
@@ -85,7 +85,7 @@ impl RemoteSessionView {
             Ok(()) => {
                 self.control_ack
                     .begin_virtual_display_op(VirtualDisplayOpKind::CreateExtend);
-                self.schedule_pending_ack_timeout_check(cx);
+                self.schedule_virtual_display_ack_timeout_check(cx);
                 let msg = if control_model == VirtualDisplayControlModel::CountBasedPool {
                     format!(
                         "正在新建虚拟屏（{}×{} @ {}Hz · 计数池模式将同步刷新拓扑），等待被控端确认…",
@@ -143,7 +143,7 @@ impl RemoteSessionView {
             Ok(()) => {
                 self.control_ack
                     .begin_virtual_display_op(VirtualDisplayOpKind::Remove);
-                self.schedule_pending_ack_timeout_check(cx);
+                self.schedule_virtual_display_ack_timeout_check(cx);
                 let msg = match (allow_resident, control_model) {
                     (true, VirtualDisplayControlModel::CountBasedPool) => {
                         "正在移除常驻虚拟屏（计数池模式将刷新虚拟屏拓扑），等待被控端确认…"
@@ -179,7 +179,7 @@ impl RemoteSessionView {
                 self.pending_virtual_display_preset = None;
                 self.control_ack
                     .begin_virtual_display_op(VirtualDisplayOpKind::Restore { include_resident });
-                self.schedule_pending_ack_timeout_check(cx);
+                self.schedule_virtual_display_ack_timeout_check(cx);
                 self.show_banner_with_tone(BannerTone::Info, message, cx);
             }
             Err(err) => self.show_error_banner(err, cx),
@@ -230,11 +230,16 @@ impl RemoteSessionView {
                             height: spec.height,
                         }
                     };
-                    self.record_pending_resolution_mode(active_id, target_mode, cx);
+                    self.record_pending_resolution_mode_with_timeout(
+                        active_id,
+                        target_mode,
+                        VIRTUAL_DISPLAY_ACK_TIMEOUT,
+                        cx,
+                    );
                 }
                 self.control_ack.begin_virtual_display_op(op_kind);
                 self.pending_virtual_display_preset = pending_preset;
-                self.schedule_pending_ack_timeout_check(cx);
+                self.schedule_virtual_display_ack_timeout_check(cx);
                 self.show_banner_with_tone(
                     BannerTone::Info,
                     format!(

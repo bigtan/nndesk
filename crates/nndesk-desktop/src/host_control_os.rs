@@ -36,6 +36,26 @@ use crate::host_control::{
 };
 
 pub(crate) const OS_CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(6);
+/// 虚拟显示器 PnP 重启、IddCx 枚举与拓扑恢复专用有界超时（15 秒）。
+pub(crate) const VIRTUAL_DISPLAY_OP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 在阻塞线程池中按指定超时上限有界执行同步 OS 调用，统一收敛业务错误、任务异常与超时文案。
+pub(crate) async fn run_blocking_bounded_with_timeout<T, F>(
+    op_label: &'static str,
+    timeout: Duration,
+    op: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+{
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(op)).await {
+        Ok(Ok(Ok(val))) => Ok(val),
+        Ok(Ok(Err(err))) => Err(err.to_string()),
+        Ok(Err(err)) => Err(format!("{op_label}任务执行异常：{err}")),
+        Err(_) => Err(format!("{op_label}执行超时（{}s）", timeout.as_secs())),
+    }
+}
 
 /// 在阻塞线程池中有界执行同步 OS 调用，统一收敛业务错误、任务异常与 6 秒超时。
 pub(crate) async fn run_blocking_bounded<T, F>(op_label: &'static str, op: F) -> Result<T, String>
@@ -43,12 +63,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, AppError> + Send + 'static,
 {
-    match tokio::time::timeout(OS_CONTROL_OP_TIMEOUT, tokio::task::spawn_blocking(op)).await {
-        Ok(Ok(Ok(val))) => Ok(val),
-        Ok(Ok(Err(err))) => Err(err.to_string()),
-        Ok(Err(err)) => Err(format!("{op_label}任务执行异常：{err}")),
-        Err(_) => Err(format!("{op_label}执行超时（6s）")),
-    }
+    run_blocking_bounded_with_timeout(op_label, OS_CONTROL_OP_TIMEOUT, op).await
 }
 
 /// 在独立后台任务中有界执行单项 OS 控制并在成功后更新守卫脏标记。
@@ -145,10 +160,14 @@ async fn create_virtual_display_locked(
     let orch = Arc::clone(&ctx.orchestrator);
     let inj = Arc::clone(&ctx.injector_for_ctrl);
     let sid = ctx.session_id;
-    run_blocking_bounded("挂载虚拟显示器", move || {
-        let mut inj_guard = inj.lock().unwrap_or_else(|p| p.into_inner());
-        orch.handle_control_message(sid, &req_msg, &mut **inj_guard)
-    })
+    run_blocking_bounded_with_timeout(
+        "挂载虚拟显示器",
+        VIRTUAL_DISPLAY_OP_TIMEOUT,
+        move || {
+            let mut inj_guard = inj.lock().unwrap_or_else(|p| p.into_inner());
+            orch.handle_control_message(sid, &req_msg, &mut **inj_guard)
+        },
+    )
     .await?;
 
     if ctx.cancel_ctrl.is_cancelled() {
@@ -223,18 +242,22 @@ pub(crate) fn spawn_remove_virtual_display_op(
         let orch = Arc::clone(&ctx.orchestrator);
         let inj = Arc::clone(&ctx.injector_for_ctrl);
         let sid = ctx.session_id;
-        if let Err(reason) = run_blocking_bounded("卸载指定虚拟显示器", move || {
-            let mut inj_guard = inj.lock().unwrap_or_else(|p| p.into_inner());
-            orch.handle_control_message(
-                sid,
-                &ControlMessage::RemoveVirtualDisplay {
-                    display_id,
-                    device_name,
-                    allow_resident,
-                },
-                &mut **inj_guard,
-            )
-        })
+        if let Err(reason) = run_blocking_bounded_with_timeout(
+            "卸载指定虚拟显示器",
+            VIRTUAL_DISPLAY_OP_TIMEOUT,
+            move || {
+                let mut inj_guard = inj.lock().unwrap_or_else(|p| p.into_inner());
+                orch.handle_control_message(
+                    sid,
+                    &ControlMessage::RemoveVirtualDisplay {
+                        display_id,
+                        device_name,
+                        allow_resident,
+                    },
+                    &mut **inj_guard,
+                )
+            },
+        )
         .await
         {
             warn!(session_id = %sid, display_id, "卸载虚拟显示器失败：{reason}");
@@ -285,8 +308,10 @@ pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlRxContext>, include_resi
         let inj = Arc::clone(&ctx.injector_for_ctrl);
         let power_guard = ctx.power_guard.clone();
         let sid = ctx.session_id;
-        if let Err(reason) =
-            run_blocking_bounded("还原远端显示器拓扑与分辨率缩放", move || {
+        if let Err(reason) = run_blocking_bounded_with_timeout(
+            "还原远端显示器拓扑与分辨率缩放",
+            VIRTUAL_DISPLAY_OP_TIMEOUT,
+            move || {
                 let vdisp_res = {
                     let mut inj_guard = inj.lock().unwrap_or_else(|p| p.into_inner());
                     orch.handle_control_message(
@@ -297,8 +322,9 @@ pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlRxContext>, include_resi
                 };
                 let phys_res = power_guard.restore_display_settings_now();
                 vdisp_res.and(phys_res)
-            })
-            .await
+            },
+        )
+        .await
         {
             warn!(session_id = %sid, "还原远端显示器失败：{reason}");
             send_system_control_ack(

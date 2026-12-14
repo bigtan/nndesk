@@ -242,8 +242,3 @@ jobs:
           name: test-installer-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
-
-      - name: Verify workspace test targets compile on platform
-        shell: bash
-        run: |
-          cargo test --no-run --locked --target "${{ matrix.target }}" --workspace

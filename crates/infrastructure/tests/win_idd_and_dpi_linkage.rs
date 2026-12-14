@@ -880,6 +880,35 @@ fn driver_health_summary_and_setup_path_helpers_cover_all_states() -> TestResult
         }
     );
 
+    // 3b. MttVDD count == 0 处于 PnP 禁用态（管道离线但 PnP 节点已安装）时，仍准确报告 Ready / PermissionRestricted
+    let pnp_disabled_ready = summarize_driver_health(DriverHealthProbeInputs {
+        online_interfaces: OnlineIddInterfaces {
+            mtt_vdd_pnp_installed: true,
+            ..Default::default()
+        },
+        mtt_config_dir_writable: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        pnp_disabled_ready.virtual_display,
+        VirtualDisplayDriverHealth::Ready {
+            driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
+        }
+    );
+
+    let pnp_disabled_restricted = summarize_driver_health(DriverHealthProbeInputs {
+        online_interfaces: OnlineIddInterfaces {
+            mtt_vdd_pnp_installed: true,
+            ..Default::default()
+        },
+        mtt_config_dir_writable: false,
+        ..Default::default()
+    });
+    assert!(matches!(
+        pnp_disabled_restricted.virtual_display,
+        VirtualDisplayDriverHealth::PermissionRestricted { .. }
+    ));
+
     // 4. Steam INF（单边 Speakers 拒绝 / 双 INF 识别 / 多根目录去重回退）、随包 VDD 目录与同目录 nndesk-host.exe 纯函数路径探测
     let temp = tempfile::tempdir()?;
     let x86_root = temp.path().join("common_x86");

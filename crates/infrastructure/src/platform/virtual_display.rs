@@ -18,7 +18,8 @@ pub use crate::platform::{
     },
     virtual_display_state::*,
     virtual_display_win::{
-        OnlineIddInterfaces, evaluate_virtual_display_capability, probe_online_idd_interfaces,
+        OnlineIddInterfaces, evaluate_virtual_display_capability,
+        has_reached_min_protocol_adapters, probe_online_idd_interfaces,
     },
 };
 use crate::{
@@ -33,7 +34,7 @@ use crate::{
     },
 };
 
-const IDD_ARRIVAL_TIMEOUT: Duration = Duration::from_millis(1200);
+const IDD_ARRIVAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 操作系统枚举出的单个显示适配器元数据。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -501,9 +502,17 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
             },
         ) {
             Ok((protocol, driver_index)) => {
+                let min_protocol_adapters = (protocol == IddDriverProtocol::MttVdd).then(|| {
+                    usize::from(
+                        observed_mtt_count
+                            .saturating_add(1)
+                            .min(MAX_EXTENDED_VIRTUAL_DISPLAYS as u8),
+                    )
+                });
                 let arrived = wait_for_plugged_virtual_adapter(
                     claimed_devices,
                     Some(protocol.stable_id()),
+                    min_protocol_adapters,
                     IDD_ARRIVAL_TIMEOUT,
                 );
                 let adapter = match arrived {

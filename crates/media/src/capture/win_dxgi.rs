@@ -160,6 +160,7 @@ pub struct DxgiScreenCapturer {
     gpu_copy_cache: GpuCopyTextureCache,
     cross_adapter_bridge: CrossAdapterTextureBridge,
     metadata: DxgiMetadataExtractor,
+    gdi_fallback: Option<crate::capture::win_gdi::WinGdiScreenCapturer>,
     has_presented_initial_frame: bool,
     last_wake_at: Option<Instant>,
 }
@@ -271,6 +272,7 @@ impl DxgiScreenCapturer {
             gpu_copy_cache: GpuCopyTextureCache::new(),
             cross_adapter_bridge: CrossAdapterTextureBridge::new(),
             metadata: DxgiMetadataExtractor::new(),
+            gdi_fallback: None,
             has_presented_initial_frame: false,
             last_wake_at,
         }
@@ -322,10 +324,11 @@ impl DxgiScreenCapturer {
             gpu_copy_cache: GpuCopyTextureCache::new(),
             cross_adapter_bridge: CrossAdapterTextureBridge::new(),
             metadata: DxgiMetadataExtractor::new(),
+            gdi_fallback: None,
             has_presented_initial_frame: false,
             last_wake_at,
         };
-        capturer.init_duplication_for_detailed(target_id)?;
+        capturer.init_duplication_for_detailed(target_id, true)?;
         Ok(capturer)
     }
 
@@ -350,6 +353,9 @@ impl DxgiScreenCapturer {
         shared_device: Option<ID3D11Device>,
     ) -> Result<(), AppError> {
         self.shared_device = shared_device;
+        if self.gdi_fallback.is_some() {
+            return Ok(());
+        }
         self.init_duplication_for(self.selected_display_id)
     }
 
@@ -358,6 +364,45 @@ impl DxgiScreenCapturer {
     /// - 当 **跨物理 GPU LUID**（如虚拟屏落在核显/IddCx 而硬编在独显）时，自动经采集侧持久化 Staging Texture
     ///   CPU 映射并 `UpdateSubresource` 快速上传至编码侧 GPU 纹理，彻底杜绝跨设备裸传 `ID3D11Texture2D` 黑屏或崩溃。
     pub fn capture_gpu_frame(&mut self, timeout_ms: u32) -> Result<GpuCaptureOutcome, AppError> {
+        if let Some(gdi) = self.gdi_fallback.as_mut() {
+            let outcome = gdi.capture_next(timeout_ms)?;
+            let updated_info = gdi.selected_display_info().clone();
+            return match outcome {
+                CaptureOutcome::Unchanged => Ok(GpuCaptureOutcome::Unchanged),
+                CaptureOutcome::AccessLost => Ok(GpuCaptureOutcome::AccessLost),
+                CaptureOutcome::Frame(cpu_frame) => {
+                    self.selected_display_id = updated_info.id;
+                    self.selected_display_info = updated_info;
+                    let target_device = self
+                        .shared_device
+                        .as_ref()
+                        .or(self.device.as_ref())
+                        .ok_or_else(|| {
+                            AppError::Media("DXGI 采集器尚未持有可用 D3D11 设备".to_owned())
+                        })?
+                        .clone();
+                    let tex = upload_bgra_frame_to_d3d11_texture(&target_device, &cpu_frame);
+                    let display_id = cpu_frame.display_id;
+                    let width = cpu_frame.width;
+                    let height = cpu_frame.height;
+                    let capture_timestamp_us = cpu_frame.capture_timestamp_us;
+                    let dirty_rects = cpu_frame.dirty_rects;
+                    let cursor = cpu_frame.cursor;
+                    self.pool.recycle(cpu_frame.data);
+                    let texture = tex?;
+                    Ok(GpuCaptureOutcome::Frame(GpuCapturedFrame {
+                        display_id,
+                        width,
+                        height,
+                        texture,
+                        capture_timestamp_us,
+                        dirty_rects,
+                        cursor,
+                    }))
+                }
+            };
+        }
+
         let step =
             self.acquire_and_process(timeout_ms, |this, desktop_tex, desc, dirty_rects| {
                 let gpu_tex = match (&this.shared_device, this.uses_shared_device) {
@@ -479,28 +524,43 @@ impl DxgiScreenCapturer {
 
     /// 按目标 `display_id` 重新创建或复用共享 D3D11 设备与 `IDXGIOutputDuplication`（优先 `DuplicateOutput1`）。
     fn init_duplication_for(&mut self, display_id: u16) -> Result<(), AppError> {
-        self.init_duplication_for_detailed(display_id)
+        self.init_duplication_for_detailed(display_id, true)
             .map_err(|err| err.error)
     }
 
     /// 同步当前采集线程至最新活动输入桌面并重建 `IDXGIOutputDuplication`，保留底层可恢复错误判定。
+    ///
+    /// 当 `allow_primary_fallback` 为 `false`（主动 `select_display` 切屏）时，若 DXGI 未列出目标 `display_id`
+    /// 绝不静默退回主屏，而是返回可降级错误交由上层按屏切换至 Windows GDI (`BitBlt`) 采集。
     fn init_duplication_for_detailed(
         &mut self,
         display_id: u16,
+        allow_primary_fallback: bool,
     ) -> Result<(), DuplicationInitError> {
         self.reset_duplication();
         let active_desktop = sync_current_thread_to_input_desktop();
         let bindings = collect_output_bindings().map_err(DuplicationInitError::from)?;
-        let binding = bindings
-            .iter()
-            .find(|b| b.info.id == display_id)
-            .or_else(|| bindings.iter().find(|b| b.info.is_primary))
-            .or_else(|| bindings.first())
-            .ok_or_else(|| DuplicationInitError {
-                error: AppError::Media("无可用活跃 DXGI 显示输出".to_owned()),
-                hresult: None,
-                recoverable: true,
-            })?;
+        let binding = if allow_primary_fallback {
+            bindings
+                .iter()
+                .find(|b| b.info.id == display_id)
+                .or_else(|| bindings.iter().find(|b| b.info.is_primary))
+                .or_else(|| bindings.first())
+                .ok_or_else(|| DuplicationInitError {
+                    error: AppError::Media("无可用活跃 DXGI 显示输出".to_owned()),
+                    hresult: None,
+                    recoverable: true,
+                })?
+        } else {
+            bindings
+                .iter()
+                .find(|b| b.info.id == display_id)
+                .ok_or_else(|| DuplicationInitError {
+                    error: AppError::Media(format!("未检测到对应 DXGI 显示输出 #{display_id}")),
+                    hresult: None,
+                    recoverable: false,
+                })?
+        };
 
         // SAFETY: 标准 Win32 DXGI 工厂枚举与 D3D11 设备初始化，全部返回值显式校验。
         unsafe {
@@ -805,10 +865,41 @@ impl ScreenCapturer for DxgiScreenCapturer {
     }
 
     fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
-        self.init_duplication_for(display_id)
+        self.gdi_fallback = None;
+        match self
+            .init_duplication_for_detailed(display_id, false)
+            .map_err(|err| err.error)
+        {
+            Ok(()) => Ok(()),
+            Err(dxgi_err) if crate::capture::should_fallback_windows_dxgi_to_gdi(&dxgi_err) => {
+                warn!(
+                    display_id,
+                    error = %dxgi_err,
+                    "切换显示器 DXGI 桌面复制不支持或失败，按屏降级至 Windows GDI 采集"
+                );
+                let gdi = crate::capture::win_gdi::WinGdiScreenCapturer::new(
+                    Some(display_id),
+                    self.pool.clone(),
+                )?;
+                let info = gdi.selected_display_info().clone();
+                self.selected_display_id = info.id;
+                self.selected_display_info = info;
+                self.metadata.reset_for_display_change();
+                self.gdi_fallback = Some(gdi);
+                Ok(())
+            }
+            Err(dxgi_err) => Err(dxgi_err),
+        }
     }
 
     fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
+        if let Some(gdi) = self.gdi_fallback.as_mut() {
+            let outcome = gdi.capture_next(timeout_ms)?;
+            let info = gdi.selected_display_info().clone();
+            self.selected_display_id = info.id;
+            self.selected_display_info = info;
+            return Ok(outcome);
+        }
         let step =
             self.acquire_and_process(timeout_ms, |this, desktop_tex, desc, dirty_rects| {
                 let staging = this.ensure_staging_texture(desc)?;
@@ -842,10 +933,17 @@ impl ScreenCapturer for DxgiScreenCapturer {
     }
 
     fn take_pending_cursor(&mut self) -> Option<CursorInfo> {
+        if let Some(gdi) = self.gdi_fallback.as_mut() {
+            return gdi.take_pending_cursor();
+        }
         self.metadata.take_pending_cursor()
     }
 
     fn backend_label(&self) -> Option<&'static str> {
-        Some("DXGI")
+        if self.gdi_fallback.is_some() {
+            Some("GDI")
+        } else {
+            Some("DXGI")
+        }
     }
 }

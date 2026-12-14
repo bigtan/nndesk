@@ -197,7 +197,9 @@ pub struct DriverHealthProbeInputs {
 /// - 虚拟音频：存在严格成对虚拟声卡即报告 `Ready`；否则仅当本机存在含 `SteamStreamingMicrophone.inf` 的 Steam WHQL 驱动时报告 `SteamDriverAvailable`；
 ///   其余情况报告 `NotConfigured` 并附带安全 HTTPS `VB_CABLE_OFFICIAL_URL`。
 pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthReport {
-    let mtt_ready = inputs.online_interfaces.mtt_vdd_pipe_online
+    let mtt_present = inputs.online_interfaces.mtt_vdd_pipe_online
+        || inputs.online_interfaces.mtt_vdd_pnp_installed;
+    let mtt_ready = mtt_present
         && !inputs.online_interfaces.mtt_vdd_pipe_access_denied
         && inputs.mtt_config_dir_writable;
     let other_connectable_label = if inputs.online_interfaces.parsec_vdd_online {
@@ -228,7 +230,7 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
             driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
             detail: "MttVDD 控制管道拒绝访问，请以管理员身份修复驱动权限".to_owned(),
         }
-    } else if inputs.online_interfaces.mtt_vdd_pipe_online && !inputs.mtt_config_dir_writable {
+    } else if mtt_present && !inputs.mtt_config_dir_writable {
         VirtualDisplayDriverHealth::PermissionRestricted {
             driver_name: "Virtual Display Driver (MttVDD)".to_owned(),
             detail: format!("{MTT_VDD_CONFIG_DIR} 目录当前不可写，请修复驱动目录权限"),
@@ -260,7 +262,7 @@ pub fn summarize_driver_health(inputs: DriverHealthProbeInputs) -> DriverHealthR
             ready: false,
             detail: Some("控制管道拒绝访问，需修复驱动权限".to_owned()),
         });
-    } else if inputs.online_interfaces.mtt_vdd_pipe_online && !inputs.mtt_config_dir_writable {
+    } else if mtt_present && !inputs.mtt_config_dir_writable {
         push_display(DetectedVirtualDisplayDriver {
             id: "mtt_vdd".to_owned(),
             display_name: "Virtual Display Driver (MttVDD)".to_owned(),
@@ -911,6 +913,7 @@ mod win_ops {
     use crate::{
         error::InfraError,
         platform::{
+            virtual_display_win::enumerate_host_display_adapters,
             win_audio_endpoint::probe_paired_virtual_mic,
             win_driver_pnp::{
                 ensure_root_vdd_device_installed, remove_root_vdd_devices,
@@ -920,6 +923,7 @@ mod win_ops {
                 MTT_VDD_PIPE_PATH, probe_mtt_pipe_ready, probe_primary_hardware_encode_gpu,
                 write_mtt_vdd_settings_xml,
             },
+            win_idd_mtt_pnp::set_mtt_vdd_pnp_enabled,
             win_policy_config_com::{
                 capture_default_audio_endpoints_snapshot, restore_default_audio_endpoints_snapshot,
             },
@@ -1071,6 +1075,19 @@ mod win_ops {
             if !pipe_ready {
                 let _ = write_mtt_vdd_settings_xml(&xml_path, 1, encode_gpu.as_ref(), None, &[]);
                 let _ = probe_mtt_pipe_ready(MTT_VDD_PIPE_PATH, 400);
+            }
+            // 官方 MttVDD 26.12.3 会将 `<count>0</count>` 钳位为 1 屏；若本机已有物理显示器，
+            // 校验就绪后立即停用 `Root\MttVDD` PnP 节点，避免刚装完驱动即凭空挂出幽灵屏。
+            let has_physical = enumerate_host_display_adapters()
+                .map(|adapters| {
+                    adapters.iter().any(|a| {
+                        a.active && !a.mirroring_driver && a.detected_virtual_driver.is_none()
+                    })
+                })
+                .unwrap_or(false);
+            if has_physical {
+                let _ = write_mtt_vdd_settings_xml(&xml_path, 0, encode_gpu.as_ref(), None, &[]);
+                let _ = set_mtt_vdd_pnp_enabled(false);
             }
         }
 

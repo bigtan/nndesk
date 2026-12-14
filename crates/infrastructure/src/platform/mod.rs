@@ -105,6 +105,8 @@ pub mod win_idd_driver;
 pub(crate) mod win_idd_ioctl;
 #[cfg(feature = "desktop")]
 pub mod win_idd_mtt;
+#[cfg(feature = "desktop")]
+pub mod win_idd_mtt_pnp;
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_policy_config_com;
 #[cfg(feature = "desktop")]
@@ -247,6 +249,8 @@ pub use win_host_ipc::{
 pub use win_idd_driver::*;
 #[cfg(feature = "desktop")]
 pub use win_idd_mtt::*;
+#[cfg(feature = "desktop")]
+pub use win_idd_mtt_pnp::{MttVddPnpState, is_mtt_vdd_hardware_id, probe_mtt_vdd_pnp_state};
 #[cfg(feature = "desktop")]
 pub use win_power::*;
 #[cfg(feature = "desktop")]

@@ -402,6 +402,11 @@ impl WinGdiScreenCapturer {
         })
     }
 
+    /// 返回当前 GDI 采集器绑定的目标显示器信息。
+    pub(crate) fn selected_display_info(&self) -> &DisplayInfo {
+        &self.selected_display
+    }
+
     /// 轻量刷新当前绑定显示器的实时坐标与分辨率，远端改分辨率时自动清理旧表面与静屏缓存。
     fn refresh_selected_geometry_if_due(&mut self, force: bool) {
         if !force && self.last_geometry_check_at.elapsed() < GDI_GEOMETRY_REFRESH_INTERVAL {

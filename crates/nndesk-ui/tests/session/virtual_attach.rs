@@ -7,8 +7,8 @@ use std::time::Duration;
 use nndesk_application::SystemControlKind;
 
 use super::{
-    BannerTone, Instant, PendingVirtualDisplayOp, SYSTEM_CONTROL_ACK_TIMEOUT,
-    SystemControlAckTracker, VirtualDisplayOpKind,
+    BannerTone, Instant, PendingVirtualDisplayOp, SystemControlAckTracker,
+    VIRTUAL_DISPLAY_ACK_TIMEOUT, VirtualDisplayOpKind,
 };
 use crate::bridge::SystemControlAck;
 
@@ -122,14 +122,15 @@ fn remove_and_restore_ops_clear_cleanly_on_accept_reject_and_timeout() {
     assert!(purge_all.displays_restored);
     assert_eq!(purge_all.message, "已清除全部虚拟显示器");
 
-    // 3. 8 秒超时自动释放挂起锁并允许重试
+    // 3. 18 秒超时自动释放挂起锁并允许重试（常规控制仍为 8 秒，虚拟屏 PnP 操作专用 18 秒）
+    assert_eq!(VIRTUAL_DISPLAY_ACK_TIMEOUT, Duration::from_secs(18));
     assert!(tracker.begin_virtual_display_op_at(VirtualDisplayOpKind::CreateExclusive, t0));
     assert!(
         tracker
-            .expire_stale_pending(t0 + SYSTEM_CONTROL_ACK_TIMEOUT - Duration::from_millis(1))
+            .expire_stale_pending(t0 + VIRTUAL_DISPLAY_ACK_TIMEOUT - Duration::from_millis(1))
             .is_empty()
     );
-    let expired = tracker.expire_stale_pending(t0 + SYSTEM_CONTROL_ACK_TIMEOUT);
+    let expired = tracker.expire_stale_pending(t0 + VIRTUAL_DISPLAY_ACK_TIMEOUT);
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].tone, BannerTone::Error);
     assert!(expired[0].message.contains("超时"));
@@ -139,7 +140,7 @@ fn remove_and_restore_ops_clear_cleanly_on_accept_reject_and_timeout() {
     // 超时后可立即重试，且迟到的旧 Restore 回执不会影响新操作
     assert!(tracker.begin_virtual_display_op_at(
         VirtualDisplayOpKind::CreateExtend,
-        t0 + SYSTEM_CONTROL_ACK_TIMEOUT,
+        t0 + VIRTUAL_DISPLAY_ACK_TIMEOUT,
     ));
     let stale_restore = tracker.apply_ack(&ack(SystemControlKind::RestoreDisplays, true));
     assert!(stale_restore.message.is_empty());

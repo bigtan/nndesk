@@ -17,6 +17,8 @@ mod tests;
 
 /// 系统控制回执最长等待超时（8 秒）：若被控端未在期限内返回 Ack，则清理挂起态并提示重试。
 pub const SYSTEM_CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(8);
+/// 虚拟显示器 PnP 启停/插拔专用回执等待超时（18 秒，覆盖被控端 15 秒操作预算及网络往返）。
+pub const VIRTUAL_DISPLAY_ACK_TIMEOUT: Duration = Duration::from_secs(18);
 
 /// 轻状态反馈条语义色级别：区分普通等待、成功确认与失败告警。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -385,23 +387,25 @@ impl SystemControlAckTracker {
             ));
         }
         if let Some(op) = self.pending_virtual_display_op
-            && is_expired(op.sent_at)
+            && now.saturating_duration_since(op.sent_at) >= VIRTUAL_DISPLAY_ACK_TIMEOUT
         {
             self.pending_virtual_display_op = None;
             let message = match op.kind {
                 VirtualDisplayOpKind::CreateExtend => {
-                    "新建虚拟屏确认超时（超过 8 秒未响应），请重试"
+                    "新建虚拟屏确认超时（超过 18 秒未响应），请重试"
                 }
                 VirtualDisplayOpKind::CreateExclusive => {
-                    "切换独占虚拟屏确认超时（超过 8 秒未响应），请重试"
+                    "切换独占虚拟屏确认超时（超过 18 秒未响应），请重试"
                 }
-                VirtualDisplayOpKind::Remove => "移除虚拟显示器确认超时（超过 8 秒未响应），请重试",
+                VirtualDisplayOpKind::Remove => {
+                    "移除虚拟显示器确认超时（超过 18 秒未响应），请重试"
+                }
                 VirtualDisplayOpKind::Restore {
                     include_resident: true,
-                } => "清除全部虚拟屏确认超时（超过 8 秒未响应），请重试",
+                } => "清除全部虚拟屏确认超时（超过 18 秒未响应），请重试",
                 VirtualDisplayOpKind::Restore {
                     include_resident: false,
-                } => "恢复物理显示器确认超时（超过 8 秒未响应），请重试",
+                } => "恢复物理显示器确认超时（超过 18 秒未响应），请重试",
             };
             outcomes.push(AckOutcome::simple(BannerTone::Error, message));
         }

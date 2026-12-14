@@ -112,6 +112,13 @@ fn windows_dxgi_to_gdi_fallback_policy_protects_access_denied_and_not_found() {
 
     let not_found = AppError::NotFound("未找到 DXGI 显示器 #9".to_owned());
     assert!(!should_fallback_windows_dxgi_to_gdi(&not_found));
+
+    // 切屏到 MttVDD 虚拟屏或软件适配器时若 DXGI 枚举缺失或 DuplicateOutput 返回不支持，必须允许按屏降级 GDI
+    let missing_dxgi_output = AppError::Media("未检测到对应 DXGI 显示输出 #1".to_owned());
+    assert!(should_fallback_windows_dxgi_to_gdi(&missing_dxgi_output));
+    let mtt_create_dev_fail =
+        AppError::Media("D3D11CreateDevice 失败：不支持的参数或软件适配器 (0x80070057)".to_owned());
+    assert!(should_fallback_windows_dxgi_to_gdi(&mtt_create_dev_fail));
 }
 
 /// 验证 `HostMediaRunner::spawn_with_capturer_builder` 同步透传采集器真实后端短标签（如 `"GDI"`），

@@ -19,8 +19,9 @@ use nndesk_infrastructure::{
     DisplayAdapterInfo, DisplayModeCandidate, DisplayTopologyEntry, DisplayTopologySnapshot,
     InfraError, OnlineIddInterfaces, SystemVirtualDisplayPort, VirtualDisplayDriverBackend,
     VirtualDisplayDriverKind, classify_virtual_driver, compute_primary_switch_shifts,
-    evaluate_virtual_display_capability, probe_from_adapters, select_best_display_mode,
-    virtual_display_ledger_path, virtual_display_state_path,
+    evaluate_virtual_display_capability, has_reached_min_protocol_adapters, is_mtt_vdd_hardware_id,
+    probe_from_adapters, select_best_display_mode, virtual_display_ledger_path,
+    virtual_display_state_path,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -960,6 +961,23 @@ fn virtual_display_capability_never_false_positives_on_stale_xml_without_online_
         &physical_only,
         |adapter| adapter.active
     ));
+
+    // 当 MttVDD 因 count == 0 处于 PnP 禁用态（命名管道离线但 mtt_vdd_pnp_installed == true）时，
+    // 仍必须识别驱动已就绪且可唤醒重新建屏
+    let mtt_pnp_disabled = OnlineIddInterfaces {
+        mtt_vdd_pnp_installed: true,
+        ..Default::default()
+    };
+    assert!(mtt_pnp_disabled.has_any_connectable());
+    assert_eq!(
+        mtt_pnp_disabled.primary_driver_label(),
+        Some("Virtual Display Driver (MttVDD)")
+    );
+    assert!(evaluate_virtual_display_capability(
+        mtt_pnp_disabled,
+        &physical_only,
+        |adapter| adapter.active
+    ));
     Ok(())
 }
 
@@ -1359,4 +1377,55 @@ fn create_or_activate_skips_slot_occupied_only_in_persisted_idd_slots() -> TestR
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
+}
+
+/// 回归测试：精确匹配 MttVDD 硬件 ID，并校验 MttVDD PnP 重启多屏到达计数阈值判定。
+#[test]
+fn mtt_vdd_hardware_id_and_min_protocol_adapter_arrival_gate() {
+    assert!(is_mtt_vdd_hardware_id("Root\\MttVDD"));
+    assert!(is_mtt_vdd_hardware_id("  root\\mttvdd\0 "));
+    assert!(is_mtt_vdd_hardware_id("MttVDD"));
+    assert!(is_mtt_vdd_hardware_id("ROOT\\IDDSAMPLEDRIVER"));
+    assert!(is_mtt_vdd_hardware_id("IddSampleDriver"));
+    assert!(!is_mtt_vdd_hardware_id("ROOT\\PARSEC_VDD"));
+    assert!(!is_mtt_vdd_hardware_id("PCI\\VEN_10DE&DEV_2684"));
+    assert!(!is_mtt_vdd_hardware_id(""));
+
+    let make_mtt = |name: &str| DisplayAdapterInfo {
+        device_name: name.to_owned(),
+        device_string: "Virtual Display Driver".to_owned(),
+        device_id: "ROOT\\MTTVDD\\0000".to_owned(),
+        active: true,
+        primary: false,
+        mirroring_driver: false,
+        detected_virtual_driver: Some(VirtualDisplayDriverKind::IddSampleOrMttVdd),
+    };
+
+    let one_mtt = vec![make_mtt("\\\\.\\DISPLAY2")];
+    let two_mtt = vec![make_mtt("\\\\.\\DISPLAY2"), make_mtt("\\\\.\\DISPLAY3")];
+
+    assert!(!has_reached_min_protocol_adapters(
+        &one_mtt,
+        |a| a.active,
+        Some("mtt_vdd"),
+        Some(2),
+    ));
+    assert!(has_reached_min_protocol_adapters(
+        &two_mtt,
+        |a| a.active,
+        Some("mtt_vdd"),
+        Some(2),
+    ));
+    assert!(has_reached_min_protocol_adapters(
+        &one_mtt,
+        |a| a.active,
+        Some("mtt_vdd"),
+        Some(1),
+    ));
+    assert!(has_reached_min_protocol_adapters(
+        &one_mtt,
+        |a| a.active,
+        Some("parsec_vdd"),
+        None,
+    ));
 }

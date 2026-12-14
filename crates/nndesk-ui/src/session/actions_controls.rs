@@ -11,7 +11,9 @@ use nndesk_domain::{ChromaSubsampling, ColorDepth, StreamProfile, VideoCodecKind
 
 use crate::session::{
     RemoteSessionView, TopbarPopover,
-    capabilities::{BannerTone, SYSTEM_CONTROL_ACK_TIMEOUT, SessionFeature},
+    capabilities::{
+        BannerTone, SYSTEM_CONTROL_ACK_TIMEOUT, SessionFeature, VIRTUAL_DISPLAY_ACK_TIMEOUT,
+    },
     capture_policy::should_auto_unmute_on_volume_change,
     control_center::ControlCenterState,
     control_center_quality::BitrateChoice,
@@ -32,9 +34,18 @@ pub fn close_blocking_popovers_for_mini_mode(
 impl RemoteSessionView {
     /// 启动一次 8 秒后触发的挂起 Ack 超时巡检，确保静态画面无帧刷新时超时告警仍可按期弹出。
     pub(crate) fn schedule_pending_ack_timeout_check(&self, cx: &mut Context<Self>) {
+        self.schedule_ack_timeout_check_after(SYSTEM_CONTROL_ACK_TIMEOUT, cx);
+    }
+
+    /// 启动虚拟显示器操作专用的 18 秒挂起 Ack 超时巡检，覆盖 PnP 设备启停耗时。
+    pub(crate) fn schedule_virtual_display_ack_timeout_check(&self, cx: &mut Context<Self>) {
+        self.schedule_ack_timeout_check_after(VIRTUAL_DISPLAY_ACK_TIMEOUT, cx);
+    }
+
+    fn schedule_ack_timeout_check_after(&self, timeout: Duration, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(SYSTEM_CONTROL_ACK_TIMEOUT + Duration::from_millis(50))
+                .timer(timeout + Duration::from_millis(50))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.expire_stale_pending_acks(cx);

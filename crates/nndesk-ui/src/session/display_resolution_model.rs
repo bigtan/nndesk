@@ -459,11 +459,27 @@ pub fn build_clean_resolution_candidates(
 }
 
 impl RemoteSessionView {
-    /// 记录分辨率或独占虚拟屏模式切换前快照，并挂载 8 秒超时自动回滚守卫，杜绝切换失败或超时后残留假勾选。
+    /// 记录分辨率或独占虚拟屏模式切换前快照，并按默认 8 秒超时自动回滚守卫，杜绝切换失败或超时后残留假勾选。
     pub(crate) fn record_pending_resolution_mode(
         &mut self,
         display_id: u16,
         target_mode: DisplayResolutionMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_pending_resolution_mode_with_timeout(
+            display_id,
+            target_mode,
+            SYSTEM_CONTROL_ACK_TIMEOUT,
+            cx,
+        );
+    }
+
+    /// 按显式超时时长记录分辨率或独占虚拟屏模式切换前快照并挂载自动回滚守卫。
+    pub(crate) fn record_pending_resolution_mode_with_timeout(
+        &mut self,
+        display_id: u16,
+        target_mode: DisplayResolutionMode,
+        timeout: Duration,
         cx: &mut Context<Self>,
     ) {
         begin_resolution_transition(
@@ -477,7 +493,7 @@ impl RemoteSessionView {
         );
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(SYSTEM_CONTROL_ACK_TIMEOUT + Duration::from_millis(60))
+                .timer(timeout + Duration::from_millis(60))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if rollback_resolution_transition_if_expired(
@@ -486,7 +502,7 @@ impl RemoteSessionView {
                     &mut view.last_adaptive_target,
                     &mut view.pending_resolution_transition,
                     Instant::now(),
-                    SYSTEM_CONTROL_ACK_TIMEOUT,
+                    timeout,
                 ) {
                     cx.notify();
                 }
